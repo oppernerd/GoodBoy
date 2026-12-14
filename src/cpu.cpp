@@ -20,6 +20,7 @@ uint32_t cpu_instruction_counter = 0;
 void* cpu_current_instruction_execute = nullptr;
 uint8_t cpu_halt_count = 0; // 0 == not halted, 1 == halt instruction, 2 == stop instruction
 bool cpu_halt_bug = false;
+bool cpu_crashed = false;
 bool cpu_debug_instructions = false;
 
 void cpu_start_debug()
@@ -37,11 +38,12 @@ void cpu_reset()
 	cpu_registers.hl = 0x014D;
 	cpu_registers.sp = 0xFFFE;
 	cpu_registers.pc = 0x0100;
+	cpu_crashed = false;
 }
 
 void cpu_tick()
 {
-	if (cpu_halt_count == 0)
+	if (cpu_halt_count == 0 || cpu_crashed)
 	{
 		cpu_fetch();
 		cpu_execute();
@@ -112,6 +114,7 @@ bool cpu_execute()
 		const uint8_t pchi = ((cpu_registers.pc - 1) & 0xFF00) >> 8;
 		const uint8_t pclo = ((cpu_registers.pc - 1) & 0xFF);
 		debug_log("Unknown instruction %.2X at: %.2X%.2X (%s), count %i\n", cpu_current_op_code, pchi, pclo, instruction.disassembly, cpu_instruction_counter);
+		cpu_crashed = true;
 		return false;
 	}
 
