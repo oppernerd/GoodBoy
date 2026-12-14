@@ -43,7 +43,7 @@ void cpu_reset()
 
 void cpu_tick()
 {
-	if (cpu_halt_count == 0 || cpu_crashed)
+	if (cpu_halt_count == 0 && !cpu_crashed)
 	{
 		cpu_fetch();
 		cpu_execute();
@@ -3143,13 +3143,4 @@ void cpu_cb_set_7_a()
 {
 	cpu_routine_set_n_8(7, cpu_registers.a);
 }
-
-
-
-
-
-
-
-
-
 
