@@ -29,17 +29,29 @@ void cpu_start_debug()
 	cpu_debug_instructions = true;
 }
 
+
 void cpu_reset()
 {
-	// After executing boot rom registers should have these values
+	// DMG post-boot register values.
 	cpu_registers.af = 0x01B0;
 	cpu_registers.bc = 0x0013;
 	cpu_registers.de = 0x00D8;
 	cpu_registers.hl = 0x014D;
 	cpu_registers.sp = 0xFFFE;
 	cpu_registers.pc = 0x0100;
+
+	cpu_current_op_code = 0;
+	cpu_current_instruction_execute = nullptr;
+	cpu_instruction_counter = 0;
+
+	cpu_halt_count = 0;
+	cpu_halt_bug = false;
 	cpu_crashed = false;
+
+	interrupt_master_enable = false;
+	interrupt_enable_ime_delay = 0;
 }
+
 
 void cpu_tick()
 {
@@ -881,18 +893,17 @@ void cpu_ld_hl_l() // 0x75
 	cpu_routine_ld_ptr8(cpu_registers.hl, cpu_registers.l);
 }
 
+
 void cpu_halt()
 {
 	core_advance_cpu_clocks(4);
 
-	const uint8_t interrupt_enable = memory[ADDR_IO_IE];
-	const uint8_t interrupt_flag = memory[ADDR_IO_IF];
+	const uint8_t pending =
+		memory[ADDR_IO_IE] &
+		memory[ADDR_IO_IF] &
+		0x1F;
 
-	const bool interrupt_pending =
-		(interrupt_enable & interrupt_flag & 0x1F) != 0;
-	if (!interrupt_master_enable &&
-		interrupt_enable_ime_delay == 0 &&
-		interrupt_pending)
+	if (!interrupt_master_enable && pending != 0)
 	{
 		cpu_halt_bug = true;
 		cpu_halt_count = 0;
@@ -903,6 +914,7 @@ void cpu_halt()
 		cpu_halt_count = 1;
 	}
 }
+
 void cpu_ld_hl_a() // 0x77
 {
 	cpu_routine_ld_ptr8(cpu_registers.hl, cpu_registers.a);
