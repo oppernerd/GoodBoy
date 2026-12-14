@@ -1,4 +1,4 @@
-#include "memory_bus.h"
+﻿#include "memory_bus.h"
 #include "cart.h"
 #include "cart_type.h"
 #include "timer.h"
@@ -6,260 +6,334 @@
 #include "ppu.h"
 #include "joypad.h"
 #include "apu.h"
+#include "rtc.h"
+#include "dma.h"
+#include "serial.h"
 #include <stdio.h>
+#include "emulator_core.h"
 
-uint8_t memory[MEMORY_SIZE];
-uint8_t eram[ERAM_SIZE];
-
-uint16_t rom_bank_number = 0;
+uint16_t rom_bank_number = 1;
+uint8_t mbc1_bank_low = 0;
+uint8_t mbc1_bank_high = 0;
 uint16_t ram_bank_number = 0;
 bool ram_enabled = false;
 bool rom_ram_mode_select = false;
+uint8_t memory[MEMORY_SIZE] = { 0x00 };
+uint8_t eram[ERAM_SIZE] = { 0x00 };
 
-uint8_t memory_bus_read(const uint16_t addr)
+uint32_t sram_write_count[4] = {};
+
+static inline bool memory_bus_oam_blocked()
 {
-	if (addr >= 0x0000 && addr <= 0x3FFF) // Read from ROM bank 00
-	{
-		return cartridge_data[addr];
-	}
-
-	const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
-
-	if (addr >= 0x4000 && addr <= 0x7FFF) // Read from ROM bank 01~NN
-	{
-		if (cart_info.type == CART_TYPE::NO_MBC)
-		{
-			return cartridge_data[addr]; // For no MBC cartridges
-		}
-		else if (cart_info.type == CART_TYPE::MBC1)
-		{
-			const uint16_t ROM_BANK_SIZE = 0x4000; // 16k per ROM bank
-			uint8_t rom_bank = rom_bank_number > 0 ? rom_bank_number : 1;
-			const uint32_t offset = ROM_BANK_SIZE * (rom_bank - 1);
-			return cartridge_data[offset + addr];
-		}
-	}
-	if (addr >= 0x8000 && addr <= 0x9FFF) // VRAM
-	{
-		if (LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
-		{
-			return 0xFF;
-		}
-		return memory[addr];
-	}
-	if (addr >= 0xA000 && addr <= 0xBFFF) // External RAM
-	{
-		if (cart_info.type == CART_TYPE::NO_MBC)
-		{
-			const uint16_t eram_address = (addr - 0xA000);
-			return eram[eram_address];
-		}
-		else if (cart_info.type == CART_TYPE::MBC1)
-		{
-			const uint16_t bank_offset = ram_bank_number * 0x2000;
-			const uint16_t eram_address = (addr - 0xA000) + bank_offset;
-			return eram[eram_address];
-		}
-	}
-	if (addr >= 0xC000 && addr <= 0xCFFF) // Work RAM 1
-	{
-		return memory[addr];
-	}
-	if (addr >= 0xD000 && addr <= 0xDFFF) // Work RAM 2
-	{
-		return memory[addr];
-	}
-	if (addr >= 0xE000 && addr <= 0xFDFF) // Echo RAM (Mirror of C000-DDFF)
-	{
-		return memory[addr - 0x2000];
-	}
-	if (addr >= 0xFE00 && addr <= 0xFE9F) // Object Attribute Memory (sprite attribute table)
-	{
-		if (LCDS_PPU_MODE == LCDS_MODE_2_OAM_SEARCH ||
-			LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
-		{
-			return 0xFF;
-		}
-		return memory[addr];
-	}
-	if (addr >= 0xFEA0 && addr <= 0xFEFF) // Unused memory area
-	{
-		if (LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
-		{
-			return 0xFF;
-		}
-		return 0x00;
-	}
-	if (addr >= 0xFF00 && addr <= 0xFF7F) // I/O registers
-	{
-		if (addr == 0xFF00) // Joypad
-		{
-			return joypad_read_input();
-		}
-		else if (addr >= 0xFF10 && addr <= 0xFF3F) // Audio registers
-		{
-			return apu_read(addr);
-		}
-		return memory[addr];
-	}
-	if (addr >= 0xFF80 && addr <= 0xFFFE) // High RAM
-	{
-		return memory[addr];
-	}
-	if (addr >= 0xFFFF) // Interrupt Enable register
-	{
-		return memory[addr];
-	}
-
-	return 0xFF;
+	return (memory[0xFF40] & 0x80) &&
+		(LCDS_PPU_MODE == LCDS_MODE_2_OAM_SEARCH ||
+			LCDS_PPU_MODE == LCDS_MODE_3_DRAWING);
 }
 
-void memory_bus_write(const uint16_t addr, const uint8_t value)
+// Only these standard MBC3 cartridge types contain an RTC.
+static inline bool memory_bus_has_rtc()
+{
+	const uint8_t type = cartridge_header->cartridge_type;
+	return type == 0x0F || type == 0x10;
+}
+
+static inline bool memory_bus_rtc_selected()
+{
+	return memory_bus_has_rtc() &&
+		ram_bank_number >= 0x08 && ram_bank_number <= 0x0C;
+}
+
+// MBC5 rumble variants use bit 3 for motor control, not RAM banking.
+static inline bool memory_bus_has_rumble()
+{
+	const uint8_t type = cartridge_header->cartridge_type;
+	return type >= 0x1C && type <= 0x1E;
+}
+
+static bool memory_bus_eram_address(const uint16_t addr, uint32_t& offset)
 {
 	const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
+	// MBC2 has 512 internal 4-bit RAM cells, regardless of header RAM size.
+	if (cart_info.type == CART_TYPE::MBC2)
+	{
+		if (!ram_enabled) return false;
+		offset = addr & 0x01FF;
+		return offset < ERAM_SIZE;
+	}
+	const uint16_t ram_banks = cart_get_ram_bank_count();
+	if (ram_banks == 0) return false;
+
+	offset = addr - 0xA000;
 	if (cart_info.type == CART_TYPE::MBC1)
 	{
-		if (addr >= 0x0000 && addr <= 0x1FFF) // RAM Enable
+		if (!ram_enabled) return false;
+		const uint16_t bank = rom_ram_mode_select ? mbc1_bank_high % ram_banks : 0;
+		offset += bank * 0x2000u;
+	}
+	else if (cart_info.type == CART_TYPE::MBC3)
+	{
+		// RTC and invalid register selections must not alias SRAM.
+		if (!ram_enabled || ram_bank_number > 0x03) return false;
+		offset += (ram_bank_number % ram_banks) * 0x2000u;
+	}
+	else if (cart_info.type == CART_TYPE::MBC5)
+	{
+		if (!ram_enabled) return false;
+		offset += (ram_bank_number % ram_banks) * 0x2000u;
+	}
+	else if (cart_info.type != CART_TYPE::NO_MBC)
+	{
+		return false;
+	}
+	return offset < ERAM_SIZE;
+}
+
+uint8_t memory_bus_read(const uint16_t addr,
+	const bool dma_access)
+{
+	// During DMG OAM DMA, CPU access outside HRAM
+	// is restricted.
+	if (!dma_access && dma_cpu_bus_blocked(addr))
+	{
+		return 0xFF;
+	}
+
+	if (addr <= 0x7FFF) {
+		const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
+		if (cart_info.type == CART_TYPE::MBC1)
 		{
-			ram_enabled = (value & 0xF0) == 0x0A;
-		}
-		if (addr >= 0x2000 && addr <= 0x3FFF)
-		{
-			rom_bank_number = value & 0b00011111; // This is a 5-bit register
-			const uint32_t rom_size = 32 * (1 << cartridge_header->rom_size);
-			const uint8_t number_of_rom_banks = rom_size / 16;
-			rom_bank_number = rom_bank_number % number_of_rom_banks;
-		}
-		if (addr >= 0x4000 && addr <= 0x5FFF)
-		{
-			if (rom_ram_mode_select)
+			const uint16_t num_banks = cart_get_rom_bank_count();
+			if (num_banks == 0) return 0xFF;
+			uint16_t bank = 0;
+			if (addr < 0x4000)
 			{
-				ram_bank_number = value & 0b00000011; // This is a 2-bit register
+				if (rom_ram_mode_select) bank = (mbc1_bank_high << 5) % num_banks;
 			}
 			else
 			{
-				rom_bank_number = (rom_bank_number & 0b00011111) | ((value & 0b00000011) << 5);
+				bank = ((mbc1_bank_high << 5) | rom_bank_number) % num_banks;
 			}
+			return cartridge_data[0x4000u * bank + (addr & 0x3FFF)];
 		}
-		if (addr >= 0x6000 && addr <= 0x7FFF)
+		if (cart_info.type == CART_TYPE::MBC2 ||
+			cart_info.type == CART_TYPE::MBC3 ||
+			cart_info.type == CART_TYPE::MBC5)
 		{
-			rom_ram_mode_select = value & 1; // This is a 1-bit register
+			const uint16_t num_banks = cart_get_rom_bank_count();
+			if (num_banks == 0) return 0xFF;
+			const uint16_t bank = addr < 0x4000 ? 0 : rom_bank_number % num_banks;
+			return cartridge_data[0x4000u * bank + (addr & 0x3FFF)];
+		}
+		if (addr < 0x4000 || cart_info.type == CART_TYPE::NO_MBC)
+			return cartridge_data[addr];
+		return 0xFF;
+	}
+	if (addr <= 0x9FFF) // VRAM
+		return (!dma_access && ppu_vram_read_blocked()) ? 0xFF : memory[addr];
+	if (addr <= 0xBFFF) // External RAM / RTC
+	{
+		if (memory_bus_rtc_selected())
+			return ram_enabled ? rtc_read(static_cast<uint8_t>(ram_bank_number)) : 0xFF;
+
+		uint32_t offset;
+		if (!memory_bus_eram_address(addr, offset)) return 0xFF;
+		const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
+		if (cart_info.type == CART_TYPE::MBC2)
+			return 0xF0 | (eram[offset] & 0x0F);
+		return eram[offset];
+	}
+	if (addr <= 0xDFFF) // WRAM
+		return  memory[addr];
+	if (addr <= 0xFDFF) // Echo RAM
+		return memory[addr - 0x2000];
+	if (addr <= 0xFE9F) // OAM
+		return(!dma_access && ppu_oam_read_blocked()) ? 0xFF : memory[addr];
+	if (addr <= 0xFEFF) // Unusable area (DMG)
+		return memory_bus_oam_blocked() ? 0xFF : 0x00;
+	if (addr <= 0xFF7F)
+	{
+		if (addr >= 0xFF10 && addr <= 0xFF3F)
+			return apu_read(addr);
+
+		switch (addr)
+		{
+		case 0xFF00: return joypad_read_input();
+		case 0xFF02: return memory[addr] | 0x7E;
+		case 0xFF07: return timer_registers->timer_tac | 0xF8;
+		case 0xFF03: // a bunch of unused pins...
+		case 0xFF08:
+		case 0xFF09:
+		case 0xFF0A:
+		case 0xFF0B:
+		case 0xFF0C:
+		case 0xFF0D:
+		case 0xFF0E:
+			return 0xFF;
+		case 0xFF0F: return memory[addr] | 0xE0;
+		case 0xFF41:
+			return ppu_read_stat();
+
+		default:
+			if (addr >= 0xFF4C && addr <= 0xFF7F)
+				return 0xFF;
+
+			return memory[addr];
 		}
 	}
+	return memory[addr]; // HRAM and IE
+}
 
-
-	if (addr >= 0x8000 && addr <= 0x9FFF) // VRAM
+void memory_bus_write(const uint16_t addr,
+	const uint8_t value)
+{
+	if (dma_active)
 	{
-		if (LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
+		if (addr != 0xFF46 && dma_cpu_bus_blocked(addr))
+			return;
+	}
+
+	
+	// Existing memory mapping continues here.
+	if (addr <= 0x7FFF) {
+		const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
+		if (cart_info.type == CART_TYPE::MBC1)
 		{
+			if (addr <= 0x1FFF)
+				ram_enabled = (value & 0x0F) == 0x0A;
+			else if (addr <= 0x3FFF)
+			{
+				rom_bank_number = value & 0x1F;
+				if (rom_bank_number == 0) rom_bank_number = 1;
+			}
+			else if (addr <= 0x5FFF)
+				mbc1_bank_high = value & 0x03;
+			else
+				rom_ram_mode_select = (value & 1) != 0;
+		}
+		else if (cart_info.type == CART_TYPE::MBC2 && addr <= 0x3FFF)
+		{
+			// A8 selects the register; writes to 4000-7FFF are ignored.
+			if (addr & 0x0100)
+			{
+				rom_bank_number = value & 0x0F;
+				if (rom_bank_number == 0) rom_bank_number = 1;
+			}
+			else
+				ram_enabled = (value & 0x0F) == 0x0A;
+		}
+		else if (cart_info.type == CART_TYPE::MBC3)
+		{
+			if (addr <= 0x1FFF)
+				ram_enabled = (value & 0x0F) == 0x0A;
+			else if (addr <= 0x3FFF)
+			{
+				rom_bank_number = value & 0x7F;
+				if (rom_bank_number == 0) rom_bank_number = 1;
+			}
+			else if (addr <= 0x5FFF)
+				ram_bank_number = value;
+			else if (memory_bus_has_rtc())
+				rtc_latch(value);
+		}
+		else if (cart_info.type == CART_TYPE::MBC5)
+		{
+			if (addr <= 0x1FFF)
+				ram_enabled = (value & 0x0F) == 0x0A;
+			else if (addr <= 0x2FFF)
+				rom_bank_number = (rom_bank_number & 0x100) | value;
+			else if (addr <= 0x3FFF)
+				rom_bank_number = (rom_bank_number & 0xFF) | ((value & 1) << 8);
+			else if (addr <= 0x5FFF)
+			{
+				// Rumble motor output is not implemented.
+				ram_bank_number = value & (memory_bus_has_rumble() ? 0x07 : 0x0F);
+			}
+			// 6000-7FFF: ignored. ROM bank zero is valid.
+		}
+		return;
+	}
+	if (addr <= 0x9FFF) // VRAM
+	{
+		if (!ppu_vram_write_blocked()) memory[addr] = value;
+		return;
+	}
+	if (addr <= 0xBFFF) // External RAM / RTC
+	{
+		if (memory_bus_rtc_selected())
+		{
+			if (ram_enabled) rtc_write(static_cast<uint8_t>(ram_bank_number), value);
 			return;
 		}
-		memory[addr] = value;
-	}
-	if (addr >= 0xA000 && addr <= 0xBFFF) // ERAM
-	{
-		if (cart_info.type == CART_TYPE::NO_MBC)
-		{
-			eram[addr - 0xA000] = value;
-		}
-		else if (cart_info.type == CART_TYPE::MBC1)
-		{
-			const uint16_t RAM_BANK_SIZE = 0x2000; // 8k per ROM bank
-			const uint32_t offset = RAM_BANK_SIZE * ram_bank_number;
-			const uint16_t eram_address = offset + (addr - 0xA000);
-			eram[eram_address] = value;
-		}
 
+		uint32_t offset;
+		if (memory_bus_eram_address(addr, offset))
+		{
+			const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
+			if (cart_info.type == CART_TYPE::MBC3 &&
+				ram_bank_number < 4)
+			{
+				sram_write_count[ram_bank_number]++;
+			}
+			eram[offset] = cart_info.type == CART_TYPE::MBC2 ? value & 0x0F : value;
+		}
+		return;
 	}
-	if (addr >= 0xC000 && addr <= 0xCFFF) // WRAM 1
+	if (addr <= 0xDFFF) // WRAM
 	{
 		memory[addr] = value;
+		return;
 	}
-	if (addr >= 0xD000 && addr <= 0xDFFF) // WRAM 2
-	{
-		memory[addr] = value;
-	}
-	if (addr >= 0xE000 && addr <= 0xFDFF) // Echo RAM
+	if (addr <= 0xFDFF) // Echo RAM
 	{
 		memory[addr - 0x2000] = value;
+		return;
 	}
-	if (addr >= 0xFE00 && addr <= 0xFE9F) // OAM Data
+
+	if (addr <= 0xFE9F) // OAM
 	{
-		if (LCDS_PPU_MODE == LCDS_MODE_2_OAM_SEARCH ||
-			LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
-		{
-			return;
-		}
-		memory[addr] = value;
+		if (!ppu_oam_write_blocked()) memory[addr] = value;
+		return;
 	}
-	if (addr >= 0xFEA0 && addr <= 0xFEFF) // Unused memory area
+	if (addr <= 0xFEFF) return;
+	if (addr <= 0xFF7F)
 	{
-		// All writes here are ignored
-	}
-	if (addr >= 0xFF00 && addr <= 0xFF7F) // I/O registers
-	{
-		if (addr == 0xFF00)
-		{
-			joypad_write_input(value);
-		}
-		else if (addr == 0xFF02 && value == 0x81) // Blargg tests serial output
-		{
-			char c = memory[0xFF01];
-			printf("%c", c);
-		}
-		else if (addr == 0xFF04) // Timer DIV
-		{
-			timer_on_div_write(value);
-		}
-		else if (addr == 0xFF07) // Timer control
-		{
-			memory[addr] = value & 0b00000111;
-		}
-		else if (addr == 0xFF0F)
-		{
-			interrupt_flag_write(value);
-		}
-		else if (addr >= 0xFF10 && addr <= 0xFF3F) // Audio registers
+		if (addr >= 0xFF10 && addr <= 0xFF3F)
 		{
 			apu_write(addr, value);
+			return;
 		}
-		else if (addr == 0xFF40)
+		switch (addr)
 		{
-			ppu_on_lcd_control_write(value);
-		}
-		else if (addr == 0xFF41)
-		{
-			ppu_on_lcd_status_write(value);
-		}
-		else if (addr == 0xFF45)
-		{
-			ppu_on_lyc_write(value);
-		}
-		else if (addr == 0xFF46) // OAM DMA
-		{
-			uint16_t source_addr = (value * 0x100);
-			const uint16_t dest = 0xFE00;
-			for (uint8_t i = 0; i < 160; i++)
-			{
-				memory[dest + i] = memory_bus_read(source_addr + i);
-			}
-		}
-		else if (addr >= 0xFF47 && addr <= 0xFF49)
-		{
+		case 0xFF00: joypad_write_input(value); return;
+		case 0xFF02:
+			serial_on_sc_write(value);
+			return;
+		case 0xFF04: timer_on_div_write(value); return;
+		case 0xFF05: timer_on_tima_write(value); return;
+		case 0xFF06: timer_on_tma_write(value); return;
+		case 0xFF07: timer_on_tac_write(value); return;
+		case 0xFF0F: interrupt_flag_write(value); return;
+		case 0xFF40: ppu_on_lcd_control_write(value); return;
+		case 0xFF41: ppu_on_lcd_status_write(value); return;
+		case 0xFF44: return; // LY is read-only.
+		case 0xFF45: ppu_on_lyc_write(value); return;
+		case 0xFF46:
+			memory[addr] = value;
+			dma_start(value);
+			return;
+		case 0xFF47:
+		case 0xFF48:
+		case 0xFF49:
 			memory[addr] = value;
 			ppu_on_palette_write(addr);
-		}
-		else
-		{
+			return;
+		default:
 			memory[addr] = value;
+			return;
 		}
 	}
-	if (addr >= 0xFF80 && addr <= 0xFFFE) // HRAM
-	{
-		memory[addr] = value;
-	}
-	if (addr == 0xFFFF) // Interrupt Enable
-	{
+	if (addr == 0xFFFF)
 		interrupt_enable_write(value);
-	}
+	else
+		memory[addr] = value;
 }

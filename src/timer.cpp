@@ -2,106 +2,163 @@
 #include "memory_bus.h"
 #include "interrupts.h"
 #include "apu.h"
+#include <stdio.h>
+#include "cpu.h"
+
+static bool timer_interrupt_raised = false;
 
 extern uint8_t cpu_halt_count;
 
 const uint16_t timer_tac_edge_bits[4] = { 9, 3, 5, 7 };
-
 gb_timer_registers* timer_registers = (gb_timer_registers*)(memory + 0xFF04);
-
 uint16_t timer_internal_sysclk = 0;
 uint8_t timer_interrupt_delay = 0;
 
+static bool timer_reload_cycle = false;
+
+static inline bool timer_get_input_signal(const uint16_t sysclk, const uint8_t tac)
+{
+	return (tac & 0x04) && ((sysclk >> timer_tac_edge_bits[tac & 0x03]) & 1);
+}
+
 void timer_init()
 {
-	timer_internal_sysclk = 0xABCC;
-	timer_registers->timer_div = 0xAB;
+	timer_internal_sysclk = 0xABC8;
+	timer_registers->timer_div = timer_internal_sysclk >> 8;
+	timer_interrupt_raised = false;
 	timer_registers->timer_tac = 0;
 	timer_registers->timer_tima = 0;
 	timer_registers->timer_tma = 0;
+
+	timer_interrupt_delay = 0;
+	timer_reload_cycle = false;
+}
+
+void timer_tick_tima()
+{
+	if (timer_interrupt_delay || timer_reload_cycle)
+		return;
+
+	if (++timer_registers->timer_tima == 0)
+	{
+		timer_interrupt_delay = 4;
+		timer_interrupt_raised = false;
+	}
 }
 
 void timer_check_clock_edges(const uint16_t prev_sysclk)
 {
-	const uint8_t div_prev = timer_registers->timer_div;
-	const bool div_bit_4_prev = (timer_registers->timer_div >> 4) & 1;
-
-	// Expose upper 8 bits
+	// Expose the upper eight bits of the internal divider.
 	timer_registers->timer_div = timer_internal_sysclk >> 8;
 
-	const bool div_bit_4_now = (timer_registers->timer_div >> 4) & 1;
-	if (div_bit_4_prev && !div_bit_4_now) // falling edge on div bit 4
+	// APU frame sequencer: falling edge of internal DIV bit 12.
+	if ((prev_sysclk & 0x1000) && !(timer_internal_sysclk & 0x1000))
 	{
 		apu_counter_tick();
 	}
 
-	const bool tac_timer_enable = CHECK_BIT(timer_registers->timer_tac, 2);
-	if (!tac_timer_enable)
-	{
-		return;
-	}
-
-	const uint8_t tac_clock_select = timer_registers->timer_tac & 0b00000011;
-	const uint16_t tac_divider_bit = timer_tac_edge_bits[tac_clock_select];
-	const bool prev_edge = CHECK_BIT(prev_sysclk, tac_divider_bit);
-	const bool curr_edge = CHECK_BIT(timer_internal_sysclk, tac_divider_bit);
-	if (prev_edge && !curr_edge) // falling edge on tac bit
+	const uint8_t tac = timer_registers->timer_tac;
+	if (timer_get_input_signal(prev_sysclk, tac) &&
+		!timer_get_input_signal(timer_internal_sysclk, tac))
 	{
 		timer_tick_tima();
 	}
 }
 
-void timer_increase_div(const uint8_t cycles)
+static inline void timer_tick()
 {
-	for (uint8_t c = 0; c < cycles; c++)
-	{
-		const uint16_t prev_sysclk = timer_internal_sysclk;
-		timer_internal_sysclk++;
+	// The reload flag remains set until the next timer T-cycle.
+	timer_reload_cycle = false;
 
-		timer_check_clock_edges(prev_sysclk);
-	}
-}
-
-void timer_advance_clocks(const uint8_t cycles)
-{
+	// Process pending reload before advancing DIV so the overflow
+	// cycle itself is not counted toward the four-cycle delay.
 	if (timer_interrupt_delay > 0)
 	{
-		for (uint8_t c = 0; c < cycles; c++)
+		if (--timer_interrupt_delay == 0)
 		{
-			timer_interrupt_delay--;
-			if (timer_interrupt_delay == 0)
+			timer_registers->timer_tima =
+				timer_registers->timer_tma;
+
+			timer_reload_cycle = true;
+
+			if (!timer_interrupt_raised)
 			{
 				interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
-				break;
 			}
+
+			timer_interrupt_raised = false;
 		}
 	}
+
+	const uint16_t prev_sysclk = timer_internal_sysclk;
+	timer_internal_sysclk++;
+	timer_check_clock_edges(prev_sysclk);
+}
+
+void timer_advance_clocks()
+{
+	// STOP halts the timer clock. HALT must not stop it.
 	if (cpu_halt_count == 2)
-	{
-		return; // Don't tick DIV when CPU is stopped
-	}
-	timer_increase_div(cycles);
+		return;
+
+	timer_tick();
 }
 
 void timer_on_div_write(const uint8_t _value)
 {
+	(void)_value;
 	const uint16_t prev_sysclk = timer_internal_sysclk;
-	timer_internal_sysclk = 0x0000;
+	timer_internal_sysclk = 0;
 	timer_check_clock_edges(prev_sysclk);
 }
 
-void timer_tick_tima()
+void timer_on_tima_write(const uint8_t value)
 {
-	if (timer_registers->timer_tima < 255)
-	{
-		timer_registers->timer_tima++;
-	}
-	else // TIMA overflow
-	{
-		timer_registers->timer_tima = timer_registers->timer_tma;
-		timer_interrupt_delay = 4;
-	}
+	// Writes during the reload cycle are ignored.
+	if (timer_reload_cycle)
+		return;
+
+	// A write during the overflow delay cancels the pending reload/IRQ.
+	timer_interrupt_delay = 0;
+	timer_registers->timer_tima = value;
 }
 
+void timer_on_tma_write(const uint8_t value)
+{
+	timer_registers->timer_tma = value;
 
+	// During reload, TIMA also receives the newly written TMA value.
+	if (timer_reload_cycle)
+		timer_registers->timer_tima = value;
+}
 
+void timer_on_tac_write(const uint8_t value)
+{
+	const bool prev_signal = timer_get_input_signal(
+		timer_internal_sysclk,
+		timer_registers->timer_tac
+	);
+
+	timer_registers->timer_tac = value & 0x07;
+
+	const bool curr_signal = timer_get_input_signal(
+		timer_internal_sysclk,
+		timer_registers->timer_tac
+	);
+
+	if (prev_signal && !curr_signal)
+	{
+		const bool overflow =
+			timer_registers->timer_tima == 0xFF &&
+			timer_interrupt_delay == 0 &&
+			!timer_reload_cycle;
+
+		timer_tick_tima();
+
+		if (overflow)
+		{
+			interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
+			timer_interrupt_raised = true;
+		}
+	}
+}

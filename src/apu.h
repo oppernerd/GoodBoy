@@ -89,7 +89,7 @@ struct audio_register_set {
 
 void apu_init();
 void apu_reset();
-void apu_tick(uint8_t clocks);
+void apu_tick();
 void apu_shutdown();
 
 void apu_on_frame_end();

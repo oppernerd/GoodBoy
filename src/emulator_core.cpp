@@ -1,5 +1,6 @@
+#include "timing_debug.h"
 #include "emulator_core.h"
-
+#include "rtc.h"
 #include "cart.h"
 #include "cpu.h"
 #include "timer.h"
@@ -8,10 +9,14 @@
 #include "memory_bus.h"
 #include "joypad.h"
 #include "apu.h"
+#include "dma.h"
+#include "serial.h"
 #include <chrono>
 #include <thread>
+#include <windows.h>
 
-const uint32_t CPU_FRAME_TIME_NS = 1.0 / 60.0 * 1000000000;
+uint16_t host_sync_dots;
+const uint32_t CPU_FRAME_TIME_NS =(70224ULL * 1000000000ULL) / 4194304ULL;
 gfx_context* gfx_debug_ctx = nullptr;
 gfx_context* gfx_render_ctx = nullptr;
 
@@ -29,15 +34,26 @@ int core_init()
         return -1;
     }
 
-    if (!cart_open_file())
+    if (!cart_open_file()) // populates current_rom
     {
         return -1;
     }
-
+    if (cart_has_battery())
+    {
+        cart_load_sram();
+    }
+    if (cart_has_rtc())
+    {
+        rtc_init();
+        rtc_load();
+    }
     cart_print_info();
-    
-    core_init_gfx_contexts();
 
+    core_init_gfx_contexts();
+    memset(memory, 0, MEMORY_SIZE);
+    memory[ADDR_IO_IF] = 0x01;
+    serial_init();
+    dma_init();
     ppu_init();
     timer_init();
     apu_init();
@@ -47,7 +63,6 @@ int core_init()
 
 void core_run()
 {
-    memset(memory, 0, MEMORY_SIZE);
     cpu_reset();
     ppu_reset();
     apu_reset();
@@ -65,8 +80,18 @@ void core_shutdown()
     apu_shutdown();
 
     gfx_destroy(gfx_render_ctx);
+#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
     gfx_destroy(gfx_debug_ctx);
-
+#endif
+    if (cart_has_battery())
+    {
+        cart_save_sram();
+    }
+    if (cart_has_rtc())
+    {
+        rtc_save();
+    }
+    cart_close(); // zeroes current_rom
     SDL_Quit();
 }
 
@@ -93,6 +118,7 @@ void core_on_frame()
             break;
         }
     }
+#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
     if (gfx_debug_ctx->window)
     {
         if (SDL_PollEvent(&gfx_debug_ctx->event) &&
@@ -101,7 +127,7 @@ void core_on_frame()
             core_quit_requested = true;
         }
     }
-
+#endif
     auto time_frame_end = std::chrono::high_resolution_clock::now();
     auto time_elapsed = time_frame_end - core_time_frame_begin;
     auto sleep_time = std::chrono::nanoseconds((CPU_FRAME_TIME_NS)-time_elapsed.count());
@@ -113,23 +139,38 @@ void core_on_frame()
     core_time_frame_begin = std::chrono::high_resolution_clock::now();
 }
 
-void core_advance_cpu_clocks(uint8_t clocks)
+void core_advance_cpu_clocks(const uint8_t clocks)
 {
-    timer_advance_clocks(clocks);
-    ppu_advance_clocks(clocks);
-    apu_tick(clocks);
-
-    if (interrupt_enable_ime_delay > 0)
+#if CORE_TIMING_DEBUG
+    timing_debug.master_clocks += clocks;
+#endif
+    for (int c = 0; c < clocks; c++)
     {
-        for (uint8_t c = 0; c < clocks; c++)
-        {
-            interrupt_enable_ime_delay--;
-            if (interrupt_enable_ime_delay == 0)
-            {
-                interrupt_master_enable = true;
-                break;
-            }
-        }
+        timer_advance_clocks();
+        ppu_advance_clocks();
+        apu_tick();
+        dma_advance_clocks();
+        serial_advance_clocks();
+    }
+#if CORE_TIMING_DEBUG
+    static uint32_t debug_clock_counter = 0;
+
+    debug_clock_counter += clocks;
+
+    if (debug_clock_counter >= 4194304)
+    {
+        debug_clock_counter -= 4194304;
+        timing_debug_report();
+    }
+#endif
+    static uint32_t frame_clock_counter = 0;
+
+    frame_clock_counter += clocks;
+
+    if (frame_clock_counter >= 70224)
+    {
+        frame_clock_counter -= 70224;
+        core_on_frame();
     }
 }
 

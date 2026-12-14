@@ -68,13 +68,17 @@ extern lcd_registers* ppu_lcd_registers;
 
 void ppu_init();
 void ppu_reset();
-void ppu_advance_clocks(const uint8_t clocks);
+void ppu_advance_clocks();
 
 void ppu_on_lyc_write(const uint8_t value);
 void ppu_on_lcd_control_write(const uint8_t value);
 void ppu_on_lcd_status_write(const uint8_t value);
 void ppu_on_palette_write(const uint16_t addr);
-
+uint8_t ppu_read_stat();
+bool ppu_oam_read_blocked();
+bool ppu_oam_write_blocked();
+bool ppu_vram_write_blocked();
+bool ppu_vram_read_blocked();
 void render_frame();
 void render_debug();
 

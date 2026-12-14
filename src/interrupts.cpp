@@ -1,8 +1,10 @@
+#include <stdio.h>
 #include "interrupts.h"
 #include "memory_bus.h"
 #include "emulator_core.h"
 #include "cpu.h"
 
+extern uint16_t timer_internal_sysclk;
 extern uint8_t cpu_halt_count;
 
 bool interrupt_master_enable = false;
@@ -24,75 +26,88 @@ void interrupt_raise_flag(uint8_t flag)
 	memory[ADDR_IO_IF] |= flag;
 }
 
-void interrupt_jump_to(uint16_t addr)
+void interrupt_jump_to()
 {
-	core_advance_cpu_clocks(4);
-	const uint8_t pchi = (cpu_registers.pc & 0xFF00) >> 8;
-	const uint8_t pclo = (cpu_registers.pc & 0xFF);
+	interrupt_master_enable = false;
+
+	const uint8_t pchi = (cpu_registers.pc >> 8) & 0xFF;
+	const uint8_t pclo = cpu_registers.pc & 0xFF;
+
+	// M1 and M2: internal cycles
+	core_advance_cpu_clocks(8);
+
+	// M3: push PC high
 	cpu_registers.sp--;
 	core_advance_cpu_clocks(4);
 	memory_bus_write(cpu_registers.sp, pchi);
+
+	// Reevaluate pending interrupts after pushing PC high.
+	// The stack write may have modified IE at 0xFFFF.
+	const uint8_t pending =
+		memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
+
+	// If no interrupt remains pending, dispatch to 0x0000
+	// without acknowledging any interrupt flag.
+	uint16_t addr = 0x0000;
+
+	if (CHECK_BIT(pending, 0))
+	{
+		CLEAR_BIT(memory[ADDR_IO_IF], 0);
+		addr = INTERRUPT_HANDLER_V_BLANK;
+	}
+	else if (CHECK_BIT(pending, 1))
+	{
+		CLEAR_BIT(memory[ADDR_IO_IF], 1);
+		addr = INTERRUPT_HANDLER_LCD_STATUS;
+	}
+	else if (CHECK_BIT(pending, 2))
+	{
+		CLEAR_BIT(memory[ADDR_IO_IF], 2);
+		addr = INTERRUPT_HANDLER_TIMER;
+	}
+	else if (CHECK_BIT(pending, 3))
+	{
+		CLEAR_BIT(memory[ADDR_IO_IF], 3);
+		addr = INTERRUPT_HANDLER_SERIAL;
+	}
+	else if (CHECK_BIT(pending, 4))
+	{
+		CLEAR_BIT(memory[ADDR_IO_IF], 4);
+		addr = INTERRUPT_HANDLER_JOYPAD;
+	}
+
+	// M4: push PC low
 	cpu_registers.sp--;
 	core_advance_cpu_clocks(4);
 	memory_bus_write(cpu_registers.sp, pclo);
+
+	// M5: complete interrupt dispatch
 	core_advance_cpu_clocks(4);
 	cpu_registers.pc = addr;
-	core_advance_cpu_clocks(4);
-	interrupt_master_enable = false;
 }
 
 void interrupt_service_routine()
 {
-	const uint8_t interrupt_enable = memory[ADDR_IO_IE];
-	const uint8_t interrupt_flag = memory[ADDR_IO_IF];
-	const bool interrupt_pending = ((interrupt_enable & interrupt_flag) & 0x1F) != 0;
+	const uint8_t pending =
+		memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
 
-	if (interrupt_pending)
+	if (pending == 0)
 	{
-		if (cpu_halt_count == 1)
-		{
-			core_advance_cpu_clocks(4);
-			cpu_halt_count = 0;
-		}
-		if (!interrupt_master_enable)
-		{
-			return;
-		}
-		const bool enable_v_blank = CHECK_BIT(interrupt_enable, 0);
-		const bool enable_lcd_stat = CHECK_BIT(interrupt_enable, 1);
-		const bool enable_timer = CHECK_BIT(interrupt_enable, 2);
-		const bool enable_serial = CHECK_BIT(interrupt_enable, 3);
-		const bool enable_joypad = CHECK_BIT(interrupt_enable, 4);
-		const bool flag_v_blank = CHECK_BIT(interrupt_flag, 0);
-		const bool flag_lcd_stat = CHECK_BIT(interrupt_flag, 1);
-		const bool flag_timer = CHECK_BIT(interrupt_flag, 2);
-		const bool flag_serial = CHECK_BIT(interrupt_flag, 3);
-		const bool flag_joypad = CHECK_BIT(interrupt_flag, 4);
-
-		if (enable_v_blank && flag_v_blank)
-		{
-			CLEAR_BIT(memory[ADDR_IO_IF], 0);
-			interrupt_jump_to(INTERRUPT_HANDLER_V_BLANK);
-		}
-		else if (enable_lcd_stat && flag_lcd_stat)
-		{
-			CLEAR_BIT(memory[ADDR_IO_IF], 1);
-			interrupt_jump_to(INTERRUPT_HANDLER_LCD_STATUS);
-		}
-		else if (enable_timer && flag_timer)
-		{
-			CLEAR_BIT(memory[ADDR_IO_IF], 2);
-			interrupt_jump_to(INTERRUPT_HANDLER_TIMER);
-		}
-		else if (enable_serial && flag_serial)
-		{
-			CLEAR_BIT(memory[ADDR_IO_IF], 3);
-			interrupt_jump_to(INTERRUPT_HANDLER_SERIAL);
-		}
-		else if (enable_joypad && flag_joypad)
-		{
-			CLEAR_BIT(memory[ADDR_IO_IF], 4);
-			interrupt_jump_to(INTERRUPT_HANDLER_JOYPAD);
-		}
+		return;
 	}
+
+	// A pending interrupt wakes the CPU regardless of IME.
+	if (cpu_halt_count == 1)
+	{
+		cpu_halt_count = 0;
+	}
+
+	if (!interrupt_master_enable)
+	{
+		return;
+	}
+
+	// Accept interrupt dispatch, but defer vector selection
+	// and interrupt acknowledgement until M3.
+	interrupt_jump_to();
 }

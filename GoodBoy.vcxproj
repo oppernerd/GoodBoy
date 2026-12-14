@@ -152,6 +152,7 @@
     <ClCompile Include="src\cpu.cpp" />
     <ClCompile Include="src\cpu_instructions.cpp" />
     <ClCompile Include="src\debug_log.cpp" />
+    <ClCompile Include="src\dma.cpp" />
     <ClCompile Include="src\emulator_core.cpp" />
     <ClCompile Include="src\gfx.cpp" />
     <ClCompile Include="src\interrupts.cpp" />
@@ -159,7 +160,10 @@
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\memory_bus.cpp" />
     <ClCompile Include="src\ppu.cpp" />
+    <ClCompile Include="src\rtc.cpp" />
+    <ClCompile Include="src\serial.cpp" />
     <ClCompile Include="src\timer.cpp" />
+    <ClCompile Include="src\timing_debug.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\apu.h" />
@@ -169,13 +173,17 @@
     <ClInclude Include="src\cpu_instructions.h" />
     <ClInclude Include="src\cpu_routines.h" />
     <ClInclude Include="src\debug_log.h" />
+    <ClInclude Include="src\dma.h" />
     <ClInclude Include="src\emulator_core.h" />
     <ClInclude Include="src\gfx.h" />
     <ClInclude Include="src\interrupts.h" />
     <ClInclude Include="src\joypad.h" />
     <ClInclude Include="src\memory_bus.h" />
     <ClInclude Include="src\ppu.h" />
+    <ClInclude Include="src\rtc.h" />
+    <ClInclude Include="src\serial.h" />
     <ClInclude Include="src\timer.h" />
+    <ClInclude Include="src\timing_debug.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

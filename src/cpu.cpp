@@ -6,8 +6,15 @@
 #include "timer.h"
 #include "interrupts.h"
 #include "debug_log.h"
+#include "dma.h"
 
+#include <stdio.h>
+
+extern uint16_t timer_internal_sysclk;
+
+extern uint16_t rom_bank_number;
 gb_cpu_registers cpu_registers;
+extern uint8_t mbc1_bank_high;
 uint8_t cpu_current_op_code = 0;
 uint32_t cpu_instruction_counter = 0;
 void* cpu_current_instruction_execute = nullptr;
@@ -51,6 +58,15 @@ void cpu_tick()
 		debug_log_close_file();
 	}
 
+	if (interrupt_enable_ime_delay > 0)
+	{
+		interrupt_enable_ime_delay--;
+		if (interrupt_enable_ime_delay == 0)
+		{
+			interrupt_master_enable = true;
+		}
+	}
+
 	interrupt_service_routine();
 }
 
@@ -61,15 +77,19 @@ void cpu_fetch()
 		cpu_dump_registers(cpu_registers);
 	}
 
-	cpu_current_op_code = memory_bus_read(cpu_registers.pc++);
+	cpu_current_op_code = memory_bus_read(cpu_registers.pc);
 	const bool is_extended_cb_instruction = cpu_current_op_code == 0xCB;
+
+	const uint16_t pc = cpu_registers.pc;
 
 	if (cpu_halt_bug)
 	{
-		cpu_registers.pc--; // Repeat one byte during halt bug
 		cpu_halt_bug = false;
 	}
-
+	else
+	{
+		cpu_registers.pc++;
+	}
 	if (is_extended_cb_instruction)
 	{
 		core_advance_cpu_clocks(4);
@@ -94,6 +114,7 @@ bool cpu_execute()
 		debug_log("Unknown instruction %.2X at: %.2X%.2X (%s), count %i\n", cpu_current_op_code, pchi, pclo, instruction.disassembly, cpu_instruction_counter);
 		return false;
 	}
+
 	// This actually executes the instruction
 	((cpu_execute_op)cpu_current_instruction_execute)();
 	return true;
@@ -175,7 +196,7 @@ void cpu_rlca()
 
 void cpu_ld_nn_sp()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint16_t temp = memory_bus_read(cpu_registers.pc++);
 	core_advance_cpu_clocks(4);
 	temp |= ((uint16_t)memory_bus_read(cpu_registers.pc++)) << 8;
@@ -183,7 +204,6 @@ void cpu_ld_nn_sp()
 	memory_bus_write(temp++, (cpu_registers.sp & 0xFF));
 	core_advance_cpu_clocks(4);
 	memory_bus_write(temp, ((cpu_registers.sp & 0xFF00) >> 8));
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_add_hl_bc() // 0x09
@@ -233,7 +253,6 @@ void cpu_stop()
 	{
 		debug_log("CPU - Corrupted STOP at PC: %04X, should have operand 0x00\n", cpu_registers.pc);
 	}
-	core_advance_cpu_clocks(4);
 	timer_on_div_write(0);
 	cpu_halt_count = 2;
 }
@@ -281,11 +300,10 @@ void cpu_rla()
 
 void cpu_jr_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint8_t temp = memory_bus_read(cpu_registers.pc++);
 	core_advance_cpu_clocks(4);
 	cpu_registers.pc = (cpu_registers.pc + (int8_t)temp) & 0xFFFF;
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_add_hl_de() // 0x19
@@ -341,9 +359,8 @@ void cpu_ld_hl_nn() // 0x21
 
 void cpu_ldi_hl_a()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	memory_bus_write(cpu_registers.hl, cpu_registers.a);
-	core_advance_cpu_clocks(4);
 	cpu_registers.hl = (cpu_registers.hl + 1) & 0xFFFF;
 }
 
@@ -406,19 +423,17 @@ void cpu_jr_z_n() // 0x28
 
 void cpu_add_hl_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_CARRY((cpu_registers.hl & 0x8000) != 0);
 	SET_FLAG_HALF_CARRY((cpu_registers.hl & 0x0800) != 0);
-	core_advance_cpu_clocks(4);
 	cpu_registers.hl = (cpu_registers.hl << 1) & 0xFFFF;
 }
 
 void cpu_ldi_a_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	cpu_registers.a = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	cpu_registers.hl = (cpu_registers.hl + 1) & 0xFFFF;
 }
 
@@ -462,10 +477,9 @@ void cpu_ld_sp_nn() // 0x31
 
 void cpu_ldd_hl_a() // 0x32
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	memory_bus_write(cpu_registers.hl, cpu_registers.a);
 	cpu_registers.hl = (cpu_registers.hl - 1) & 0xFFFF;
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_inc_sp() // 0x33
@@ -475,9 +489,8 @@ void cpu_inc_sp() // 0x33
 
 void cpu_inc__hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY((temp & 0xF) == 0xF);
 	temp = (temp + 1) & 0xFF;
@@ -488,9 +501,8 @@ void cpu_inc__hl()
 
 void cpu_dec__hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(1);
 	SET_FLAG_HALF_CARRY((temp & 0xF) == 0);
 	temp = (temp - 1) & 0xFF;
@@ -501,19 +513,18 @@ void cpu_dec__hl()
 
 void cpu_ld_hl_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint8_t temp = memory_bus_read(cpu_registers.pc++);
 	core_advance_cpu_clocks(4);
 	memory_bus_write(cpu_registers.hl, temp);
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_scf()
 {
+	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
 	SET_FLAG_CARRY(1);
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_jr_c_n() // 0x38
@@ -528,9 +539,8 @@ void cpu_add_hl_sp() // 0x39
 
 void cpu_ldd_a_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	cpu_registers.a = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	cpu_registers.hl = (cpu_registers.hl - 1) & 0xFFFF;
 }
 
@@ -871,19 +881,25 @@ void cpu_ld_hl_l() // 0x75
 void cpu_halt()
 {
 	core_advance_cpu_clocks(4);
-	const uint8_t interrupt_enable = memory_bus_read(ADDR_IO_IE);
-	const uint8_t interrupt_flag = memory_bus_read(ADDR_IO_IF);
-	const bool interrupt_pending = ((interrupt_enable & interrupt_flag) & 0x1F) != 0;
-	if (!interrupt_master_enable && interrupt_pending != 0)
+
+	const uint8_t interrupt_enable = memory[ADDR_IO_IE];
+	const uint8_t interrupt_flag = memory[ADDR_IO_IF];
+
+	const bool interrupt_pending =
+		(interrupt_enable & interrupt_flag & 0x1F) != 0;
+	if (!interrupt_master_enable &&
+		interrupt_enable_ime_delay == 0 &&
+		interrupt_pending)
 	{
 		cpu_halt_bug = true;
+		cpu_halt_count = 0;
 	}
 	else
 	{
+		cpu_halt_bug = false;
 		cpu_halt_count = 1;
 	}
 }
-
 void cpu_ld_hl_a() // 0x77
 {
 	cpu_routine_ld_ptr8(cpu_registers.hl, cpu_registers.a);
@@ -967,13 +983,18 @@ void cpu_add_a_l() // 0x85
 
 void cpu_add_a_hl()
 {
-	core_advance_cpu_clocks(4);
-	SET_FLAG_SUBTRACT(0);
+	core_advance_cpu_clocks(8);
+
 	uint32_t temp_a = cpu_registers.a;
 	uint32_t temp_hl = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
-	SET_FLAG_HALF_CARRY(((temp_a & 0xF) + (temp_hl & 0xF)) > 0xF);
+
+	SET_FLAG_SUBTRACT(0);
+	SET_FLAG_HALF_CARRY(
+		((temp_a & 0xF) + (temp_hl & 0xF)) > 0xF
+	);
+
 	cpu_registers.a += temp_hl;
+
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 	SET_FLAG_CARRY(temp_a > cpu_registers.a);
 }
@@ -1020,9 +1041,8 @@ void cpu_adc_a_l() // 0x8D
 
 void cpu_adc_a_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp_hl = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	uint32_t temp_a = cpu_registers.a + temp_hl + GET_FLAG_CARRY;
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY((((cpu_registers.a & 0xF) + (temp_hl & 0xF)) + GET_FLAG_CARRY) > 0xF);
@@ -1076,9 +1096,8 @@ void cpu_sub_a_l() // 0x95
 
 void cpu_sub_a_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint8_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(1);
 	SET_FLAG_HALF_CARRY((cpu_registers.a & 0xF) < (temp & 0xF));
 	SET_FLAG_CARRY(cpu_registers.a < temp);
@@ -1128,9 +1147,8 @@ void cpu_sbc_a_l() // 0x9D
 
 void cpu_sbc_a_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp_hl = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	uint32_t temp_a = cpu_registers.a - (temp_hl + GET_FLAG_CARRY);
 	SET_FLAG_CARRY((temp_a & ~0xFF) != 0);
 	SET_FLAG_ZERO((temp_a & 0xFF) == 0);
@@ -1191,11 +1209,10 @@ void cpu_and_l() // 0xA5
 
 void cpu_and_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_HALF_CARRY(1);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_CARRY(0);
-	core_advance_cpu_clocks(4);
 	cpu_registers.a &= memory_bus_read(cpu_registers.hl);
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 }
@@ -1241,27 +1258,27 @@ void cpu_xor_l() // 0xAD
 
 void cpu_xor_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_CARRY(0);
 	SET_FLAG_HALF_CARRY(0);
-	core_advance_cpu_clocks(4);
 	cpu_registers.a ^= memory_bus_read(cpu_registers.hl);
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 }
 
 void cpu_xor_a() // 0xAF
 {
+	core_advance_cpu_clocks(4);
 	cpu_registers.a = 0;
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_CARRY(0);
 	SET_FLAG_HALF_CARRY(0);
 	SET_FLAG_ZERO(1);
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_or_b() // 0xB0
 {
+
 	cpu_routine_or_a_8(cpu_registers.b);
 }
 
@@ -1292,11 +1309,10 @@ void cpu_or_l() // 0xB5
 
 void cpu_or_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_CARRY(0);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
-	core_advance_cpu_clocks(4);
 	cpu_registers.a |= memory_bus_read(cpu_registers.hl);
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 }
@@ -1342,10 +1358,12 @@ void cpu_cp_l() // 0xBD
 
 void cpu_cp_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
+
 	SET_FLAG_SUBTRACT(1);
+
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
+
 	SET_FLAG_HALF_CARRY((cpu_registers.a & 0xF) < (temp & 0xF));
 	SET_FLAG_CARRY((uint32_t)cpu_registers.a < temp);
 	SET_FLAG_ZERO(cpu_registers.a == temp);
@@ -1377,7 +1395,7 @@ void cpu_jp_nz_nn()	// 0xC2
 
 void cpu_jp_nn() // 0xC3
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.pc++);
 	cpu_registers.pc &= 0xFFFF;
 	core_advance_cpu_clocks(4);
@@ -1385,7 +1403,6 @@ void cpu_jp_nn() // 0xC3
 	cpu_registers.pc &= 0xFFFF;
 	core_advance_cpu_clocks(4);
 	cpu_registers.pc = temp;
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_call_nz_nn() // 0xC4
@@ -1400,17 +1417,19 @@ void cpu_push_bc() // 0xC5
 
 void cpu_add_a_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
+
 	uint32_t temp_a = cpu_registers.a;
 	uint32_t temp_op = memory_bus_read(cpu_registers.pc++);
-	core_advance_cpu_clocks(4);
+
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(((temp_a & 0xF) + (temp_op & 0xF)) > 0xF);
+
 	cpu_registers.a += temp_op;
+
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 	SET_FLAG_CARRY(temp_a > cpu_registers.a);
 }
-
 void cpu_rst_00() // 0xC7
 {
 	cpu_routine_rst_nnnn(0x0000);
@@ -1423,13 +1442,20 @@ void cpu_ret_z() // 0xC8
 
 void cpu_ret()
 {
+
+	core_advance_cpu_clocks(8);
+
+	const uint8_t low = memory_bus_read(cpu_registers.sp++);
+
 	core_advance_cpu_clocks(4);
-	uint16_t temp = memory_bus_read(cpu_registers.sp++);
+
+	const uint8_t high = memory_bus_read(cpu_registers.sp++);
+
 	core_advance_cpu_clocks(4);
-	temp |= ((uint16_t)memory_bus_read(cpu_registers.sp++)) << 8;
-	core_advance_cpu_clocks(4);
-	cpu_registers.pc = temp;
-	core_advance_cpu_clocks(4);
+
+	cpu_registers.pc = (uint16_t)low |
+		((uint16_t)high << 8);
+
 }
 
 void cpu_jp_z_nn()	// 0xCA
@@ -1444,32 +1470,42 @@ void cpu_call_z_nn() // 0xCC
 
 void cpu_call_nn()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.pc++);
+
 	core_advance_cpu_clocks(4);
 	temp |= ((uint32_t)memory_bus_read(cpu_registers.pc++)) << 8;
+
+	// Internal M-cycle.
 	core_advance_cpu_clocks(4);
+
+	// Push high byte of return address.
 	cpu_registers.sp--;
-	core_advance_cpu_clocks(4);
+	cpu_registers.sp &= 0xFFFF;
 	const uint8_t pchi = (cpu_registers.pc & 0xFF00) >> 8;
+
+	core_advance_cpu_clocks(4);
 	memory_bus_write(cpu_registers.sp, pchi);
-	core_advance_cpu_clocks(4);
+
+	// Push low byte of return address.
 	cpu_registers.sp--;
+	cpu_registers.sp &= 0xFFFF;
+	const uint8_t pclo = cpu_registers.pc & 0xFF;
+
 	core_advance_cpu_clocks(4);
-	const uint8_t pclo = (cpu_registers.pc & 0xFF);
 	memory_bus_write(cpu_registers.sp, pclo);
+
 	cpu_registers.pc = temp;
 }
 
 void cpu_adc_a_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_SUBTRACT(0);
 	uint32_t temp_op = memory_bus_read(cpu_registers.pc++);
 	uint32_t temp_a = cpu_registers.a + temp_op + GET_FLAG_CARRY;
 	SET_FLAG_HALF_CARRY((((cpu_registers.a & 0xF) + (temp_op & 0xF)) + GET_FLAG_CARRY) > 0xF);
 	SET_FLAG_CARRY(temp_a > 0xFF);
-	core_advance_cpu_clocks(4);
 	cpu_registers.a = (temp_a & 0xFF);
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 }
@@ -1506,12 +1542,11 @@ void cpu_push_de() // 0xD5
 
 void cpu_sub_a_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.pc++);
 	SET_FLAG_SUBTRACT(1);
 	SET_FLAG_HALF_CARRY((cpu_registers.a & 0xF) < (temp & 0xF));
 	SET_FLAG_CARRY(cpu_registers.a < temp);
-	core_advance_cpu_clocks(4);
 	cpu_registers.a -= temp;
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 }
@@ -1528,7 +1563,7 @@ void cpu_ret_c() // 0xD8
 
 void cpu_reti()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.sp++);
 	cpu_registers.sp &= 0xFFFF;
 	core_advance_cpu_clocks(4);
@@ -1536,7 +1571,7 @@ void cpu_reti()
 	cpu_registers.sp &= 0xFFFF;
 	core_advance_cpu_clocks(4);
 	cpu_registers.pc = temp;
-	core_advance_cpu_clocks(4);
+	interrupt_enable_ime_delay = 0;
 	interrupt_master_enable = true;
 }
 
@@ -1552,14 +1587,13 @@ void cpu_call_c_nn() // 0xDC
 
 void cpu_sbc_a_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint16_t temp_op = memory_bus_read(cpu_registers.pc++);
 	uint16_t temp_a = cpu_registers.a - (temp_op + GET_FLAG_CARRY);
 	SET_FLAG_CARRY((temp_a & ~0xFF) != 0);
 	SET_FLAG_ZERO((temp_a & 0xFF) == 0);
 	SET_FLAG_SUBTRACT(1);
 	SET_FLAG_HALF_CARRY(((cpu_registers.a ^ temp_op ^ temp_a) & 0x10) != 0);
-	core_advance_cpu_clocks(4);
 	cpu_registers.a = temp_a;
 }
 
@@ -1570,12 +1604,15 @@ void cpu_rst_18() // 0xDF
 
 void cpu_ldh_n_a()
 {
-	core_advance_cpu_clocks(4);
-	uint32_t temp = 0xFF00 + (uint32_t)memory_bus_read(cpu_registers.pc++);
+	core_advance_cpu_clocks(8);
+
+	uint32_t temp = 0xFF00 +
+		(uint32_t)memory_bus_read(cpu_registers.pc++);
+
 	core_advance_cpu_clocks(4);
 	memory_bus_write(temp, cpu_registers.a);
-	core_advance_cpu_clocks(4);
 }
+
 
 void cpu_pop_hl()
 {
@@ -1584,9 +1621,8 @@ void cpu_pop_hl()
 
 void cpu_ldh_c_a()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	memory_bus_write(0xFF00 + (uint32_t)cpu_registers.c, cpu_registers.a);
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_push_hl()
@@ -1596,11 +1632,10 @@ void cpu_push_hl()
 
 void cpu_and_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_CARRY(0);
 	SET_FLAG_HALF_CARRY(1);
-	core_advance_cpu_clocks(4);
 	cpu_registers.a &= memory_bus_read(cpu_registers.pc++);
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 }
@@ -1612,16 +1647,14 @@ void cpu_rst_20() // 0xE7
 
 void cpu_add_sp_d()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	int8_t temp = (int8_t)memory_bus_read(cpu_registers.pc++);
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_ZERO(0);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_CARRY(((cpu_registers.sp & 0x00FF) + (temp & 0x00FF)) > 0x00FF);
 	SET_FLAG_HALF_CARRY(((cpu_registers.sp & 0x000F) + (temp & 0x000F)) > 0x000F);
-	core_advance_cpu_clocks(4);
 	cpu_registers.sp = (cpu_registers.sp + temp);
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_jp_hl()
@@ -1632,24 +1665,22 @@ void cpu_jp_hl()
 
 void cpu_ld_nn_a()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.pc++);
 	core_advance_cpu_clocks(4);
-	cpu_registers.pc & 0xFFFF;
+	cpu_registers.pc &= 0xFFFF;
 	temp |= ((uint32_t)memory_bus_read(cpu_registers.pc++)) << 8;
 	core_advance_cpu_clocks(4);
 	cpu_registers.pc &= 0xFFFF;
-	core_advance_cpu_clocks(4);
 	memory_bus_write(temp, cpu_registers.a);
 }
 
 void cpu_xor_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_CARRY(0);
 	SET_FLAG_HALF_CARRY(0);
-	core_advance_cpu_clocks(4);
 	cpu_registers.a ^= memory_bus_read(cpu_registers.pc++);
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 }
@@ -1661,24 +1692,22 @@ void cpu_rst_28() // 0xEF
 
 void cpu_ldh_a_n() // 0xF0
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = 0xFF00 + (uint32_t)memory_bus_read(cpu_registers.pc++);
 	core_advance_cpu_clocks(4);
 	cpu_registers.a = memory_bus_read(temp);
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_pop_af() // 0xF1
 {
 	cpu_routine_pop_16(cpu_registers.a, cpu_registers.f);
-	cpu_registers.f &= 0xF0;	// All flags are reset to 0
+	cpu_registers.f &= 0xF0;	// The low nibble of F is always zero.
 }
 
 void cpu_ldh_a_c()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	cpu_registers.a = memory_bus_read(0xFF00 + cpu_registers.c);
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_di()
@@ -1695,11 +1724,10 @@ void cpu_push_af()	// 0xF5
 
 void cpu_or_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_CARRY(0);
 	SET_FLAG_HALF_CARRY(0);
-	core_advance_cpu_clocks(4);
 	cpu_registers.a |= memory_bus_read(cpu_registers.pc++);
 	SET_FLAG_ZERO(cpu_registers.a == 0);
 }
@@ -1711,29 +1739,30 @@ void cpu_rst_30() // 0xF7
 
 void cpu_ld_hl_sp_d()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
+
 	int8_t temp = (int8_t)memory_bus_read(cpu_registers.pc++);
 	cpu_registers.pc &= 0xFFFF;
+
 	core_advance_cpu_clocks(4);
+
 	int16_t res = (int16_t)cpu_registers.sp + temp;
-	core_advance_cpu_clocks(4);
 	cpu_registers.hl = res & 0xFFFF;
+
 	SET_FLAG_ZERO(0);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(((cpu_registers.sp & 0x000F) + (temp & 0x000F)) > 0x000F);
 	SET_FLAG_CARRY(((cpu_registers.sp & 0x00FF) + (temp & 0x00FF)) > 0x00FF);
 }
-
 void cpu_ld_sp_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	cpu_registers.sp = cpu_registers.hl;
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_ld_a_nn()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.pc++);
 	cpu_registers.pc &= 0xFFFF;
 	core_advance_cpu_clocks(4);
@@ -1741,25 +1770,24 @@ void cpu_ld_a_nn()
 	cpu_registers.pc &= 0xFFFF;
 	core_advance_cpu_clocks(4);
 	cpu_registers.a = memory_bus_read(temp);
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_ei()
 {
 	core_advance_cpu_clocks(4);
-	interrupt_enable_ime_delay = 1;
+	if (!interrupt_master_enable && interrupt_enable_ime_delay == 0)
+		interrupt_enable_ime_delay = 2;
 }
 
 void cpu_cp_n()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	SET_FLAG_SUBTRACT(1);
 	uint32_t temp_op = memory_bus_read(cpu_registers.pc++);
 	uint32_t temp_a = cpu_registers.a;
 	SET_FLAG_HALF_CARRY((temp_a & 0xF) < (temp_op & 0xF));
 	SET_FLAG_CARRY(temp_a < temp_op);
 	SET_FLAG_ZERO(temp_a == temp_op);
-	core_advance_cpu_clocks(4);
 }
 
 void cpu_rst_38() // 0xFF
@@ -1799,13 +1827,12 @@ void cpu_cb_rlc_l()
 
 void cpu_cb_rlc_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
 	SET_FLAG_CARRY((temp & 0x80) != 0);
-	temp = (temp << 1) | GET_FLAG_CARRY;
+	temp = ((temp << 1) | GET_FLAG_CARRY) & 0xFF;
 	SET_FLAG_ZERO(temp == 0);
 	core_advance_cpu_clocks(4);
 	memory_bus_write(cpu_registers.hl, temp);
@@ -1848,9 +1875,8 @@ void cpu_cb_rrc_l()
 
 void cpu_cb_rrc_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
 	SET_FLAG_CARRY((temp & 0x01) != 0);
@@ -1897,9 +1923,8 @@ void cpu_cb_rl_l()
 
 void cpu_cb_rl_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
 	uint32_t temp_c = GET_FLAG_CARRY;
@@ -1947,9 +1972,8 @@ void cpu_cb_rr_l()
 
 void cpu_cb_rr_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
 	uint32_t temp_c = GET_FLAG_CARRY;
@@ -1997,9 +2021,8 @@ void cpu_cb_sla_l()
 
 void cpu_cb_sla_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
 	SET_FLAG_CARRY((temp & 0x80) != 0);
@@ -2046,9 +2069,8 @@ void cpu_cb_sra_l()
 
 void cpu_cb_sra_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
 	SET_FLAG_CARRY((temp & 0x01) != 0);
@@ -2095,9 +2117,8 @@ void cpu_cb_swap_l()
 
 void cpu_cb_swap_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
 	SET_FLAG_CARRY(0);
@@ -2144,9 +2165,8 @@ void cpu_cb_srl_l()
 
 void cpu_cb_srl_hl()
 {
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(8);
 	uint32_t temp = memory_bus_read(cpu_registers.hl);
-	core_advance_cpu_clocks(4);
 	SET_FLAG_SUBTRACT(0);
 	SET_FLAG_HALF_CARRY(0);
 	SET_FLAG_CARRY((temp & 0x01) != 0);

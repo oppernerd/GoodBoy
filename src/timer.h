@@ -13,6 +13,9 @@ struct gb_timer_registers
 extern gb_timer_registers* timer_registers;
 
 void timer_init();
-void timer_advance_clocks(const uint8_t cycles);
+void timer_advance_clocks();
 void timer_on_div_write(const uint8_t _value);
 void timer_tick_tima();
+void timer_on_tima_write(const uint8_t value);
+void timer_on_tma_write(const uint8_t value);
+void timer_on_tac_write(const uint8_t value);

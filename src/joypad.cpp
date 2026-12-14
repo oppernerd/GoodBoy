@@ -46,8 +46,8 @@ uint8_t joypad_read_input()
 
 void joypad_write_input(uint8_t flags)
 {
-	bool action_buttons = CHECK_BIT(flags, 5);
-	bool direction_buttons = CHECK_BIT(flags, 4);
+	uint8_t action_buttons = CHECK_BIT(flags, 5);
+	uint8_t direction_buttons = CHECK_BIT(flags, 4);
 	uint8_t joypad_register = memory[JOYPAD_REGISTER_ADDRESS];
 	CHANGE_BIT(joypad_register, action_buttons, 5);
 	CHANGE_BIT(joypad_register, direction_buttons, 4);
