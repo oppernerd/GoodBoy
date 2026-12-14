@@ -53,35 +53,53 @@ void cpu_reset()
 }
 
 
+
 void cpu_tick()
 {
 	if (cpu_halt_count == 0 && !cpu_crashed)
 	{
 		cpu_fetch();
-		cpu_execute();
-		cpu_instruction_counter++;
+
+		if (cpu_execute())
+		{
+			cpu_instruction_counter++;
+
+			// EI becomes effective after the following
+			// instruction has completed.
+			if (interrupt_enable_ime_delay > 0)
+			{
+				interrupt_enable_ime_delay--;
+
+				if (interrupt_enable_ime_delay == 0)
+				{
+					interrupt_master_enable = true;
+				}
+			}
+		}
+		else
+		{
+			// Keep hardware running after an illegal opcode.
+			core_advance_cpu_clocks(4);
+		}
 	}
 	else
 	{
-		core_advance_cpu_clocks(4); // Halted, waiting for an interrupt to trigger
+		// CPU halted, stopped or crashed.
+		// Keep the emulator's hardware scheduler running.
+		core_advance_cpu_clocks(4);
 	}
 
-	if (cpu_instruction_counter > 100000 && cpu_debug_instructions)
+	if (cpu_instruction_counter > 100000 &&
+		cpu_debug_instructions)
 	{
 		cpu_debug_instructions = false;
 		debug_log_close_file();
 	}
 
-	if (interrupt_enable_ime_delay > 0)
+	if (!cpu_crashed)
 	{
-		interrupt_enable_ime_delay--;
-		if (interrupt_enable_ime_delay == 0)
-		{
-			interrupt_master_enable = true;
-		}
+		interrupt_service_routine();
 	}
-
-	interrupt_service_routine();
 }
 
 void cpu_fetch()
