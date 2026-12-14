@@ -11,107 +11,134 @@ bool joy_dpad_left = false;
 bool joy_dpad_up = false;
 bool joy_dpad_down = false;
 
+void joypad_init()
+{
+    joy_button_a = false;
+    joy_button_b = false;
+    joy_button_select = false;
+    joy_button_start = false;
+
+    joy_dpad_right = false;
+    joy_dpad_left = false;
+    joy_dpad_up = false;
+    joy_dpad_down = false;
+
+    // DMG post-boot register state.
+    memory[JOYPAD_REGISTER_ADDRESS] = 0xCF;
+}
+
+static void joypad_update_input()
+{
+    const uint8_t previous =
+        memory[JOYPAD_REGISTER_ADDRESS];
+
+    // Preserve selection bits.
+    // Unused bits and input lines default to high.
+    uint8_t current = (previous & 0x30) | 0xCF;
+
+    // P15: Action buttons (active low).
+    if (!CHECK_BIT(current, 5))
+    {
+        if (joy_button_start)
+            CLEAR_BIT(current, 3);
+
+        if (joy_button_select)
+            CLEAR_BIT(current, 2);
+
+        if (joy_button_b)
+            CLEAR_BIT(current, 1);
+
+        if (joy_button_a)
+            CLEAR_BIT(current, 0);
+    }
+
+    // P14: Direction buttons (active low).
+    if (!CHECK_BIT(current, 4))
+    {
+        if (joy_dpad_down)
+            CLEAR_BIT(current, 3);
+
+        if (joy_dpad_up)
+            CLEAR_BIT(current, 2);
+
+        if (joy_dpad_left)
+            CLEAR_BIT(current, 1);
+
+        if (joy_dpad_right)
+            CLEAR_BIT(current, 0);
+    }
+
+    memory[JOYPAD_REGISTER_ADDRESS] = current;
+
+    // Request an interrupt on a falling edge
+    // of any of the four input lines.
+    if (previous & ~current & 0x0F)
+    {
+        interrupt_raise_flag(INTERRUPT_FLAG_JOYPAD);
+    }
+}
+
 uint8_t joypad_read_input()
 {
-	uint8_t joypad_register = memory[JOYPAD_REGISTER_ADDRESS];
-	joypad_register |= 0b11000000;
-	joypad_register &= 0xF0;
-	bool action_buttons = CHECK_BIT(joypad_register, 5);
-	bool direction_buttons = CHECK_BIT(joypad_register, 4);
-	if (action_buttons && direction_buttons)
-	{
-		joypad_register |= 0x0F;
-	}
-	else
-	{
-		if (!action_buttons)
-		{
-			CHANGE_BIT(joypad_register, !joy_button_start, 3);
-			CHANGE_BIT(joypad_register, !joy_button_select, 2);
-			CHANGE_BIT(joypad_register, !joy_button_b, 1);
-			CHANGE_BIT(joypad_register, !joy_button_a, 0);
-		}
-		else if (!direction_buttons)
-		{
-			CHANGE_BIT(joypad_register, !joy_dpad_down, 3);
-			CHANGE_BIT(joypad_register, !joy_dpad_up, 2);
-			CHANGE_BIT(joypad_register, !joy_dpad_left, 1);
-			CHANGE_BIT(joypad_register, !joy_dpad_right, 0);
-		}
-	}
-
-	memory[JOYPAD_REGISTER_ADDRESS] = joypad_register;
-	return joypad_register;
+    return memory[JOYPAD_REGISTER_ADDRESS];
 }
 
 void joypad_write_input(uint8_t flags)
 {
-	uint8_t action_buttons = CHECK_BIT(flags, 5);
-	ui direction_buttons = CHECK_BIT(flags, 4);
-	uint8_t joypad_register = memory[JOYPAD_REGISTER_ADDRESS];
-	CHANGE_BIT(joypad_register, action_buttons, 5);
-	CHANGE_BIT(joypad_register, direction_buttons, 4);
-	memory[JOYPAD_REGISTER_ADDRESS] = joypad_register;
+    // Only P14 and P15 are writable.
+    // Preserve the previous input lines for edge detection.
+    memory[JOYPAD_REGISTER_ADDRESS] =
+        (memory[JOYPAD_REGISTER_ADDRESS] & 0xCF) |
+        (flags & 0x30);
+
+    joypad_update_input();
 }
 
-#define button_check(button, pressed, flag)										\
-if (button != pressed)															\
-{																				\
-	if (!flag && !button && pressed)											\
-	{																			\
-		interrupt_raise_flag(INTERRUPT_FLAG_JOYPAD);							\
-	}																			\
-	button = pressed;															\
-}
+static void joypad_set_button(bool& button, bool pressed)
+{
+    if (button == pressed)
+        return;
 
-#define on_action_button(button, pressed)										\
-{																				\
-	bool action_buttons_flag = CHECK_BIT(memory[JOYPAD_REGISTER_ADDRESS], 5);	\
-	button_check(button, pressed, action_buttons_flag);							\
-}
-
-#define on_direction_button(button, pressed)									\
-{																				\
-	bool direction_buttons_flag = CHECK_BIT(memory[JOYPAD_REGISTER_ADDRESS], 4);\
-	button_check(button, pressed, direction_buttons_flag);						\
+    button = pressed;
+    joypad_update_input();
 }
 
 void on_joypad_button_a(bool pressed)
 {
-	on_action_button(joy_button_a, pressed);
+    joypad_set_button(joy_button_a, pressed);
 }
 
 void on_joypad_button_b(bool pressed)
 {
-	on_action_button(joy_button_b, pressed);
+    joypad_set_button(joy_button_b, pressed);
 }
 
 void on_joypad_button_select(bool pressed)
 {
-	on_action_button(joy_button_select, pressed);
+    joypad_set_button(joy_button_select, pressed);
 }
 
 void on_joypad_button_start(bool pressed)
 {
-	on_action_button(joy_button_start, pressed);
+    joypad_set_button(joy_button_start, pressed);
 }
 
 void on_joypad_dpad_right(bool pressed)
 {
-	on_direction_button(joy_dpad_right, pressed);
+    joypad_set_button(joy_dpad_right, pressed);
 }
 
 void on_joypad_dpad_left(bool pressed)
 {
-	on_direction_button(joy_dpad_left, pressed);
+    joypad_set_button(joy_dpad_left, pressed);
 }
 
 void on_joypad_dpad_up(bool pressed)
 {
-	on_direction_button(joy_dpad_up, pressed);
+    joypad_set_button(joy_dpad_up, pressed);
 }
 
 void on_joypad_dpad_down(bool pressed)
 {
-	on_direction_button(joy_dpad_down, pressed);
+    joypad_set_button(joy_dpad_down, pressed);
 }

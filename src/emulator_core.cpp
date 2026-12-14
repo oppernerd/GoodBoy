@@ -52,6 +52,7 @@ int core_init()
     core_init_gfx_contexts();
     memset(memory, 0, MEMORY_SIZE);
     memory[ADDR_IO_IF] = 0x01;
+    joypad_init();
     serial_init();
     dma_init();
     ppu_init();
