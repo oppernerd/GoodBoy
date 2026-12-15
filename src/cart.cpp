@@ -409,7 +409,8 @@ bool cart_load(const char* filename)
 	}
 	else if (cartridge_header->ram_size == 0x01)
 	{
-		// Legacy 2 KiB external RAM.
+		// Legacy 2 KiB SRAM: assume incomplete address decoding,
+		// mirroring the physical RAM across the 8 KiB address window.
 		cartridge_ram_size = 0x0800;
 	}
 	else

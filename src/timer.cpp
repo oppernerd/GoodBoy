@@ -157,6 +157,19 @@ void timer_on_tac_write(const uint8_t value)
 
 		if (overflow)
 		{
+			// Required to pass Mooneye acceptance/timer/rapid_toggle.
+			//
+			// Deferring the interrupt request by 4 T-cycles causes
+			// an additional DEC BC instruction to execute.
+			// Expected BC: 0xFFD9
+			// Actual BC without this handling: 0xFFD8
+			//
+			// Request the interrupt immediately, but retain the
+			// normal 4 T-cycle TIMA reload delay.
+			// timer_interrupt_raised prevents a duplicate IRQ.
+			//
+			// TODO: Verify exact TAC-induced overflow timing
+			// against real DMG hardware before changing this.
 			interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
 			timer_interrupt_raised = true;
 		}
