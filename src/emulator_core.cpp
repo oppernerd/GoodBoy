@@ -143,11 +143,11 @@ void core_on_frame()
 
 void core_advance_cpu_clocks(const uint8_t clocks)
 {
-#if CORE_TIMING_DEBUG
-	timing_debug.master_clocks += clocks;
-#endif
 	if (cpu_halt_count != 2)
 	{
+#if CORE_TIMING_DEBUG
+		timing_debug.master_clocks += clocks;
+#endif
 		for (int c = 0; c < clocks; c++)
 		{
 			timer_advance_clocks();
@@ -156,18 +156,19 @@ void core_advance_cpu_clocks(const uint8_t clocks)
 			dma_advance_clocks();
 			serial_advance_clocks();
 		}
-	}
 #if CORE_TIMING_DEBUG
-	static uint32_t debug_clock_counter = 0;
+		static uint32_t debug_clock_counter = 0;
 
-	debug_clock_counter += clocks;
+		debug_clock_counter += clocks;
 
-	if (debug_clock_counter >= 4194304)
-	{
-		debug_clock_counter -= 4194304;
-		timing_debug_report();
-	}
+		if (debug_clock_counter >= 4194304)
+		{
+			debug_clock_counter -= 4194304;
+			timing_debug_report();
+		}
 #endif
+	}
+
 	static uint32_t frame_clock_counter = 0;
 
 	frame_clock_counter += clocks;
