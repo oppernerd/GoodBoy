@@ -416,6 +416,19 @@ bool cart_load(const char* filename)
 		cartridge_ram_size = cartridge_ram_bank_count * 0x2000;
 	}
 
+	if (cartridge_ram_size > ERAM_SIZE)
+	{
+		printf("Cartridge RAM exceeds maximum supported size.\n");
+
+		cartridge_loaded = false;
+		cartridge_rom_size = 0;
+		cartridge_rom_bank_count = 0;
+		cartridge_ram_size = 0;
+		cartridge_ram_bank_count = 0;
+
+		return false;
+	}
+
 	strncpy_s(current_rom, sizeof(current_rom), filename, _TRUNCATE);
 	if (cartridge_rom_size < declared_size)
 	{
