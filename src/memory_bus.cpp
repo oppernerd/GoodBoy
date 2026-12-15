@@ -20,7 +20,7 @@ bool ram_enabled = false;
 bool rom_ram_mode_select = false;
 uint8_t memory[MEMORY_SIZE] = { 0x00 };
 uint8_t eram[ERAM_SIZE] = { 0x00 };
-
+extern size_t cartridge_ram_size;
 uint32_t sram_write_count[4] = {};
 
 static inline bool memory_bus_oam_blocked()
@@ -85,7 +85,13 @@ static bool memory_bus_eram_address(const uint16_t addr, uint32_t& offset)
 	{
 		return false;
 	}
-	return offset < ERAM_SIZE;
+	if (cartridge_header->ram_size == 0x01)
+	{
+		offset &= 0x07FF;
+	}
+
+	return offset < cartridge_ram_size &&
+		offset < ERAM_SIZE;
 }
 
 uint8_t memory_bus_read(const uint16_t addr,

@@ -64,16 +64,12 @@ uint16_t cart_get_ram_bank_count()
 
 	switch (cartridge_header->ram_size)
 	{
-	case 0x02:
-		return 1;
-	case 0x03:
-		return 4;
-	case 0x04:
-		return 16;
-	case 0x05:
-		return 8;
-	default:
-		return 0;
+	case 0x01: return 1;  // Legacy 2 KiB
+	case 0x02: return 1;  // 8 KiB
+	case 0x03: return 4;  // 32 KiB
+	case 0x04: return 16; // 128 KiB
+	case 0x05: return 8;  // 64 KiB
+	default:   return 0;
 	}
 }
 
@@ -411,9 +407,14 @@ bool cart_load(const char* filename)
 		// 512 individually addressable 4-bit RAM cells.
 		cartridge_ram_size = 0x0200;
 	}
+	else if (cartridge_header->ram_size == 0x01)
+	{
+		// Legacy 2 KiB external RAM.
+		cartridge_ram_size = 0x0800;
+	}
 	else
 	{
-		cartridge_ram_size = cartridge_ram_bank_count * 0x2000;
+		cartridge_ram_size = cartridge_ram_bank_count * 0x2000u;
 	}
 
 	if (cartridge_ram_size > ERAM_SIZE)
