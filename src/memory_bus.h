@@ -16,7 +16,7 @@ constexpr uint32_t ERAM_SIZE = 128 * 1024;;
 extern uint8_t memory[MEMORY_SIZE];
 
 uint8_t memory_bus_read(const uint16_t addr,
-    const bool dma_access = false);
+	const bool dma_access = false);
 
 void memory_bus_write(const uint16_t addr, const uint8_t value);
 

@@ -88,6 +88,9 @@ void interrupt_jump_to()
 
 void interrupt_service_routine()
 {
+	if (cpu_halt_count == 2)
+		return;
+
 	const uint8_t pending =
 		memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
 

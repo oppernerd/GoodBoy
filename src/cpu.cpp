@@ -290,6 +290,15 @@ void cpu_stop()
 	cpu_halt_count = 2;
 }
 
+void cpu_wake_from_stop()
+{
+	if (cpu_halt_count == 2)
+	{
+		cpu_halt_count = 0;
+	}
+}
+
+
 void cpu_ld_de_nn() // 0x11
 {
 	cpu_routine_ld_16(cpu_registers.d, cpu_registers.e);

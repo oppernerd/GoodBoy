@@ -19,6 +19,7 @@ uint16_t host_sync_dots;
 const uint32_t CPU_FRAME_TIME_NS =(70224ULL * 1000000000ULL) / 4194304ULL;
 gfx_context* gfx_debug_ctx = nullptr;
 gfx_context* gfx_render_ctx = nullptr;
+extern uint8_t cpu_halt_count;
 
 bool core_quit_requested = false;
 std::chrono::steady_clock::time_point core_time_frame_begin;
@@ -29,210 +30,213 @@ void core_sleep_until(std::chrono::high_resolution_clock::time_point targetTime)
 
 int core_init()
 {
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
-    {
-        return -1;
-    }
+	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
+	{
+		return -1;
+	}
 
-    if (!cart_open_file()) // populates current_rom
-    {
-        return -1;
-    }
-    if (cart_has_battery())
-    {
-        cart_load_sram();
-    }
-    if (cart_has_rtc())
-    {
-        rtc_init();
-        rtc_load();
-    }
-    cart_print_info();
+	if (!cart_open_file()) // populates current_rom
+	{
+		return -1;
+	}
+	if (cart_has_battery())
+	{
+		cart_load_sram();
+	}
+	if (cart_has_rtc())
+	{
+		rtc_init();
+		rtc_load();
+	}
+	cart_print_info();
 
-    core_init_gfx_contexts();
-    memset(memory, 0, MEMORY_SIZE);
-    memory[ADDR_IO_IF] = 0x01;
-    joypad_init();
-    serial_init();
-    dma_init();
-    ppu_init();
-    timer_init();
-    apu_init();
+	core_init_gfx_contexts();
+	memset(memory, 0, MEMORY_SIZE);
+	memory[ADDR_IO_IF] = 0x01;
+	joypad_init();
+	serial_init();
+	dma_init();
+	ppu_init();
+	timer_init();
+	apu_init();
 
 	return 0;
 }
 
 void core_run()
 {
-    cpu_reset();
-    ppu_reset();
-    apu_reset();
+	cpu_reset();
+	ppu_reset();
+	apu_reset();
 
-    core_time_frame_begin = std::chrono::high_resolution_clock::now();
+	core_time_frame_begin = std::chrono::high_resolution_clock::now();
 
-    while (!core_quit_requested)
-    {
-        cpu_tick();
-    }
+	while (!core_quit_requested)
+	{
+		cpu_tick();
+	}
 }
 
 void core_shutdown()
 {
-    apu_shutdown();
+	apu_shutdown();
 
-    gfx_destroy(gfx_render_ctx);
+	gfx_destroy(gfx_render_ctx);
 #if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-    gfx_destroy(gfx_debug_ctx);
+	gfx_destroy(gfx_debug_ctx);
 #endif
-    if (cart_has_battery())
-    {
-        cart_save_sram();
-    }
-    if (cart_has_rtc())
-    {
-        rtc_save();
-    }
-    cart_close(); // zeroes current_rom
-    SDL_Quit();
+	if (cart_has_battery())
+	{
+		cart_save_sram();
+	}
+	if (cart_has_rtc())
+	{
+		rtc_save();
+	}
+	cart_close(); // zeroes current_rom
+	SDL_Quit();
 }
 
 void core_on_frame()
 {
-    while (SDL_PollEvent(&gfx_render_ctx->event))
-    {
-        switch (gfx_render_ctx->event.type)
-        {
-        case SDL_EVENT_KEY_DOWN:
-            core_on_key_press(gfx_render_ctx->event.key.scancode, true);
-            break;
-        case SDL_EVENT_KEY_UP:
-            core_on_key_press(gfx_render_ctx->event.key.scancode, false);
-            break;
-        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-            core_quit_requested = true;
-            break;
-        case SDL_EVENT_QUIT:
-            core_quit_requested = true;
-            break;
+	while (SDL_PollEvent(&gfx_render_ctx->event))
+	{
+		switch (gfx_render_ctx->event.type)
+		{
+		case SDL_EVENT_KEY_DOWN:
+			core_on_key_press(gfx_render_ctx->event.key.scancode, true);
+			break;
+		case SDL_EVENT_KEY_UP:
+			core_on_key_press(gfx_render_ctx->event.key.scancode, false);
+			break;
+		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+			core_quit_requested = true;
+			break;
+		case SDL_EVENT_QUIT:
+			core_quit_requested = true;
+			break;
 
-        default:
-            break;
-        }
-    }
+		default:
+			break;
+		}
+	}
 #if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-    if (gfx_debug_ctx->window)
-    {
-        if (SDL_PollEvent(&gfx_debug_ctx->event) &&
-            gfx_debug_ctx->event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
-        {
-            core_quit_requested = true;
-        }
-    }
+	if (gfx_debug_ctx->window)
+	{
+		if (SDL_PollEvent(&gfx_debug_ctx->event) &&
+			gfx_debug_ctx->event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+		{
+			core_quit_requested = true;
+		}
+	}
 #endif
-    auto time_frame_end = std::chrono::high_resolution_clock::now();
-    auto time_elapsed = time_frame_end - core_time_frame_begin;
-    auto sleep_time = std::chrono::nanoseconds((CPU_FRAME_TIME_NS)-time_elapsed.count());
-    if (sleep_time.count() > 0)
-    {
-        std::chrono::high_resolution_clock::time_point end_of_sleep = time_frame_end + sleep_time;
-        core_sleep_until(end_of_sleep);
-    }
-    core_time_frame_begin = std::chrono::high_resolution_clock::now();
+	auto time_frame_end = std::chrono::high_resolution_clock::now();
+	auto time_elapsed = time_frame_end - core_time_frame_begin;
+	auto sleep_time = std::chrono::nanoseconds((CPU_FRAME_TIME_NS)-time_elapsed.count());
+	if (sleep_time.count() > 0)
+	{
+		std::chrono::high_resolution_clock::time_point end_of_sleep = time_frame_end + sleep_time;
+		core_sleep_until(end_of_sleep);
+	}
+	core_time_frame_begin = std::chrono::high_resolution_clock::now();
 }
 
 void core_advance_cpu_clocks(const uint8_t clocks)
 {
 #if CORE_TIMING_DEBUG
-    timing_debug.master_clocks += clocks;
+	timing_debug.master_clocks += clocks;
 #endif
-    for (int c = 0; c < clocks; c++)
-    {
-        timer_advance_clocks();
-        ppu_advance_clocks();
-        apu_tick();
-        dma_advance_clocks();
-        serial_advance_clocks();
-    }
+	if (cpu_halt_count != 2)
+	{
+		for (int c = 0; c < clocks; c++)
+		{
+			timer_advance_clocks();
+			ppu_advance_clocks();
+			apu_tick();
+			dma_advance_clocks();
+			serial_advance_clocks();
+		}
+	}
 #if CORE_TIMING_DEBUG
-    static uint32_t debug_clock_counter = 0;
+	static uint32_t debug_clock_counter = 0;
 
-    debug_clock_counter += clocks;
+	debug_clock_counter += clocks;
 
-    if (debug_clock_counter >= 4194304)
-    {
-        debug_clock_counter -= 4194304;
-        timing_debug_report();
-    }
+	if (debug_clock_counter >= 4194304)
+	{
+		debug_clock_counter -= 4194304;
+		timing_debug_report();
+	}
 #endif
-    static uint32_t frame_clock_counter = 0;
+	static uint32_t frame_clock_counter = 0;
 
-    frame_clock_counter += clocks;
+	frame_clock_counter += clocks;
 
-    if (frame_clock_counter >= 70224)
-    {
-        frame_clock_counter -= 70224;
-        core_on_frame();
-    }
+	if (frame_clock_counter >= 70224)
+	{
+		frame_clock_counter -= 70224;
+		core_on_frame();
+	}
 }
 
 void core_init_gfx_contexts()
 {
-    const SDL_Color COLOR_BLACK = { 0, 0, 0, 0 };
+	const SDL_Color COLOR_BLACK = { 0, 0, 0, 0 };
 #if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-    gfx_debug_ctx = gfx_init(512, 512, "Debug");
-    gfx_clear(gfx_debug_ctx, COLOR_BLACK);
-    gfx_update(gfx_debug_ctx);
+	gfx_debug_ctx = gfx_init(512, 512, "Debug");
+	gfx_clear(gfx_debug_ctx, COLOR_BLACK);
+	gfx_update(gfx_debug_ctx);
 #endif
-    gfx_render_ctx = gfx_init(LCD_PIXELS_WIDTH * PPU_RENDER_SCALE, LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE, "GoodBoy");
-    gfx_clear(gfx_render_ctx, COLOR_BLACK);
-    gfx_update(gfx_render_ctx);
+	gfx_render_ctx = gfx_init(LCD_PIXELS_WIDTH * PPU_RENDER_SCALE, LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE, "GoodBoy");
+	gfx_clear(gfx_render_ctx, COLOR_BLACK);
+	gfx_update(gfx_render_ctx);
 }
 
 void core_on_key_press(SDL_Scancode sym, bool down)
 {
-    switch (sym)
-    {
-    case SDL_SCANCODE_A:
-        on_joypad_button_a(down);
-        break;
-    case SDL_SCANCODE_S:
-        on_joypad_button_b(down);
-        break;
-    case SDL_SCANCODE_RETURN:
-        on_joypad_button_start(down);
-        break;
-    case SDL_SCANCODE_SPACE:
-        on_joypad_button_select(down);
-        break;
-    case SDL_SCANCODE_RIGHT:
-        on_joypad_dpad_right(down);
-        break;
-    case SDL_SCANCODE_LEFT:
-        on_joypad_dpad_left(down);
-        break;
-    case SDL_SCANCODE_DOWN:
-        on_joypad_dpad_down(down);
-        break;
-    case SDL_SCANCODE_UP:
-        on_joypad_dpad_up(down);
-        break;
-    default:
-        break;
-    }
+	switch (sym)
+	{
+	case SDL_SCANCODE_A:
+		on_joypad_button_a(down);
+		break;
+	case SDL_SCANCODE_S:
+		on_joypad_button_b(down);
+		break;
+	case SDL_SCANCODE_RETURN:
+		on_joypad_button_start(down);
+		break;
+	case SDL_SCANCODE_SPACE:
+		on_joypad_button_select(down);
+		break;
+	case SDL_SCANCODE_RIGHT:
+		on_joypad_dpad_right(down);
+		break;
+	case SDL_SCANCODE_LEFT:
+		on_joypad_dpad_left(down);
+		break;
+	case SDL_SCANCODE_DOWN:
+		on_joypad_dpad_down(down);
+		break;
+	case SDL_SCANCODE_UP:
+		on_joypad_dpad_up(down);
+		break;
+	default:
+		break;
+	}
 }
 
 void core_sleep_until(std::chrono::high_resolution_clock::time_point targetTime)
 {
-    auto now = std::chrono::high_resolution_clock::now();
-    auto buffer = std::chrono::milliseconds(2);
+	auto now = std::chrono::high_resolution_clock::now();
+	auto buffer = std::chrono::milliseconds(2);
 
-    if (targetTime - now > buffer)
-    {
-        std::this_thread::sleep_until(targetTime - buffer);
-    }
+	if (targetTime - now > buffer)
+	{
+		std::this_thread::sleep_until(targetTime - buffer);
+	}
 
-    while (std::chrono::high_resolution_clock::now() < targetTime)
-    {
-        std::this_thread::yield();
-    }
+	while (std::chrono::high_resolution_clock::now() < targetTime)
+	{
+		std::this_thread::yield();
+	}
 }

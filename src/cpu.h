@@ -72,6 +72,7 @@ void cpu_reset();
 void cpu_tick();
 void cpu_fetch();
 bool cpu_execute();
+void cpu_wake_from_stop();
 
 void cpu_dump_registers(const gb_cpu_registers& registers);
 

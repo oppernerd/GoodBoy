@@ -49,12 +49,12 @@
 
 #define cpu_routine_dec_8(reg8)                      \
 {                                                   \
-    core_advance_cpu_clocks(4);                     \
-                                                    \
-    SET_FLAG_SUBTRACT(1);                           \
-    SET_FLAG_HALF_CARRY((reg8 & 0xF) == 0x0);        \
-    reg8--;                                         \
-    SET_FLAG_ZERO(reg8 == 0);                        \
+	core_advance_cpu_clocks(4);                     \
+													\
+	SET_FLAG_SUBTRACT(1);                           \
+	SET_FLAG_HALF_CARRY((reg8 & 0xF) == 0x0);        \
+	reg8--;                                         \
+	SET_FLAG_ZERO(reg8 == 0);                        \
 }
 
 #define cpu_routine_add_hl_16(reg16)										\
@@ -171,77 +171,77 @@
 
 #define cpu_routine_push_16(reg_hi, reg_lo)             \
 {                                                      \
-    core_advance_cpu_clocks(8);                        \
-                                                       \
-    cpu_registers.sp--;                                \
-    cpu_registers.sp &= 0xFFFF;                         \
-    core_advance_cpu_clocks(4);                        \
-    memory_bus_write(cpu_registers.sp, reg_hi);        \
-                                                       \
-    cpu_registers.sp--;                                \
-    cpu_registers.sp &= 0xFFFF;                         \
-    core_advance_cpu_clocks(4);                        \
-    memory_bus_write(cpu_registers.sp, reg_lo);        \
+	core_advance_cpu_clocks(8);                        \
+													   \
+	cpu_registers.sp--;                                \
+	cpu_registers.sp &= 0xFFFF;                         \
+	core_advance_cpu_clocks(4);                        \
+	memory_bus_write(cpu_registers.sp, reg_hi);        \
+													   \
+	cpu_registers.sp--;                                \
+	cpu_registers.sp &= 0xFFFF;                         \
+	core_advance_cpu_clocks(4);                        \
+	memory_bus_write(cpu_registers.sp, reg_lo);        \
 }
 
 #define cpu_routine_pop_16(reg_hi, reg_low)            \
 {                                                      \
-    core_advance_cpu_clocks(8);                        \
-    reg_low = memory_bus_read(cpu_registers.sp++);     \
-    cpu_registers.sp &= 0xFFFF;                         \
-                                                       \
-    core_advance_cpu_clocks(4);                        \
-    reg_hi = memory_bus_read(cpu_registers.sp++);      \
-    cpu_registers.sp &= 0xFFFF;                         \
+	core_advance_cpu_clocks(8);                        \
+	reg_low = memory_bus_read(cpu_registers.sp++);     \
+	cpu_registers.sp &= 0xFFFF;                         \
+													   \
+	core_advance_cpu_clocks(4);                        \
+	reg_hi = memory_bus_read(cpu_registers.sp++);      \
+	cpu_registers.sp &= 0xFFFF;                         \
 }
 
 #define cpu_routine_call_conditional_nnnn(cond)                     \
 {                                                                  \
-    core_advance_cpu_clocks(8);                                    \
-    uint32_t temp = memory_bus_read(cpu_registers.pc++);            \
-    cpu_registers.pc &= 0xFFFF;                                    \
-                                                                   \
-    core_advance_cpu_clocks(4);                                    \
-    temp |= ((uint32_t)memory_bus_read(cpu_registers.pc++)) << 8;   \
-    cpu_registers.pc &= 0xFFFF;                                    \
-                                                                   \
-    if (cond)                                                      \
-    {                                                              \
-        core_advance_cpu_clocks(4);                                \
-                                                                   \
-        cpu_registers.sp--;                                       \
-        cpu_registers.sp &= 0xFFFF;                                \
-        const uint8_t pchi = (cpu_registers.pc >> 8) & 0xFF;       \
-        core_advance_cpu_clocks(4);                                \
-        memory_bus_write(cpu_registers.sp, pchi);                  \
-                                                                   \
-        cpu_registers.sp--;                                       \
-        cpu_registers.sp &= 0xFFFF;                                \
-        const uint8_t pclo = cpu_registers.pc & 0xFF;              \
-        core_advance_cpu_clocks(4);                                \
-        memory_bus_write(cpu_registers.sp, pclo);                  \
-                                                                   \
-        cpu_registers.pc = temp;                                  \
-    }                                                              \
+	core_advance_cpu_clocks(8);                                    \
+	uint32_t temp = memory_bus_read(cpu_registers.pc++);            \
+	cpu_registers.pc &= 0xFFFF;                                    \
+																   \
+	core_advance_cpu_clocks(4);                                    \
+	temp |= ((uint32_t)memory_bus_read(cpu_registers.pc++)) << 8;   \
+	cpu_registers.pc &= 0xFFFF;                                    \
+																   \
+	if (cond)                                                      \
+	{                                                              \
+		core_advance_cpu_clocks(4);                                \
+																   \
+		cpu_registers.sp--;                                       \
+		cpu_registers.sp &= 0xFFFF;                                \
+		const uint8_t pchi = (cpu_registers.pc >> 8) & 0xFF;       \
+		core_advance_cpu_clocks(4);                                \
+		memory_bus_write(cpu_registers.sp, pchi);                  \
+																   \
+		cpu_registers.sp--;                                       \
+		cpu_registers.sp &= 0xFFFF;                                \
+		const uint8_t pclo = cpu_registers.pc & 0xFF;              \
+		core_advance_cpu_clocks(4);                                \
+		memory_bus_write(cpu_registers.sp, pclo);                  \
+																   \
+		cpu_registers.pc = temp;                                  \
+	}                                                              \
 }
 
 #define cpu_routine_ret_conditional(cond)                         \
 {                                                                \
-    core_advance_cpu_clocks(8);                                  \
-    if (cond)                                                    \
-    {                                                            \
-        core_advance_cpu_clocks(4);                              \
-        uint32_t temp = memory_bus_read(cpu_registers.sp++);      \
-        cpu_registers.sp &= 0xFFFF;                              \
-                                                                 \
-        core_advance_cpu_clocks(4);                              \
-        temp |= ((uint32_t)memory_bus_read(cpu_registers.sp++))   \
-                << 8;                                            \
-        cpu_registers.sp &= 0xFFFF;                              \
-                                                                 \
-        core_advance_cpu_clocks(4);                              \
-        cpu_registers.pc = temp;                                 \
-    }                                                            \
+	core_advance_cpu_clocks(8);                                  \
+	if (cond)                                                    \
+	{                                                            \
+		core_advance_cpu_clocks(4);                              \
+		uint32_t temp = memory_bus_read(cpu_registers.sp++);      \
+		cpu_registers.sp &= 0xFFFF;                              \
+																 \
+		core_advance_cpu_clocks(4);                              \
+		temp |= ((uint32_t)memory_bus_read(cpu_registers.sp++))   \
+				<< 8;                                            \
+		cpu_registers.sp &= 0xFFFF;                              \
+																 \
+		core_advance_cpu_clocks(4);                              \
+		cpu_registers.pc = temp;                                 \
+	}                                                            \
 }
 
 #define cpu_routine_jp_conditional_nnnn(cond)                                    \
