@@ -13,7 +13,6 @@
 #include "emulator_core.h"
 
 uint16_t rom_bank_number = 1;
-uint8_t mbc1_bank_low = 0;
 uint8_t mbc1_bank_high = 0;
 uint16_t ram_bank_number = 0;
 bool ram_enabled = false;

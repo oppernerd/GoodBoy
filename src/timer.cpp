@@ -21,6 +21,15 @@ static inline bool timer_get_input_signal(const uint16_t sysclk, const uint8_t t
 	return (tac & 0x04) && ((sysclk >> timer_tac_edge_bits[tac & 0x03]) & 1);
 }
 
+static inline void timer_complete_reload()
+{
+	timer_interrupt_delay = 0;
+	timer_registers->timer_tima = timer_registers->timer_tma;
+	timer_reload_cycle = true;
+
+	interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
+}
+
 void timer_init()
 {
 	timer_internal_sysclk = 0xABC8;
@@ -42,7 +51,6 @@ void timer_tick_tima()
 	if (++timer_registers->timer_tima == 0)
 	{
 		timer_interrupt_delay = 4;
-		timer_interrupt_raised = false;
 	}
 }
 
@@ -67,31 +75,20 @@ void timer_check_clock_edges(const uint16_t prev_sysclk)
 
 static inline void timer_tick()
 {
-	// The reload flag remains set until the next timer T-cycle.
 	timer_reload_cycle = false;
 
-	// Process pending reload before advancing DIV so the overflow
-	// cycle itself is not counted toward the four-cycle delay.
 	if (timer_interrupt_delay > 0)
 	{
 		if (--timer_interrupt_delay == 0)
 		{
-			timer_registers->timer_tima =
-				timer_registers->timer_tma;
-
-			timer_reload_cycle = true;
-
-			if (!timer_interrupt_raised)
-			{
-				interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
-			}
-
-			timer_interrupt_raised = false;
+			timer_complete_reload();
 		}
 	}
 
 	const uint16_t prev_sysclk = timer_internal_sysclk;
+
 	timer_internal_sysclk++;
+
 	timer_check_clock_edges(prev_sysclk);
 }
 
@@ -154,24 +151,13 @@ void timer_on_tac_write(const uint8_t value)
 			!timer_reload_cycle;
 
 		timer_tick_tima();
-
+		
+		// Complete the reload at the CPU instruction boundary.
+		// Compensates for TAC writes being processed at the end
+		// of the write M-cycle in GoodBoy's scheduling model.
 		if (overflow)
 		{
-			// Required to pass Mooneye acceptance/timer/rapid_toggle.
-			//
-			// Deferring the interrupt request by 4 T-cycles causes
-			// an additional DEC BC instruction to execute.
-			// Expected BC: 0xFFD9
-			// Actual BC without this handling: 0xFFD8
-			//
-			// Request the interrupt immediately, but retain the
-			// normal 4 T-cycle TIMA reload delay.
-			// timer_interrupt_raised prevents a duplicate IRQ.
-			//
-			// TODO: Verify exact TAC-induced overflow timing
-			// against real DMG hardware before changing this.
-			interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
-			timer_interrupt_raised = true;
+			timer_complete_reload();
 		}
 	}
 }
