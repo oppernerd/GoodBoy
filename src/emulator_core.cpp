@@ -183,15 +183,37 @@ void core_advance_cpu_clocks(const uint8_t clocks)
 void core_init_gfx_contexts()
 {
 	const SDL_Color COLOR_BLACK = { 0, 0, 0, 0 };
+
 #if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-	gfx_debug_ctx = gfx_init(512, 512, "Debug");
+
+#if CORE_RENDER_PPU_DEBUG
+	gfx_debug_ctx = gfx_init(
+		VRAM_DEBUG_WIDTH,
+		PPU_DEBUG_HEIGHT,
+		"Debug"
+	);
+#else
+	gfx_debug_ctx = gfx_init(
+		VRAM_DEBUG_WIDTH,
+		VRAM_DEBUG_HEIGHT,
+		"Debug"
+	);
+#endif
+
 	gfx_clear(gfx_debug_ctx, COLOR_BLACK);
 	gfx_update(gfx_debug_ctx);
+
 #endif
-	gfx_render_ctx = gfx_init(LCD_PIXELS_WIDTH * PPU_RENDER_SCALE, LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE, "GoodBoy");
+
+	gfx_render_ctx = gfx_init(
+		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE,
+		LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE,
+		"GoodBoy"
+	);
+
 	gfx_clear(gfx_render_ctx, COLOR_BLACK);
 	gfx_update(gfx_render_ctx);
-}
+}	
 
 void core_on_key_press(SDL_Scancode sym, bool down)
 {

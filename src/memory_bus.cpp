@@ -405,6 +405,10 @@ void memory_bus_write(const uint16_t addr,
 			return;
 		default:
 			memory[addr] = value;
+#if CORE_RENDER_PPU_DEBUG
+			if (addr == 0xFF42 || addr == 0xFF43)
+				ppu_debug_capture_scroll_write(addr);
+#endif
 			return;
 		}
 	}

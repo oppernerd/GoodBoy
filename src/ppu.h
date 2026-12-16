@@ -12,6 +12,7 @@ const uint8_t LCDS_MODE_1_V_BLANK = 1;
 const uint8_t LCDS_MODE_2_OAM_SEARCH = 2;
 const uint8_t LCDS_MODE_3_DRAWING = 3;
 
+const uint32_t PPU_DEBUG_HEIGHT = 892;
 const uint16_t OBJECT_ATTRIBUTE_ADDRESS = 0xFE00;
 
 
@@ -95,6 +96,7 @@ bool ppu_vram_write_blocked();
 bool ppu_vram_read_blocked();
 void render_frame();
 void render_debug();
+void ppu_debug_capture_scroll_write(uint16_t addr);
 
 
 
