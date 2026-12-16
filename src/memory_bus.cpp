@@ -49,41 +49,57 @@ static inline bool memory_bus_has_rumble()
 	return type >= 0x1C && type <= 0x1E;
 }
 
-static bool memory_bus_eram_address(const uint16_t addr, uint32_t& offset)
+static bool memory_bus_eram_address(
+	const uint16_t addr, uint32_t& offset)
 {
-	const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
-	// MBC2 has 512 internal 4-bit RAM cells, regardless of header RAM size.
+	const cart_type_info& cart_info =
+		cart_type_data[cartridge_header->cartridge_type];
+
+	// MBC2 has 512 internal 4-bit RAM cells.
 	if (cart_info.type == CART_TYPE::MBC2)
 	{
 		if (!ram_enabled) return false;
+
 		offset = addr & 0x01FF;
 		return offset < ERAM_SIZE;
 	}
+
 	const uint16_t ram_banks = cart_get_ram_bank_count();
+
 	if (ram_banks == 0) return false;
 
 	offset = addr - 0xA000;
+
 	if (cart_info.type == CART_TYPE::MBC1)
 	{
 		if (!ram_enabled) return false;
-		const uint16_t bank = rom_ram_mode_select ? mbc1_bank_high % ram_banks : 0;
+
+		const uint16_t bank =
+			rom_ram_mode_select && !cartridge_mbc1_multicart
+			? mbc1_bank_high % ram_banks
+			: 0;
+
 		offset += bank * 0x2000u;
 	}
 	else if (cart_info.type == CART_TYPE::MBC3)
 	{
 		// RTC and invalid register selections must not alias SRAM.
-		if (!ram_enabled || ram_bank_number > 0x03) return false;
+		if (!ram_enabled || ram_bank_number > 0x03)
+			return false;
+
 		offset += (ram_bank_number % ram_banks) * 0x2000u;
 	}
 	else if (cart_info.type == CART_TYPE::MBC5)
 	{
 		if (!ram_enabled) return false;
+
 		offset += (ram_bank_number % ram_banks) * 0x2000u;
 	}
 	else if (cart_info.type != CART_TYPE::NO_MBC)
 	{
 		return false;
 	}
+
 	if (cartridge_header->ram_size == 0x01)
 	{
 		offset &= 0x07FF;
@@ -93,7 +109,8 @@ static bool memory_bus_eram_address(const uint16_t addr, uint32_t& offset)
 		offset < ERAM_SIZE;
 }
 
-uint8_t memory_bus_read(const uint16_t addr,
+uint8_t memory_bus_read(
+	const uint16_t addr,
 	const bool dma_access)
 {
 	// During DMG OAM DMA, CPU access outside HRAM
@@ -103,58 +120,108 @@ uint8_t memory_bus_read(const uint16_t addr,
 		return 0xFF;
 	}
 
-	if (addr <= 0x7FFF) {
-		const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
+	if (addr <= 0x7FFF)
+	{
+		const cart_type_info& cart_info =
+			cart_type_data[cartridge_header->cartridge_type];
+
 		if (cart_info.type == CART_TYPE::MBC1)
 		{
-			const uint16_t num_banks = cart_get_rom_bank_count();
+			const uint16_t num_banks =
+				cart_get_rom_bank_count();
+
 			if (num_banks == 0) return 0xFF;
+
 			uint16_t bank = 0;
+
+			const uint8_t high_shift =
+				cartridge_mbc1_multicart ? 4 : 5;
+
+			const uint8_t low_mask =
+				cartridge_mbc1_multicart ? 0x0F : 0x1F;
+
 			if (addr < 0x4000)
 			{
-				if (rom_ram_mode_select) bank = (mbc1_bank_high << 5) % num_banks;
+				if (rom_ram_mode_select)
+				{
+					bank =
+						(mbc1_bank_high << high_shift) %
+						num_banks;
+				}
 			}
 			else
 			{
-				bank = ((mbc1_bank_high << 5) | rom_bank_number) % num_banks;
+				bank =
+					((mbc1_bank_high << high_shift) |
+						(rom_bank_number & low_mask)) %
+					num_banks;
 			}
-			return cartridge_data[0x4000u * bank + (addr & 0x3FFF)];
+
+			return cartridge_data[
+				0x4000u * bank + (addr & 0x3FFF)];
 		}
+
 		if (cart_info.type == CART_TYPE::MBC2 ||
 			cart_info.type == CART_TYPE::MBC3 ||
 			cart_info.type == CART_TYPE::MBC5)
 		{
-			const uint16_t num_banks = cart_get_rom_bank_count();
+			const uint16_t num_banks =
+				cart_get_rom_bank_count();
+
 			if (num_banks == 0) return 0xFF;
-			const uint16_t bank = addr < 0x4000 ? 0 : rom_bank_number % num_banks;
-			return cartridge_data[0x4000u * bank + (addr & 0x3FFF)];
+
+			const uint16_t bank =
+				addr < 0x4000 ? 0 :
+				rom_bank_number % num_banks;
+
+			return cartridge_data[
+				0x4000u * bank + (addr & 0x3FFF)];
 		}
+
 		if (addr < 0x4000 || cart_info.type == CART_TYPE::NO_MBC)
 			return cartridge_data[addr];
+
 		return 0xFF;
 	}
+
 	if (addr <= 0x9FFF) // VRAM
-		return (!dma_access && ppu_vram_read_blocked()) ? 0xFF : memory[addr];
+		return (!dma_access && ppu_vram_read_blocked())
+		? 0xFF : memory[addr];
+
 	if (addr <= 0xBFFF) // External RAM / RTC
 	{
 		if (memory_bus_rtc_selected())
-			return ram_enabled ? rtc_read(static_cast<uint8_t>(ram_bank_number)) : 0xFF;
+			return ram_enabled
+			? rtc_read(static_cast<uint8_t>(ram_bank_number))
+			: 0xFF;
 
 		uint32_t offset;
-		if (!memory_bus_eram_address(addr, offset)) return 0xFF;
-		const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
+
+		if (!memory_bus_eram_address(addr, offset))
+			return 0xFF;
+
+		const cart_type_info& cart_info =
+			cart_type_data[cartridge_header->cartridge_type];
+
 		if (cart_info.type == CART_TYPE::MBC2)
 			return 0xF0 | (eram[offset] & 0x0F);
+
 		return eram[offset];
 	}
+
 	if (addr <= 0xDFFF) // WRAM
-		return  memory[addr];
+		return memory[addr];
+
 	if (addr <= 0xFDFF) // Echo RAM
 		return memory[addr - 0x2000];
+
 	if (addr <= 0xFE9F) // OAM
-		return(!dma_access && ppu_oam_read_blocked()) ? 0xFF : memory[addr];
+		return (!dma_access && ppu_oam_read_blocked())
+		? 0xFF : memory[addr];
+
 	if (addr <= 0xFEFF) // Unusable area (DMG)
 		return memory_bus_oam_blocked() ? 0xFF : 0x00;
+
 	if (addr <= 0xFF7F)
 	{
 		if (addr >= 0xFF10 && addr <= 0xFF3F)
@@ -165,7 +232,8 @@ uint8_t memory_bus_read(const uint16_t addr,
 		case 0xFF00: return joypad_read_input();
 		case 0xFF02: return memory[addr] | 0x7E;
 		case 0xFF07: return timer_registers->timer_tac | 0xF8;
-		case 0xFF03: // a bunch of unused pins...
+
+		case 0xFF03:
 		case 0xFF08:
 		case 0xFF09:
 		case 0xFF0A:
@@ -174,7 +242,10 @@ uint8_t memory_bus_read(const uint16_t addr,
 		case 0xFF0D:
 		case 0xFF0E:
 			return 0xFF;
-		case 0xFF0F: return memory[addr] | 0xE0;
+
+		case 0xFF0F:
+			return memory[addr] | 0xE0;
+
 		case 0xFF41:
 			return ppu_read_stat();
 
@@ -185,6 +256,7 @@ uint8_t memory_bus_read(const uint16_t addr,
 			return memory[addr];
 		}
 	}
+
 	return memory[addr]; // HRAM and IE
 }
 
@@ -329,8 +401,7 @@ void memory_bus_write(const uint16_t addr,
 		case 0xFF47:
 		case 0xFF48:
 		case 0xFF49:
-			memory[addr] = value;
-			ppu_on_palette_write(addr);
+			ppu_on_palette_write(addr, value);
 			return;
 		default:
 			memory[addr] = value;

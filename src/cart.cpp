@@ -16,6 +16,7 @@ char runtime_path_buffer[MAX_PATH];
 
 uint8_t cartridge_data[MAX_CART_SIZE] = {};
 bool cartridge_loaded = false;
+bool cartridge_mbc1_multicart = false;
 
 size_t cartridge_rom_size = 0;
 uint16_t cartridge_rom_bank_count = 0;
@@ -358,6 +359,7 @@ bool cart_load(const char* filename)
 	}
 
 	// Clear previous cartridge data.
+	cartridge_mbc1_multicart = false;
 	memset(cartridge_data, 0, MAX_CART_SIZE);
 
 	file.seekg(0, std::ios::beg);
@@ -376,6 +378,7 @@ bool cart_load(const char* filename)
 
 		return false;
 	}
+
 	cartridge_rom_size = size;
 
 	cartridge_loaded = true;
@@ -383,6 +386,7 @@ bool cart_load(const char* filename)
 	// Read the declared number of ROM banks.
 	cartridge_rom_bank_count =
 		cart_get_rom_bank_count();
+
 	cartridge_ram_bank_count = cart_get_ram_bank_count();
 
 	if (cartridge_rom_bank_count == 0)
@@ -401,7 +405,10 @@ bool cart_load(const char* filename)
 	const size_t declared_size =
 		static_cast<size_t>(cartridge_rom_bank_count) *
 		0x4000;
-	const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
+
+	const cart_type_info& cart_info =
+		cart_type_data[cartridge_header->cartridge_type];
+
 	if (cart_info.type == CART_TYPE::MBC2)
 	{
 		// 512 individually addressable 4-bit RAM cells.
@@ -409,13 +416,13 @@ bool cart_load(const char* filename)
 	}
 	else if (cartridge_header->ram_size == 0x01)
 	{
-		// Legacy 2 KiB SRAM: assume incomplete address decoding,
-		// mirroring the physical RAM across the 8 KiB address window.
+		// Legacy 2 KiB SRAM.
 		cartridge_ram_size = 0x0800;
 	}
 	else
 	{
-		cartridge_ram_size = cartridge_ram_bank_count * 0x2000u;
+		cartridge_ram_size =
+			cartridge_ram_bank_count * 0x2000u;
 	}
 
 	if (cartridge_ram_size > ERAM_SIZE)
@@ -431,7 +438,9 @@ bool cart_load(const char* filename)
 		return false;
 	}
 
-	strncpy_s(current_rom, sizeof(current_rom), filename, _TRUNCATE);
+	strncpy_s(current_rom, sizeof(current_rom),
+		filename, _TRUNCATE);
+
 	if (cartridge_rom_size < declared_size)
 	{
 		printf(
@@ -442,6 +451,17 @@ bool cart_load(const char* filename)
 		cartridge_rom_bank_count = 0;
 
 		return false;
+	}
+
+	// Detect MBC1M multicart ROM layout.
+	if (cart_info.type == CART_TYPE::MBC1 &&
+		cartridge_rom_size >= 0x44000 &&
+		declared_size >= 0x44000)
+	{
+		cartridge_mbc1_multicart =
+			memcmp(cartridge_data + 0x0104,
+				cartridge_data + 0x40104,
+				0x30) == 0;
 	}
 
 	printf(
@@ -455,4 +475,5 @@ bool cart_load(const char* filename)
 void cart_close()
 {
 	strcpy_s(current_rom, "");
+	cartridge_mbc1_multicart = false;
 }

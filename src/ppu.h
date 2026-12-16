@@ -14,6 +14,18 @@ const uint8_t LCDS_MODE_3_DRAWING = 3;
 
 const uint16_t OBJECT_ATTRIBUTE_ADDRESS = 0xFE00;
 
+
+enum ppu_oam_access 
+{
+	write,
+	read,
+	read_idu
+};
+
+void ppu_oam_bus_conflict(
+	const uint16_t addr,
+	const ppu_oam_access access);
+
 struct lcd_registers {
 	uint8_t control;
 	uint8_t status;
@@ -74,6 +86,8 @@ void ppu_on_lyc_write(const uint8_t value);
 void ppu_on_lcd_control_write(const uint8_t value);
 void ppu_on_lcd_status_write(const uint8_t value);
 void ppu_on_palette_write(const uint16_t addr);
+void ppu_on_palette_write(const uint16_t addr, const uint8_t value);
+
 uint8_t ppu_read_stat();
 bool ppu_oam_read_blocked();
 bool ppu_oam_write_blocked();

@@ -3,9 +3,11 @@
 #include "memory_bus.h"
 #include "emulator_core.h"
 #include "cpu.h"
+#include "ppu.h"
 
 extern uint16_t timer_internal_sysclk;
 extern uint8_t cpu_halt_count;
+extern void ppu_trace_cpu_event(const char* event);
 
 bool interrupt_master_enable = false;
 uint8_t interrupt_enable_ime_delay = 0;
@@ -28,64 +30,100 @@ void interrupt_raise_flag(uint8_t flag)
 
 void interrupt_jump_to()
 {
-	interrupt_master_enable = false;
+    interrupt_master_enable = false;
 
-	const uint8_t pchi = (cpu_registers.pc >> 8) & 0xFF;
-	const uint8_t pclo = cpu_registers.pc & 0xFF;
+    const uint8_t pchi =
+        (cpu_registers.pc >> 8) & 0xFF;
 
-	// M1 and M2: internal cycles
-	core_advance_cpu_clocks(8);
+    const uint8_t pclo =
+        cpu_registers.pc & 0xFF;
 
-	// M3: push PC high
-	cpu_registers.sp--;
-	core_advance_cpu_clocks(4);
-	memory_bus_write(cpu_registers.sp, pchi);
+    ppu_trace_cpu_event("IRQ_START");
 
-	// Reevaluate pending interrupts after pushing PC high.
-	// The stack write may have modified IE at 0xFFFF.
-	const uint8_t pending =
-		memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
+    // M1: discarded instruction fetch.
+    ppu_oam_bus_conflict(
+        cpu_registers.pc,
+        ppu_oam_access::read_idu);
 
-	// If no interrupt remains pending, dispatch to 0x0000
-	// without acknowledging any interrupt flag.
-	uint16_t addr = 0x0000;
+    core_advance_cpu_clocks(4);
 
-	if (CHECK_BIT(pending, 0))
-	{
-		CLEAR_BIT(memory[ADDR_IO_IF], 0);
-		addr = INTERRUPT_HANDLER_V_BLANK;
-	}
-	else if (CHECK_BIT(pending, 1))
-	{
-		CLEAR_BIT(memory[ADDR_IO_IF], 1);
-		addr = INTERRUPT_HANDLER_LCD_STATUS;
-	}
-	else if (CHECK_BIT(pending, 2))
-	{
-		CLEAR_BIT(memory[ADDR_IO_IF], 2);
-		addr = INTERRUPT_HANDLER_TIMER;
-	}
-	else if (CHECK_BIT(pending, 3))
-	{
-		CLEAR_BIT(memory[ADDR_IO_IF], 3);
-		addr = INTERRUPT_HANDLER_SERIAL;
-	}
-	else if (CHECK_BIT(pending, 4))
-	{
-		CLEAR_BIT(memory[ADDR_IO_IF], 4);
-		addr = INTERRUPT_HANDLER_JOYPAD;
-	}
+    // M2: internal address activity, including stack preparation.
+    ppu_oam_bus_conflict(
+        cpu_registers.pc + 1,
+        ppu_oam_access::write);
 
-	// M4: push PC low
-	cpu_registers.sp--;
-	core_advance_cpu_clocks(4);
-	memory_bus_write(cpu_registers.sp, pclo);
+    ppu_oam_bus_conflict(
+        cpu_registers.sp,
+        ppu_oam_access::write);
 
-	// M5: complete interrupt dispatch
-	core_advance_cpu_clocks(4);
-	cpu_registers.pc = addr;
+    core_advance_cpu_clocks(4);
+
+    // M3: push PC high.
+    cpu_registers.sp--;
+
+    ppu_oam_bus_conflict(
+        cpu_registers.sp,
+        ppu_oam_access::write);
+
+    core_advance_cpu_clocks(4);
+
+    memory_bus_write(cpu_registers.sp, pchi);
+
+    // Reevaluate pending interrupts after pushing PC high.
+    // The stack write may have modified IE at 0xFFFF.
+    const uint8_t pending =
+        memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
+
+    // If no interrupt remains pending, dispatch to 0x0000
+    // without acknowledging any interrupt flag.
+    uint16_t addr = 0x0000;
+
+    if (CHECK_BIT(pending, 0))
+    {
+        CLEAR_BIT(memory[ADDR_IO_IF], 0);
+        addr = INTERRUPT_HANDLER_V_BLANK;
+    }
+    else if (CHECK_BIT(pending, 1))
+    {
+        CLEAR_BIT(memory[ADDR_IO_IF], 1);
+        addr = INTERRUPT_HANDLER_LCD_STATUS;
+    }
+    else if (CHECK_BIT(pending, 2))
+    {
+        CLEAR_BIT(memory[ADDR_IO_IF], 2);
+        addr = INTERRUPT_HANDLER_TIMER;
+    }
+    else if (CHECK_BIT(pending, 3))
+    {
+        CLEAR_BIT(memory[ADDR_IO_IF], 3);
+        addr = INTERRUPT_HANDLER_SERIAL;
+    }
+    else if (CHECK_BIT(pending, 4))
+    {
+        CLEAR_BIT(memory[ADDR_IO_IF], 4);
+        addr = INTERRUPT_HANDLER_JOYPAD;
+    }
+
+    ppu_trace_cpu_event("IRQ_ACK");
+
+    // M4: push PC low.
+    cpu_registers.sp--;
+
+    ppu_oam_bus_conflict(
+        cpu_registers.sp,
+        ppu_oam_access::write);
+
+    core_advance_cpu_clocks(4);
+
+    memory_bus_write(cpu_registers.sp, pclo);
+
+    // M5: complete interrupt dispatch.
+    core_advance_cpu_clocks(4);
+
+    cpu_registers.pc = addr;
+
+    ppu_trace_cpu_event("IRQ_END");
 }
-
 void interrupt_service_routine()
 {
 	if (cpu_halt_count == 2)

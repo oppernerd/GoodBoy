@@ -31,13 +31,14 @@ struct cart_header_struct
 };
 
 extern cart_header_struct* cartridge_header;
-
+extern bool cartridge_mbc1_multicart;
 bool cart_open_file();
 void cart_print_info();
 bool cart_load(const char* filename);
 
 uint16_t cart_get_rom_bank_count();
 uint16_t cart_get_ram_bank_count();
+
 bool cart_has_rtc();
 
 bool cart_has_battery();
