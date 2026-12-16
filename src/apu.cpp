@@ -429,22 +429,10 @@ void apu_shutdown()
 
 void apu_on_frame_end()
 {
-#if CORE_RENDER_APU_DEBUG
-	apu_render_debug();
-
-	raw_buffer_index = 0;
-
-	memset(sq1_sample_buffer, 0, sizeof(sq1_sample_buffer));
-	memset(sq2_sample_buffer, 0, sizeof(sq2_sample_buffer));
-	memset(wave_sample_buffer, 0, sizeof(wave_sample_buffer));
-	memset(noise_sample_buffer, 0, sizeof(noise_sample_buffer));
-#endif
-
 	for (uint32_t i = 0; i < apu_out_sample_index / 2; i++)
 	{
 		const float sampleL = apu_out_samples[i * 2];
 		const float sampleR = apu_out_samples[i * 2 + 1];
-
 
 		const float filteredL = hpf_process_sample(
 			sampleL,
@@ -469,6 +457,18 @@ void apu_on_frame_end()
 		apu_out_samples[i * 2] = prev_sampleL;
 		apu_out_samples[i * 2 + 1] = prev_sampleR;
 	}
+
+#if CORE_RENDER_APU_DEBUG
+	// Display the same filtered stereo samples that are sent to SDL.
+	apu_render_debug();
+
+	raw_buffer_index = 0;
+
+	memset(sq1_sample_buffer, 0, sizeof(sq1_sample_buffer));
+	memset(sq2_sample_buffer, 0, sizeof(sq2_sample_buffer));
+	memset(wave_sample_buffer, 0, sizeof(wave_sample_buffer));
+	memset(noise_sample_buffer, 0, sizeof(noise_sample_buffer));
+#endif
 
 	if (apu_stream)
 	{
@@ -1156,49 +1156,88 @@ void apu_write(uint16_t addr, uint8_t value)
 #if CORE_RENDER_APU_DEBUG
 void render_debug_output_waves(void* pixels)
 {
-	const uint16_t POSITION_Y = 256;
-	const float sample_view_rate = (float)APU_OUT_SAMPLES_PER_FRAME / VRAM_DEBUG_WIDTH;
+	const int32_t CENTER_L = 304;
+	const int32_t CENTER_R = 432;
+
+	const uint32_t sample_count = apu_out_sample_index / 2;
+
+	if (sample_count == 0)
+		return;
+
+	// Keep the signed, filtered waveform inside its own 128-pixel lane.
+	const auto sample_to_pixel = [](float sample, int32_t center)
+		{
+			if (sample <= -1.f) return center - 64;
+			if (sample >= 1.f) return center + 63;
+
+			return (int32_t)(center + sample * 64.f);
+		};
+
 	int32_t last_pixel_ly = 0;
 	int32_t last_pixel_ry = 0;
+
 	for (uint16_t x = 0; x < VRAM_DEBUG_WIDTH; x++)
 	{
-		const uint32_t index = x * sample_view_rate;
+		const uint32_t index = x * sample_count / VRAM_DEBUG_WIDTH;
+
 		const float sampleL = apu_out_samples[index * 2];
 		const float sampleR = apu_out_samples[index * 2 + 1];
-		const int32_t pixel_L = (sampleL * 64) + POSITION_Y;
-		const int32_t pixel_R = (sampleR * 64) + POSITION_Y + 128;
-		const uint32_t pixel_address_centerL = (4 * (((POSITION_Y + 48) * VRAM_DEBUG_WIDTH) + x));
-		const uint32_t pixel_address_centerR = (4 * (((POSITION_Y + 176) * VRAM_DEBUG_WIDTH) + x));
-		const uint32_t pixel_address_L = (4 * ((pixel_L * VRAM_DEBUG_WIDTH) + x));
-		const uint32_t pixel_address_R = (4 * ((pixel_R * VRAM_DEBUG_WIDTH) + x));
+
+		const int32_t pixel_L = sample_to_pixel(sampleL, CENTER_L);
+		const int32_t pixel_R = sample_to_pixel(sampleR, CENTER_R);
+
+		const uint32_t pixel_address_centerL =
+			(4 * ((CENTER_L * VRAM_DEBUG_WIDTH) + x));
+
+		const uint32_t pixel_address_centerR =
+			(4 * ((CENTER_R * VRAM_DEBUG_WIDTH) + x));
+
+		const uint32_t pixel_address_L =
+			(4 * ((pixel_L * VRAM_DEBUG_WIDTH) + x));
+
+		const uint32_t pixel_address_R =
+			(4 * ((pixel_R * VRAM_DEBUG_WIDTH) + x));
+
 		uint8_t* base = ((uint8_t*)pixels) + pixel_address_centerL;
 		base[0] = 255; base[2] = 127;
+
 		base = ((uint8_t*)pixels) + pixel_address_centerR;
 		base[0] = 255; base[3] = 127;
+
 		base = ((uint8_t*)pixels) + pixel_address_L;
 		base[0] = 255; base[2] = 255;
+
 		uint16_t y = last_pixel_ly < pixel_L ? last_pixel_ly : pixel_L;
 		uint16_t y2 = last_pixel_ly < pixel_L ? pixel_L : last_pixel_ly;
+
 		if (x != 0 && last_pixel_ly != pixel_L)
 		{
 			for (; y < y2; y++)
 			{
-				base = ((uint8_t*)pixels) + (4 * ((y * VRAM_DEBUG_WIDTH) + x));
+				base = ((uint8_t*)pixels) +
+					(4 * ((y * VRAM_DEBUG_WIDTH) + x));
+
 				base[0] = 255; base[2] = 255;
 			}
 		}
+
 		base = ((uint8_t*)pixels) + pixel_address_R;
 		base[0] = 255; base[3] = 255;
+
 		y = last_pixel_ry < pixel_R ? last_pixel_ry : pixel_R;
 		y2 = last_pixel_ry < pixel_R ? pixel_R : last_pixel_ry;
+
 		if (x != 0 && last_pixel_ry != pixel_R)
 		{
 			for (; y < y2; y++)
 			{
-				base = ((uint8_t*)pixels) + (4 * ((y * VRAM_DEBUG_WIDTH) + x));
+				base = ((uint8_t*)pixels) +
+					(4 * ((y * VRAM_DEBUG_WIDTH) + x));
+
 				base[0] = 255; base[3] = 255;
 			}
 		}
+
 		last_pixel_ly = pixel_L;
 		last_pixel_ry = pixel_R;
 	}
