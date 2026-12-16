@@ -22,6 +22,7 @@ void interrupt_enable_write(uint8_t value);
 void interrupt_flag_write(uint8_t value);
 
 void interrupt_raise_flag(uint8_t flag);
+void interrupt_jump_to(uint8_t fetch_clocks_elapsed);
 
 // called by CPU
 void interrupt_service_routine();

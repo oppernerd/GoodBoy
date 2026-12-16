@@ -28,24 +28,26 @@ void interrupt_raise_flag(uint8_t flag)
 	memory[ADDR_IO_IF] |= flag;
 }
 
-void interrupt_jump_to()
+void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
 {
     interrupt_master_enable = false;
 
-    const uint8_t pchi =
-        (cpu_registers.pc >> 8) & 0xFF;
-
-    const uint8_t pclo =
-        cpu_registers.pc & 0xFF;
+    const uint8_t pchi = (cpu_registers.pc >> 8) & 0xFF;
+    const uint8_t pclo = cpu_registers.pc & 0xFF;
 
     ppu_trace_cpu_event("IRQ_START");
 
-    // M1: discarded instruction fetch.
-    ppu_oam_bus_conflict(
-        cpu_registers.pc,
-        ppu_oam_access::read_idu);
+    // M1: discarded instruction fetch. If acceptance occurred
+    // during the fetch, its first two clocks and bus activity
+    // have already been accounted for.
+    if (fetch_clocks_elapsed == 0)
+    {
+        ppu_oam_bus_conflict(
+            cpu_registers.pc,
+            ppu_oam_access::read_idu);
+    }
 
-    core_advance_cpu_clocks(4);
+    core_advance_cpu_clocks(4 - fetch_clocks_elapsed);
 
     // M2: internal address activity, including stack preparation.
     ppu_oam_bus_conflict(
@@ -124,31 +126,32 @@ void interrupt_jump_to()
 
     ppu_trace_cpu_event("IRQ_END");
 }
+
 void interrupt_service_routine()
 {
-	if (cpu_halt_count == 2)
-		return;
+    if (cpu_halt_count == 2)
+        return;
 
-	const uint8_t pending =
-		memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
+    const uint8_t pending =
+        memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
 
-	if (pending == 0)
-	{
-		return;
-	}
+    if (pending == 0)
+    {
+        return;
+    }
 
-	// A pending interrupt wakes the CPU regardless of IME.
-	if (cpu_halt_count == 1)
-	{
-		cpu_halt_count = 0;
-	}
+    // A pending interrupt wakes the CPU regardless of IME.
+    if (cpu_halt_count == 1)
+    {
+        cpu_halt_count = 0;
+    }
 
-	if (!interrupt_master_enable)
-	{
-		return;
-	}
+    if (!interrupt_master_enable)
+    {
+        return;
+    }
 
-	// Accept interrupt dispatch, but defer vector selection
-	// and interrupt acknowledgement until M3.
-	interrupt_jump_to();
+    // Accept interrupt dispatch, but defer vector selection
+    // and interrupt acknowledgement until M3.
+    interrupt_jump_to(0);
 }

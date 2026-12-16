@@ -222,7 +222,8 @@ void cpu_tick()
 {
 	if (cpu_halt_count == 0 && !cpu_crashed)
 	{
-		cpu_fetch();
+		if (!cpu_fetch())
+			return;
 
 		if (cpu_execute())
 		{
@@ -240,6 +241,7 @@ void cpu_tick()
 				}
 			}
 		}
+
 		// Illegal opcodes have already consumed the opcode fetch cycle.
 	}
 	else
@@ -260,12 +262,15 @@ void cpu_tick()
 	}
 }
 
-void cpu_fetch()
+bool cpu_fetch()
 {
 	if (cpu_debug_instructions)
 	{
 		cpu_dump_registers(cpu_registers);
 	}
+
+	const uint16_t fetch_pc = cpu_registers.pc;
+	const bool halt_bug_fetch = cpu_halt_bug;
 
 	if ((cpu_registers.pc & 0xFF00) == 0xFE00)
 	{
@@ -276,8 +281,7 @@ void cpu_fetch()
 			: ppu_oam_access::read_idu);
 	}
 
-	cpu_current_op_code =
-		memory_bus_read(cpu_registers.pc);
+	cpu_current_op_code = memory_bus_read(cpu_registers.pc);
 
 	const bool is_extended_cb_instruction =
 		cpu_current_op_code == 0xCB;
@@ -291,10 +295,39 @@ void cpu_fetch()
 		cpu_registers.pc++;
 	}
 
+	// Interrupt acceptance can occur during the opcode fetch.
+	// Reuse the consumed two clocks as the start of M1 if an
+	// interrupt is recognized; do not execute the fetched opcode.
+	bool fetch_head_advanced = false;
+
+	if (interrupt_master_enable &&
+		(memory[ADDR_IO_IE] & 0x1F) &&
+		!halt_bug_fetch)
+	{
+		core_advance_cpu_clocks(2);
+
+		fetch_head_advanced = true;
+
+		if (memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F)
+		{
+			// The discarded fetch must not increment the return PC.
+			cpu_registers.pc = fetch_pc;
+
+			interrupt_jump_to(2);
+
+			return false;
+		}
+	}
+
 	if (is_extended_cb_instruction)
 	{
 		// Complete M1, then sample the CB opcode at T4.
-		cpu_advance_mcycles();
+		if (fetch_head_advanced)
+			core_advance_cpu_clocks(2);
+		else
+			cpu_advance_mcycles();
+
+		fetch_head_advanced = false;
 
 		if ((cpu_registers.pc & 0xFF00) == 0xFE00)
 		{
@@ -322,21 +355,31 @@ void cpu_fetch()
 	}
 
 	// Decode failures are known as soon as the opcode is sampled.
+	// Preserve the crash state during the final fetch cycle.
 	if (!cpu_current_instruction_execute)
 		cpu_crashed = true;
 
-	// Retain the last two clocks of M1 (or M2 for CB)
-	// until the next timed operation.
+	// The opcode has already been sampled. Retain the last two
+	// clocks of M1 (or M2 for CB) until the next timed operation.
+	// Ordinary accesses flush them; only an eligible early write can
+	// use them to change its peripheral-visible phase.
 	if (cpu_early_ppu_write_phase &&
 		cpu_current_instruction_execute)
 	{
-		core_advance_cpu_clocks(2);
+		if (!fetch_head_advanced)
+			core_advance_cpu_clocks(2);
+
 		cpu_pending_fetch_clocks = 2;
 	}
 	else
 	{
-		cpu_advance_mcycles();
+		if (fetch_head_advanced)
+			core_advance_cpu_clocks(2);
+		else
+			cpu_advance_mcycles();
 	}
+
+	return true;
 }
 
 bool cpu_execute()

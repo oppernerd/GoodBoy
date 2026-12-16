@@ -36,8 +36,22 @@ static inline uint8_t cpu_read_mcycle(
     {
         ppu_oam_bus_conflict(
             addr,
-            idu ? ppu_oam_access::read_idu
+            idu
+            ? ppu_oam_access::read_idu
             : ppu_oam_access::read);
+    }
+
+    // IF data is sampled before the end-of-cycle interrupt poll.
+    // Finish the full M-cycle after taking the bus sample.
+    if (mcycles && addr == ADDR_IO_IF)
+    {
+        core_advance_cpu_clocks(2);
+
+        const uint8_t value = memory_bus_read(addr);
+
+        core_advance_cpu_clocks(2);
+
+        return value;
     }
 
     if (mcycles)
