@@ -347,10 +347,10 @@ void apu_tick()
 		float sampleL = 0.f;
 		float sampleR = 0.f;
 
-		const float sq1_sample = TO_FLOAT_SAMPLE(sq1_sample_latest);
-		const float sq2_sample = TO_FLOAT_SAMPLE(sq2_sample_latest);
-		const float wave_sample = TO_FLOAT_SAMPLE(wave_sample_latest);
-		const float noise_sample = TO_FLOAT_SAMPLE(noise_sample_latest);
+		const float sq1_sample = apu_dac_convert(sq1_sample_latest, SQ1_DAC_POWER);
+		const float sq2_sample = apu_dac_convert(sq2_sample_latest, SQ2_DAC_POWER);
+		const float wave_sample = apu_dac_convert(wave_sample_latest, WAVE_DAC_POWER);
+		const float noise_sample = apu_dac_convert(noise_sample_latest, NOISE_DAC_POWER);
 
 		if (!debug_mute_sq1)
 		{
@@ -851,7 +851,7 @@ void apu_write(uint16_t addr, uint8_t value)
 
 		audio_registers->nr1[2] = value;
 
-		if ((value & 0xF8) == 0)
+		if (!SQ1_DAC_POWER)
 			SET_APU_STATUS_SQ1(0);
 	}
 	else if (addr == 0xFF13)
@@ -870,7 +870,7 @@ void apu_write(uint16_t addr, uint8_t value)
 
 		audio_registers->nr2[2] = value;
 
-		if ((value & 0xF8) == 0)
+		if (!SQ2_DAC_POWER)
 			SET_APU_STATUS_SQ2(0);
 	}
 	else if (addr == 0xFF14)
@@ -919,14 +919,13 @@ void apu_write(uint16_t addr, uint8_t value)
 			}
 
 			// Channel activation
-			const bool sq1_volume_enable =
-				(audio_registers->nr1[2] & 0xF8) != 0;
+			const bool sq1_dac_power = SQ1_DAC_POWER;
 
 			const bool sq1_length_enable =
 				!SQ1_LENGTH_ENABLE || sq1_length_counter > 0;
 
 			SET_APU_STATUS_SQ1(
-				sq1_volume_enable && sq1_length_enable
+				sq1_dac_power && sq1_length_enable
 			);
 
 			// Initial sweep overflow calculation
@@ -970,9 +969,9 @@ void apu_write(uint16_t addr, uint8_t value)
 				if (SQ2_LENGTH_ENABLE && (apu_clock_counter & 1))
 					--sq2_length_counter;
 			}
-			const bool sq2_volume_enable = SQ2_ENV_VOLUME > 0 || SQ2_ENV_ADD;
+			const bool sq2_dac_power = SQ2_DAC_POWER;
 			const bool sq2_length_enable = (!SQ2_LENGTH_ENABLE || (SQ2_LENGTH_ENABLE && sq2_length_counter));
-			SET_APU_STATUS_SQ2(sq2_volume_enable && sq2_length_enable);
+			SET_APU_STATUS_SQ2(sq2_dac_power && sq2_length_enable);
 		}
 	}
 	// Wave
@@ -1072,7 +1071,7 @@ void apu_write(uint16_t addr, uint8_t value)
 
 		audio_registers->nr4[2] = value;
 
-		if ((value & 0xF8) == 0)
+		if (!NOISE_DAC_POWER)
 			SET_APU_STATUS_NOISE(0);
 			}
 	else if (addr == 0xFF22)
@@ -1100,9 +1099,9 @@ void apu_write(uint16_t addr, uint8_t value)
 				if (NOISE_LENGTH_ENABLE && (apu_clock_counter & 1))
 					--noise_length_counter;
 			}
-			const bool noise_volume_enable = NOISE_ENV_VOLUME > 0 || NOISE_ENV_ADD;
+			const bool noise_dac_power = NOISE_DAC_POWER;
 			const bool noise_length_enable = (!NOISE_LENGTH_ENABLE || (NOISE_LENGTH_ENABLE && noise_length_counter));
-			SET_APU_STATUS_NOISE(noise_volume_enable && noise_length_enable);
+			SET_APU_STATUS_NOISE(noise_dac_power && noise_length_enable);
 		}
 	}
 	else if (addr == 0xFF24)
