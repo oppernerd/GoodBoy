@@ -10,6 +10,7 @@ uint8_t previous_latch = 0xFF;
 // Runtime time is monotonic; only persisted timestamps use wall time.
 using rtc_clock = std::chrono::steady_clock;
 static rtc_clock::time_point last_update;
+static rtc_clock::duration fractional{};
 constexpr uint64_t day_seconds = 86400;
 constexpr uint64_t cycle_seconds = 512 * day_seconds;
 
@@ -104,14 +105,20 @@ void rtc_init()
 void rtc_update()
 {
 	const auto now = rtc_clock::now();
-	const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-		now - last_update);
-	if (elapsed.count() > 0)
-	{
-		advance(static_cast<uint64_t>(elapsed.count()));
-		// Retain the fractional second across updates (even when halted).
-		last_update += elapsed;
-	}
+	const auto elapsed = now - last_update;
+	last_update = now;
+
+	if (live[4] & 0x40)
+		return;
+
+	fractional += elapsed;
+
+	const auto seconds =
+		std::chrono::duration_cast<std::chrono::seconds>(
+			fractional);
+
+	fractional -= seconds;
+	advance(static_cast<uint64_t>(seconds.count()));
 }
 
 uint8_t rtc_read(uint8_t reg)
@@ -127,6 +134,8 @@ void rtc_write(uint8_t reg, uint8_t value)
 	rtc_update();
 	constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
 	live[reg - 0x08] = value & masks[reg - 0x08];
+	if (reg == 0x08)
+		fractional = {};
 }
 
 void rtc_latch(uint8_t value)
