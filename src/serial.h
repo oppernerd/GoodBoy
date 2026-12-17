@@ -3,6 +3,8 @@
 
 void serial_init();
 void serial_advance_clocks();
+// An explicit divider reset can cause a serial edge without a T-clock.
+void serial_on_div_reset(uint16_t previous);
 // Read-only hint: 1..512 T-clocks to the next internal edge, or 0
 // when no internally clocked transfer is active.
 uint16_t serial_clocks_until_internal_edge();

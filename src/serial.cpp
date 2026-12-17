@@ -2,12 +2,18 @@
 #include "serial.h"
 #include "memory_bus.h"
 #include "interrupts.h"
+#include "timer.h"
 
 static constexpr uint16_t serial_sb = 0xFF01;
 static constexpr uint16_t serial_sc = 0xFF02;
 static bool serial_transfer_active = false;
 static uint8_t serial_bits_shifted = 0;
-static uint16_t serial_clock_counter = 0;
+// DMG serial clock: toggle on every falling edge of internal DIV bit 7.
+static bool serial_clock_high = true;
+// Preserve the original four-T-clock serial phase relative to the stored
+// divider. Retaining this compensation after a DIV write also matches the
+// tested DMG serial interrupt boundaries in GoodBoy's T4 bus scheduler.
+static constexpr uint16_t serial_div_phase = 4;
 
 static serial_exchange_bit_callback serial_exchange = nullptr;
 static void* serial_exchange_context = nullptr;
@@ -19,8 +25,8 @@ void serial_init()
 {
     serial_transfer_active = false;
     serial_bits_shifted = 0;
-    // Preserve GoodBoy's post-boot clock alignment.
-    serial_clock_counter = 0x1CC;
+    // Post-boot phase: the next falling DIV bit-7 edge shifts a bit.
+    serial_clock_high = true;
     serial_exchange = nullptr;
     serial_exchange_context = nullptr;
     serial_console_output = true;
@@ -104,16 +110,21 @@ uint16_t serial_clocks_until_internal_edge()
 {
     if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
         return 0;
-    return static_cast<uint16_t>(512 - serial_clock_counter);
+    const uint16_t until_toggle = 256 - ((timer_internal_sysclk + serial_div_phase) & 0xFF);
+    return until_toggle + (serial_clock_high ? 0 : 256);
 }
 
-void serial_advance_clocks()
+static void serial_on_div_change(uint16_t previous, uint16_t current)
 {
-    // Same continuously running 512-T-clock DMG bit period as before.
-    if (++serial_clock_counter != 512)
+    // DIV writes (including STOP) can also produce this falling edge.
+    previous += serial_div_phase;
+    current += serial_div_phase;
+    if (!(previous & 0x80) || (current & 0x80))
         return;
 
-    serial_clock_counter = 0;
+    serial_clock_high = !serial_clock_high;
+    if (serial_clock_high)
+        return;
 
     if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
         return;
@@ -124,4 +135,17 @@ void serial_advance_clocks()
         serial_exchange(outgoing, serial_exchange_context) : true;
 
     serial_shift_bit(incoming);
+}
+
+void serial_advance_clocks()
+{
+    // Called after the timer's normal T-clock increment, as before.
+    const uint16_t current = timer_internal_sysclk;
+    serial_on_div_change(static_cast<uint16_t>(current - 1), current);
+}
+
+void serial_on_div_reset(uint16_t previous)
+{
+    // Handle a CPU DIV write immediately, not at the next ordinary T-clock.
+    serial_on_div_change(previous, 0);
 }

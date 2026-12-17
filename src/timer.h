@@ -11,6 +11,7 @@ struct gb_timer_registers
 };
 
 extern gb_timer_registers* timer_registers;
+extern uint16_t timer_internal_sysclk;
 
 void timer_init();
 void timer_advance_clocks();

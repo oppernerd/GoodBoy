@@ -4,6 +4,7 @@
 #include "apu.h"
 #include <stdio.h>
 #include "cpu.h"
+#include "serial.h"
 
 static bool timer_interrupt_raised = false;
 
@@ -110,6 +111,7 @@ void timer_on_div_write(const uint8_t _value)
 	const uint16_t prev_sysclk = timer_internal_sysclk;
 	timer_internal_sysclk = 0;
 	timer_check_clock_edges(prev_sysclk);
+	serial_on_div_reset(prev_sysclk);
 }
 
 void timer_on_tima_write(const uint8_t value)
