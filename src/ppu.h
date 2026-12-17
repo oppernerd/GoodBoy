@@ -16,7 +16,7 @@ const uint32_t PPU_DEBUG_HEIGHT = 892;
 const uint16_t OBJECT_ATTRIBUTE_ADDRESS = 0xFE00;
 
 
-enum ppu_oam_access 
+enum ppu_oam_access
 {
 	write,
 	read,
@@ -82,6 +82,10 @@ extern lcd_registers* ppu_lcd_registers;
 void ppu_init();
 void ppu_reset();
 void ppu_advance_clocks();
+
+struct cpu_bus_write_plan;
+bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
+	cpu_bus_write_plan& plan);
 
 void ppu_on_lyc_write(const uint8_t value);
 void ppu_on_lcd_control_write(const uint8_t value);

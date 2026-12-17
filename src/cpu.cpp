@@ -11,11 +11,6 @@
 #include <stdio.h>
 
 extern uint16_t timer_internal_sysclk;
-// The PPU owns the OBJ-fetch and LCD-output phases used by the
-// first stage of a DMG LCDC write.
-extern bool ppu_lcdc_obj_disable_early();
-extern bool ppu_lcdc_first_pixel();
-
 extern uint16_t rom_bank_number;
 gb_cpu_registers cpu_registers;
 extern uint8_t mbc1_bank_high;
@@ -108,82 +103,70 @@ uint8_t cpu_read_pc_mcycle(const uint8_t mcycles)
 	return value;
 }
 
-// A CPU memory write occupies one M-cycle. LCD-facing writes may
-// consume the pending fetch tail; ordinary writes retain the original
-// end-of-cycle bus access. Never subtract clocks that have already run.
-void cpu_write_mcycle(
-	const uint16_t addr,
-	const uint8_t value)
+static inline void cpu_write_t4(const uint16_t addr, const uint8_t value)
+{
+	cpu_advance_mcycles();
+	memory_bus_write(addr, value);
+}
+
+// Execute a phased bus sequence only for registers that need it.
+// Keep the usual T4 write out of the event loop.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void cpu_write_phased_mcycle(const uint16_t addr, const uint8_t value)
+{
+	cpu_bus_write_plan plan;
+	if (!memory_bus_plan_io_write(addr, value, plan))
+	{
+		cpu_write_t4(addr, value);
+		return;
+	}
+
+	uint8_t clocks = 4;
+	if (plan.overlap_fetch_tail)
+	{
+		clocks += cpu_pending_fetch_clocks;
+		cpu_pending_fetch_clocks = 0;
+	}
+	else
+	{
+		cpu_flush_pending_clocks();
+	}
+
+	uint8_t elapsed = 0;
+	for (uint8_t i = 0; i < plan.count; ++i)
+	{
+		const cpu_bus_write_event& event = plan.events[i];
+		const uint8_t step = event.clock - elapsed;
+
+		if (step)
+			core_advance_cpu_clocks(step);
+
+		memory_bus_write(addr, event.value);
+		elapsed = event.clock;
+	}
+
+	if (elapsed < clocks)
+		core_advance_cpu_clocks(clocks - elapsed);
+}
+
+// Execute one bus write M-cycle. All register-specific bus events are
+// supplied by the bus/peripheral timing policy. No clocks are discarded.
+void cpu_write_mcycle(const uint16_t addr, const uint8_t value)
 {
 	if ((addr & 0xFF00) == 0xFE00)
 	{
 		cpu_flush_pending_clocks();
-
-		ppu_oam_bus_conflict(
-			addr,
-			ppu_oam_access::write);
+		ppu_oam_bus_conflict(addr, ppu_oam_access::write);
 	}
 
-	const bool wx_write = addr == 0xFF4B;
-
-	const bool early_io_write =
-		(addr >= 0xFF42 && addr <= 0xFF43) ||
-		(addr >= 0xFF47 && addr <= 0xFF49) ||
-		wx_write;
-
-	const uint8_t lcdc_change =
-		(addr == 0xFF40 && (memory[addr] & 0x80))
-		? static_cast<uint8_t>(memory[addr] ^ value)
-		: 0;
-
-	uint8_t pre_clocks = wx_write ? 1 : 0;
-
-	if (!early_io_write)
-	{
-		switch (lcdc_change)
-		{
-		case 0x01: // BG enable
-			pre_clocks =
-				(!(value & 0x01) && ppu_lcdc_first_pixel())
-				? 0 : 1;
-			break;
-
-		case 0x02: // OBJ enable
-		case 0x08: // BG tile map
-		case 0x40: // Window tile map
-			pre_clocks = 1;
-			break;
-
-		case 0x04: // OBJ size
-		case 0x10: // BG/window tile data selection
-		case 0x20: // Window enable
-			break;
-
-		default:
-			cpu_advance_mcycles();
-			memory_bus_write(addr, value);
-			return;
-		}
-	}
-
-	const uint8_t clocks = 4 + cpu_pending_fetch_clocks;
-
-	cpu_pending_fetch_clocks = 0;
-
-	// Only OBJ disable can commit at both stages.
-	if (lcdc_change == 0x02 &&
-		!(value & 0x02) &&
-		ppu_lcdc_obj_disable_early())
-	{
-		memory_bus_write(addr, value);
-	}
-
-	if (pre_clocks)
-		core_advance_cpu_clocks(pre_clocks);
-
-	memory_bus_write(addr, value);
-
-	core_advance_cpu_clocks(clocks - pre_clocks);
+	if (memory_bus_cpu_write_may_be_phased(addr))
+		cpu_write_phased_mcycle(addr, value);
+	else
+		cpu_write_t4(addr, value);
 }
 
 void cpu_start_debug()

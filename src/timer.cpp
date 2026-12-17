@@ -26,8 +26,6 @@ static inline void timer_complete_reload()
 	timer_interrupt_delay = 0;
 	timer_registers->timer_tima = timer_registers->timer_tma;
 	timer_reload_cycle = true;
-
-	interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
 }
 
 void timer_init()
@@ -79,10 +77,15 @@ static inline void timer_tick()
 
 	if (timer_interrupt_delay > 0)
 	{
-		if (--timer_interrupt_delay == 0)
-		{
+		--timer_interrupt_delay;
+
+		// Make the IRQ visible at the CPU's mid-M-cycle interrupt check
+		// without moving the four-T-cycle TIMA reload.
+		if (timer_interrupt_delay == 2)
+			interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
+
+		if (timer_interrupt_delay == 0)
 			timer_complete_reload();
-		}
 	}
 
 	const uint16_t prev_sysclk = timer_internal_sysclk;
@@ -115,7 +118,8 @@ void timer_on_tima_write(const uint8_t value)
 	if (timer_reload_cycle)
 		return;
 
-	// A write during the overflow delay cancels the pending reload/IRQ.
+	// A write during the overflow delay cancels the pending reload
+	// and any IRQ request that has not already been asserted.
 	timer_interrupt_delay = 0;
 	timer_registers->timer_tima = value;
 }
@@ -151,13 +155,14 @@ void timer_on_tac_write(const uint8_t value)
 			!timer_reload_cycle;
 
 		timer_tick_tima();
-		
+
 		// Complete the reload at the CPU instruction boundary.
 		// Compensates for TAC writes being processed at the end
 		// of the write M-cycle in GoodBoy's scheduling model.
 		if (overflow)
 		{
 			timer_complete_reload();
+			interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
 		}
 	}
 }

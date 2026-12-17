@@ -8,6 +8,7 @@
 extern uint16_t timer_internal_sysclk;
 extern uint8_t cpu_halt_count;
 extern void ppu_trace_cpu_event(const char* event);
+extern void cpu_write_mcycle(const uint16_t addr, const uint8_t value);
 
 bool interrupt_master_enable = false;
 uint8_t interrupt_enable_ime_delay = 0;
@@ -15,17 +16,17 @@ bool interrupt_stat_signal = false;
 
 void interrupt_enable_write(uint8_t value)
 {
-	memory[ADDR_IO_IE] = value;
+    memory[ADDR_IO_IE] = value;
 }
 
 void interrupt_flag_write(uint8_t value)
 {
-	memory[ADDR_IO_IF] = value;
+    memory[ADDR_IO_IF] = value;
 }
 
 void interrupt_raise_flag(uint8_t flag)
 {
-	memory[ADDR_IO_IF] |= flag;
+    memory[ADDR_IO_IF] |= flag;
 }
 
 void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
@@ -63,13 +64,7 @@ void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
     // M3: push PC high.
     cpu_registers.sp--;
 
-    ppu_oam_bus_conflict(
-        cpu_registers.sp,
-        ppu_oam_access::write);
-
-    core_advance_cpu_clocks(4);
-
-    memory_bus_write(cpu_registers.sp, pchi);
+    cpu_write_mcycle(cpu_registers.sp, pchi);
 
     // Reevaluate pending interrupts after pushing PC high.
     // The stack write may have modified IE at 0xFFFF.
@@ -111,13 +106,7 @@ void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
     // M4: push PC low.
     cpu_registers.sp--;
 
-    ppu_oam_bus_conflict(
-        cpu_registers.sp,
-        ppu_oam_access::write);
-
-    core_advance_cpu_clocks(4);
-
-    memory_bus_write(cpu_registers.sp, pclo);
+    cpu_write_mcycle(cpu_registers.sp, pclo);
 
     // M5: complete interrupt dispatch.
     core_advance_cpu_clocks(4);

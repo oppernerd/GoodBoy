@@ -109,6 +109,21 @@ static bool memory_bus_eram_address(
 		offset < ERAM_SIZE;
 }
 
+bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
+	cpu_bus_write_plan& plan)
+{
+	// IF is latched one clock before the cycle completes. Peripheral
+	// requests asserted on the final clock survive this CPU write.
+	if (addr == ADDR_IO_IF)
+	{
+		plan = { false, 1, { { 3, value }, { 0, 0 } } };
+		return true;
+	}
+
+	// Only the PPU knows the LCD-facing register sampling phases.
+	return ppu_plan_cpu_write(addr, value, plan);
+}
+
 uint8_t memory_bus_read(
 	const uint16_t addr,
 	const bool dma_access)
@@ -269,7 +284,7 @@ void memory_bus_write(const uint16_t addr,
 			return;
 	}
 
-	
+
 	// Existing memory mapping continues here.
 	if (addr <= 0x7FFF) {
 		const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];

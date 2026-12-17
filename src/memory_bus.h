@@ -20,5 +20,30 @@ uint8_t memory_bus_read(const uint16_t addr,
 
 void memory_bus_write(const uint16_t addr, const uint8_t value);
 
+// CPU write timing is described by bus events, not by CPU instructions.
+// Each event is a bus value committed after the indicated number of clocks.
+// A plan can begin at the retained fetch tail or at the normal M-cycle start.
+struct cpu_bus_write_event
+{
+	uint8_t clock;
+	uint8_t value;
+};
+
+struct cpu_bus_write_plan
+{
+	bool overlap_fetch_tail;
+	uint8_t count;
+	cpu_bus_write_event events[2];
+};
+
+bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
+	cpu_bus_write_plan& plan);
+
+// The common RAM/cart/ordinary I/O write needs no event sequence.
+static inline bool memory_bus_cpu_write_may_be_phased(const uint16_t addr)
+{
+	return addr == ADDR_IO_IF || (addr >= 0xFF40 && addr <= 0xFF4B);
+}
+
 extern uint8_t memory[MEMORY_SIZE];
 extern uint8_t eram[ERAM_SIZE];
