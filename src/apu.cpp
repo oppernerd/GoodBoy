@@ -5,6 +5,8 @@
 #include "emulator_core.h"
 #include <SDL3/SDL.h>
 #include <stdio.h>
+#include <algorithm>
+#include <cmath>
 
 const uint32_t APU_SAMPLE_RATE = 48000;
 const uint32_t APU_SAMPLES_PER_FRAME = 17556;
@@ -38,6 +40,173 @@ uint32_t apu_out_accumulator = 0;
 static double apu_mix_sumL = 0.0;
 static double apu_mix_sumR = 0.0;
 SDL_AudioStream* apu_stream = NULL;
+
+// Host-side synchronization only: this controller never changes the APU's
+// clocks, sample accumulator, channel state, or generated sample count.
+#ifndef CORE_AUDIO_QUEUE_FEEDBACK
+#define CORE_AUDIO_QUEUE_FEEDBACK 1
+#endif
+
+#ifndef CORE_AUDIO_QUEUE_LOG
+#define CORE_AUDIO_QUEUE_LOG 1
+#endif
+
+static constexpr double audio_queue_target_seconds = 0.040;
+static constexpr double audio_queue_filter_seconds = 1.0;
+static constexpr double audio_queue_kp = 0.18;
+static constexpr double audio_queue_ki = 0.008;
+static constexpr double audio_queue_max_correction = 0.005; // +/- 0.5%
+static constexpr double audio_queue_slew_per_second = 0.001;
+static constexpr double audio_queue_bytes_per_second =
+    APU_SAMPLE_RATE * 2.0 * sizeof(float);
+
+// Keep compatibility with the project's default C++14 toolset.
+static inline double audio_queue_clamp(double value, double low, double high)
+{
+    return value < low ? low : (value > high ? high : value);
+}
+
+struct audio_queue_controller
+{
+    double filtered = audio_queue_target_seconds;
+    double integral = 0.0;
+    double correction = 0.0;
+
+    double update(double queue_seconds, double dt)
+    {
+        if (queue_seconds < 0.0 || dt <= 0.0)
+            return 1.0 + correction;
+
+        // Filter callback/batch sawtooth instead of chasing each refill.
+        filtered += (queue_seconds - filtered) *
+            (dt / (audio_queue_filter_seconds + dt));
+
+        const double error = filtered - audio_queue_target_seconds;
+        const double candidate = audio_queue_clamp(
+            integral + audio_queue_ki * error * dt,
+            -audio_queue_max_correction, audio_queue_max_correction);
+        const double proposed = audio_queue_kp * error + candidate;
+
+        // Anti-windup: don't integrate farther into output saturation.
+        if (!((proposed > audio_queue_max_correction && error > 0.0) ||
+              (proposed < -audio_queue_max_correction && error < 0.0)))
+            integral = candidate;
+
+        const double requested = audio_queue_clamp(
+            audio_queue_kp * error + integral,
+            -audio_queue_max_correction, audio_queue_max_correction);
+
+        // A full-scale change takes at least five seconds.
+        const double step = audio_queue_slew_per_second * dt;
+        correction += audio_queue_clamp(requested - correction, -step, step);
+        correction = audio_queue_clamp(correction,
+            -audio_queue_max_correction, audio_queue_max_correction);
+
+        // SDL consumes input faster when its frequency ratio exceeds one.
+        return 1.0 + correction;
+    }
+};
+
+static audio_queue_controller audio_queue_control;
+static bool audio_playback_started = false;
+static float audio_playback_ratio = 1.0f;
+
+#if CORE_AUDIO_QUEUE_LOG
+static unsigned audio_queue_log_blocks = 0;
+static unsigned audio_queue_empty_observations = 0;
+static double audio_queue_log_min = 0.0;
+static double audio_queue_log_max = 0.0;
+#endif
+
+static void apu_reset_queue_control()
+{
+    audio_queue_control = {};
+    audio_playback_started = false;
+    audio_playback_ratio = 1.0f;
+#if CORE_AUDIO_QUEUE_LOG
+    audio_queue_log_blocks = 0;
+    audio_queue_empty_observations = 0;
+    audio_queue_log_min = audio_queue_log_max = 0.0;
+#endif
+}
+
+// Called only at the SDL output boundary, after a successful submission.
+// Measure input queue depth in seconds at a consistent point in each block.
+static void apu_control_audio_queue(int queued_before, int queued_after,
+    uint32_t submitted_frames)
+{
+    if (!audio_playback_started)
+    {
+        // SDL_OpenAudioDeviceStream starts paused. Prime three 800-frame
+        // blocks (50 ms) before playback, instead of starting empty.
+        const int prime_bytes = APU_OUT_SAMPLES_PER_FRAME * 3 * 2 * sizeof(float);
+        if (queued_after >= 0 && queued_after < prime_bytes)
+            return;
+
+        if (!SDL_ResumeAudioStreamDevice(apu_stream))
+        {
+            printf("APU PLAYBACK RESUME FAILED: %s\n", SDL_GetError());
+            return;
+        }
+
+        audio_playback_started = true;
+        return;
+    }
+
+    if (queued_after < 0)
+        return;
+
+    const double queue_seconds = queued_after / audio_queue_bytes_per_second;
+    (void)queue_seconds; // Also builds with feedback and logging both disabled.
+
+#if CORE_AUDIO_QUEUE_FEEDBACK
+    // Time step is the generated block's duration, not a delayed host
+    // callback. This prevents a host stall from winding up the integrator.
+    const double dt = submitted_frames / (double)APU_SAMPLE_RATE;
+    const float ratio = (float)audio_queue_control.update(queue_seconds, dt);
+
+    if (ratio != audio_playback_ratio)
+    {
+        if (SDL_SetAudioStreamFrequencyRatio(apu_stream, ratio))
+            audio_playback_ratio = ratio;
+        else
+            printf("APU AUDIO RATIO UPDATE FAILED: %s\n", SDL_GetError());
+    }
+#else
+    (void)submitted_frames;
+#endif
+
+#if CORE_AUDIO_QUEUE_LOG
+    // One concise measurement per 60 audio blocks. A zero input queue
+    // before submission is only an observation, not proof of an underrun.
+    if (audio_queue_log_blocks == 0)
+        audio_queue_log_min = audio_queue_log_max = queue_seconds;
+    else
+    {
+        audio_queue_log_min = std::min(audio_queue_log_min, queue_seconds);
+        audio_queue_log_max = std::max(audio_queue_log_max, queue_seconds);
+    }
+
+    if (queued_before == 0)
+        ++audio_queue_empty_observations;
+
+    if (++audio_queue_log_blocks == 60)
+    {
+        printf("AUDIO QUEUE: %.2f ms (range %.2f..%.2f ms) | "
+            "ratio %.6f (%+.0f ppm) | empty-before %u\n",
+            queue_seconds * 1000.0,
+            audio_queue_log_min * 1000.0, audio_queue_log_max * 1000.0,
+            (double)audio_playback_ratio,
+            ((double)audio_playback_ratio - 1.0) * 1000000.0,
+            audio_queue_empty_observations);
+        audio_queue_log_blocks = 0;
+        audio_queue_empty_observations = 0;
+    }
+#else
+    (void)queued_before;
+#endif
+}
+
 
 audio_register_set* audio_registers = (audio_register_set*)(memory + 0xFF10);
 
@@ -134,7 +303,7 @@ void apu_init()
 		debug_log("APU Failed to create SDL audio stream\n");
 		return;
 	}
-	SDL_ResumeAudioStreamDevice(apu_stream);
+	apu_reset_queue_control(); // Playback begins once the host queue is primed.
 }
 
 void apu_reset()
@@ -535,8 +704,14 @@ void apu_on_frame_end()
 			printf("APU SUBMISSION FAILED: %s\n", SDL_GetError());
 		}
 
-		const int queued_bytes = SDL_GetAudioStreamQueued(apu_stream);
+#endif
 
+		// Host-facing feedback only; all sample generation is already complete.
+		const int queued_bytes = SDL_GetAudioStreamQueued(apu_stream);
+		if (submitted)
+			apu_control_audio_queue(queued_before, queued_bytes, apu_out_sample_index / 2);
+
+#if CORE_TIMING_DEBUG
 		if (queued_bytes >= 0)
 		{
 			timing_debug.audio_queued_bytes = queued_bytes;
