@@ -128,12 +128,11 @@ uint8_t memory_bus_read(
 	const uint16_t addr,
 	const bool dma_access)
 {
-	// During DMG OAM DMA, CPU access outside HRAM
-	// is restricted.
+	// A CPU read on the DMA-owned source bus sees the transferred
+	// byte, not the contents of its requested address. OAM remains
+	// inaccessible and the independent bus/internal I/O are unaffected.
 	if (!dma_access && dma_cpu_bus_blocked(addr))
-	{
-		return 0xFF;
-	}
+		return dma_cpu_conflict_read(addr);
 
 	if (addr <= 0x7FFF)
 	{
@@ -275,15 +274,15 @@ uint8_t memory_bus_read(
 	return memory[addr]; // HRAM and IE
 }
 
-void memory_bus_write(const uint16_t addr,
+void memory_bus_write(uint16_t addr,
 	const uint8_t value)
 {
-	if (dma_active)
-	{
-		if (addr != 0xFF46 && dma_cpu_bus_blocked(addr))
-			return;
-	}
-
+	// DMA either consumes a conflicting write or redirects its address.
+	// A redirected cart/VRAM write uses the same decoder as an ordinary
+	// write, without another pass through DMA arbitration.
+	if (dma_active && dma_cpu_bus_blocked(addr) &&
+		dma_cpu_conflict_write(addr, value))
+		return;
 
 	// Existing memory mapping continues here.
 	if (addr <= 0x7FFF) {

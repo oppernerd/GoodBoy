@@ -6,6 +6,9 @@ bool dma_active = false;
 static uint16_t dma_source_addr = 0;
 static uint16_t dma_transfer_index = 0;
 static uint8_t dma_clock_counter = 0;
+// Byte most recently driven by the DMA source bus. Keep it through the
+// existing final bus-release interval.
+static uint8_t dma_data_latch = 0xFF;
 
 static uint16_t dma_pending_source = 0;
 static uint8_t dma_startup_delay = 0;
@@ -18,6 +21,7 @@ void dma_init()
 	dma_source_addr = 0;
 	dma_transfer_index = 0;
 	dma_clock_counter = 0;
+	dma_data_latch = 0xFF;
 
 	dma_pending_source = 0;
 	dma_startup_delay = 0;
@@ -51,8 +55,8 @@ void dma_advance_clocks()
 			if (source >= 0xE000)
 				source -= 0x2000;
 
-			memory[0xFE00 + dma_transfer_index] =
-				memory_bus_read(source, true);
+			dma_data_latch = memory_bus_read(source, true);
+			memory[0xFE00 + dma_transfer_index] = dma_data_latch;
 
 			if (++dma_transfer_index == 160)
 				dma_release_delay = 4;
@@ -66,19 +70,18 @@ void dma_advance_clocks()
 			dma_source_addr = dma_pending_source;
 			dma_transfer_index = 0;
 			dma_clock_counter = 0;
+			dma_data_latch = 0xFF;
 			dma_release_delay = 0;
 			dma_active = true;
 		}
 	}
 }
 
-bool dma_cpu_bus_blocked(uint16_t addr)
+static bool dma_source_bus_blocks(const uint16_t source, const uint16_t addr)
 {
-	if (!dma_active)
-		return false;
-
-	// OAM is inaccessible during any DMA transfer.
-	if (addr >= 0xFE00 && addr <= 0xFE9F)
+	// DMA owns the OAM address bus, including the unusable portion
+	// of the FE page. CPU reads anywhere in that page return FF.
+	if ((addr & 0xFF00) == 0xFE00)
 		return true;
 
 	// Internal I/O, HRAM and IE.
@@ -86,8 +89,8 @@ bool dma_cpu_bus_blocked(uint16_t addr)
 		return false;
 
 	const bool source_vram =
-		dma_source_addr >= 0x8000 &&
-		dma_source_addr <= 0x9FFF;
+		source >= 0x8000 &&
+		source <= 0x9FFF;
 
 	const bool address_vram =
 		addr >= 0x8000 &&
@@ -101,4 +104,59 @@ bool dma_cpu_bus_blocked(uint16_t addr)
 		return address_vram;
 
 	return address_external;
+}
+
+bool dma_cpu_bus_blocked(uint16_t addr)
+{
+	return dma_active && dma_source_bus_blocks(dma_source_addr, addr);
+}
+
+// A fetch that begins while DMA owns (or is restarting onto) its bus
+// must observe the bus at the end of M1/M2, like a DMA data read.
+// The first fetch after starting an idle DMA is still in the warm-up
+// cycle, before the first source byte is driven.
+bool dma_cpu_fetch_needs_end_sample(const uint16_t addr)
+{
+	return dma_active &&
+		(dma_source_bus_blocks(dma_source_addr, addr) ||
+			(dma_startup_delay && dma_source_bus_blocks(dma_pending_source, addr)));
+}
+
+// Called only for a CPU read which conflicts with an owned DMA bus.
+// The OAM address page is unavailable, rather than driven by the source bus. CPU reads
+// during the special FE/FF source pages retain the old result until the
+// high-source decoding and conflict behavior are verified separately.
+uint8_t dma_cpu_conflict_read(const uint16_t addr)
+{
+	if (addr >= 0xFE00 || dma_source_addr >= 0xFE00)
+		return 0xFF;
+
+	return dma_data_latch;
+}
+
+// Called at the CPU write sample for a blocked address. DMG conflicts
+// on the source bus affect the byte whose transfer just completed;
+// OAM-targeted writes are still ignored. No transfer is advanced here.
+bool dma_cpu_conflict_write(uint16_t& addr, const uint8_t value)
+{
+	if (addr >= 0xFE00 || !dma_transfer_index)
+		return true;
+
+	const uint16_t index = dma_transfer_index - 1;
+	const uint16_t source = dma_source_addr + index;
+
+	if (source < 0xA000)
+	{
+		// The DMA address is driven on the cart/VRAM bus. The normal
+		// write decoder handles ROM mapper registers and VRAM access.
+		// The sampled OAM byte and the source read latch are unchanged.
+		addr = source;
+		return false;
+	}
+
+	// External RAM/WRAM (including the echo/high source aliases):
+	// the CPU write value combines with the OAM byte on the bus.
+	// Neither the original CPU address nor the source RAM is written.
+	memory[0xFE00 + index] &= value;
+	return true;
 }

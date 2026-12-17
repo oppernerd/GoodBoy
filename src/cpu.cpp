@@ -274,20 +274,21 @@ bool cpu_fetch()
 
 	const uint16_t fetch_pc = cpu_registers.pc;
 	const bool halt_bug_fetch = cpu_halt_bug;
-
-	if ((cpu_registers.pc & 0xFF00) == 0xFE00)
+	if ((fetch_pc & 0xFF00) == 0xFE00)
 	{
 		ppu_oam_bus_conflict(
-			cpu_registers.pc,
-			cpu_halt_bug
+			fetch_pc,
+			halt_bug_fetch
 			? ppu_oam_access::read
 			: ppu_oam_access::read_idu);
 	}
 
-	cpu_current_op_code = memory_bus_read(cpu_registers.pc);
-
-	const bool is_extended_cb_instruction =
-		cpu_current_op_code == 0xCB;
+	// Keep the normal early fetch for stable memory. While DMA owns
+	// this bus, sample at T4 to observe the current transfer and release.
+	const bool late_sample = dma_active &&
+		dma_cpu_fetch_needs_end_sample(fetch_pc);
+	if (!late_sample)
+		cpu_current_op_code = memory_bus_read(fetch_pc);
 
 	if (cpu_halt_bug)
 	{
@@ -298,39 +299,37 @@ bool cpu_fetch()
 		cpu_registers.pc++;
 	}
 
-	// Interrupt acceptance can occur during the opcode fetch.
-	// Reuse the consumed two clocks as the start of M1 if an
-	// interrupt is recognized; do not execute the fetched opcode.
-	bool fetch_head_advanced = false;
-
+	// Interrupt acceptance stays at T2, even if the opcode sample
+	// is deferred by DMA. A discarded fetch does not execute.
+	uint8_t fetch_clocks_advanced = 0;
 	if (interrupt_master_enable &&
 		(memory[ADDR_IO_IE] & 0x1F) &&
 		!halt_bug_fetch)
 	{
 		core_advance_cpu_clocks(2);
-
-		fetch_head_advanced = true;
+		fetch_clocks_advanced = 2;
 
 		if (memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F)
 		{
-			// The discarded fetch must not increment the return PC.
 			cpu_registers.pc = fetch_pc;
-
 			interrupt_jump_to(2);
-
 			return false;
 		}
 	}
 
-	if (is_extended_cb_instruction)
+	if (late_sample)
 	{
-		// Complete M1, then sample the CB opcode at T4.
-		if (fetch_head_advanced)
-			core_advance_cpu_clocks(2);
-		else
-			cpu_advance_mcycles();
+		core_advance_cpu_clocks(4 - fetch_clocks_advanced);
+		fetch_clocks_advanced = 4;
+		cpu_current_op_code = memory_bus_read(fetch_pc);
+	}
 
-		fetch_head_advanced = false;
+	if (cpu_current_op_code == 0xCB)
+	{
+		// Complete M1, then begin the extended opcode fetch.
+		if (fetch_clocks_advanced < 4)
+			core_advance_cpu_clocks(4 - fetch_clocks_advanced);
+		fetch_clocks_advanced = 0;
 
 		if ((cpu_registers.pc & 0xFF00) == 0xFE00)
 		{
@@ -339,12 +338,17 @@ bool cpu_fetch()
 				ppu_oam_access::read_idu);
 		}
 
+		// The second opcode byte is subject to the same bus timing.
+		if (dma_active && dma_cpu_fetch_needs_end_sample(cpu_registers.pc))
+		{
+			core_advance_cpu_clocks(4);
+			fetch_clocks_advanced = 4;
+		}
+
 		const uint8_t cpu_current_op_code_cb =
 			memory_bus_read(cpu_registers.pc++);
-
 		const gb_cpu_pre_cb_instruction& cb_instruction =
 			cb_instructions[cpu_current_op_code_cb];
-
 		cpu_current_instruction_execute =
 			cb_instruction.execute;
 	}
@@ -352,34 +356,29 @@ bool cpu_fetch()
 	{
 		const gb_cpu_instruction& instruction =
 			instructions[cpu_current_op_code];
-
 		cpu_current_instruction_execute =
 			instruction.execute;
 	}
 
 	// Decode failures are known as soon as the opcode is sampled.
-	// Preserve the crash state during the final fetch cycle.
 	if (!cpu_current_instruction_execute)
 		cpu_crashed = true;
 
-	// The opcode has already been sampled. Retain the last two
-	// clocks of M1 (or M2 for CB) until the next timed operation.
-	// Ordinary accesses flush them; only an eligible early write can
-	// use them to change its peripheral-visible phase.
-	if (cpu_early_ppu_write_phase &&
-		cpu_current_instruction_execute)
+	// Keep the normal retained tail for most fetches. A late sample
+	// has already completed its M-cycle, so no clocks remain to retain.
+	if (fetch_clocks_advanced < 4)
 	{
-		if (!fetch_head_advanced)
-			core_advance_cpu_clocks(2);
-
-		cpu_pending_fetch_clocks = 2;
-	}
-	else
-	{
-		if (fetch_head_advanced)
-			core_advance_cpu_clocks(2);
+		if (cpu_early_ppu_write_phase &&
+			cpu_current_instruction_execute)
+		{
+			if (!fetch_clocks_advanced)
+				core_advance_cpu_clocks(2);
+			cpu_pending_fetch_clocks = 2;
+		}
 		else
-			cpu_advance_mcycles();
+		{
+			core_advance_cpu_clocks(4 - fetch_clocks_advanced);
+		}
 	}
 
 	return true;
