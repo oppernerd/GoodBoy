@@ -3,6 +3,9 @@
 
 void serial_init();
 void serial_advance_clocks();
+// Read-only hint: 1..512 T-clocks to the next internal edge, or 0
+// when no internally clocked transfer is active.
+uint16_t serial_clocks_until_internal_edge();
 void serial_on_sc_write(uint8_t value);
 
 // Internal clock: exchange one bit with an optional attached endpoint.

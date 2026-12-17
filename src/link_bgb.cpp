@@ -43,736 +43,1082 @@ static bool nonblocking(socket_handle s) { int flags = fcntl(s, F_GETFL, 0); ret
 #endif
 
 namespace {
-    using clock_type = std::chrono::steady_clock;
-    using milliseconds = std::chrono::milliseconds;
-    using packet = std::array<uint8_t, 8>;
-    constexpr uint8_t sync1 = 104, sync2 = 105, sync3 = 106, status = 108;
-    constexpr unsigned default_io_timeout = 250;
-    unsigned reply_timeout_ms = default_io_timeout;
-    unsigned send_timeout_ms = default_io_timeout;
-    unsigned pace_wait_ms = 10;
-    constexpr uint64_t frame_clocks = 70224;
-    constexpr uint32_t timestamp_mask = 0x7FFFFFFFu;
-    constexpr int64_t stamp_frequency = 2097152;
-    int64_t sync_lead_ticks = static_cast<int64_t>(frame_clocks);
-    uint64_t clocks = 0;
+using clock_type = std::chrono::steady_clock;
+using milliseconds = std::chrono::milliseconds;
+using packet = std::array<uint8_t, 8>;
+constexpr uint8_t sync1 = 104, sync2 = 105, sync3 = 106, status = 108;
+constexpr unsigned default_io_timeout = 250;
+unsigned reply_timeout_ms = default_io_timeout;
+unsigned send_timeout_ms = default_io_timeout;
+unsigned pace_wait_ms = 10;
+constexpr uint64_t frame_clocks = 70224;
+constexpr uint32_t timestamp_mask = 0x7FFFFFFFu;
+constexpr int64_t stamp_frequency = 2097152;
+int64_t sync_lead_ticks = static_cast<int64_t>(frame_clocks);
+uint64_t clocks = 0;
 
-    std::string read_environment(const char* name)
-    {
+std::string read_environment(const char* name)
+{
 #ifdef _MSC_VER
-        char* buffer = nullptr;
-        auto result = _dupenv_s(&buffer, nullptr, name);
-        std::unique_ptr<char, decltype(&std::free)> owner(buffer, &std::free);
-        return result == 0 && buffer ? buffer : "";
+    char* buffer = nullptr;
+    auto result = _dupenv_s(&buffer, nullptr, name);
+    std::unique_ptr<char, decltype(&std::free)> owner(buffer, &std::free);
+    return result == 0 && buffer ? buffer : "";
 #else
-        const char* value = std::getenv(name);
-        return value ? value : "";
+    const char* value = std::getenv(name);
+    return value ? value : "";
 #endif
+}
+
+unsigned read_ms_option(const char* name, unsigned fallback, unsigned minimum, unsigned maximum)
+{
+    const auto value = read_environment(name);
+    if (value.empty()) return fallback;
+    // Accept decimal values only; no sign, spaces or overflow.
+    if (std::strspn(value.c_str(), "0123456789") == value.size())
+    {
+        char* end = nullptr;
+        unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
+        if (!*end && parsed >= minimum && parsed <= maximum)
+            return static_cast<unsigned>(parsed);
     }
+    std::fprintf(stderr, "[BGB link] invalid %s (allowed %u..%u ms); using default\n",
+        name, minimum, maximum);
+    return fallback;
+}
 
-    unsigned read_ms_option(const char* name, unsigned fallback, unsigned minimum, unsigned maximum)
-    {
-        const auto value = read_environment(name);
-        if (value.empty()) return fallback;
-        // Accept decimal values only; no sign, spaces or overflow.
-        if (std::strspn(value.c_str(), "0123456789") == value.size())
-        {
-            char* end = nullptr;
-            unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
-            if (!*end && parsed >= minimum && parsed <= maximum)
-                return static_cast<unsigned>(parsed);
-        }
-        std::fprintf(stderr, "[BGB link] invalid %s (allowed %u..%u ms); using default\n",
-            name, minimum, maximum);
-        return fallback;
-    }
+void configure_latency()
+{
+    reply_timeout_ms = read_ms_option("GOODBOY_BGB_REPLY_TIMEOUT_MS", default_io_timeout, 1, 10000);
+    send_timeout_ms = read_ms_option("GOODBOY_BGB_SEND_TIMEOUT_MS", default_io_timeout, 1, 10000);
+    pace_wait_ms = read_ms_option("GOODBOY_BGB_PACE_WAIT_MS", 10, 0, 100);
+    // Keep the exact existing two-frame allowance unless explicitly configured.
+    unsigned lead = read_ms_option("GOODBOY_BGB_LEAD_MS", 0xffffffffu, 0, 5000);
+    sync_lead_ticks = lead == 0xffffffffu ? static_cast<int64_t>(frame_clocks) :
+        static_cast<int64_t>(lead) * stamp_frequency / 1000;
+}
 
-    void configure_latency()
-    {
-        reply_timeout_ms = read_ms_option("GOODBOY_BGB_REPLY_TIMEOUT_MS", default_io_timeout, 1, 10000);
-        send_timeout_ms = read_ms_option("GOODBOY_BGB_SEND_TIMEOUT_MS", default_io_timeout, 1, 10000);
-        pace_wait_ms = read_ms_option("GOODBOY_BGB_PACE_WAIT_MS", 10, 0, 100);
-        // Keep the exact existing two-frame allowance unless explicitly configured.
-        unsigned lead = read_ms_option("GOODBOY_BGB_LEAD_MS", 0xffffffffu, 0, 5000);
-        sync_lead_ticks = lead == 0xffffffffu ? static_cast<int64_t>(frame_clocks) :
-            static_cast<int64_t>(lead) * stamp_frequency / 1000;
-    }
+struct socket_failure
+{
+    const char* operation = nullptr;
+    const char* detail = nullptr;
+    int code = 0;
+};
 
-    struct socket_failure
+void print_failure(const socket_failure& f)
+{
+    if (!f.operation) return;
+    std::fprintf(stderr, "[BGB link] transport: %s: %s", f.operation, f.detail);
+    if (f.code)
     {
-        const char* operation = nullptr;
-        const char* detail = nullptr;
-        int code = 0;
-    };
-
-    void print_failure(const socket_failure& f)
-    {
-        if (!f.operation) return;
-        std::fprintf(stderr, "[BGB link] transport: %s: %s", f.operation, f.detail);
-        if (f.code)
-        {
 #ifdef _WIN32
-            char message[512]{};
-            DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                nullptr, static_cast<DWORD>(f.code), 0, message, static_cast<DWORD>(sizeof(message)), nullptr);
-            while (n && (message[n - 1] == '\r' || message[n - 1] == '\n'))
-                message[--n] = 0;
-            std::fprintf(stderr, " (Winsock %d: %s)", f.code, n ? message : "unknown error");
+        char message[512]{};
+        DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+            nullptr, static_cast<DWORD>(f.code), 0, message, static_cast<DWORD>(sizeof(message)), nullptr);
+        while (n && (message[n - 1] == '\r' || message[n - 1] == '\n'))
+            message[--n] = 0;
+        std::fprintf(stderr, " (Winsock %d: %s)", f.code, n ? message : "unknown error");
 #else
-            std::fprintf(stderr, " (errno %d: %s)", f.code, std::strerror(f.code));
+        std::fprintf(stderr, " (errno %d: %s)", f.code, std::strerror(f.code));
 #endif
-        }
-        std::fputc('\n', stderr);
     }
+    std::fputc('\n', stderr);
+}
 
-    int trace_level = 0;
-    clock_type::time_point session_start, last_report;
-    struct trace_event
-    {
-        int64_t host_us = 0;
-        uint64_t tclock = 0;
-        bool outgoing = false;
-        packet bytes{};
-    };
-    struct diagnostics
-    {
-        std::array<trace_event, 32> history{};
-        size_t cursor = 0, count = 0;
-        uint64_t tx = 0, rx = 0, master_requests = 0, active_replies = 0,
-            inactive_replies = 0, passive_requests = 0, passive_declines = 0,
-            unexpected_replies = 0, stale_stamps = 0, wraps = 0, pace_waits = 0;
-        int64_t pace_us = 0, reply_total_us = 0, reply_max_us = 0, reply_last_us = 0;
-        bool have_tx_byte = false, have_rx_byte = false;
-        trace_event last_tx_byte{}, last_rx_byte{};
-        clock_type::time_point last_rx{}, last_stamp{}, request_start{};
-        clock_type::time_point rate_sample{};
-        uint64_t rate_local = 0;
-        int64_t rate_remote = 0;
-        bool rate_valid = false;
-    } diag;
+int trace_level = 0;
+clock_type::time_point session_start, last_report;
+struct trace_event
+{
+    int64_t host_us = 0;
+    uint64_t tclock = 0;
+    bool outgoing = false;
+    packet bytes{};
+};
+struct diagnostics
+{
+    std::array<trace_event, 32> history{};
+    size_t cursor = 0, count = 0;
+    uint64_t tx = 0, rx = 0, master_requests = 0, active_replies = 0,
+        inactive_replies = 0, passive_requests = 0, passive_declines = 0,
+        unexpected_replies = 0, stale_stamps = 0, wraps = 0, pace_waits = 0;
+    int64_t pace_us = 0, reply_total_us = 0, reply_max_us = 0, reply_last_us = 0;
+    bool have_tx_byte = false, have_rx_byte = false;
+    trace_event last_tx_byte{}, last_rx_byte{};
+    clock_type::time_point last_rx{}, last_stamp{}, request_start{};
+    clock_type::time_point rate_sample{};
+    uint64_t rate_local = 0;
+    int64_t rate_remote = 0;
+    bool rate_valid = false;
+} diag;
 
-    int64_t elapsed_us(clock_type::time_point from, clock_type::time_point to)
-    {
-        return std::chrono::duration_cast<std::chrono::microseconds>(to - from).count();
-    }
-    long long num(int64_t value) { return static_cast<long long>(value); }
-    unsigned long long unum(uint64_t value) { return static_cast<unsigned long long>(value); }
+int64_t elapsed_us(clock_type::time_point from, clock_type::time_point to)
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(to - from).count();
+}
+long long num(int64_t value) { return static_cast<long long>(value); }
+unsigned long long unum(uint64_t value) { return static_cast<unsigned long long>(value); }
 
-    const char* command_name(const packet& p)
+const char* command_name(const packet& p)
+{
+    switch (p[0])
     {
-        switch (p[0])
-        {
-        case 1: return "VERSION";
-        case 101: return "JOYPAD";
-        case sync1: return "SYNC1";
-        case sync2: return "SYNC2";
-        case sync3: return p[1] == 0 ? "TIMESTAMP" : "INACTIVE";
-        case status: return "STATUS";
-        case 109: return "DISCONNECT";
-        default: return "UNKNOWN";
-        }
+    case 1: return "VERSION";
+    case 101: return "JOYPAD";
+    case sync1: return "SYNC1";
+    case sync2: return "SYNC2";
+    case sync3: return p[1] == 0 ? "TIMESTAMP" : "INACTIVE";
+    case status: return "STATUS";
+    case 109: return "DISCONNECT";
+    default: return "UNKNOWN";
     }
-    bool byte_packet(const packet& p)
+}
+bool byte_packet(const packet& p)
+{
+    return p[0] == sync1 || p[0] == sync2 || (p[0] == sync3 && p[1] == 1);
+}
+void print_event(const trace_event& e)
+{
+    std::fprintf(stderr, "[BGB trace] +%.3f ms T=%llu %s %-10s",
+        e.host_us / 1000.0, unum(e.tclock), e.outgoing ? "TX" : "RX",
+        command_name(e.bytes));
+    for (uint8_t b : e.bytes) std::fprintf(stderr, " %02X", unsigned(b));
+    std::fputc('\n', stderr);
+}
+void record_packet(bool outgoing, const packet& p)
+{
+    if (!trace_level) return;
+    auto now = clock_type::now();
+    trace_event e{};
+    e.host_us = elapsed_us(session_start, now);
+    e.tclock = clocks; e.outgoing = outgoing; e.bytes = p;
+    diag.history[diag.cursor] = e;
+    diag.cursor = (diag.cursor + 1) % diag.history.size();
+    if (diag.count < diag.history.size()) ++diag.count;
+    if (outgoing)
     {
-        return p[0] == sync1 || p[0] == sync2 || (p[0] == sync3 && p[1] == 1);
+        ++diag.tx;
+        if (byte_packet(p)) { diag.last_tx_byte = e; diag.have_tx_byte = true; }
     }
-    void print_event(const trace_event& e)
+    else
     {
-        std::fprintf(stderr, "[BGB trace] +%.3f ms T=%llu %s %-10s",
-            e.host_us / 1000.0, unum(e.tclock), e.outgoing ? "TX" : "RX",
-            command_name(e.bytes));
-        for (uint8_t b : e.bytes) std::fprintf(stderr, " %02X", unsigned(b));
-        std::fputc('\n', stderr);
+        ++diag.rx; diag.last_rx = now;
+        if (byte_packet(p)) { diag.last_rx_byte = e; diag.have_rx_byte = true; }
     }
-    void record_packet(bool outgoing, const packet& p)
-    {
-        if (!trace_level) return;
-        auto now = clock_type::now();
-        trace_event e{};
-        e.host_us = elapsed_us(session_start, now);
-        e.tclock = clocks; e.outgoing = outgoing; e.bytes = p;
-        diag.history[diag.cursor] = e;
-        diag.cursor = (diag.cursor + 1) % diag.history.size();
-        if (diag.count < diag.history.size()) ++diag.count;
-        if (outgoing)
-        {
-            ++diag.tx;
-            if (byte_packet(p)) { diag.last_tx_byte = e; diag.have_tx_byte = true; }
-        }
-        else
-        {
-            ++diag.rx; diag.last_rx = now;
-            if (byte_packet(p)) { diag.last_rx_byte = e; diag.have_rx_byte = true; }
-        }
-        if (trace_level >= 3 || (trace_level >= 2 && !(p[0] == sync3 && p[1] == 0)))
-            print_event(e);
-    }
-    void begin_diagnostics()
-    {
-        auto value = read_environment("GOODBOY_BGB_TRACE");
-        trace_level = value == "3" ? 3 : value == "2" ? 2 : value == "1" ? 1 : 0;
-        diag = diagnostics{};
-        session_start = last_report = clock_type::now();
-        configure_latency();
-        if (trace_level || reply_timeout_ms != default_io_timeout || send_timeout_ms != default_io_timeout ||
-            pace_wait_ms != 10 || sync_lead_ticks != static_cast<int64_t>(frame_clocks))
-            std::fprintf(stderr, "[BGB link] reply_timeout=%u ms send_timeout=%u ms lead=%.3f ms pace_wait=%u ms%s\n",
-                reply_timeout_ms, send_timeout_ms, sync_lead_ticks * 1000.0 / stamp_frequency,
-                pace_wait_ms, pace_wait_ms == 0 ? " (pacing disabled)" : "");
-    }
-    void dump_history()
-    {
-        if (!trace_level) return;
-        if (diag.have_tx_byte) { std::fprintf(stderr, "[BGB trace] last serial TX:\n"); print_event(diag.last_tx_byte); }
-        if (diag.have_rx_byte) { std::fprintf(stderr, "[BGB trace] last serial RX:\n"); print_event(diag.last_rx_byte); }
-        std::fprintf(stderr, "[BGB trace] last %zu complete packets (oldest first):\n", diag.count);
-        size_t first = (diag.cursor + diag.history.size() - diag.count) % diag.history.size();
-        for (size_t i = 0; i < diag.count; ++i)
-            print_event(diag.history[(first + i) % diag.history.size()]);
-    }
+    if (trace_level >= 3 || (trace_level >= 2 && !(p[0] == sync3 && p[1] == 0)))
+        print_event(e);
+}
+void begin_diagnostics()
+{
+    auto value = read_environment("GOODBOY_BGB_TRACE");
+    trace_level = value == "3" ? 3 : value == "2" ? 2 : value == "1" ? 1 : 0;
+    diag = diagnostics{};
+    session_start = last_report = clock_type::now();
+    configure_latency();
+    if (trace_level || reply_timeout_ms != default_io_timeout || send_timeout_ms != default_io_timeout ||
+        pace_wait_ms != 10 || sync_lead_ticks != static_cast<int64_t>(frame_clocks))
+        std::fprintf(stderr, "[BGB link] reply_timeout=%u ms send_timeout=%u ms lead=%.3f ms pace_wait=%u ms%s\n",
+            reply_timeout_ms, send_timeout_ms, sync_lead_ticks * 1000.0 / stamp_frequency,
+            pace_wait_ms, pace_wait_ms == 0 ? " (pacing disabled)" : "");
+}
+void dump_history()
+{
+    if (!trace_level) return;
+    if (diag.have_tx_byte) { std::fprintf(stderr, "[BGB trace] last serial TX:\n"); print_event(diag.last_tx_byte); }
+    if (diag.have_rx_byte) { std::fprintf(stderr, "[BGB trace] last serial RX:\n"); print_event(diag.last_rx_byte); }
+    std::fprintf(stderr, "[BGB trace] last %zu complete packets (oldest first):\n", diag.count);
+    size_t first = (diag.cursor + diag.history.size() - diag.count) % diag.history.size();
+    for (size_t i = 0; i < diag.count; ++i)
+        print_event(diag.history[(first + i) % diag.history.size()]);
+}
 
-    packet make_packet(uint8_t command, uint8_t b1 = 0, uint8_t b2 = 0, uint32_t stamp = 0)
-    {
-        return { {command, b1, b2, 0, uint8_t(stamp), uint8_t(stamp >> 8),
-            uint8_t(stamp >> 16), uint8_t(stamp >> 24)} };
-    }
-    uint32_t timestamp(const packet& p)
-    {
-        return (uint32_t(p[4]) | uint32_t(p[5]) << 8 |
-            uint32_t(p[6]) << 16 | uint32_t(p[7]) << 24) & timestamp_mask;
-    }
+packet make_packet(uint8_t command, uint8_t b1 = 0, uint8_t b2 = 0, uint32_t stamp = 0)
+{
+    return {{command, b1, b2, 0, uint8_t(stamp), uint8_t(stamp >> 8),
+        uint8_t(stamp >> 16), uint8_t(stamp >> 24)}};
+}
+uint32_t timestamp(const packet& p)
+{
+    return (uint32_t(p[4]) | uint32_t(p[5]) << 8 |
+        uint32_t(p[6]) << 16 | uint32_t(p[7]) << 24) & timestamp_mask;
+}
 
-    // 1 = ready, 0 = timeout, -1 = error. Use one absolute deadline.
-    int ready(socket_handle s, bool write, clock_type::time_point deadline, socket_failure& failure)
-    {
+// 1 = ready, 0 = timeout, -1 = error. Use one absolute deadline.
+int ready(socket_handle s, bool write, clock_type::time_point deadline, socket_failure& failure)
+{
 #ifndef _WIN32
-        if (s >= FD_SETSIZE)
-        {
-            failure = { "select", "socket descriptor exceeds FD_SETSIZE", 0 };
-            return -1;
-        }
+    if (s >= FD_SETSIZE)
+    {
+        failure = {"select", "socket descriptor exceeds FD_SETSIZE", 0};
+        return -1;
+    }
 #endif
-        for (;;)
-        {
-            auto us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - clock_type::now()).count();
-            if (us < 0) us = 0;
-            timeval tv{};
-            tv.tv_sec = static_cast<long>(us / 1000000);
-            tv.tv_usec = static_cast<long>(us % 1000000);
-            fd_set fds, errors;
-            FD_ZERO(&fds); FD_SET(s, &fds);
-            FD_ZERO(&errors); FD_SET(s, &errors);
+    for (;;)
+    {
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - clock_type::now()).count();
+        if (us < 0) us = 0;
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(us / 1000000);
+        tv.tv_usec = static_cast<long>(us % 1000000);
+        fd_set fds, errors;
+        FD_ZERO(&fds); FD_SET(s, &fds);
+        FD_ZERO(&errors); FD_SET(s, &errors);
 #ifdef _WIN32
-            int n = select(0, write ? nullptr : &fds, write ? &fds : nullptr, &errors, &tv);
+        int n = select(0, write ? nullptr : &fds, write ? &fds : nullptr, &errors, &tv);
 #else
-            int n = select(s + 1, write ? nullptr : &fds, write ? &fds : nullptr, &errors, &tv);
+        int n = select(s + 1, write ? nullptr : &fds, write ? &fds : nullptr, &errors, &tv);
 #endif
-            if (n >= 0)
+        if (n >= 0)
+        {
+            if (FD_ISSET(s, &errors))
             {
-                if (FD_ISSET(s, &errors))
-                {
-                    int error = 0;
+                int error = 0;
 #ifdef _WIN32
-                    int len = sizeof(error);
+                int len = sizeof(error);
 #else
-                    socklen_t len = sizeof(error);
+                socklen_t len = sizeof(error);
 #endif
-                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &len) != 0)
-                        error = socket_error();
-                    failure = { write ? "select(write)" : "select(read)", "exceptional socket condition", error };
-                    return -1;
-                }
-                return n ? 1 : 0;
-            }
-            int error = socket_error();
-            if (!interrupted(error))
-            {
-                failure = { write ? "select(write)" : "select(read)", "system call failed", error };
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &len) != 0)
+                    error = socket_error();
+                failure = {write ? "select(write)" : "select(read)", "exceptional socket condition", error};
                 return -1;
             }
-            if (clock_type::now() >= deadline) return 0;
+            return n ? 1 : 0;
         }
+        int error = socket_error();
+        if (!interrupted(error))
+        {
+            failure = {write ? "select(write)" : "select(read)", "system call failed", error};
+            return -1;
+        }
+        if (clock_type::now() >= deadline) return 0;
     }
+}
 
-    struct tcp_stream
-    {
-        socket_handle socket = bad_socket;
-        bool initialized = false;
-        packet rx{};
-        size_t used = 0;
-        size_t sent = 0;
-        socket_failure failure{};
+struct tcp_stream
+{
+    socket_handle socket = bad_socket;
+    socket_handle listener = bad_socket;
+    bool initialized = false;
+    packet rx{};
+    size_t used = 0;
+    size_t sent = 0;
+    socket_failure failure{};
 
-        bool fail(const char* operation, const char* detail, int error = 0)
-        {
-            failure = { operation, detail, error };
-            return false;
-        }
-
-        void describe_buffers()
-        {
-            if (!trace_level) return;
-            // Winsock may return a one-byte boolean. Zero-initialize so the
-            // untouched high bytes cannot turn TRUE into e.g. -255.
-            int nodelay = 0, snd = 0, rcv = 0;
-#ifdef _WIN32
-            int len = sizeof(int);
-#else
-            socklen_t len = sizeof(int);
-#endif
-            if (getsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char*>(&nodelay), &len) != 0) nodelay = -1;
-            else nodelay = nodelay != 0 ? 1 : 0;
-            len = sizeof(int);
-            if (getsockopt(socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&snd), &len) != 0) snd = -1;
-            len = sizeof(int);
-            if (getsockopt(socket, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<char*>(&rcv), &len) != 0) rcv = -1;
-            std::fprintf(stderr, "[BGB trace] TCP_NODELAY=%d SO_SNDBUF=%d SO_RCVBUF=%d (bytes; -1=unknown)\n",
-                nodelay, snd, rcv);
-        }
-
-        bool initialize()
-        {
-#ifdef _WIN32
-            WSADATA data{};
-            int error = WSAStartup(MAKEWORD(2, 2), &data);
-            if (error) return fail("WSAStartup", "initialization failed", error);
-#endif
-            initialized = true;
-            return true;
-        }
-        void close()
-        {
-            if (socket != bad_socket) close_socket(socket);
-            socket = bad_socket;
-            used = sent = 0;
-#ifdef _WIN32
-            if (initialized) WSACleanup();
-#endif
-            initialized = false;
-        }
-        bool open(const char* ip, uint16_t port, bool listen_mode, unsigned timeout)
-        {
-            failure = {};
-            if (!initialize()) return false;
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            addr.sin_port = htons(port);
-            int address_result = inet_pton(AF_INET, ip, &addr.sin_addr);
-            if (address_result != 1)
-                return fail("inet_pton", "invalid IPv4 endpoint", address_result < 0 ? socket_error() : 0);
-            socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            if (socket == bad_socket) return fail("socket", "creation failed", socket_error());
-            if (!nonblocking(socket)) return fail("nonblocking", "configuration failed", socket_error());
-            auto deadline = clock_type::now() + milliseconds(timeout);
-            if (listen_mode)
-            {
-                if (::bind(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
-                    return fail("bind", "failed", socket_error());
-                if (::listen(socket, 1) != 0) return fail("listen", "failed", socket_error());
-                int r = ready(socket, false, deadline, failure);
-                if (r != 1) return r == 0 ? fail("accept", "listener startup timed out") : false;
-                socket_handle peer = ::accept(socket, nullptr, nullptr);
-                if (peer == bad_socket) return fail("accept", "failed", socket_error());
-                close_socket(socket);
-                socket = peer;
-                if (!nonblocking(socket)) return fail("nonblocking", "accepted socket configuration failed", socket_error());
-            }
-            else
-            {
-                int rc = ::connect(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-                if (rc != 0)
-                {
-                    int connect_error = socket_error();
-                    if (!pending(connect_error)) return fail("connect", "failed", connect_error);
-                    int r = ready(socket, true, deadline, failure);
-                    if (r != 1) return r == 0 ? fail("connect", "startup timed out") : false;
-                    int error = 0;
-#ifdef _WIN32
-                    int len = sizeof(error);
-#else
-                    socklen_t len = sizeof(error);
-#endif
-                    if (getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &len) != 0)
-                        return fail("getsockopt(SO_ERROR)", "failed", socket_error());
-                    if (error) return fail("connect", "asynchronous connect failed", error);
-                }
-            }
-            int one = 1;
-            if (setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one)) != 0)
-                return fail("setsockopt(TCP_NODELAY)", "failed", socket_error());
-            describe_buffers();
-            return true;
-        }
-        bool send(const packet& p)
-        {
-            auto deadline = clock_type::now() + milliseconds(send_timeout_ms);
-            failure = {};
-            sent = 0;
-            while (sent < p.size())
-            {
-#ifdef _WIN32
-                int flags = 0;
-#else
-                int flags = MSG_NOSIGNAL;
-#endif
-                int n = ::send(socket, reinterpret_cast<const char*>(p.data() + sent),
-                    static_cast<int>(p.size() - sent), flags);
-                if (n > 0) { sent += n; continue; }
-                if (n == 0) return fail("send", "zero bytes written");
-                int e = socket_error();
-                if (!pending(e) && !interrupted(e)) return fail("send", "system call failed", e);
-                int r = ready(socket, true, deadline, failure);
-                if (r != 1) return r == 0 ? fail("send", "write deadline expired") : false;
-            }
-            record_packet(true, p);
-            return true;
-        }
-        int receive(packet& p, clock_type::time_point deadline)
-        {
-            // Preserve partial packets across nonblocking polls.
-            failure = {};
-            while (used < rx.size())
-            {
-                int n = ::recv(socket, reinterpret_cast<char*>(rx.data() + used),
-                    static_cast<int>(rx.size() - used), 0);
-                if (n > 0) { used += n; continue; }
-                if (n == 0)
-                {
-                    fail("recv", used ? "peer closed with incomplete packet (TCP EOF)" :
-                        "peer closed cleanly (TCP EOF)");
-                    return -1;
-                }
-                int e = socket_error();
-                if (!pending(e) && !interrupted(e))
-                {
-                    fail("recv", "system call failed", e);
-                    return -1;
-                }
-                int r = ready(socket, false, deadline, failure);
-                if (r != 1) return r;
-            }
-            p = rx;
-            used = 0;
-            record_packet(false, p);
-            return 1;
-        }
-    };
-
-    tcp_stream stream;
-    uint64_t next_sync = frame_clocks;
-    bool master_active = false, master_waiting = false;
-    uint8_t master_reply = 0xFF, master_bits = 0;
-    uint8_t slave_byte = 0, slave_bits = 0;
-    uint64_t slave_edge = 0;
-    bool remote_running = false, remote_paused = false, have_remote_time = false;
-    uint32_t previous_remote_stamp = 0;
-    int64_t remote_elapsed = 0;
-    uint64_t local_origin = 0;
-
-    uint32_t stamp() { return static_cast<uint32_t>(clocks / 2) & timestamp_mask; }
-    int64_t normalized_lead()
+    bool fail(const char* operation, const char* detail, int error = 0)
     {
-        return static_cast<int64_t>(clocks / 2 - local_origin) - remote_elapsed;
-    }
-    int64_t raw_stamp_delta()
-    {
-        uint32_t delta = (stamp() - previous_remote_stamp) & timestamp_mask;
-        return delta < 0x40000000u ? static_cast<int64_t>(delta) :
-            static_cast<int64_t>(delta) - 0x80000000LL;
-    }
-    void report_state(const char* label)
-    {
-        if (!trace_level) return;
-        auto now = clock_type::now();
-        std::fprintf(stderr, "[BGB trace] %s host=%.3f ms T=%llu local=%08X",
-            label, elapsed_us(session_start, now) / 1000.0, unum(clocks), unsigned(stamp()));
-        if (have_remote_time)
-        {
-            std::fprintf(stderr, " peer=%08X raw_delta=%lld normalized_lead=%lld (%.3f ms) stamp_age=%.3f ms",
-                unsigned(previous_remote_stamp), num(raw_stamp_delta()), num(normalized_lead()),
-                normalized_lead() * 1000.0 / 2097152.0, elapsed_us(diag.last_stamp, now) / 1000.0);
-        }
-        else std::fprintf(stderr, " peer_timestamp=unknown");
-        if (have_remote_time)
-        {
-            const auto us = elapsed_us(diag.rate_sample, now);
-            if (diag.rate_valid && us > 0)
-            {
-                double scale = 100000000.0 / (static_cast<double>(us) * stamp_frequency);
-                std::fprintf(stderr, " local_rate=%.1f%% peer_stamp_rate=%.1f%%",
-                    (clocks / 2 - diag.rate_local) * scale, (remote_elapsed - diag.rate_remote) * scale);
-            }
-            diag.rate_sample = now;
-            diag.rate_local = clocks / 2;
-            diag.rate_remote = remote_elapsed;
-            diag.rate_valid = true;
-        }
-        std::fprintf(stderr, " running=%d paused=%d waiting=%d master_bits=%u slave_remaining=%u rx_partial=%zu/8",
-            int(remote_running), int(remote_paused), int(master_waiting), unsigned(master_bits),
-            unsigned(slave_bits), stream.used);
-        if (diag.rx) std::fprintf(stderr, " rx_age=%.3f ms", elapsed_us(diag.last_rx, now) / 1000.0);
-        std::fputc('\n', stderr);
-        std::fprintf(stderr, "[BGB trace] packets tx=%llu rx=%llu requests=%llu replies=%llu inactive=%llu "
-            "passive=%llu declined=%llu unexpected=%llu wraps=%llu stale=%llu pace_waits=%llu pace_ms=%.3f\n",
-            unum(diag.tx), unum(diag.rx), unum(diag.master_requests), unum(diag.active_replies),
-            unum(diag.inactive_replies), unum(diag.passive_requests), unum(diag.passive_declines),
-            unum(diag.unexpected_replies), unum(diag.wraps), unum(diag.stale_stamps),
-            unum(diag.pace_waits), diag.pace_us / 1000.0);
-        uint64_t replies = diag.active_replies + diag.inactive_replies;
-        if (replies)
-            std::fprintf(stderr, "[BGB trace] master reply latency last=%.3f ms mean=%.3f ms max=%.3f ms\n",
-                diag.reply_last_us / 1000.0, diag.reply_total_us / 1000.0 / replies, diag.reply_max_us / 1000.0);
-        if (master_waiting)
-            std::fprintf(stderr, "[BGB trace] outstanding master request age=%.3f ms\n",
-                elapsed_us(diag.request_start, now) / 1000.0);
-    }
-    void record_reply(bool inactive)
-    {
-        if (!trace_level) return;
-        if (inactive) ++diag.inactive_replies;
-        else ++diag.active_replies;
-        diag.reply_last_us = elapsed_us(diag.request_start, clock_type::now());
-        diag.reply_total_us += diag.reply_last_us;
-        if (diag.reply_last_us > diag.reply_max_us) diag.reply_max_us = diag.reply_last_us;
-        if (trace_level >= 2)
-            std::fprintf(stderr, "[BGB trace] master reply %s latency=%.3f ms\n",
-                inactive ? "inactive" : "active", diag.reply_last_us / 1000.0);
-    }
-    void reset_state()
-    {
-        clocks = 0; next_sync = frame_clocks;
-        master_active = master_waiting = false; master_bits = 0; master_reply = 0xFF;
-        slave_bits = 0; slave_edge = 0;
-        remote_running = remote_paused = have_remote_time = false;
-        previous_remote_stamp = 0; remote_elapsed = 0; local_origin = 0;
-    }
-    void detach(const char* reason)
-    {
-        if (link_bgb_connected)
-        {
-            std::fprintf(stderr, "[BGB link] %s\n", reason);
-            print_failure(stream.failure);
-            if (stream.used)
-            {
-                std::fprintf(stderr, "[BGB link] incomplete receive: %zu/8 bytes:", stream.used);
-                for (size_t i = 0; i < stream.used; ++i)
-                    std::fprintf(stderr, " %02X", unsigned(stream.rx[i]));
-                std::fputc('\n', stderr);
-            }
-            if (stream.failure.operation && std::strcmp(stream.failure.operation, "send") == 0)
-                std::fprintf(stderr, "[BGB link] incomplete send: %zu/8 bytes\n", stream.sent);
-            report_state("disconnect");
-            dump_history();
-            serial_set_exchange_callback(nullptr);
-            serial_set_control_callback(nullptr);
-            serial_set_console_output(true);
-        }
-        link_bgb_connected = false;
-        stream.close();
-        stream.failure = {};
-        reset_state();
-    }
-    bool send(const packet& p)
-    {
-        if (stream.send(p)) return true;
-        detach("send failed");
+        failure = {operation, detail, error};
         return false;
     }
-    void observe_timestamp(uint32_t value)
+
+    void describe_buffers()
     {
-        if (!have_remote_time)
-        {
-            have_remote_time = true;
-            previous_remote_stamp = value;
-            local_origin = clocks / 2;
-            if (trace_level)
-            {
-                diag.last_stamp = clock_type::now();
-                std::fprintf(stderr, "[BGB trace] timestamp origin local=%08X remote=%08X\n", unsigned(stamp()), unsigned(value));
-            }
-            return;
-        }
-        uint32_t delta = (value - previous_remote_stamp) & timestamp_mask;
-        // Ignore stale/out-of-order stamps (including timestamps far behind).
-        if (delta < 0x40000000u)
-        {
-            if (trace_level)
-            {
-                if (value < previous_remote_stamp) ++diag.wraps;
-                diag.last_stamp = clock_type::now();
-            }
-            remote_elapsed += delta;
-            previous_remote_stamp = value;
-        }
-        else if (trace_level)
-        {
-            ++diag.stale_stamps;
-            if (trace_level >= 2)
-                std::fprintf(stderr, "[BGB trace] ignored stale timestamp prev=%08X new=%08X\n",
-                    unsigned(previous_remote_stamp), unsigned(value));
-        }
+        if (!trace_level) return;
+        // Winsock may return a one-byte boolean. Zero-initialize so the
+        // untouched high bytes cannot turn TRUE into e.g. -255.
+        int nodelay = 0, snd = 0, rcv = 0;
+#ifdef _WIN32
+        int len = sizeof(int);
+#else
+        socklen_t len = sizeof(int);
+#endif
+        if (getsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char*>(&nodelay), &len) != 0) nodelay = -1;
+        else nodelay = nodelay != 0 ? 1 : 0;
+        len = sizeof(int);
+        if (getsockopt(socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&snd), &len) != 0) snd = -1;
+        len = sizeof(int);
+        if (getsockopt(socket, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<char*>(&rcv), &len) != 0) rcv = -1;
+        std::fprintf(stderr, "[BGB trace] TCP_NODELAY=%d SO_SNDBUF=%d SO_RCVBUF=%d (bytes; -1=unknown)\n",
+            nodelay, snd, rcv);
     }
-    void handle(const packet& p)
+
+    bool initialize()
     {
-        switch (p[0])
-        {
-        case status:
-            remote_running = (p[1] & 1) != 0;
-            remote_paused = (p[1] & 2) != 0;
-            if (trace_level)
-                std::fprintf(stderr, "[BGB trace] peer status=0x%02X running=%d paused=%d reconnect=%d\n",
-                    unsigned(p[1]), int(remote_running), int(remote_paused), int((p[1] & 4) != 0));
-            break;
-        case sync1:
-        {
-            observe_timestamp(timestamp(p));
-            if (trace_level) ++diag.passive_requests;
-            uint8_t outgoing = 0xFF;
-            // Only normal-speed DMG transfers. No overlapping byte requests.
-            if (p[2] != 0x81 || master_active || slave_bits ||
-                !serial_get_external_byte(&outgoing))
-            {
-                if (trace_level)
-                {
-                    ++diag.passive_declines;
-                    if (trace_level >= 2)
-                        std::fprintf(stderr, "[BGB trace] passive declined: %s\n",
-                            p[2] != 0x81 ? "unsupported speed/control" : master_active ? "local master active" :
-                            slave_bits ? "previous passive transfer active" : "external port not armed");
-                }
-                send(make_packet(sync3, 1));
-                break;
-            }
-            if (!send(make_packet(sync2, outgoing, 0x80))) break;
-            slave_byte = p[1];
-            slave_bits = 8;
-            slave_edge = clocks + 512;
-            break;
-        }
-        case sync2:
-            if (master_waiting && p[2] == 0x80)
-            {
-                record_reply(false);
-                master_reply = p[1];
-                master_waiting = false;
-            }
-            else if (trace_level) ++diag.unexpected_replies;
-            break;
-        case sync3:
-            if (p[1] == 1 && master_waiting)
-            {
-                record_reply(true);
-                master_reply = 0xFF;
-                master_waiting = false;
-            }
-            else if (p[1] == 0) observe_timestamp(timestamp(p));
-            else if (p[1] == 1 && trace_level) ++diag.unexpected_replies;
-            break;
-        case 109:
-            detach("peer requested disconnect (command 109)");
-            break;
-        default:
-            // Includes optional joypad / unknown command.
-            break;
-        }
-    }
-    bool pump(clock_type::time_point deadline)
-    {
-        packet p{};
-        int r = stream.receive(p, deadline);
-        if (r < 0) { detach("connection lost"); return false; }
-        if (r == 0) return false;
-        handle(p);
-        return link_bgb_connected;
-    }
-    void on_control(uint8_t control, uint8_t outgoing, void*)
-    {
-        if (!link_bgb_connected) return;
-        // A reply has no request ID. Don't mistake a late reply for a new byte.
-        if (master_waiting) { detach("SC changed with unanswered request"); return; }
-        slave_bits = 0;
-        master_active = (control & 0x81) == 0x81;
-        master_bits = 0;
-        master_reply = 0xFF;
-        if (master_active)
-        {
-            master_waiting = true;
-            if (trace_level)
-            {
-                ++diag.master_requests;
-                diag.request_start = clock_type::now();
-            }
-            send(make_packet(sync1, outgoing, 0x81, stamp()));
-        }
-    }
-    bool exchange_bit(bool, void*)
-    {
-        if (!link_bgb_connected || !master_active) return true;
-        auto deadline = clock_type::now() + milliseconds(reply_timeout_ms);
-        while (link_bgb_connected && master_waiting && clock_type::now() < deadline)
-            if (!pump(deadline)) break;
-        if (!link_bgb_connected) return true;
-        if (master_waiting)
-        {
-            std::fprintf(stderr, "[BGB link] reply deadline exceeded (%u ms at first serial edge)\n", reply_timeout_ms);
-            detach("byte reply timed out");
-            return true;
-        }
-        bool bit = (master_reply & (0x80u >> master_bits)) != 0;
-        if (++master_bits == 8) master_active = false;
-        return bit;
-    }
-    bool open(const char* ip, uint16_t port, bool listen_mode, unsigned timeout)
-    {
-        link_bgb_close();
-        begin_diagnostics();
-        if (!ip || !port || !stream.open(ip, port, listen_mode, timeout))
-        {
-            std::fprintf(stderr, "[BGB link] could not open endpoint\n");
-            print_failure(stream.failure);
-            detach("open failed");
-            return false;
-        }
-        // Both endpoints send version first, then confirm the other side.
-        packet v = { {1, 1, 4, 0, 0, 0, 0, 0} };
-        packet peer{};
-        const char* handshake_error = nullptr;
-        if (!stream.send(v)) handshake_error = "sending version";
-        else
-        {
-            int r = stream.receive(peer, clock_type::now() + milliseconds(timeout));
-            if (r != 1) handshake_error = r == 0 ? "version reply timed out" : "receiving version";
-            else if (peer != v) handshake_error = "protocol version mismatch";
-            else if (!stream.send(make_packet(status, 1))) handshake_error = "sending status";
-            else if (!stream.send(make_packet(sync3, 0, 0, stamp()))) handshake_error = "sending timestamp";
-        }
-        if (handshake_error)
-        {
-            std::fprintf(stderr, "[BGB link] handshake failed: %s\n", handshake_error);
-            print_failure(stream.failure);
-            dump_history();
-            detach("handshake failed");
-            return false;
-        }
-        link_bgb_connected = true;
-        serial_set_console_output(false);
-        serial_set_control_callback(on_control);
-        serial_set_exchange_callback(exchange_bit);
-        std::fprintf(stderr, "[BGB link] connected\n");
+#ifdef _WIN32
+        WSADATA data{};
+        int error = WSAStartup(MAKEWORD(2, 2), &data);
+        if (error) return fail("WSAStartup", "initialization failed", error);
+#endif
+        initialized = true;
         return true;
     }
+    void close_peer()
+    {
+        if (socket != bad_socket) close_socket(socket);
+        socket = bad_socket;
+        used = sent = 0;
+    }
+    void close()
+    {
+        close_peer();
+        if (listener != bad_socket) close_socket(listener);
+        listener = bad_socket;
+#ifdef _WIN32
+        if (initialized) WSACleanup();
+#endif
+        initialized = false;
+    }
+    bool prepare_socket(const char* ip, uint16_t port, sockaddr_in& addr)
+    {
+        failure = {};
+        if (!initialize()) return false;
+        addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        int address_result = inet_pton(AF_INET, ip, &addr.sin_addr);
+        if (address_result != 1)
+            return fail("inet_pton", "invalid IPv4 endpoint", address_result < 0 ? socket_error() : 0);
+        socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (socket == bad_socket) return fail("socket", "creation failed", socket_error());
+        if (!nonblocking(socket)) return fail("nonblocking", "configuration failed", socket_error());
+        return true;
+    }
+
+    bool configure_peer()
+    {
+        int one = 1;
+        if (setsockopt(socket, IPPROTO_TCP, TCP_NODELAY,
+            reinterpret_cast<const char*>(&one), sizeof(one)) != 0)
+            return fail("setsockopt(TCP_NODELAY)", "failed", socket_error());
+        describe_buffers();
+        return true;
+    }
+
+    bool start_listener(const char* ip, uint16_t port)
+    {
+        sockaddr_in addr{};
+        if (!prepare_socket(ip, port, addr)) return false;
+        if (::bind(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+            return fail("bind", "failed", socket_error());
+        if (::listen(socket, 1) != 0)
+            return fail("listen", "failed", socket_error());
+        listener = socket;
+        socket = bad_socket;
+        return true;
+    }
+
+    // One nonblocking accept attempt. The listening socket remains open
+    // independently of the current peer, for later connections.
+    // 1 = accepted, 0 = no client, -1 = accept error.
+    int accept_peer()
+    {
+        failure = {};
+        socket_handle peer = ::accept(listener, nullptr, nullptr);
+        if (peer == bad_socket)
+        {
+            int e = socket_error();
+            if (pending(e) || interrupted(e)) return 0;
+#ifdef _WIN32
+            if (e == WSAECONNRESET || e == WSAECONNABORTED) return 0;
+#else
+            if (e == ECONNABORTED) return 0;
+#endif
+            fail("accept", "failed", e);
+            return -1;
+        }
+        socket = peer;
+        used = sent = 0;
+        return 1;
+    }
+
+    // Start one numeric IPv4 connection attempt on a nonblocking socket.
+    // 1 = immediately connected, 0 = pending, -1 = error.
+    int start_connect(const char* ip, uint16_t port)
+    {
+        sockaddr_in addr{};
+        if (!prepare_socket(ip, port, addr)) return -1;
+        if (::connect(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0)
+            return 1;
+        int e = socket_error();
+        if (pending(e) || interrupted(e)) return 0;
+        fail("connect", "failed", e);
+        return -1;
+    }
+
+    // Only poll writability/exceptional status; a writable socket alone
+    // does not imply a successful connect. Check SO_ERROR before starting
+    // the protocol handshake. No positive select timeout is used.
+    int poll_connect()
+    {
+        failure = {};
+        int r = ready(socket, true, clock_type::now(), failure);
+        if (r != 1) return r;
+        int error = 0;
+#ifdef _WIN32
+        int len = sizeof(error);
+#else
+        socklen_t len = sizeof(error);
+#endif
+        if (getsockopt(socket, SOL_SOCKET, SO_ERROR,
+            reinterpret_cast<char*>(&error), &len) != 0)
+        {
+            fail("getsockopt(SO_ERROR)", "failed", socket_error());
+            return -1;
+        }
+        if (error)
+        {
+            fail("connect", "asynchronous connect failed", error);
+            return -1;
+        }
+        return 1;
+    }
+
+    // Handshake-only I/O: at most one socket call per attempt.
+    // Preserve incomplete packets across frames, without select or sleeps.
+    // 1 = complete packet, 0 = would block / partial packet, -1 = error.
+    int try_send(const packet& p)
+    {
+        failure = {};
+#ifdef _WIN32
+        int flags = 0;
+#else
+        int flags = MSG_NOSIGNAL;
+#endif
+        int n = ::send(socket, reinterpret_cast<const char*>(p.data() + sent),
+            static_cast<int>(p.size() - sent), flags);
+        if (n > 0) sent += n;
+        else
+        {
+            if (n == 0) { fail("send", "zero bytes written"); return -1; }
+            int e = socket_error();
+            if (pending(e) || interrupted(e)) return 0;
+            fail("send", "system call failed", e);
+            return -1;
+        }
+        if (sent != p.size()) return 0;
+        record_packet(true, p);
+        sent = 0;
+        return 1;
+    }
+
+    int try_receive(packet& p)
+    {
+        failure = {};
+        int n = ::recv(socket, reinterpret_cast<char*>(rx.data() + used),
+            static_cast<int>(rx.size() - used), 0);
+        if (n > 0) used += n;
+        else
+        {
+            if (n == 0)
+            {
+                fail("recv", used ? "peer closed with incomplete packet (TCP EOF)" :
+                    "peer closed cleanly (TCP EOF)");
+                return -1;
+            }
+            int e = socket_error();
+            if (pending(e) || interrupted(e)) return 0;
+            fail("recv", "system call failed", e);
+            return -1;
+        }
+        if (used != rx.size()) return 0;
+        p = rx;
+        used = 0;
+        record_packet(false, p);
+        return 1;
+    }
+
+    bool send(const packet& p)
+    {
+        auto deadline = clock_type::now() + milliseconds(send_timeout_ms);
+        failure = {};
+        sent = 0;
+        while (sent < p.size())
+        {
+#ifdef _WIN32
+            int flags = 0;
+#else
+            int flags = MSG_NOSIGNAL;
+#endif
+            int n = ::send(socket, reinterpret_cast<const char*>(p.data() + sent),
+                static_cast<int>(p.size() - sent), flags);
+            if (n > 0) { sent += n; continue; }
+            if (n == 0) return fail("send", "zero bytes written");
+            int e = socket_error();
+            if (!pending(e) && !interrupted(e)) return fail("send", "system call failed", e);
+            int r = ready(socket, true, deadline, failure);
+            if (r != 1) return r == 0 ? fail("send", "write deadline expired") : false;
+        }
+        record_packet(true, p);
+        return true;
+    }
+    int receive(packet& p, clock_type::time_point deadline)
+    {
+        // Preserve partial packets across nonblocking polls.
+        failure = {};
+        while (used < rx.size())
+        {
+            int n = ::recv(socket, reinterpret_cast<char*>(rx.data() + used),
+                static_cast<int>(rx.size() - used), 0);
+            if (n > 0) { used += n; continue; }
+            if (n == 0)
+            {
+                fail("recv", used ? "peer closed with incomplete packet (TCP EOF)" :
+                    "peer closed cleanly (TCP EOF)");
+                return -1;
+            }
+            int e = socket_error();
+            if (!pending(e) && !interrupted(e))
+            {
+                fail("recv", "system call failed", e);
+                return -1;
+            }
+            int r = ready(socket, false, deadline, failure);
+            if (r != 1) return r;
+        }
+        p = rx;
+        used = 0;
+        record_packet(false, p);
+        return 1;
+    }
+};
+
+tcp_stream stream;
+enum class handshake_phase { idle, connecting, send_version, receive_version, send_status, send_timestamp };
+handshake_phase handshake = handshake_phase::idle;
+clock_type::time_point connect_deadline{}, handshake_deadline{};
+unsigned handshake_timeout_ms = 10000;
+const packet version_packet = {{1, 1, 4, 0, 0, 0, 0, 0}};
+uint64_t next_sync = frame_clocks;
+bool master_active = false, master_waiting = false;
+bool master_deadline_valid = false;
+clock_type::time_point master_deadline{};
+link_bgb_wait_callback host_wait_callback = nullptr;
+void* host_wait_context = nullptr;
+// A conservative instruction-boundary scheduling hint, not a hardware
+// timing constant. If an instruction still crosses the edge, exchange_bit
+// retains its exact-edge fallback.
+constexpr uint16_t reply_guard_clocks = 64;
+constexpr unsigned max_reply_slice_ms = 2;
+uint8_t master_reply = 0xFF, master_bits = 0;
+uint8_t slave_byte = 0, slave_bits = 0;
+uint64_t slave_edge = 0;
+bool remote_running = false, remote_paused = false, have_remote_time = false;
+uint32_t previous_remote_stamp = 0;
+int64_t remote_elapsed = 0;
+uint64_t local_origin = 0;
+
+uint32_t stamp() { return static_cast<uint32_t>(clocks / 2) & timestamp_mask; }
+int64_t normalized_lead()
+{
+    return static_cast<int64_t>(clocks / 2 - local_origin) - remote_elapsed;
+}
+int64_t raw_stamp_delta()
+{
+    uint32_t delta = (stamp() - previous_remote_stamp) & timestamp_mask;
+    return delta < 0x40000000u ? static_cast<int64_t>(delta) :
+        static_cast<int64_t>(delta) - 0x80000000LL;
+}
+void report_state(const char* label)
+{
+    if (!trace_level) return;
+    auto now = clock_type::now();
+    std::fprintf(stderr, "[BGB trace] %s host=%.3f ms T=%llu local=%08X",
+        label, elapsed_us(session_start, now) / 1000.0, unum(clocks), unsigned(stamp()));
+    if (have_remote_time)
+    {
+        std::fprintf(stderr, " peer=%08X raw_delta=%lld normalized_lead=%lld (%.3f ms) stamp_age=%.3f ms",
+            unsigned(previous_remote_stamp), num(raw_stamp_delta()), num(normalized_lead()),
+            normalized_lead() * 1000.0 / 2097152.0, elapsed_us(diag.last_stamp, now) / 1000.0);
+    }
+    else std::fprintf(stderr, " peer_timestamp=unknown");
+    if (have_remote_time)
+    {
+        const auto us = elapsed_us(diag.rate_sample, now);
+        if (diag.rate_valid && us > 0)
+        {
+            double scale = 100000000.0 / (static_cast<double>(us) * stamp_frequency);
+            std::fprintf(stderr, " local_rate=%.1f%% peer_stamp_rate=%.1f%%",
+                (clocks / 2 - diag.rate_local) * scale, (remote_elapsed - diag.rate_remote) * scale);
+        }
+        diag.rate_sample = now;
+        diag.rate_local = clocks / 2;
+        diag.rate_remote = remote_elapsed;
+        diag.rate_valid = true;
+    }
+    std::fprintf(stderr, " running=%d paused=%d waiting=%d master_bits=%u slave_remaining=%u rx_partial=%zu/8",
+        int(remote_running), int(remote_paused), int(master_waiting), unsigned(master_bits),
+        unsigned(slave_bits), stream.used);
+    if (diag.rx) std::fprintf(stderr, " rx_age=%.3f ms", elapsed_us(diag.last_rx, now) / 1000.0);
+    std::fputc('\n', stderr);
+    std::fprintf(stderr, "[BGB trace] packets tx=%llu rx=%llu requests=%llu replies=%llu inactive=%llu "
+        "passive=%llu declined=%llu unexpected=%llu wraps=%llu stale=%llu pace_waits=%llu pace_ms=%.3f\n",
+        unum(diag.tx), unum(diag.rx), unum(diag.master_requests), unum(diag.active_replies),
+        unum(diag.inactive_replies), unum(diag.passive_requests), unum(diag.passive_declines),
+        unum(diag.unexpected_replies), unum(diag.wraps), unum(diag.stale_stamps),
+        unum(diag.pace_waits), diag.pace_us / 1000.0);
+    uint64_t replies = diag.active_replies + diag.inactive_replies;
+    if (replies)
+        std::fprintf(stderr, "[BGB trace] master reply latency last=%.3f ms mean=%.3f ms max=%.3f ms\n",
+            diag.reply_last_us / 1000.0, diag.reply_total_us / 1000.0 / replies, diag.reply_max_us / 1000.0);
+    if (master_waiting)
+        std::fprintf(stderr, "[BGB trace] outstanding master request age=%.3f ms\n",
+            elapsed_us(diag.request_start, now) / 1000.0);
+}
+void record_reply(bool inactive)
+{
+    if (!trace_level) return;
+    if (inactive) ++diag.inactive_replies;
+    else ++diag.active_replies;
+    diag.reply_last_us = elapsed_us(diag.request_start, clock_type::now());
+    diag.reply_total_us += diag.reply_last_us;
+    if (diag.reply_last_us > diag.reply_max_us) diag.reply_max_us = diag.reply_last_us;
+    if (trace_level >= 2)
+        std::fprintf(stderr, "[BGB trace] master reply %s latency=%.3f ms\n",
+            inactive ? "inactive" : "active", diag.reply_last_us / 1000.0);
+}
+void reset_state()
+{
+    clocks = 0; next_sync = frame_clocks;
+    master_active = master_waiting = master_deadline_valid = false; master_bits = 0; master_reply = 0xFF;
+    slave_bits = 0; slave_edge = 0;
+    remote_running = remote_paused = have_remote_time = false;
+    previous_remote_stamp = 0; remote_elapsed = 0; local_origin = 0;
+}
+void detach(const char* reason, bool keep_listener = true)
+{
+    if (link_bgb_connected)
+    {
+        std::fprintf(stderr, "[BGB link] %s\n", reason);
+        print_failure(stream.failure);
+        if (stream.used)
+        {
+            std::fprintf(stderr, "[BGB link] incomplete receive: %zu/8 bytes:", stream.used);
+            for (size_t i = 0; i < stream.used; ++i)
+                std::fprintf(stderr, " %02X", unsigned(stream.rx[i]));
+            std::fputc('\n', stderr);
+        }
+        if (stream.failure.operation && std::strcmp(stream.failure.operation, "send") == 0)
+            std::fprintf(stderr, "[BGB link] incomplete send: %zu/8 bytes\n", stream.sent);
+        report_state("disconnect");
+        dump_history();
+        serial_set_exchange_callback(nullptr);
+        serial_set_control_callback(nullptr);
+        serial_set_console_output(true);
+    }
+    link_bgb_connected = false;
+    handshake = handshake_phase::idle;
+    if (keep_listener && stream.listener != bad_socket)
+    {
+        stream.close_peer();
+        std::fprintf(stderr, "[BGB link] waiting for next client\n");
+    }
+    else stream.close();
+    stream.failure = {};
+    reset_state();
+}
+bool send(const packet& p)
+{
+    if (stream.send(p)) return true;
+    detach("send failed");
+    return false;
+}
+void observe_timestamp(uint32_t value)
+{
+    if (!have_remote_time)
+    {
+        have_remote_time = true;
+        previous_remote_stamp = value;
+        local_origin = clocks / 2;
+        if (trace_level)
+        {
+            diag.last_stamp = clock_type::now();
+            std::fprintf(stderr, "[BGB trace] timestamp origin local=%08X remote=%08X\n", unsigned(stamp()), unsigned(value));
+        }
+        return;
+    }
+    uint32_t delta = (value - previous_remote_stamp) & timestamp_mask;
+    // Ignore stale/out-of-order stamps (including timestamps far behind).
+    if (delta < 0x40000000u)
+    {
+        if (trace_level)
+        {
+            if (value < previous_remote_stamp) ++diag.wraps;
+            diag.last_stamp = clock_type::now();
+        }
+        remote_elapsed += delta;
+        previous_remote_stamp = value;
+    }
+    else if (trace_level)
+    {
+        ++diag.stale_stamps;
+        if (trace_level >= 2)
+            std::fprintf(stderr, "[BGB trace] ignored stale timestamp prev=%08X new=%08X\n",
+                unsigned(previous_remote_stamp), unsigned(value));
+    }
+}
+void handle(const packet& p)
+{
+    switch (p[0])
+    {
+    case status:
+        remote_running = (p[1] & 1) != 0;
+        remote_paused = (p[1] & 2) != 0;
+        if (trace_level)
+            std::fprintf(stderr, "[BGB trace] peer status=0x%02X running=%d paused=%d reconnect=%d\n",
+                unsigned(p[1]), int(remote_running), int(remote_paused), int((p[1] & 4) != 0));
+        break;
+    case sync1:
+    {
+        observe_timestamp(timestamp(p));
+        if (trace_level) ++diag.passive_requests;
+        uint8_t outgoing = 0xFF;
+        // Only normal-speed DMG transfers. No overlapping byte requests.
+        if (p[2] != 0x81 || master_active || slave_bits ||
+            !serial_get_external_byte(&outgoing))
+        {
+            if (trace_level)
+            {
+                ++diag.passive_declines;
+                if (trace_level >= 2)
+                    std::fprintf(stderr, "[BGB trace] passive declined: %s\n",
+                        p[2] != 0x81 ? "unsupported speed/control" : master_active ? "local master active" :
+                        slave_bits ? "previous passive transfer active" : "external port not armed");
+            }
+            send(make_packet(sync3, 1));
+            break;
+        }
+        if (!send(make_packet(sync2, outgoing, 0x80))) break;
+        slave_byte = p[1];
+        slave_bits = 8;
+        slave_edge = clocks + 512;
+        break;
+    }
+    case sync2:
+        if (master_waiting && p[2] == 0x80)
+        {
+            record_reply(false);
+            master_reply = p[1];
+            master_waiting = false;
+            master_deadline_valid = false;
+        }
+        else if (trace_level) ++diag.unexpected_replies;
+        break;
+    case sync3:
+        if (p[1] == 1 && master_waiting)
+        {
+            record_reply(true);
+            master_reply = 0xFF;
+            master_waiting = false;
+            master_deadline_valid = false;
+        }
+        else if (p[1] == 0) observe_timestamp(timestamp(p));
+        else if (p[1] == 1 && trace_level) ++diag.unexpected_replies;
+        break;
+    case 109:
+        detach("peer requested disconnect (command 109)");
+        break;
+    default:
+        // Includes optional joypad / unknown command.
+        break;
+    }
+}
+bool pump(clock_type::time_point deadline)
+{
+    packet p{};
+    int r = stream.receive(p, deadline);
+    if (r < 0) { detach("connection lost"); return false; }
+    if (r == 0) return false;
+    handle(p);
+    return link_bgb_connected;
+}
+void on_control(uint8_t control, uint8_t outgoing, void*)
+{
+    if (!link_bgb_connected) return;
+    // A reply has no request ID. Don't mistake a late reply for a new byte.
+    if (master_waiting) { detach("SC changed with unanswered request"); return; }
+    slave_bits = 0;
+    master_active = (control & 0x81) == 0x81;
+    master_bits = 0;
+    master_reply = 0xFF;
+    if (master_active)
+    {
+        master_waiting = true;
+        master_deadline_valid = false;
+        if (trace_level)
+        {
+            ++diag.master_requests;
+            diag.request_start = clock_type::now();
+        }
+        send(make_packet(sync1, outgoing, 0x81, stamp()));
+    }
+}
+// Host-side wait only. A single absolute reply deadline is shared by
+// the instruction-boundary poll and the exact-edge fallback. Neither
+// path advances a T-clock or invents an incoming bit.
+bool service_reply(unsigned wait_ms)
+{
+    if (!link_bgb_connected || !master_waiting) return false;
+    auto now = clock_type::now();
+    if (!master_deadline_valid)
+    {
+        master_deadline = now + milliseconds(reply_timeout_ms);
+        master_deadline_valid = true;
+        if (trace_level >= 2)
+            std::fprintf(stderr, "[BGB trace] reply wait started T=%llu guard=%u\n",
+                unum(clocks), unsigned(serial_clocks_until_internal_edge()));
+    }
+    if (wait_ms > max_reply_slice_ms) wait_ms = max_reply_slice_ms;
+    auto slice = now + milliseconds(wait_ms);
+    if (slice > master_deadline) slice = master_deadline;
+
+    // First read may wait a short host-only slice if requested. All
+    // subsequent reads are nonblocking; cap timestamp chatter per poll.
+    for (unsigned i = 0; i < 32 && link_bgb_connected && master_waiting; ++i)
+    {
+        if (clock_type::now() >= master_deadline) break;
+        if (!pump(i == 0 ? slice : clock_type::now())) break;
+    }
+    if (link_bgb_connected && master_waiting && clock_type::now() >= master_deadline)
+    {
+        std::fprintf(stderr, "[BGB link] reply deadline exceeded (%u ms at serial wait boundary)\n", reply_timeout_ms);
+        detach("byte reply timed out");
+    }
+    return link_bgb_connected && master_waiting;
+}
+
+bool exchange_bit(bool, void*)
+{
+    if (!link_bgb_connected || !master_active) return true;
+
+    // A guest may arm SC and reach its first bit edge in the very same
+    // CPU instruction. We cannot return "not ready" to the serial bit
+    // callback: preserve the call stack and exact edge while servicing
+    // socket I/O and, optionally, host events in short slices.
+    while (link_bgb_connected && master_waiting)
+    {
+        // Fast path: consume an already available reply before servicing
+        // the host. This also starts the shared absolute deadline.
+        if (!service_reply(0)) break;
+        if (host_wait_callback && !host_wait_callback(host_wait_context))
+        {
+            detach("reply wait cancelled by host", false);
+            return true;
+        }
+        service_reply(max_reply_slice_ms);
+    }
+    if (!link_bgb_connected) return true;
+
+    bool bit = (master_reply & (0x80u >> master_bits)) != 0;
+    if (++master_bits == 8) master_active = false;
+    return bit;
+}
+void activate_link()
+{
+    handshake = handshake_phase::idle;
+    link_bgb_connected = true;
+    serial_set_console_output(false);
+    serial_set_control_callback(on_control);
+    serial_set_exchange_callback(exchange_bit);
+    std::fprintf(stderr, "[BGB link] connected\n");
+}
+
+void handshake_failed(const char* reason)
+{
+    std::fprintf(stderr, "[BGB link] handshake failed: %s\n", reason);
+    print_failure(stream.failure);
+    if (stream.used)
+        std::fprintf(stderr, "[BGB link] incomplete receive: %zu/8 bytes\n", stream.used);
+    if (stream.sent && stream.sent < version_packet.size())
+        std::fprintf(stderr, "[BGB link] incomplete send: %zu/8 bytes\n", stream.sent);
+    dump_history();
+    detach("handshake failed");
+}
+
+// Advance either TCP peer's handshake without blocking the emulation
+// thread. At most four complete handshake stages per call.
+void poll_handshake()
+{
+    if (clock_type::now() >= handshake_deadline)
+    {
+        handshake_failed("deadline exceeded");
+        return;
+    }
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        int result = 0;
+        const char* operation = "";
+        switch (handshake)
+        {
+        case handshake_phase::send_version:
+            operation = "sending version";
+            result = stream.try_send(version_packet);
+            if (result == 1) handshake = handshake_phase::receive_version;
+            break;
+        case handshake_phase::receive_version:
+        {
+            operation = "receiving version";
+            packet peer{};
+            result = stream.try_receive(peer);
+            if (result == 1)
+            {
+                if (peer != version_packet) { handshake_failed("protocol version mismatch"); return; }
+                handshake = handshake_phase::send_status;
+            }
+            break;
+        }
+        case handshake_phase::send_status:
+            operation = "sending status";
+            result = stream.try_send(make_packet(status, 1));
+            if (result == 1) handshake = handshake_phase::send_timestamp;
+            break;
+        case handshake_phase::send_timestamp:
+            operation = "sending timestamp";
+            result = stream.try_send(make_packet(sync3, 0, 0, stamp()));
+            if (result == 1) { activate_link(); return; }
+            break;
+        case handshake_phase::idle:
+        case handshake_phase::connecting:
+            return;
+        }
+        if (result < 0) { handshake_failed(operation); return; }
+        if (result == 0) return; // resume next frame
+    }
+}
+
+// Once TCP is established, either endpoint follows exactly the same
+// handshake. Establish a fresh link timestamp origin without resetting
+// the emulated Game Boy or installing serial callbacks prematurely.
+bool start_handshake()
+{
+    reset_state();
+    diag = diagnostics{};
+    session_start = last_report = clock_type::now();
+    if (!nonblocking(stream.socket))
+    {
+        stream.fail("nonblocking", "peer socket configuration failed", socket_error());
+        handshake_failed("peer socket configuration");
+        return false;
+    }
+    if (!stream.configure_peer())
+    {
+        handshake_failed("peer socket configuration");
+        return false;
+    }
+    handshake_deadline = clock_type::now() + milliseconds(handshake_timeout_ms);
+    handshake = handshake_phase::send_version;
+    std::fprintf(stderr, "[BGB link] TCP established; handshaking\n");
+    return true;
+}
+
+void connect_failed(const char* reason)
+{
+    std::fprintf(stderr, "[BGB link] connect failed: %s\n", reason);
+    print_failure(stream.failure);
+    dump_history();
+    detach("connect failed", false);
+}
 } // namespace
 
 bool link_bgb_connected = false;
+
 bool link_bgb_connect(const char* ip, uint16_t port, unsigned timeout)
 {
-    return open(ip, port, false, timeout);
+    link_bgb_close();
+    begin_diagnostics();
+    if (!ip || !port || !timeout)
+    {
+        connect_failed("invalid endpoint or timeout");
+        return false;
+    }
+    handshake_timeout_ms = timeout;
+    connect_deadline = clock_type::now() + milliseconds(timeout);
+    int r = stream.start_connect(ip, port);
+    if (r < 0)
+    {
+        connect_failed("could not start endpoint");
+        return false;
+    }
+    std::fprintf(stderr, "[BGB link] connecting to %s:%u (connect/handshake %u ms each)\n",
+        ip, unsigned(port), timeout);
+    if (r == 1) return start_handshake(); // no handshake I/O until frame poll
+    handshake = handshake_phase::connecting;
+    return true;
 }
+
 bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout)
 {
-    return open(ip, port, true, timeout);
+    link_bgb_close();
+    begin_diagnostics();
+    if (!ip || !port || !timeout || !stream.start_listener(ip, port))
+    {
+        std::fprintf(stderr, "[BGB link] could not open listener\n");
+        print_failure(stream.failure);
+        detach("listen failed", false);
+        return false;
+    }
+    handshake_timeout_ms = timeout;
+    std::fprintf(stderr, "[BGB link] listening on %s:%u (no accept timeout; handshake %u ms)\n",
+        ip, unsigned(port), handshake_timeout_ms);
+    return true;
 }
-void link_bgb_close() { detach("closed"); }
+
+link_bgb_state link_bgb_get_state()
+{
+    if (link_bgb_connected) return link_bgb_state::connected;
+    if (handshake == handshake_phase::connecting) return link_bgb_state::connecting;
+    if (handshake != handshake_phase::idle) return link_bgb_state::handshaking;
+    if (stream.listener != bad_socket) return link_bgb_state::listening;
+    return link_bgb_state::disconnected;
+}
+
+// Call once per frame, even when no serial callbacks are installed.
+void link_bgb_poll()
+{
+    if (link_bgb_connected) return;
+
+    if (handshake == handshake_phase::connecting)
+    {
+        if (clock_type::now() >= connect_deadline)
+        {
+            connect_failed("deadline exceeded");
+            return;
+        }
+        int r = stream.poll_connect();
+        if (r == 0) return;
+        if (r < 0)
+        {
+            connect_failed("TCP connection could not be established");
+            return;
+        }
+        if (!start_handshake()) return;
+    }
+    else if (handshake == handshake_phase::idle)
+    {
+        if (stream.listener == bad_socket) return;
+        int r = stream.accept_peer();
+        if (r == 0) return;
+        if (r < 0)
+        {
+            std::fprintf(stderr, "[BGB link] listener failed\n");
+            print_failure(stream.failure);
+            detach("accept failed", false);
+            return;
+        }
+        std::fprintf(stderr, "[BGB link] client accepted\n");
+        if (!start_handshake()) return;
+    }
+
+    poll_handshake();
+}
+
+// Source-compatible alias for the call added to core_on_frame() previously.
+// It now services both inbound and outbound connections.
+void link_bgb_poll_listener() { link_bgb_poll(); }
+
+bool link_bgb_poll_reply(unsigned wait_ms)
+{
+    if (!link_bgb_connected || !master_waiting) return false;
+    uint16_t remaining = serial_clocks_until_internal_edge();
+    if (!remaining || remaining > reply_guard_clocks) return false;
+    return service_reply(wait_ms);
+}
+
+void link_bgb_set_wait_callback(link_bgb_wait_callback callback, void* context)
+{
+    host_wait_callback = callback;
+    host_wait_context = callback ? context : nullptr;
+}
+
+void link_bgb_close() { detach("closed", false); }
 
 bool link_bgb_open_from_environment()
 {
@@ -797,7 +1143,8 @@ bool link_bgb_open_from_environment()
     char* end = nullptr;
     unsigned long port = std::strtoul(digits, &end, 10);
     if (*end || !port || port > 65535) return false;
-    return open(ip, static_cast<uint16_t>(port), listener, 10000);
+    return listener ? link_bgb_listen(ip, static_cast<uint16_t>(port))
+        : link_bgb_connect(ip, static_cast<uint16_t>(port));
 }
 
 void link_bgb_tick()
@@ -818,9 +1165,12 @@ void link_bgb_tick()
     if ((clocks & 255) == 0)
         for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
             if (!pump(clock_type::now())) break;
-    if (!link_bgb_connected || clocks < next_sync) return;
+    if (!link_bgb_connected) return;
+    // Keep the proven ~1 ms timestamp cadence independent of frame pacing.
+    if ((clocks & 4095) == 0)
+        if (!send(make_packet(sync3, 0, 0, stamp()))) return;
+    if (clocks < next_sync) return;
     next_sync += frame_clocks;
-    if (!send(make_packet(sync3, 0, 0, stamp()))) return;
 
     // Coarse, bounded pacing only. A configurable lead window and
     // per-frame wait do not change the serial divider or hardware clocks.

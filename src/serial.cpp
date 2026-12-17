@@ -99,6 +99,14 @@ bool serial_external_clock_pulse(bool incoming, bool* outgoing)
     return true;
 }
 
+// Read-only scheduling hint; never changes the hardware divider.
+uint16_t serial_clocks_until_internal_edge()
+{
+    if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
+        return 0;
+    return static_cast<uint16_t>(512 - serial_clock_counter);
+}
+
 void serial_advance_clocks()
 {
     // Same continuously running 512-T-clock DMG bit period as before.

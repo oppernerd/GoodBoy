@@ -11,6 +11,7 @@
 #include "apu.h"
 #include "dma.h"
 #include "serial.h"
+#include "link_bgb.h"
 #include <chrono>
 #include <thread>
 #include <windows.h>
@@ -63,22 +64,50 @@ int core_init()
 	return 0;
 }
 
+static bool core_link_wait_events(void*)
+{
+	if (core_quit_requested) return false;
+
+	SDL_PumpEvents();
+	if (SDL_HasEvent(SDL_EVENT_QUIT) ||
+		SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED))
+		core_quit_requested = true;
+
+	return !core_quit_requested;
+}
+
 void core_run()
 {
 	cpu_reset();
 	ppu_reset();
 	apu_reset();
-
+	link_bgb_open_from_environment();
+	link_bgb_set_wait_callback(core_link_wait_events);
 	core_time_frame_begin = std::chrono::high_resolution_clock::now();
-
 	while (!core_quit_requested)
 	{
+		if (link_bgb_connected && link_bgb_poll_reply())
+		{
+			// Game Boy time is suspended at an instruction boundary.
+			if (!core_link_wait_events(nullptr))
+			{
+				link_bgb_close();
+				break;
+			}
+
+			// Optional host-only socket receive slice to avoid busy-spinning.
+			// Wake as soon as the socket becomes readable.
+			link_bgb_poll_reply(1);
+			continue;
+		}
 		cpu_tick();
 	}
+	link_bgb_set_wait_callback(nullptr);
 }
 
 void core_shutdown()
 {
+	link_bgb_close();
 	apu_shutdown();
 
 	gfx_destroy(gfx_render_ctx);
@@ -130,6 +159,8 @@ void core_on_frame()
 		}
 	}
 #endif
+	if (!core_quit_requested)
+		link_bgb_poll_listener();
 	auto time_frame_end = std::chrono::high_resolution_clock::now();
 	auto time_elapsed = time_frame_end - core_time_frame_begin;
 	auto sleep_time = std::chrono::nanoseconds((CPU_FRAME_TIME_NS)-time_elapsed.count());
@@ -155,6 +186,8 @@ void core_advance_cpu_clocks(const uint8_t clocks)
 			apu_tick();
 			dma_advance_clocks();
 			serial_advance_clocks();
+			if (link_bgb_connected)
+				link_bgb_tick();
 		}
 #if CORE_TIMING_DEBUG
 		static uint32_t debug_clock_counter = 0;
