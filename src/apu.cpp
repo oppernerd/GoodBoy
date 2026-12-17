@@ -93,9 +93,26 @@ float lpf_alpha = 0.f;
 float prev_sampleL = 0.f;
 float prev_sampleR = 0.f;
 
-float hpf_charge_factor = 0.f;
-float hpf_capacitorL = 0.f;
-float hpf_capacitorR = 0.f;
+// The analog stage is evaluated at the existing four-clock sample rate,
+// before output-rate integration. DAC-off decay is a model approximation:
+// about 50 us, rounded up to 53 internal samples.
+static constexpr uint32_t DAC_DECAY_US = 50;
+static constexpr uint8_t DAC_DECAY_SAMPLES =
+(APU_INTERNAL_SAMPLE_RATE * uint64_t(DAC_DECAY_US) + 999999) / 1000000;
+
+struct apu_dac_state
+{
+	float last_level;
+	uint8_t decay_remaining;
+};
+
+static apu_dac_state apu_dacs[4] = {};
+
+// Use double for the capacitor, since the four-clock charge increment
+// is small. A disconnected capacitor retains its stored charge.
+double hpf_charge_factor = 0.0;
+double hpf_capacitorL = 0.0;
+double hpf_capacitorR = 0.0;
 
 void tick_noise_lfsr();
 float lpf_calculate_alpha(float cutoff_freq, float sample_rate);
@@ -103,6 +120,10 @@ float lpf_process_sample(float input, float alpha, float prev_output);
 
 void apu_init()
 {
+	lpf_alpha = lpf_calculate_alpha(20000.f, (float)APU_SAMPLE_RATE);
+	// DMG charge factor over one four-clock internal sample.
+	hpf_charge_factor = pow(0.999958, 4194304.0 / APU_INTERNAL_SAMPLE_RATE);
+
 	SDL_AudioSpec spec = {};
 	spec.channels = 2;
 	spec.format = SDL_AUDIO_F32;
@@ -114,12 +135,6 @@ void apu_init()
 		return;
 	}
 	SDL_ResumeAudioStreamDevice(apu_stream);
-	lpf_alpha = lpf_calculate_alpha(20000.f, (float)APU_SAMPLE_RATE);
-
-	hpf_charge_factor = powf(
-		0.999958f,
-		4194304.f / (float)APU_SAMPLE_RATE
-	);
 }
 
 void apu_reset()
@@ -146,7 +161,8 @@ void apu_reset()
 	sq1_sweep_enabled = false;
 	noise_prng = 0x7FFF;
 	prev_sampleL = prev_sampleR = 0.f;
-	hpf_capacitorL = hpf_capacitorR = 0.f;
+	hpf_capacitorL = hpf_capacitorR = 0.0;
+	memset(apu_dacs, 0, sizeof(apu_dacs));
 #if CORE_RENDER_APU_DEBUG
 	raw_buffer_index = 0;
 #endif
@@ -182,17 +198,34 @@ static bool debug_mute_wave = false;
 static bool debug_mute_noise = false;
 
 
-// High pass filter: a basic capacitor as implemented on the DMG, prevents popping from DC offset
-static inline float hpf_process_sample(
-	const float input,
-	const float charge_factor,
-	float& capacitor)
+// A shutdown ramps the last actual analog level towards zero rather
+// than treating the now-disabled generator's digital zero as +1.
+// Power-on uses the normal transfer function immediately.
+static inline float apu_dac_sample(apu_dac_state& dac,
+	const uint8_t value, const bool powered)
 {
-	const float output = input - capacitor;
+	if (powered)
+	{
+		dac.last_level = apu_dac_convert(value, true);
+		dac.decay_remaining = DAC_DECAY_SAMPLES;
+		return dac.last_level;
+	}
 
-	capacitor = input - output * charge_factor;
+	if (dac.decay_remaining == 0)
+		return 0.f;
 
-	return output;
+	// Linear finite fade, with a precise zero at its end.
+	const float gain = --dac.decay_remaining * (1.f / DAC_DECAY_SAMPLES);
+	return dac.last_level * gain;
+}
+
+// DMG coupling capacitor. This runs only while at least one DAC is
+// electrically enabled (independent of NR51 routing or channel status).
+static inline float hpf_process_sample(const float input, double& capacitor)
+{
+	const double output = input - capacitor;
+	capacitor += output * (1.0 - hpf_charge_factor);
+	return static_cast<float>(output);
 }
 
 // Low-pass filter to attenuate high frequencies.
@@ -347,10 +380,15 @@ void apu_tick()
 		float sampleL = 0.f;
 		float sampleR = 0.f;
 
-		const float sq1_sample = apu_dac_convert(sq1_sample_latest, SQ1_DAC_POWER);
-		const float sq2_sample = apu_dac_convert(sq2_sample_latest, SQ2_DAC_POWER);
-		const float wave_sample = apu_dac_convert(wave_sample_latest, WAVE_DAC_POWER);
-		const float noise_sample = apu_dac_convert(noise_sample_latest, NOISE_DAC_POWER);
+		const bool sq1_powered = SQ1_DAC_POWER;
+		const bool sq2_powered = SQ2_DAC_POWER;
+		const bool wave_powered = WAVE_DAC_POWER;
+		const bool noise_powered = NOISE_DAC_POWER;
+
+		const float sq1_sample = apu_dac_sample(apu_dacs[0], sq1_sample_latest, sq1_powered);
+		const float sq2_sample = apu_dac_sample(apu_dacs[1], sq2_sample_latest, sq2_powered);
+		const float wave_sample = apu_dac_sample(apu_dacs[2], wave_sample_latest, wave_powered);
+		const float noise_sample = apu_dac_sample(apu_dacs[3], noise_sample_latest, noise_powered);
 
 		if (!debug_mute_sq1)
 		{
@@ -376,12 +414,25 @@ void apu_tick()
 			if (APU_ENABLE_NOISE_RIGHT) sampleR += noise_sample;
 		}
 
-		const float volL = (APU_VOLUME_LEFT + 1) / 8.f;
-		const float volR = (APU_VOLUME_RIGHT + 1) / 8.f;
+		// The last DAC switching off disconnects both sides of the
+		// mixer immediately. No charging occurs in that interval.
+		const bool mixer_connected = APU_POWER_STATUS &&
+			(sq1_powered || sq2_powered || wave_powered || noise_powered);
 
-		// Integrate the stereo signal over each output sample interval.
-		sampleL = APU_POWER_STATUS ? sampleL * volL / 4.f : 0.f;
-		sampleR = APU_POWER_STATUS ? sampleR * volR / 4.f : 0.f;
+		if (mixer_connected)
+		{
+			const float volL = (APU_VOLUME_LEFT + 1) / 8.f;
+			const float volR = (APU_VOLUME_RIGHT + 1) / 8.f;
+			sampleL = hpf_process_sample(sampleL * volL / 4.f, hpf_capacitorL);
+			sampleR = hpf_process_sample(sampleR * volR / 4.f, hpf_capacitorR);
+		}
+		else
+		{
+			sampleL = sampleR = 0.f;
+		}
+
+		// Integrate the already high-pass-filtered signal over each
+		// output interval, including DAC transitions within that interval.
 
 		const uint32_t remaining =
 			APU_INTERNAL_SAMPLE_RATE - apu_out_accumulator;
@@ -434,24 +485,14 @@ void apu_on_frame_end()
 		const float sampleL = apu_out_samples[i * 2];
 		const float sampleR = apu_out_samples[i * 2 + 1];
 
-		const float filteredL = hpf_process_sample(
-			sampleL,
-			hpf_charge_factor,
-			hpf_capacitorL
-		);
-
-		const float filteredR = hpf_process_sample(
-			sampleR,
-			hpf_charge_factor,
-			hpf_capacitorR
-		);
-
+		// The DMG high-pass stage has already run at the internal rate.
+		// Retain the output-rate low-pass stage.
 		prev_sampleL = lpf_process_sample(
-			filteredL, lpf_alpha, prev_sampleL
+			sampleL, lpf_alpha, prev_sampleL
 		);
 
 		prev_sampleR = lpf_process_sample(
-			filteredR, lpf_alpha, prev_sampleR
+			sampleR, lpf_alpha, prev_sampleR
 		);
 
 		apu_out_samples[i * 2] = prev_sampleL;
@@ -874,7 +915,7 @@ void apu_write(uint16_t addr, uint8_t value)
 			SET_APU_STATUS_SQ2(0);
 	}
 	else if (addr == 0xFF14)
-	{	
+	{
 		const bool length_enable_prev = SQ1_LENGTH_ENABLE;
 
 		audio_registers->nr1[4] = value;
@@ -1073,7 +1114,7 @@ void apu_write(uint16_t addr, uint8_t value)
 
 		if (!NOISE_DAC_POWER)
 			SET_APU_STATUS_NOISE(0);
-			}
+	}
 	else if (addr == 0xFF22)
 	{
 		audio_registers->nr4[3] = value;

@@ -2,12 +2,12 @@
 #include <stdint.h>
 
 // A powered DMG DAC maps digital 0..15 to analog +1..-1.
-// An unpowered DAC tends to analog zero; approximate the fade as immediate.
+// This is the static transfer function; decay is handled in the analog mixer.
 static constexpr float apu_dac_convert(const uint8_t value, const bool powered)
 {
-    return powered
-        ? 1.f - (static_cast<float>(value) / 15.f) * 2.f
-        : 0.f;
+	return powered
+		? 1.f - (static_cast<float>(value) / 15.f) * 2.f
+		: 0.f;
 }
 
 #define APU_VOLUME_LEFT ((audio_registers->nr5[0] & 0b01110000) >> 4)
