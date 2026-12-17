@@ -48,7 +48,7 @@ SDL_AudioStream* apu_stream = NULL;
 #endif
 
 #ifndef CORE_AUDIO_QUEUE_LOG
-#define CORE_AUDIO_QUEUE_LOG 1
+#define CORE_AUDIO_QUEUE_LOG 0
 #endif
 
 static constexpr double audio_queue_target_seconds = 0.040;
