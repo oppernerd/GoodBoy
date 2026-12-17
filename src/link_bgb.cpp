@@ -243,7 +243,8 @@ uint32_t timestamp(const packet& p)
 }
 
 // 1 = ready, 0 = timeout, -1 = error. Use one absolute deadline.
-int ready(socket_handle s, bool write, clock_type::time_point deadline, socket_failure& failure)
+int ready(socket_handle s, bool write, clock_type::time_point deadline, socket_failure& failure,
+    bool also_read = false)
 {
 #ifndef _WIN32
     if (s >= FD_SETSIZE)
@@ -259,13 +260,14 @@ int ready(socket_handle s, bool write, clock_type::time_point deadline, socket_f
         timeval tv{};
         tv.tv_sec = static_cast<long>(us / 1000000);
         tv.tv_usec = static_cast<long>(us % 1000000);
-        fd_set fds, errors;
-        FD_ZERO(&fds); FD_SET(s, &fds);
+        fd_set readers, writers, errors;
+        FD_ZERO(&readers); FD_SET(s, &readers);
+        FD_ZERO(&writers); FD_SET(s, &writers);
         FD_ZERO(&errors); FD_SET(s, &errors);
 #ifdef _WIN32
-        int n = select(0, write ? nullptr : &fds, write ? &fds : nullptr, &errors, &tv);
+        int n = select(0, (write && !also_read) ? nullptr : &readers, write ? &writers : nullptr, &errors, &tv);
 #else
-        int n = select(s + 1, write ? nullptr : &fds, write ? &fds : nullptr, &errors, &tv);
+        int n = select(s + 1, (write && !also_read) ? nullptr : &readers, write ? &writers : nullptr, &errors, &tv);
 #endif
         if (n >= 0)
         {
@@ -303,6 +305,23 @@ struct tcp_stream
     size_t used = 0;
     size_t sent = 0;
     socket_failure failure{};
+
+    // Established connection only. A packet owns its original wire
+    // timestamp, even if TCP cannot accept it immediately.
+    struct queued_packet
+    {
+        packet bytes{};
+        clock_type::time_point enqueued{};
+    };
+    static constexpr size_t tx_capacity = 64;
+    std::array<queued_packet, tx_capacity> tx{};
+    size_t tx_head = 0, tx_count = 0, tx_offset = 0, tx_high_water = 0;
+    uint64_t tx_would_block = 0, tx_partial = 0;
+
+    clock_type::time_point tx_deadline() const
+    {
+        return tx[tx_head].enqueued + milliseconds(send_timeout_ms);
+    }
 
     bool fail(const char* operation, const char* detail, int error = 0)
     {
@@ -346,6 +365,8 @@ struct tcp_stream
         if (socket != bad_socket) close_socket(socket);
         socket = bad_socket;
         used = sent = 0;
+        tx_head = tx_count = tx_offset = tx_high_water = 0;
+        tx_would_block = tx_partial = 0;
     }
     void close()
     {
@@ -516,59 +537,60 @@ struct tcp_stream
         return 1;
     }
 
-    bool send(const packet& p)
+    bool enqueue(const packet& p)
     {
-        auto deadline = clock_type::now() + milliseconds(send_timeout_ms);
+        if (tx_count == tx_capacity)
+            return fail("send", "outgoing packet queue full");
+        tx[(tx_head + tx_count) % tx_capacity] = {p, clock_type::now()};
+        ++tx_count;
+        if (tx_count > tx_high_water) tx_high_water = tx_count;
+        return true;
+    }
+
+    // Never wait for socket writability here. Bound work even if many
+    // packets can be sent at once. Preserve the head's byte offset.
+    // -1 = fatal error, 0 = no progress, 1 = at least one byte written.
+    int flush_tx()
+    {
+        if (!tx_count) return 0;
         failure = {};
-        sent = 0;
-        while (sent < p.size())
+        bool progress = false;
+        for (unsigned attempt = 0; attempt < 8 && tx_count; ++attempt)
         {
+            if (clock_type::now() >= tx_deadline())
+            {
+                fail("send", "queued packet write deadline expired");
+                return -1;
+            }
+            const auto& p = tx[tx_head].bytes;
 #ifdef _WIN32
             int flags = 0;
 #else
             int flags = MSG_NOSIGNAL;
 #endif
-            int n = ::send(socket, reinterpret_cast<const char*>(p.data() + sent),
-                static_cast<int>(p.size() - sent), flags);
-            if (n > 0) { sent += n; continue; }
-            if (n == 0) return fail("send", "zero bytes written");
-            int e = socket_error();
-            if (!pending(e) && !interrupted(e)) return fail("send", "system call failed", e);
-            int r = ready(socket, true, deadline, failure);
-            if (r != 1) return r == 0 ? fail("send", "write deadline expired") : false;
-        }
-        record_packet(true, p);
-        return true;
-    }
-    int receive(packet& p, clock_type::time_point deadline)
-    {
-        // Preserve partial packets across nonblocking polls.
-        failure = {};
-        while (used < rx.size())
-        {
-            int n = ::recv(socket, reinterpret_cast<char*>(rx.data() + used),
-                static_cast<int>(rx.size() - used), 0);
-            if (n > 0) { used += n; continue; }
-            if (n == 0)
+            const int n = ::send(socket, reinterpret_cast<const char*>(p.data() + tx_offset),
+                static_cast<int>(p.size() - tx_offset), flags);
+            if (n > 0)
             {
-                fail("recv", used ? "peer closed with incomplete packet (TCP EOF)" :
-                    "peer closed cleanly (TCP EOF)");
-                return -1;
+                progress = true;
+                tx_offset += static_cast<size_t>(n);
+                if (tx_offset != p.size()) { ++tx_partial; continue; }
+                record_packet(true, p);
+                tx_offset = 0;
+                tx_head = (tx_head + 1) % tx_capacity;
+                --tx_count;
+                continue;
             }
-            int e = socket_error();
-            if (!pending(e) && !interrupted(e))
-            {
-                fail("recv", "system call failed", e);
-                return -1;
-            }
-            int r = ready(socket, false, deadline, failure);
-            if (r != 1) return r;
+            if (n == 0) { fail("send", "zero bytes written"); return -1; }
+            const int e = socket_error();
+            if (interrupted(e)) continue;
+            if (pending(e)) { ++tx_would_block; break; }
+            fail("send", "system call failed", e);
+            return -1;
         }
-        p = rx;
-        used = 0;
-        record_packet(false, p);
-        return 1;
+        return progress ? 1 : 0;
     }
+
 };
 
 tcp_stream stream;
@@ -637,6 +659,12 @@ void report_state(const char* label)
     std::fprintf(stderr, " running=%d paused=%d waiting=%d master_bits=%u slave_remaining=%u rx_partial=%zu/8",
         int(remote_running), int(remote_paused), int(master_waiting), unsigned(master_bits),
         unsigned(slave_bits), stream.used);
+    std::fprintf(stderr, " tx_queue=%zu/%zu tx_high_water=%zu tx_partial=%zu/8 tx_would_block=%llu tx_short_writes=%llu",
+        stream.tx_count, tcp_stream::tx_capacity, stream.tx_high_water, stream.tx_offset,
+        unum(stream.tx_would_block), unum(stream.tx_partial));
+    if (stream.tx_count)
+        std::fprintf(stderr, " tx_oldest_age=%.3f ms",
+            elapsed_us(stream.tx[stream.tx_head].enqueued, now) / 1000.0);
     if (diag.rx) std::fprintf(stderr, " rx_age=%.3f ms", elapsed_us(diag.last_rx, now) / 1000.0);
     std::fputc('\n', stderr);
     std::fprintf(stderr, "[BGB trace] packets tx=%llu rx=%llu requests=%llu replies=%llu inactive=%llu "
@@ -686,8 +714,9 @@ void detach(const char* reason, bool keep_listener = true)
                 std::fprintf(stderr, " %02X", unsigned(stream.rx[i]));
             std::fputc('\n', stderr);
         }
-        if (stream.failure.operation && std::strcmp(stream.failure.operation, "send") == 0)
-            std::fprintf(stderr, "[BGB link] incomplete send: %zu/8 bytes\n", stream.sent);
+        if (stream.tx_count)
+            std::fprintf(stderr, "[BGB link] unsent queue: %zu packet(s), head offset=%zu/8 bytes\n",
+                stream.tx_count, stream.tx_offset);
         report_state("disconnect");
         dump_history();
         serial_set_exchange_callback(nullptr);
@@ -705,11 +734,24 @@ void detach(const char* reason, bool keep_listener = true)
     stream.failure = {};
     reset_state();
 }
+int flush_outgoing()
+{
+    int r = stream.flush_tx();
+    if (r < 0) detach("send failed");
+    return r;
+}
 bool send(const packet& p)
 {
-    if (stream.send(p)) return true;
-    detach("send failed");
-    return false;
+    // Give a full queue one last nonblocking drain attempt before
+    // failing the link; never overwrite a packet or reorder the stream.
+    if (stream.tx_count == tcp_stream::tx_capacity && flush_outgoing() < 0)
+        return false;
+    if (!stream.enqueue(p))
+    {
+        detach("send failed");
+        return false;
+    }
+    return flush_outgoing() >= 0;
 }
 void observe_timestamp(uint32_t value)
 {
@@ -813,12 +855,33 @@ void handle(const packet& p)
 }
 bool pump(clock_type::time_point deadline)
 {
-    packet p{};
-    int r = stream.receive(p, deadline);
-    if (r < 0) { detach("connection lost"); return false; }
-    if (r == 0) return false;
-    handle(p);
-    return link_bgb_connected;
+    // While the guest waits for a reply or pacing, writes must remain
+    // serviceable too: the peer may still be waiting for our request.
+    // No additional positive wait is introduced by this queue.
+    for (;;)
+    {
+        int written = flush_outgoing();
+        if (written < 0) return false;
+        packet p{};
+        const size_t before = stream.used;
+        int r = stream.try_receive(p);
+        if (r < 0) { detach("connection lost"); return false; }
+        if (r == 1) { handle(p); return link_bgb_connected; }
+        if (written || stream.used != before) return true;
+        if (clock_type::now() >= deadline) return false;
+
+        auto until = deadline;
+        const bool want_write = stream.tx_count != 0;
+        if (want_write && stream.tx_deadline() < until) until = stream.tx_deadline();
+        r = ready(stream.socket, want_write, until, stream.failure, want_write);
+        if (r < 0) { detach("connection lost"); return false; }
+        if (r == 0)
+        {
+            // A queued packet's own timeout may be earlier than this poll.
+            flush_outgoing();
+            return false;
+        }
+    }
 }
 void on_control(uint8_t control, uint8_t outgoing, void*)
 {
@@ -1063,7 +1126,11 @@ link_bgb_state link_bgb_get_state()
 // Call once per frame, even when no serial callbacks are installed.
 void link_bgb_poll()
 {
-    if (link_bgb_connected) return;
+    if (link_bgb_connected)
+    {
+        flush_outgoing();
+        return;
+    }
 
     if (handshake == handshake_phase::connecting)
     {
