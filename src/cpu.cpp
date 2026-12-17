@@ -6,7 +6,6 @@
 #include "timer.h"
 #include "interrupts.h"
 #include "debug_log.h"
-#include "dma.h"
 
 #include <stdio.h>
 
@@ -47,60 +46,81 @@ void cpu_flush_pending_clocks()
 		core_advance_cpu_clocks(clocks);
 }
 
-uint8_t cpu_read_pc_mcycle(const uint8_t mcycles)
+// PC advances at the bus sample, never at the start of the M-cycle.
+// Keep this CPU-side side effect separate from the bus timing policy.
+template<cpu_bus_read_kind kind>
+static inline uint8_t cpu_sample_read(const uint16_t addr)
+{
+	if (kind == cpu_bus_read_kind::pc_operand)
+		return memory_bus_read(cpu_registers.pc++);
+
+	return memory_bus_read(addr);
+}
+
+template<cpu_bus_read_kind kind>
+static inline uint8_t cpu_execute_read_mcycle(
+	uint16_t addr, const uint8_t mcycles, const bool idu)
 {
 	cpu_flush_pending_clocks();
 
-	if (mcycles == 0)
-	{
-		if ((cpu_registers.pc & 0xFF00) == 0xFE00)
-		{
-			ppu_oam_bus_conflict(
-				cpu_registers.pc,
-				ppu_oam_access::read_idu);
-		}
+	if (kind == cpu_bus_read_kind::pc_operand)
+		addr = cpu_registers.pc;
 
-		return memory_bus_read(cpu_registers.pc++);
+	const bool oam = (addr & 0xFF00) == 0xFE00;
+	uint8_t prefix_clocks = 0;
+
+	// Preserve the existing clock boundaries before the final M-cycle.
+	// The OAM conflict belongs to the start of that final cycle.
+	if (mcycles > 1)
+	{
+		prefix_clocks = (mcycles - 1) * 4;
+		if (kind == cpu_bus_read_kind::data || oam)
+		{
+			core_advance_cpu_clocks(prefix_clocks);
+			prefix_clocks = 0;
+		}
 	}
 
-	const uint16_t addr = cpu_registers.pc;
-
-	const bool stable_memory =
-		addr < 0x8000 ||
-		(addr >= 0xC000 && addr < 0xFE00) ||
-		(addr >= 0xFF80 && addr < 0xFFFF);
-
-	if (!cpu_early_ppu_write_phase ||
-		!stable_memory ||
-		dma_active)
+	if (oam)
 	{
-		if ((addr & 0xFF00) == 0xFE00)
-		{
-			if (mcycles > 1)
-				core_advance_cpu_clocks((mcycles - 1) * 4);
-
-			ppu_oam_bus_conflict(
-				addr,
-				ppu_oam_access::read_idu);
-
-			core_advance_cpu_clocks(4);
-		}
-		else
-		{
-			core_advance_cpu_clocks(mcycles * 4);
-		}
-
-		return memory_bus_read(cpu_registers.pc++);
+		ppu_oam_bus_conflict(addr,
+			idu ? ppu_oam_access::read_idu : ppu_oam_access::read);
 	}
 
-	core_advance_cpu_clocks(mcycles * 4 - 2);
+	if (!mcycles)
+		return cpu_sample_read<kind>(addr);
 
-	const uint8_t value =
-		memory_bus_read(cpu_registers.pc++);
+	const auto phase = memory_bus_plan_cpu_read(
+		addr, kind, cpu_early_ppu_write_phase);
 
-	cpu_pending_fetch_clocks = 2;
+	if (phase == cpu_bus_read_phase::end_of_cycle)
+	{
+		core_advance_cpu_clocks(prefix_clocks + 4);
+		return cpu_sample_read<kind>(addr);
+	}
+
+	core_advance_cpu_clocks(prefix_clocks + 2);
+	const uint8_t value = cpu_sample_read<kind>(addr);
+
+	if (phase == cpu_bus_read_phase::mid_cycle_retain)
+		cpu_pending_fetch_clocks = 2;
+	else
+		core_advance_cpu_clocks(2);
 
 	return value;
+}
+
+uint8_t cpu_read_mcycle(const uint16_t addr,
+	const uint8_t mcycles, const bool idu)
+{
+	return cpu_execute_read_mcycle<cpu_bus_read_kind::data>(
+		addr, mcycles, idu);
+}
+
+uint8_t cpu_read_pc_mcycle(const uint8_t mcycles)
+{
+	return cpu_execute_read_mcycle<cpu_bus_read_kind::pc_operand>(
+		0, mcycles, true);
 }
 
 static inline void cpu_write_t4(const uint16_t addr, const uint8_t value)

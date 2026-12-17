@@ -22,43 +22,9 @@ static inline void cpu_advance_mcycles(const uint8_t mcycles = 1)
         core_advance_cpu_clocks(mcycles * 4);
 }
 
-static inline uint8_t cpu_read_mcycle(
-    const uint16_t addr,
-    const uint8_t mcycles = 1,
-    const bool idu = false)
-{
-    cpu_flush_pending_clocks();
-
-    if (mcycles > 1)
-        core_advance_cpu_clocks((mcycles - 1) * 4);
-
-    if ((addr & 0xFF00) == 0xFE00)
-    {
-        ppu_oam_bus_conflict(
-            addr,
-            idu
-            ? ppu_oam_access::read_idu
-            : ppu_oam_access::read);
-    }
-
-    // IF data is sampled before the end-of-cycle interrupt poll.
-    // Finish the full M-cycle after taking the bus sample.
-    if (mcycles && addr == ADDR_IO_IF)
-    {
-        core_advance_cpu_clocks(2);
-
-        const uint8_t value = memory_bus_read(addr);
-
-        core_advance_cpu_clocks(2);
-
-        return value;
-    }
-
-    if (mcycles)
-        core_advance_cpu_clocks(4);
-
-    return memory_bus_read(addr);
-}
+// CPU-side read scheduling is shared with PC operand reads.
+uint8_t cpu_read_mcycle(const uint16_t addr,
+    const uint8_t mcycles = 1, const bool idu = false);
 
 static inline uint8_t cpu_read_sp_mcycle(
     const bool idu = false)
