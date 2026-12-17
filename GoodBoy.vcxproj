@@ -157,6 +157,7 @@
     <ClCompile Include="src\gfx.cpp" />
     <ClCompile Include="src\interrupts.cpp" />
     <ClCompile Include="src\joypad.cpp" />
+    <ClCompile Include="src\link_bgb.cpp" />
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\memory_bus.cpp" />
     <ClCompile Include="src\ppu.cpp" />
@@ -178,6 +179,7 @@
     <ClInclude Include="src\gfx.h" />
     <ClInclude Include="src\interrupts.h" />
     <ClInclude Include="src\joypad.h" />
+    <ClInclude Include="src\link_bgb.h" />
     <ClInclude Include="src\memory_bus.h" />
     <ClInclude Include="src\ppu.h" />
     <ClInclude Include="src\rtc.h" />

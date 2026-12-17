@@ -1,5 +1,31 @@
 #pragma once
 #include <stdint.h>
+
 void serial_init();
 void serial_advance_clocks();
 void serial_on_sc_write(uint8_t value);
+
+// Internal clock: exchange one bit with an optional attached endpoint.
+// The callback receives the actual outgoing SB bit before SB is shifted.
+// Return the incoming bit. nullptr restores the disconnected high input.
+// Call and configure this on the emulation thread; do not reenter serial.
+using serial_exchange_bit_callback = bool (*)(bool outgoing, void* context);
+void serial_set_exchange_callback(serial_exchange_bit_callback callback,
+    void* context = nullptr);
+
+// External clock: one completed incoming bit. Returns false if the port
+// isn't armed in external-clock mode; outgoing is untouched in that case.
+// The optional outgoing bit is captured before the same shift.
+bool serial_external_clock_pulse(bool incoming, bool* outgoing = nullptr);
+
+// Keep the existing Blargg console output by default, but allow a test
+// endpoint or a future link frontend to suppress it.
+void serial_set_console_output(bool enabled);
+
+// Notify an endpoint of SC writes after the hardware state is updated.
+// The endpoint may inspect the byte, but must not reenter serial hardware.
+using serial_control_callback = void (*)(uint8_t control, uint8_t outgoing, void* context);
+void serial_set_control_callback(serial_control_callback callback, void* context = nullptr);
+
+// Snapshot the outgoing byte only when a fresh external-clock transfer is armed.
+bool serial_get_external_byte(uint8_t* outgoing);
