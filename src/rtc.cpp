@@ -7,11 +7,13 @@
 uint8_t live[5] = {};
 uint8_t latched[5] = {};
 uint8_t previous_latch = 0xFF;
-uint64_t last_update = 0;
+// Runtime time is monotonic; only persisted timestamps use wall time.
+using rtc_clock = std::chrono::steady_clock;
+static rtc_clock::time_point last_update;
 constexpr uint64_t day_seconds = 86400;
 constexpr uint64_t cycle_seconds = 512 * day_seconds;
 
-uint64_t now_seconds()
+static uint64_t wall_seconds()
 {
 	const auto n = std::chrono::duration_cast<std::chrono::seconds>(
 		std::chrono::system_clock::now().time_since_epoch()).count();
@@ -96,15 +98,20 @@ void rtc_init()
 	std::memset(live, 0, sizeof(live));
 	std::memset(latched, 0, sizeof(latched));
 	previous_latch = 0xFF;
-	last_update = now_seconds();
+	last_update = rtc_clock::now();
 }
 
 void rtc_update()
 {
-	const uint64_t now = now_seconds();
-	if (now >= last_update) 
-		advance(now - last_update);
-	last_update = now;
+	const auto now = rtc_clock::now();
+	const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+		now - last_update);
+	if (elapsed.count() > 0)
+	{
+		advance(static_cast<uint64_t>(elapsed.count()));
+		// Retain the fractional second across updates (even when halted).
+		last_update += elapsed;
+	}
 }
 
 uint8_t rtc_read(uint8_t reg)
@@ -162,12 +169,13 @@ bool rtc_save()
 	make_rtc_path(current_rom, rtc_path, sizeof(rtc_path));
 	printf("Saving RTC state: %s\n", rtc_path);
 	rtc_update();
+	const uint64_t stamp = wall_seconds();
 	uint8_t data[23] = { 'G','B','R',1 };
 	memcpy(data + 4, live, 5);
 	memcpy(data + 9, latched, 5);
 	data[14] = previous_latch;
 	for (unsigned i = 0; i < 8; ++i)
-		data[15 + i] = static_cast<uint8_t>(last_update >> (8 * i));
+		data[15 + i] = static_cast<uint8_t>(stamp >> (8 * i));
 	std::ofstream file(rtc_path, std::ios::binary | std::ios::trunc);
 	if (!file.write(reinterpret_cast<const char*>(data), sizeof(data))) return false;
 	file.close();
@@ -221,10 +229,14 @@ bool rtc_load()
 	std::memcpy(latched, data + 9, 5);
 
 	previous_latch = data[14];
-	last_update = stamp;
+	// Account for elapsed offline time using the saved Unix timestamp.
+	// A backwards wall-clock adjustment does not rewind the cartridge.
+	const uint64_t now = wall_seconds();
+	if (now >= stamp)
+		advance(now - stamp);
 
-	// Account for elapsed offline time.
-	rtc_update();
+	// Runtime updates are independent of subsequent wall-clock changes.
+	last_update = rtc_clock::now();
 
 	return true;
 }
