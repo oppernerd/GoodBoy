@@ -2,6 +2,7 @@
 #include <chrono>
 #include <fstream>
 #include <cstring>
+#include <cstdio>
 #include <windows.h>
 	
 uint8_t live[5] = {};
@@ -10,6 +11,7 @@ uint8_t previous_latch = 0xFF;
 // Runtime time is monotonic; only persisted timestamps use wall time.
 using rtc_clock = std::chrono::steady_clock;
 static rtc_clock::time_point last_update;
+// Elapsed divider time, independent of the host-clock sampling anchor.
 static rtc_clock::duration fractional{};
 constexpr uint64_t day_seconds = 86400;
 constexpr uint64_t cycle_seconds = 512 * day_seconds;
@@ -100,6 +102,7 @@ void rtc_init()
 	std::memset(latched, 0, sizeof(latched));
 	previous_latch = 0xFF;
 	last_update = rtc_clock::now();
+	fractional = {};
 }
 
 void rtc_update()
@@ -108,15 +111,12 @@ void rtc_update()
 	const auto elapsed = now - last_update;
 	last_update = now;
 
+	// Discard time spent halted, but preserve the divider phase.
 	if (live[4] & 0x40)
 		return;
 
 	fractional += elapsed;
-
-	const auto seconds =
-		std::chrono::duration_cast<std::chrono::seconds>(
-			fractional);
-
+	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(fractional);
 	fractional -= seconds;
 	advance(static_cast<uint64_t>(seconds.count()));
 }
@@ -134,6 +134,8 @@ void rtc_write(uint8_t reg, uint8_t value)
 	rtc_update();
 	constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
 	live[reg - 0x08] = value & masks[reg - 0x08];
+
+	// Only writing the seconds register resets the divider.
 	if (reg == 0x08)
 		fractional = {};
 }
@@ -246,6 +248,8 @@ bool rtc_load()
 
 	// Runtime updates are independent of subsequent wall-clock changes.
 	last_update = rtc_clock::now();
+	// Version 1 stores no fractional divider phase.
+	fractional = {};
 
 	return true;
 }
