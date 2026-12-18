@@ -12,7 +12,6 @@ uint8_t previous_latch = 0xFF;
 // Default runtime time is monotonic; emulated time is opt-in.
 // Persisted timestamps always use wall time.
 using rtc_clock = std::chrono::steady_clock;
-static rtc_clock::time_point last_update;
 // Elapsed divider time, independent of the host-clock sampling anchor.
 //static rtc_clock::duration fractional{};
 static bool rtc_emulated_clock = false;
@@ -107,7 +106,6 @@ void rtc_init()
 	std::memset(live, 0, sizeof(live));
 	std::memset(latched, 0, sizeof(latched));
 	previous_latch = 0xFF;
-	last_update = rtc_clock::now();
 	fractional_clocks = 0;
 }
 
@@ -242,10 +240,10 @@ bool rtc_load()
 	std::memcpy(latched, data + 9, 5);
 
 	previous_latch = data[14];
-	
-	// Runtime updates are independent of subsequent wall-clock changes.
-	last_update = rtc_clock::now();
-	// Version 1 stores no fractional divider phase in either mode.
+	const uint64_t now = wall_seconds();
+	if (now >= stamp)
+		advance(now - stamp);
+	// Version 1 stores no fractional divider phas
 	fractional_clocks = 0;
 
 	return true;
