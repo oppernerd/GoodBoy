@@ -182,6 +182,36 @@ struct rtc_wall_time
 constexpr unsigned rtc_v1_size = 23;
 constexpr unsigned rtc_v2_size = 31;
 
+// Calculate a nonnegative wall interval, borrowing before division. A
+// backwards wall adjustment neither rewinds nor advances the RTC.
+static bool wall_elapsed(rtc_wall_time now, rtc_wall_time saved, rtc_wall_time& elapsed)
+{
+	elapsed = { 0, 0 };
+	if (now.seconds < saved.seconds ||
+		(now.seconds == saved.seconds && now.nanoseconds < saved.nanoseconds))
+		return false;
+
+	elapsed.seconds = now.seconds - saved.seconds;
+	if (now.nanoseconds < saved.nanoseconds)
+	{
+		--elapsed.seconds;
+		elapsed.nanoseconds = static_cast<uint32_t>(nanoseconds_per_second +
+			now.nanoseconds - saved.nanoseconds);
+	}
+	else
+		elapsed.nanoseconds = now.nanoseconds - saved.nanoseconds;
+	return true;
+}
+
+
+static uint32_t phase_from_nanoseconds(uint64_t nanos)
+{
+	// Round to the nearest Q32 unit. Input is strictly below one second.
+	return static_cast<uint32_t>((nanos * phase_scale + nanoseconds_per_second / 2) /
+		nanoseconds_per_second);
+}
+
+
 static uint32_t phase_to_clocks(uint32_t phase)
 {
 	// Nearest tick when changing clock modes; exact for an emulated-mode save.
@@ -272,7 +302,20 @@ bool rtc_load()
 	memcpy(live, data + 4, 5);
 	memcpy(latched, data + 9, 5);
 	previous_latch = data[14];
-	fractional_clocks = phase_to_clocks(phase);
-	
+	fractional_clocks = 0;
+
+	// Offline advancement is independent of the runtime clock source.
+	auto now = wall_time_now();
+	if (version == 1) now.nanoseconds = 0; // Legacy whole-second timestamp.
+	rtc_wall_time elapsed{};
+	uint64_t total_phase = phase;
+	if (!(live[4] & 0x40) && wall_elapsed(now, stamp, elapsed))
+	{
+		total_phase += phase_from_nanoseconds(elapsed.nanoseconds);
+		advance(elapsed.seconds + total_phase / phase_scale);
+	}
+
+	const auto remainder = static_cast<uint32_t>(total_phase % phase_scale);
+	fractional_clocks = phase_to_clocks(remainder);
 	return true;
 }
