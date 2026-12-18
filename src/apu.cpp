@@ -317,7 +317,8 @@ void apu_reset()
 	apu_out_sample_index = 0;
 	sq1_freq_counter = sq2_freq_counter = wave_freq_counter = 0;
 	noise_freq_counter = 0;
-	sq1_length_counter = sq2_length_counter = noise_length_counter = 0;
+	sq1_length_counter = 64;
+	sq2_length_counter = noise_length_counter = 0;
 	wave_length_counter = 0;
 	sq1_phase = sq2_phase = wave_position = 0;
 	wave_sample_latch = 0;
@@ -337,7 +338,7 @@ void apu_reset()
 #endif
 
 	audio_registers->nr1[0] = 0;
-	audio_registers->nr1[1] = 0xBF;
+	audio_registers->nr1[1] = 0x80;
 	audio_registers->nr1[2] = 0xF3;
 	audio_registers->nr1[3] = 0xC1;
 	audio_registers->nr1[4] = 0x07;
