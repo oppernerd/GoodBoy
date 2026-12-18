@@ -179,12 +179,29 @@ struct rtc_wall_time
 	uint32_t nanoseconds;
 };
 
+constexpr unsigned rtc_v1_size = 23;
 constexpr unsigned rtc_v2_size = 31;
+
+static uint32_t phase_to_clocks(uint32_t phase)
+{
+	// Nearest tick when changing clock modes; exact for an emulated-mode save.
+	const uint64_t clocks = (uint64_t(phase) + phase_units_per_clock / 2) /
+		phase_units_per_clock;
+	return static_cast<uint32_t>(clocks < clocks_per_second ? clocks : clocks_per_second - 1);
+}
 
 static void write_le(uint8_t* out, uint64_t value, unsigned bytes)
 {
 	for (unsigned i = 0; i < bytes; ++i)
 		out[i] = static_cast<uint8_t>(value >> (8 * i));
+}
+
+static uint64_t read_le(const uint8_t* in, unsigned bytes)
+{
+	uint64_t value = 0;
+	for (unsigned i = 0; i < bytes; ++i)
+		value |= uint64_t(in[i]) << (8 * i);
+	return value;
 }
 
 
@@ -224,55 +241,38 @@ bool rtc_save()
 bool rtc_load()
 {
 	char rtc_path[MAX_PATH];
-	if (strlen(current_rom) == 0)
-	{
-		return false;
-	}
+	if (strlen(current_rom) == 0) return false;
 	make_rtc_path(current_rom, rtc_path, sizeof(rtc_path));
-	uint8_t data[23];
-
+	uint8_t data[rtc_v2_size] = {};
 	printf("Loading RTC state: %s\n", rtc_path);
-
 	std::ifstream file(rtc_path, std::ios::binary);
 
-	if (!file.read(reinterpret_cast<char*>(data), sizeof(data)))
+	// Detect first, then validate the exact size for that version.
+	if (!file.read(reinterpret_cast<char*>(data), 4) ||
+		std::memcmp(data, "GBR", 3) != 0)
 		return false;
-
-	// Validate file signature and exact file size.
-	if (std::memcmp(data, "GBR\x01", 4) != 0 ||
-		file.peek() != std::char_traits<char>::eof())
+	const uint8_t version = data[3];
+	const unsigned size = version == 1 ? rtc_v1_size : version == 2 ? rtc_v2_size : 0;
+	if (!size || !file.read(reinterpret_cast<char*>(data + 4), size - 4) ||
+		file.peek() != std::char_traits<char>::eof() || file.bad())
 		return false;
-
 	file.close();
 
-	// Validate RTC register contents.
-	constexpr uint8_t masks[] = {
-		0x3F, 0x3F, 0x1F, 0xFF, 0xC1
-	};
-
+	// Validate all input before changing any live state.
+	constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
 	for (unsigned i = 0; i < 5; ++i)
-	{
-		if ((data[4 + i] & ~masks[i]) ||
-			(data[9 + i] & ~masks[i]))
+		if ((data[4 + i] & ~masks[i]) || (data[9 + i] & ~masks[i]))
 			return false;
-	}
 
-	// Restore the saved timestamp.
-	uint64_t stamp = 0;
+	const uint32_t phase = version == 2 ? static_cast<uint32_t>(read_le(data + 23, 4)) : 0;
+	const rtc_wall_time stamp = { read_le(data + 15, 8),
+		version == 2 ? static_cast<uint32_t>(read_le(data + 27, 4)) : 0 };
+	if (stamp.nanoseconds >= nanoseconds_per_second) return false;
 
-	for (unsigned i = 0; i < 8; ++i)
-		stamp |= static_cast<uint64_t>(data[15 + i]) << (8 * i);
-
-	// Restore RTC state.
-	std::memcpy(live, data + 4, 5);
-	std::memcpy(latched, data + 9, 5);
-
+	memcpy(live, data + 4, 5);
+	memcpy(latched, data + 9, 5);
 	previous_latch = data[14];
-	const uint64_t now = wall_seconds();
-	if (now >= stamp)
-		advance(now - stamp);
-	// Version 1 stores no fractional divider phas
-	fractional_clocks = 0;
-
+	fractional_clocks = phase_to_clocks(phase);
+	
 	return true;
 }
