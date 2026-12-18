@@ -23,7 +23,7 @@ public:
     {
         if (legacy)
         {
-            // Active link sessions and opt-out retain the original limiter.
+            // Explicit link waits/transitions and opt-out retain the original limiter.
             deadline_ = frame_begin_ + frame_duration();
             remainder_ = 0;
         }

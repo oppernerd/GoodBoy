@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <chrono>
 
 // Optional DMG TCP link endpoint. All calls belong on the emulation thread.
 // Attach AFTER serial_init(); close BEFORE resetting the serial hardware.
@@ -30,6 +31,19 @@ void link_bgb_close();
 // for a reply; larger values allow at most a 2 ms socket receive slice.
 // Call again from the host loop without advancing hardware clocks.
 bool link_bgb_poll_reply(unsigned wait_ms = 0);
+
+// Consume an actual socket wait since the last host frame. The host can
+// discard pacing debt on these frames without disabling dynamic pacing
+// for an entire connected session.
+bool link_bgb_take_host_wait();
+
+// Opt in to host-frame peer pacing instead of waiting inside T-clock
+// ticks. Call pace_peer AFTER the normal host frame deadline, so the
+// peer hold is not absorbed by the ordinary frame sleep.
+void link_bgb_set_host_frame_pacing(bool enabled);
+void link_bgb_pace_peer();
+// Poll the peer during time already reserved for the normal host sleep.
+void link_bgb_service_until(std::chrono::steady_clock::time_point deadline);
 
 // Optional host-only event/cancellation callback for the rare exact-edge
 // fallback inside an instruction. Return false to cancel the link wait.

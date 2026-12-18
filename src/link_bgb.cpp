@@ -603,6 +603,11 @@ uint64_t next_sync = frame_clocks;
 bool master_active = false, master_waiting = false;
 bool master_deadline_valid = false;
 clock_type::time_point master_deadline{};
+// Sticky until consumed by the host frame pacer. Mark potentially
+// blocking socket waits, not a heartbeat or a connected socket.
+bool host_wait_pending = false;
+// Standalone callers retain the original in-tick pacing by default.
+bool host_frame_pacing = false;
 link_bgb_wait_callback host_wait_callback = nullptr;
 void* host_wait_context = nullptr;
 // A conservative instruction-boundary scheduling hint, not a hardware
@@ -853,7 +858,7 @@ void handle(const packet& p)
         break;
     }
 }
-bool pump(clock_type::time_point deadline)
+bool pump(clock_type::time_point deadline, bool record_host_wait = true)
 {
     // While the guest waits for a reply or pacing, writes must remain
     // serviceable too: the peer may still be waiting for our request.
@@ -873,6 +878,8 @@ bool pump(clock_type::time_point deadline)
         auto until = deadline;
         const bool want_write = stream.tx_count != 0;
         if (want_write && stream.tx_deadline() < until) until = stream.tx_deadline();
+        // A positive host wait deliberately stops emulated clock progress.
+        if (record_host_wait) host_wait_pending = true;
         r = ready(stream.socket, want_write, until, stream.failure, want_write);
         if (r < 0) { detach("connection lost"); return false; }
         if (r == 0)
@@ -1179,6 +1186,18 @@ bool link_bgb_poll_reply(unsigned wait_ms)
     return service_reply(wait_ms);
 }
 
+bool link_bgb_take_host_wait()
+{
+    const bool waited = host_wait_pending;
+    host_wait_pending = false;
+    return waited;
+}
+
+void link_bgb_set_host_frame_pacing(bool enabled)
+{
+    host_frame_pacing = enabled;
+}
+
 void link_bgb_set_wait_callback(link_bgb_wait_callback callback, void* context)
 {
     host_wait_callback = callback;
@@ -1238,6 +1257,27 @@ void link_bgb_tick()
         if (!send(make_packet(sync3, 0, 0, stamp()))) return;
     if (clocks < next_sync) return;
     next_sync += frame_clocks;
+    if (!host_frame_pacing) link_bgb_pace_peer();
+}
+
+// Service packets while the host would already be sleeping. The guest
+// clock is frozen here, and this time belongs to the normal host pacing
+// deadline rather than a deliberate network-induced throttle.
+void link_bgb_service_until(clock_type::time_point deadline)
+{
+    while (link_bgb_connected && clock_type::now() < deadline)
+        if (!pump(deadline, false)) break;
+}
+
+void link_bgb_pace_peer()
+{
+    if (!link_bgb_connected) return;
+
+    // The host may have just slept through a full frame's heartbeats.
+    // Drain queued timestamps without waiting before comparing clocks.
+    for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
+        if (!pump(clock_type::now())) break;
+    if (!link_bgb_connected) return;
 
     // Coarse, bounded pacing only. A configurable lead window and
     // per-frame wait do not change the serial divider or hardware clocks.

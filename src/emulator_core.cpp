@@ -25,8 +25,8 @@ extern uint8_t cpu_halt_count;
 
 bool core_quit_requested = false;
 static host_frame_pacer core_frame_pacer;
-// Remember a link even if it disconnects before the next host frame.
-static bool core_frame_linked = false;
+// Link state at the previous host frame.
+static bool core_previous_linked = false;
 
 void core_init_gfx_contexts();
 void core_on_key_press(SDL_Scancode sym, bool down);
@@ -79,9 +79,11 @@ void core_run()
 	cpu_reset();
 	ppu_reset();
 	apu_reset();
+	link_bgb_set_host_frame_pacing(true);
 	link_bgb_open_from_environment();
 	link_bgb_set_wait_callback(core_link_wait_events);
-	core_frame_linked = link_bgb_connected;
+	core_previous_linked = link_bgb_connected;
+	link_bgb_take_host_wait();
 	// Load the RTC at the emulation boundary, after host initialization.
 	if (cart_has_rtc())
 	{
@@ -91,8 +93,6 @@ void core_run()
 	core_frame_pacer.reset(host_frame_pacer::clock::now());
 	while (!core_quit_requested)
 	{
-		if (link_bgb_connected)
-			core_frame_linked = true;
 		if (link_bgb_connected && link_bgb_poll_reply())
 		{
 			rtc_checkpoint();
@@ -112,6 +112,7 @@ void core_run()
 	}
 	rtc_checkpoint();
 	link_bgb_set_wait_callback(nullptr);
+	link_bgb_set_host_frame_pacing(false);
 }
 
 void core_shutdown()
@@ -171,9 +172,12 @@ void core_on_frame()
 #endif
 	if (!core_quit_requested)
 		link_bgb_poll_listener();
-	// BGB already synchronizes its peers. Do not accumulate catch-up debt
-	// across a link wait, connection, or disconnection in this frame.
-	const bool legacy = core_frame_linked || link_bgb_connected;
+	// The heartbeat governs relative peer time. Ordinary linked frames
+	// can still use the host deadline; do not repay actual network waits.
+	const bool link_waited = link_bgb_take_host_wait();
+	const bool legacy = link_waited ||
+		(core_previous_linked != link_bgb_connected);
+	const bool linked_before_wait = link_bgb_connected;
 	const auto now = host_frame_pacer::clock::now();
 	const auto target = core_frame_pacer.target(now, legacy);
 	if (target > now)
@@ -181,8 +185,13 @@ void core_on_frame()
 		core_sleep_until(target);
 		rtc_pacing_complete(target);
 	}
-	core_frame_pacer.complete(host_frame_pacer::clock::now(), legacy);
-	core_frame_linked = link_bgb_connected;
+	// Compare peer time after the ordinary host wait. Peer throttling
+	// must not merely replace time the host would have slept anyway.
+	if (!core_quit_requested) link_bgb_pace_peer();
+	const bool peer_waited = link_bgb_take_host_wait();
+	core_frame_pacer.complete(host_frame_pacer::clock::now(),
+		legacy || peer_waited || linked_before_wait != link_bgb_connected);
+	core_previous_linked = link_bgb_connected;
 }
 
 void core_advance_cpu_clocks(const uint8_t clocks)
@@ -304,6 +313,8 @@ void core_sleep_until(host_frame_pacer::clock::time_point targetTime)
 
 	if (targetTime - now > buffer)
 	{
+		// A linked peer can exchange packets during the ordinary host wait.
+		if (link_bgb_connected) link_bgb_service_until(targetTime - buffer);
 		std::this_thread::sleep_until(targetTime - buffer);
 	}
 
