@@ -10,10 +10,9 @@ static bool serial_transfer_active = false;
 static uint8_t serial_bits_shifted = 0;
 // DMG serial clock: toggle on every falling edge of internal DIV bit 7.
 static bool serial_clock_high = true;
-// Preserve the original four-T-clock serial phase relative to the stored
-// divider. Retaining this compensation after a DIV write also matches the
-// tested DMG serial interrupt boundaries in GoodBoy's T4 bus scheduler.
-static constexpr uint16_t serial_div_phase = 4;
+// Two-T-clock phase compensation for GoodBoy's CPU bus scheduler.
+// Keep the same phase convention for normal DIV increments and DIV writes.
+static constexpr uint16_t serial_div_phase = 2;
 
 static serial_exchange_bit_callback serial_exchange = nullptr;
 static void* serial_exchange_context = nullptr;
@@ -25,7 +24,7 @@ void serial_init()
 {
     serial_transfer_active = false;
     serial_bits_shifted = 0;
-    // Post-boot phase: the next falling DIV bit-7 edge shifts a bit.
+    // Reconstruct the post-boot serial clock latch.
     serial_clock_high = true;
     serial_exchange = nullptr;
     serial_exchange_context = nullptr;
@@ -61,13 +60,35 @@ void serial_set_console_output(bool enabled)
     serial_console_output = enabled;
 }
 
+static void serial_shift_bit(bool incoming);
+
+static void serial_internal_falling_edge()
+{
+    if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
+        return;
+
+    const bool outgoing = (memory[serial_sb] & 0x80) != 0;
+    // A disconnected receiver reads high, as in the original code.
+    const bool incoming = serial_exchange ?
+        serial_exchange(outgoing, serial_exchange_context) : true;
+
+    serial_shift_bit(incoming);
+}
+
 void serial_on_sc_write(uint8_t value)
 {
-    memory[serial_sc] = value | 0x7E;
-
-    // Preserve the existing restart-on-SC-write behaviour, but also arm
-    // external-clock transfers. The clock divider is not reset here.
+    // Reset the bit counter, then force the serial clock latch low.
+    // If it was high, the falling edge sees the OLD SC/transfer state.
+    // This can shift one bit of an active internal transfer before the
+    // new SC value is stored. DIV itself continues running.
     serial_bits_shifted = 0;
+    if (serial_clock_high)
+    {
+        serial_clock_high = false;
+        serial_internal_falling_edge();
+    }
+
+    memory[serial_sc] = value | 0x7E;
     serial_transfer_active = (value & 0x80) != 0;
 
     // Preserve the existing debug convention: print the initially written
@@ -126,15 +147,7 @@ static void serial_on_div_change(uint16_t previous, uint16_t current)
     if (serial_clock_high)
         return;
 
-    if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
-        return;
-
-    const bool outgoing = (memory[serial_sb] & 0x80) != 0;
-    // A disconnected receiver reads high, as in the original code.
-    const bool incoming = serial_exchange ?
-        serial_exchange(outgoing, serial_exchange_context) : true;
-
-    serial_shift_bit(incoming);
+    serial_internal_falling_edge();
 }
 
 void serial_advance_clocks()
