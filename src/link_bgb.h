@@ -41,7 +41,8 @@ bool link_bgb_take_host_wait();
 // ticks. Call pace_peer AFTER the normal host frame deadline, so the
 // peer hold is not absorbed by the ordinary frame sleep.
 void link_bgb_set_host_frame_pacing(bool enabled);
-void link_bgb_pace_peer();
+// Bound optional throttling to the host latency budget; zero still polls.
+void link_bgb_pace_peer(unsigned max_wait_ms = UINT32_MAX);
 // Poll the peer during time already reserved for the normal host sleep.
 void link_bgb_service_until(std::chrono::steady_clock::time_point deadline);
 

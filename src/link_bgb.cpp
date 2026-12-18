@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1263,20 +1264,39 @@ void link_bgb_tick()
 // Service packets while the host would already be sleeping. The guest
 // clock is frozen here, and this time belongs to the normal host pacing
 // deadline rather than a deliberate network-induced throttle.
+// Only the mandatory byte-reply path may use a positive socket wait.
+// Host pacing already owns a deadline; use the same host sleep primitive
+// as the frame pacer, with short slices for prompt packet service.
+static void service_host_packets()
+{
+    for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
+        if (!pump(clock_type::now(), false)) break;
+}
+
+static void host_wait_slice(clock_type::time_point deadline)
+{
+    auto next = clock_type::now() + milliseconds(1);
+    if (deadline < next) next = deadline;
+    std::this_thread::sleep_until(next);
+}
+
 void link_bgb_service_until(clock_type::time_point deadline)
 {
     while (link_bgb_connected && clock_type::now() < deadline)
-        if (!pump(deadline, false)) break;
+    {
+        service_host_packets();
+        if (link_bgb_connected && clock_type::now() < deadline)
+            host_wait_slice(deadline);
+    }
 }
 
-void link_bgb_pace_peer()
+void link_bgb_pace_peer(unsigned max_wait_ms)
 {
     if (!link_bgb_connected) return;
 
     // The host may have just slept through a full frame's heartbeats.
     // Drain queued timestamps without waiting before comparing clocks.
-    for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
-        if (!pump(clock_type::now())) break;
+    service_host_packets();
     if (!link_bgb_connected) return;
 
     // Coarse, bounded pacing only. A configurable lead window and
@@ -1284,15 +1304,24 @@ void link_bgb_pace_peer()
     // A zero wait is useful when the peer is a serial terminal rather
     // than a second running emulator.
     auto wait_start = clock_type::now();
-    auto deadline = wait_start + milliseconds(pace_wait_ms);
+    const unsigned wait_ms = pace_wait_ms < max_wait_ms ? pace_wait_ms : max_wait_ms;
+    auto deadline = wait_start + milliseconds(wait_ms);
     bool waited = false;
-    while (pace_wait_ms && link_bgb_connected && have_remote_time && remote_running && !remote_paused &&
+    while (wait_ms && link_bgb_connected && have_remote_time && remote_running && !remote_paused &&
         normalized_lead() > sync_lead_ticks &&
         clock_type::now() < deadline)
     {
+        // A host deadline is not a request/reply timeout. Never let a
+        // positive select timeout extend this discretionary wait.
+        service_host_packets();
+        if (!link_bgb_connected ||
+            normalized_lead() <= sync_lead_ticks ||
+            !remote_running || remote_paused || clock_type::now() >= deadline)
+            break;
         if (!waited && trace_level) ++diag.pace_waits;
         waited = true;
-        if (!pump(deadline)) break;
+        host_wait_pending = true;
+        host_wait_slice(deadline);
     }
     if (link_bgb_connected && trace_level)
     {
