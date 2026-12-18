@@ -1,5 +1,6 @@
 #include "timing_debug.h"
 #include "emulator_core.h"
+#include "host_pacing.h"
 #include "rtc.h"
 #include "cart.h"
 #include "cpu.h"
@@ -14,20 +15,22 @@
 #include "link_bgb.h"
 #include <chrono>
 #include <thread>
+#include <cstdlib>
 #include <windows.h>
 
 uint16_t host_sync_dots;
-const uint32_t CPU_FRAME_TIME_NS =(70224ULL * 1000000000ULL) / 4194304ULL;
 gfx_context* gfx_debug_ctx = nullptr;
 gfx_context* gfx_render_ctx = nullptr;
 extern uint8_t cpu_halt_count;
 
 bool core_quit_requested = false;
-std::chrono::steady_clock::time_point core_time_frame_begin;
+static host_frame_pacer core_frame_pacer;
+// Remember a link even if it disconnects before the next host frame.
+static bool core_frame_linked = false;
 
 void core_init_gfx_contexts();
 void core_on_key_press(SDL_Scancode sym, bool down);
-void core_sleep_until(std::chrono::high_resolution_clock::time_point targetTime);
+void core_sleep_until(host_frame_pacer::clock::time_point targetTime);
 
 int core_init()
 {
@@ -83,9 +86,12 @@ void core_run()
 	apu_reset();
 	link_bgb_open_from_environment();
 	link_bgb_set_wait_callback(core_link_wait_events);
-	core_time_frame_begin = std::chrono::high_resolution_clock::now();
+	core_frame_linked = link_bgb_connected;
+	core_frame_pacer.reset(host_frame_pacer::clock::now());
 	while (!core_quit_requested)
 	{
+		if (link_bgb_connected)
+			core_frame_linked = true;
 		if (link_bgb_connected && link_bgb_poll_reply())
 		{
 			// Game Boy time is suspended at an instruction boundary.
@@ -161,15 +167,15 @@ void core_on_frame()
 #endif
 	if (!core_quit_requested)
 		link_bgb_poll_listener();
-	auto time_frame_end = std::chrono::high_resolution_clock::now();
-	auto time_elapsed = time_frame_end - core_time_frame_begin;
-	auto sleep_time = std::chrono::nanoseconds((CPU_FRAME_TIME_NS)-time_elapsed.count());
-	if (sleep_time.count() > 0)
-	{
-		std::chrono::high_resolution_clock::time_point end_of_sleep = time_frame_end + sleep_time;
-		core_sleep_until(end_of_sleep);
-	}
-	core_time_frame_begin = std::chrono::high_resolution_clock::now();
+	// BGB already synchronizes its peers. Do not accumulate catch-up debt
+	// across a link wait, connection, or disconnection in this frame.
+	const bool legacy =  core_frame_linked || link_bgb_connected;
+	const auto now = host_frame_pacer::clock::now();
+	const auto target = core_frame_pacer.target(now, legacy);
+	if (target > now)
+		core_sleep_until(target);
+	core_frame_pacer.complete(host_frame_pacer::clock::now(), legacy);
+	core_frame_linked = link_bgb_connected;
 }
 
 void core_advance_cpu_clocks(const uint8_t clocks)
@@ -209,9 +215,9 @@ void core_advance_cpu_clocks(const uint8_t clocks)
 
 	frame_clock_counter += clocks;
 
-	if (frame_clock_counter >= 70224)
+	if (frame_clock_counter >= host_frame_pacer::clocks_per_frame)
 	{
-		frame_clock_counter -= 70224;
+		frame_clock_counter -= host_frame_pacer::clocks_per_frame;
 		core_on_frame();
 	}
 }
@@ -284,9 +290,9 @@ void core_on_key_press(SDL_Scancode sym, bool down)
 	}
 }
 
-void core_sleep_until(std::chrono::high_resolution_clock::time_point targetTime)
+void core_sleep_until(host_frame_pacer::clock::time_point targetTime)
 {
-	auto now = std::chrono::high_resolution_clock::now();
+	auto now = host_frame_pacer::clock::now();
 	auto buffer = std::chrono::milliseconds(2);
 
 	if (targetTime - now > buffer)
@@ -294,7 +300,7 @@ void core_sleep_until(std::chrono::high_resolution_clock::time_point targetTime)
 		std::this_thread::sleep_until(targetTime - buffer);
 	}
 
-	while (std::chrono::high_resolution_clock::now() < targetTime)
+	while (host_frame_pacer::clock::now() < targetTime)
 	{
 		std::this_thread::yield();
 	}

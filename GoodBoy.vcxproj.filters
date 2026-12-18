@@ -128,5 +128,8 @@
     <ClInclude Include="src\link_bgb.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\host_pacing.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>
