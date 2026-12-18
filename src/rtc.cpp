@@ -179,7 +179,6 @@ struct rtc_wall_time
 	uint32_t nanoseconds;
 };
 
-constexpr unsigned rtc_v1_size = 23;
 constexpr unsigned rtc_v2_size = 31;
 
 static void write_le(uint8_t* out, uint64_t value, unsigned bytes)
