@@ -166,29 +166,61 @@ static void make_rtc_path(const char* rom_path, char* out, size_t out_size)
 		strcat_s(out, out_size, ".rtc");
 }
 
+// Disk fractions are unsigned Q0.32 seconds; one emulated T - clock is
+// exactly 1024 Q32 units. Nanoseconds round-trip without loss, and no
+// native chrono representation or clock-source tag is written to disk.
+constexpr uint64_t phase_scale = uint64_t(1) << 32;
+constexpr uint64_t phase_units_per_clock = phase_scale / clocks_per_second;
+constexpr uint64_t nanoseconds_per_second = 1000000000ULL;
+
+struct rtc_wall_time
+{
+	uint64_t seconds;
+	uint32_t nanoseconds;
+};
+
+constexpr unsigned rtc_v1_size = 23;
+constexpr unsigned rtc_v2_size = 31;
+
+static void write_le(uint8_t* out, uint64_t value, unsigned bytes)
+{
+	for (unsigned i = 0; i < bytes; ++i)
+		out[i] = static_cast<uint8_t>(value >> (8 * i));
+}
+
+
+static rtc_wall_time wall_time_now()
+{
+	const auto elapsed = std::chrono::system_clock::now().time_since_epoch();
+	if (elapsed <= decltype(elapsed)::zero()) return { 0, 0 };
+	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
+	const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed - seconds);
+	return { static_cast<uint64_t>(seconds.count()), static_cast<uint32_t>(nanos.count()) };
+}
+
 // Saving and loading RTC state, versioned: magic/version, live, latched, latch state,
 // eight-byte little-endian Unix timestamp. No struct padding.
 bool rtc_save()
 {
 	char rtc_path[MAX_PATH];
-	if (strlen(current_rom) == 0)
-	{
-		return false;
-	}
+	if (strlen(current_rom) == 0) return false;
 	make_rtc_path(current_rom, rtc_path, sizeof(rtc_path));
 	printf("Saving RTC state: %s\n", rtc_path);
-	const uint64_t stamp = wall_seconds();
-	uint8_t data[23] = { 'G','B','R',1 };
+	const auto stamp = wall_time_now();
+	const uint32_t phase = static_cast<uint32_t>(uint64_t(fractional_clocks) * phase_units_per_clock);
+	uint8_t data[rtc_v2_size] = { 'G','B','R',2 };
 	memcpy(data + 4, live, 5);
 	memcpy(data + 9, latched, 5);
 	data[14] = previous_latch;
-	for (unsigned i = 0; i < 8; ++i)
-		data[15 + i] = static_cast<uint8_t>(stamp >> (8 * i));
+	write_le(data + 15, stamp.seconds, 8);
+	write_le(data + 23, phase, 4);
+	write_le(data + 27, stamp.nanoseconds, 4);
 	std::ofstream file(rtc_path, std::ios::binary | std::ios::trunc);
 	if (!file.write(reinterpret_cast<const char*>(data), sizeof(data))) return false;
 	file.close();
 	return !file.fail();
 }
+
 
 bool rtc_load()
 {
