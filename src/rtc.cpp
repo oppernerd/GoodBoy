@@ -3,16 +3,21 @@
 #include <fstream>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <windows.h>
 	
 uint8_t live[5] = {};
 uint8_t latched[5] = {};
 uint8_t previous_latch = 0xFF;
-// Runtime time is monotonic; only persisted timestamps use wall time.
+// Default runtime time is monotonic; emulated time is opt-in.
+// Persisted timestamps always use wall time.
 using rtc_clock = std::chrono::steady_clock;
 static rtc_clock::time_point last_update;
 // Elapsed divider time, independent of the host-clock sampling anchor.
-static rtc_clock::duration fractional{};
+//static rtc_clock::duration fractional{};
+static bool rtc_emulated_clock = false;
+static uint32_t fractional_clocks = 0;
+constexpr uint32_t clocks_per_second = 4194304;
 constexpr uint64_t day_seconds = 86400;
 constexpr uint64_t cycle_seconds = 512 * day_seconds;
 
@@ -96,29 +101,27 @@ void advance(uint64_t elapsed)
 extern char current_rom[MAX_PATH];
 
 
+
 void rtc_init()
 {
 	std::memset(live, 0, sizeof(live));
 	std::memset(latched, 0, sizeof(latched));
 	previous_latch = 0xFF;
 	last_update = rtc_clock::now();
-	fractional = {};
+	fractional_clocks = 0;
 }
 
-void rtc_update()
-{
-	const auto now = rtc_clock::now();
-	const auto elapsed = now - last_update;
-	last_update = now;
 
-	// Discard time spent halted, but preserve the divider phase.
+void rtc_advance_clocks(uint32_t clocks)
+{
 	if (live[4] & 0x40)
 		return;
 
-	fractional += elapsed;
-	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(fractional);
-	fractional -= seconds;
-	advance(static_cast<uint64_t>(seconds.count()));
+	// Keep the divider remainder in T-clocks. A widened sum also
+	// handles large batches without overflowing a 32-bit accumulator.
+	const uint64_t total = uint64_t(fractional_clocks) + clocks;
+	fractional_clocks = static_cast<uint32_t>(total % clocks_per_second);
+	advance(total / clocks_per_second);
 }
 
 uint8_t rtc_read(uint8_t reg)
@@ -131,20 +134,20 @@ uint8_t rtc_read(uint8_t reg)
 void rtc_write(uint8_t reg, uint8_t value)
 { 
 	if (reg < 0x08 || reg > 0x0C) return;
-	rtc_update();
 	constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
 	live[reg - 0x08] = value & masks[reg - 0x08];
 
 	// Only writing the seconds register resets the divider.
 	if (reg == 0x08)
-		fractional = {};
+	{
+		fractional_clocks = 0;
+	}
 }
 
 void rtc_latch(uint8_t value)
 {
 	if (previous_latch == 0 && value == 1)
 	{
-		rtc_update();
 		std::memcpy(latched, live, sizeof(live));
 	}
 	previous_latch = value;
@@ -179,7 +182,6 @@ bool rtc_save()
 	}
 	make_rtc_path(current_rom, rtc_path, sizeof(rtc_path));
 	printf("Saving RTC state: %s\n", rtc_path);
-	rtc_update();
 	const uint64_t stamp = wall_seconds();
 	uint8_t data[23] = { 'G','B','R',1 };
 	memcpy(data + 4, live, 5);
@@ -240,16 +242,11 @@ bool rtc_load()
 	std::memcpy(latched, data + 9, 5);
 
 	previous_latch = data[14];
-	// Account for elapsed offline time using the saved Unix timestamp.
-	// A backwards wall-clock adjustment does not rewind the cartridge.
-	const uint64_t now = wall_seconds();
-	if (now >= stamp)
-		advance(now - stamp);
-
+	
 	// Runtime updates are independent of subsequent wall-clock changes.
 	last_update = rtc_clock::now();
-	// Version 1 stores no fractional divider phase.
-	fractional = {};
+	// Version 1 stores no fractional divider phase in either mode.
+	fractional_clocks = 0;
 
 	return true;
 }

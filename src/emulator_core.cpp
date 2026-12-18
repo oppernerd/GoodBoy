@@ -202,6 +202,9 @@ void core_advance_cpu_clocks(const uint8_t clocks)
 #endif
 	}
 
+	// The cartridge oscillator continues while the CPU is in HALT or STOP.
+	rtc_advance_clocks(clocks);
+
 	static uint32_t frame_clock_counter = 0;
 
 	frame_clock_counter += clocks;
