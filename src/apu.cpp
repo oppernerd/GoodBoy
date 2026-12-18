@@ -72,6 +72,22 @@ static double audio_queue_log_min = 0.0;
 static double audio_queue_log_max = 0.0;
 #endif
 
+// Do not let an optional network hold consume the audio playback reserve.
+// Keep one full submitted block available for the next burst of emulation.
+// Mandatory serial reply waits are independent of this host-only budget.
+unsigned apu_host_playback_wait_budget_ms()
+{
+    if (!apu_stream) return UINT32_MAX; // no host audio to protect
+    if (!audio_playback_started) return 0; // let priming/recovery finish
+    const int queued = SDL_GetAudioStreamQueued(apu_stream);
+    if (queued <= 0) return 0;
+    const double queued_seconds = queued /
+        (audio_queue_bytes_per_second * audio_playback_ratio);
+    const double reserve = APU_OUT_SAMPLES_PER_FRAME / double(APU_SAMPLE_RATE);
+    const double headroom_ms = (queued_seconds - reserve) * 1000.0;
+    return headroom_ms > 0.0 ? static_cast<unsigned>(headroom_ms) : 0;
+}
+
 static void apu_reset_queue_control()
 {
     audio_queue_control = {};
@@ -98,7 +114,7 @@ static void apu_control_audio_queue(int queued_before, int queued_after,
     audio_last_submission = now;
     audio_have_submission_time = true;
 
-    if (audio_playback_started  &&
+    if (audio_playback_started &&
         queued_before >= 0 && queued_after >= 0 &&
         audio_queue_control.observe(queued_before / audio_queue_bytes_per_second,
             dt, wall_gap))

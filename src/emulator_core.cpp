@@ -187,7 +187,8 @@ void core_on_frame()
 	}
 	// Compare peer time after the ordinary host wait. Peer throttling
 	// must not merely replace time the host would have slept anyway.
-	if (!core_quit_requested) link_bgb_pace_peer();
+	if (!core_quit_requested && link_bgb_connected)
+	link_bgb_pace_peer(apu_host_playback_wait_budget_ms());
 	const bool peer_waited = link_bgb_take_host_wait();
 	core_frame_pacer.complete(host_frame_pacer::clock::now(),
 		legacy || peer_waited || linked_before_wait != link_bgb_connected);
