@@ -51,7 +51,7 @@ SDL_AudioStream* apu_stream = NULL;
 #define CORE_AUDIO_QUEUE_LOG 0
 #endif
 
-static constexpr double audio_queue_target_seconds = 0.040;
+static constexpr double audio_queue_target_seconds = 0.050;
 static constexpr double audio_queue_filter_seconds = 1.0;
 static constexpr double audio_queue_kp = 0.18;
 static constexpr double audio_queue_ki = 0.008;
