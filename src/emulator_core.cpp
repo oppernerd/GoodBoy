@@ -47,11 +47,6 @@ int core_init()
 	{
 		cart_load_sram();
 	}
-	if (cart_has_rtc())
-	{
-		rtc_init();
-		rtc_load();
-	}
 	cart_print_info();
 
 	core_init_gfx_contexts();
@@ -87,6 +82,12 @@ void core_run()
 	link_bgb_open_from_environment();
 	link_bgb_set_wait_callback(core_link_wait_events);
 	core_frame_linked = link_bgb_connected;
+	// Load the RTC at the emulation boundary, after host initialization.
+	if (cart_has_rtc())
+	{
+		rtc_init();
+		rtc_load();
+	}
 	core_frame_pacer.reset(host_frame_pacer::clock::now());
 	while (!core_quit_requested)
 	{
@@ -94,6 +95,7 @@ void core_run()
 			core_frame_linked = true;
 		if (link_bgb_connected && link_bgb_poll_reply())
 		{
+			rtc_checkpoint();
 			// Game Boy time is suspended at an instruction boundary.
 			if (!core_link_wait_events(nullptr))
 			{
@@ -108,6 +110,7 @@ void core_run()
 		}
 		cpu_tick();
 	}
+	rtc_checkpoint();
 	link_bgb_set_wait_callback(nullptr);
 }
 
@@ -134,6 +137,7 @@ void core_shutdown()
 
 void core_on_frame()
 {
+	rtc_checkpoint();
 	while (SDL_PollEvent(&gfx_render_ctx->event))
 	{
 		switch (gfx_render_ctx->event.type)
@@ -169,11 +173,14 @@ void core_on_frame()
 		link_bgb_poll_listener();
 	// BGB already synchronizes its peers. Do not accumulate catch-up debt
 	// across a link wait, connection, or disconnection in this frame.
-	const bool legacy =  core_frame_linked || link_bgb_connected;
+	const bool legacy = core_frame_linked || link_bgb_connected;
 	const auto now = host_frame_pacer::clock::now();
 	const auto target = core_frame_pacer.target(now, legacy);
 	if (target > now)
+	{
 		core_sleep_until(target);
+		rtc_pacing_complete(target);
+	}
 	core_frame_pacer.complete(host_frame_pacer::clock::now(), legacy);
 	core_frame_linked = link_bgb_connected;
 }
@@ -209,7 +216,7 @@ void core_advance_cpu_clocks(const uint8_t clocks)
 	}
 
 	// The cartridge oscillator continues while the CPU is in HALT or STOP.
-	rtc_advance_clocks(clocks);
+	rtc_advance_clocks(clocks, true);
 
 	static uint32_t frame_clock_counter = 0;
 
