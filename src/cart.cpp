@@ -31,12 +31,9 @@ reinterpret_cast<cart_header_struct*>(cartridge_data + 0x100);
 // ROM SIZE
 // --------------------------------------------------
 
-uint16_t cart_get_rom_bank_count()
+static uint16_t rom_banks_from_size_code(uint8_t code)
 {
-	if (!cartridge_loaded)
-		return 0;
-
-	switch (cartridge_header->rom_size)
+	switch (code)
 	{
 	case 0x00: return 2;
 	case 0x01: return 4;
@@ -56,6 +53,11 @@ uint16_t cart_get_rom_bank_count()
 	default:
 		return 0;
 	}
+}
+
+uint16_t cart_get_rom_bank_count()
+{
+	return cartridge_loaded ? cartridge_rom_bank_count : 0;
 }
 
 uint16_t cart_get_ram_bank_count()
@@ -383,28 +385,37 @@ bool cart_load(const char* filename)
 
 	cartridge_loaded = true;
 
-	// Read the declared number of ROM banks.
-	cartridge_rom_bank_count =
-		cart_get_rom_bank_count();
+	// Use the file's actual bank count. The buffer is already zero-filled,
+	// so an incomplete final 16 KiB bank is safely padded.
+	cartridge_rom_bank_count = static_cast<uint16_t>((size + 0x3FFF) / 0x4000);
 
-	cartridge_ram_bank_count = cart_get_ram_bank_count();
+	const uint16_t declared_banks = rom_banks_from_size_code(cartridge_header->rom_size);
+	const size_t declared_size = static_cast<size_t>(declared_banks) * 0x4000;
 
-	if (cartridge_rom_bank_count == 0)
+	if (declared_size != cartridge_rom_size)
 	{
-		printf("Unsupported ROM size header: %.2X\n",
-			cartridge_header->rom_size);
+		if (declared_banks == 0)
+			printf("Warning: unknown ROM size header %.2X; file has %zu bytes. Using %u banks.\n",
+				cartridge_header->rom_size, cartridge_rom_size,
+				static_cast<unsigned>(cartridge_rom_bank_count));
+		else
+			printf("Warning: ROM size header %.2X declares %zu bytes; file has %zu bytes. Using %u banks.\n",
+				cartridge_header->rom_size, declared_size, cartridge_rom_size,
+				static_cast<unsigned>(cartridge_rom_bank_count));
 
-		cartridge_loaded = false;
-		cartridge_rom_size = 0;
-		cartridge_rom_bank_count = 0;
-
-		return false;
+		// Infer the effective standard size code for diagnostics only.
+		// Do not modify the ROM's original header or checksum.
+		for (uint8_t code = 0; code <= 0x54; ++code)
+		{
+			if (rom_banks_from_size_code(code) == cartridge_rom_bank_count)
+			{
+				printf("Effective ROM size code: %.2X\n", code);
+				break;
+			}
+		}
 	}
 
-	// Validate declared size against actual file size.
-	const size_t declared_size =
-		static_cast<size_t>(cartridge_rom_bank_count) *
-		0x4000;
+	cartridge_ram_bank_count = cart_get_ram_bank_count();
 
 	const cart_type_info& cart_info =
 		cart_type_data[cartridge_header->cartridge_type];
@@ -441,22 +452,9 @@ bool cart_load(const char* filename)
 	strncpy_s(current_rom, sizeof(current_rom),
 		filename, _TRUNCATE);
 
-	if (cartridge_rom_size < declared_size)
-	{
-		printf(
-			"Invalid ROM: declared size exceeds actual file size.\n");
-
-		cartridge_loaded = false;
-		cartridge_rom_size = 0;
-		cartridge_rom_bank_count = 0;
-
-		return false;
-	}
-
 	// Detect MBC1M multicart ROM layout.
 	if (cart_info.type == CART_TYPE::MBC1 &&
-		cartridge_rom_size >= 0x44000 &&
-		declared_size >= 0x44000)
+		cartridge_rom_size >= 0x44000)
 	{
 		cartridge_mbc1_multicart =
 			memcmp(cartridge_data + 0x0104,
