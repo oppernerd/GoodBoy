@@ -6,6 +6,7 @@
 #include "timer.h"
 #include "interrupts.h"
 #include "debug_log.h"
+#include "cart.h"
 
 #include <stdio.h>
 
@@ -199,7 +200,7 @@ void cpu_start_debug()
 void cpu_reset()
 {
 	// DMG post-boot register values.
-	cpu_registers.af = 0x01B0;
+	cpu_registers.af  = cartridge_data[0x014D] == 0? 0x0180: 0x01B0;
 	cpu_registers.bc = 0x0013;
 	cpu_registers.de = 0x00D8;
 	cpu_registers.hl = 0x014D;
