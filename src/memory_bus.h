@@ -17,6 +17,9 @@ constexpr uint32_t ERAM_SIZE = 128 * 1024;;
 
 extern uint8_t memory[MEMORY_SIZE];
 
+// Call on cold power-up, not a CPU-only reset or state load.
+void memory_bus_init_wram();
+
 uint8_t memory_bus_read(const uint16_t addr,
 	const bool dma_access = false);
 

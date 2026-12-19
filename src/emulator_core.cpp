@@ -51,6 +51,7 @@ int core_init()
 
 	core_init_gfx_contexts();
 	memset(memory, 0, MEMORY_SIZE);
+	memory_bus_init_wram();
 	memory[ADDR_IO_IF] = 0x01;
 	joypad_init();
 	serial_init();

@@ -22,6 +22,15 @@ uint8_t eram[ERAM_SIZE] = { 0x00 };
 extern size_t cartridge_ram_size;
 uint32_t sram_write_count[4] = {};
 
+void memory_bus_init_wram()
+{
+	// Deterministic DMG cold-power WRAM profile. Real SRAM power-on
+	// bits vary by chip; this represents the observed A8 polarity
+	// bias rather than assuming RAM was cleared by the boot ROM.
+	for (uint16_t offset = 0; offset < 0x2000; ++offset)
+		memory[0xC000 + offset] = (offset & 0x0100) ? 0x00 : 0xFF;
+}
+
 static inline bool memory_bus_oam_blocked()
 {
 	return (memory[0xFF40] & 0x80) &&
