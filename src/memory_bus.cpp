@@ -129,6 +129,9 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 		return true;
 	}
 
+	// APU and PPU own their CPU-facing write latches.
+	if (apu_plan_cpu_write(addr, value, plan))
+		return true;
 	// Only the PPU knows the LCD-facing register sampling phases.
 	return ppu_plan_cpu_write(addr, value, plan);
 }

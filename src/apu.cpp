@@ -40,6 +40,9 @@ struct apu_envelope_latch
 static apu_envelope_latch env1_latch, env2_latch, env4_latch;
 static bool sweep_tick_latch = false;
 static uint8_t sweep_sum_clocks = 0;
+// The two eleven-bit adder operands are latched by BYTE. ARYL is
+// different: its carry-in and overflow mask remain combinational.
+static uint16_t sweep_adder_a = 0, sweep_adder_b = 0;
 // FEKU -> FARE -> FYTE starts FEMU's 1 MHz shift clock. BYTE
 // captures terminal count on AJER only after the serial shifts.
 static uint8_t sweep_restart_delay = 0, sweep_restart_shifts = 0;
@@ -57,6 +60,7 @@ static void apu_reset_trigger_latches()
     env1_latch = env2_latch = env4_latch = {};
     sweep_tick_latch = false;
     sweep_sum_clocks = 0;
+    sweep_adder_a = sweep_adder_b = 0;
     sweep_restart_delay = sweep_restart_shifts = 0;
     sweep_restart_sum_pending = false;
     sweep_restart_operand = 0;
@@ -292,7 +296,6 @@ uint8_t sq1_env_counter = 0;
 uint8_t sq1_sweep_counter = 0;
 uint16_t sq1_sweep_frequency = 0;
 bool sq1_sweep_enabled = false;
-bool sq1_sweep_negate_used = false;
 
 uint16_t sq2_freq_counter = 0;
 uint8_t sq2_length_counter = 0;
@@ -421,7 +424,6 @@ void apu_reset()
     sq1_env_counter = 6;
     sq1_sweep_counter = 2;
     sq1_sweep_frequency = SQ1_FREQUENCY;
-    sq1_sweep_negate_used = false;
 	audio_registers->nr2[0] = 0;
 	audio_registers->nr2[1] = 0;
 	audio_registers->nr2[2] = 0;
@@ -856,51 +858,44 @@ void apu_clock_noise_length()
 	}
 }
 
-static void calculate_sq1_sweep(bool write, uint16_t delta)
+// ARYL is a live carry-in; the two operands are independently
+// retained by the BYTE-clocked adder input banks.
+static uint16_t sweep_adder_sum(bool carry_in)
 {
-	uint16_t new_frequency;
-
-	if (SQ1_SWEEP_NEGATE)
-	{
-		new_frequency = sq1_sweep_frequency - delta;
-		sq1_sweep_negate_used = true;
-	}
-	else
-	{
-		new_frequency = sq1_sweep_frequency + delta;
-	}
-
-	if (new_frequency > 0x7FF)
-	{
-		SET_APU_STATUS_SQ1(0);
-		return;
-	}
-
-	if (write && SQ1_SWEEP_SHIFT != 0)
-	{
-		sq1_sweep_frequency = new_frequency;
-
-		audio_registers->nr1[3] =
-			new_frequency & 0xFF;
-
-		audio_registers->nr1[4] =
-			(audio_registers->nr1[4] & 0xF8) |
-			(new_frequency >> 8);
-	}
+    return sweep_adder_a + sweep_adder_b + carry_in;
 }
 
-// The sweep calculation datapath is fed by BEXA, rather than directly
-// by the 128 Hz divider. Keep the existing frequency/overflow datapath.
+static void apu_latch_sweep_sum(uint16_t delta)
+{
+    const bool negate = SQ1_SWEEP_NEGATE;
+    sweep_adder_a = sq1_sweep_frequency;
+    sweep_adder_b = negate ? (delta ^ 0x7FF) : delta;
+    if (!negate && sweep_adder_sum(false) > 0x7FF)
+        SET_APU_STATUS_SQ1(0);
+}
+
+// BEXA transfers the sum already held by the adder inputs. BYTE
+// will subsequently latch the next operands after the shifter runs.
 static void apu_apply_sweep()
 {
     if (!sq1_sweep_enabled || SQ1_SWEEP_PERIOD == 0)
         return;
 
-    // A nonzero shift permits the existing sum to enter the accumulator.
-    // The following sum is not yet available: BEXA reloads the shifter,
-    // then BYTE samples its terminal count on the local AJER clock.
-    if (SQ1_SWEEP_SHIFT != 0)
-        calculate_sq1_sweep(true, sq1_sweep_frequency >> SQ1_SWEEP_SHIFT);
+    if (SQ1_SWEEP_SHIFT)
+    {
+        const bool negate = SQ1_SWEEP_NEGATE;
+        const uint16_t sum = sweep_adder_sum(negate);
+        if (!negate && sum > 0x7FF)
+            SET_APU_STATUS_SQ1(0);
+        else
+        {
+            sq1_sweep_frequency = sum & 0x7FF;
+            audio_registers->nr1[3] = sq1_sweep_frequency & 0xFF;
+            audio_registers->nr1[4] =
+                (audio_registers->nr1[4] & 0xF8) | (sq1_sweep_frequency >> 8);
+        }
+    }
+
     sweep_restart_sum_pending = false;
     sweep_restart_shifts = sweep_restart_delay = 0;
     sweep_sum_clocks = SQ1_SWEEP_SHIFT + 2;
@@ -975,7 +970,7 @@ static void apu_tick_period_latches()
     if (apu_restart_high & 1)
         sweep_sum_clocks = 0;
     else if ((apu_phase & 1) && sweep_sum_clocks && --sweep_sum_clocks == 0)
-        calculate_sq1_sweep(false, sq1_sweep_frequency >> SQ1_SWEEP_SHIFT);
+        apu_latch_sweep_sum(sq1_sweep_frequency >> SQ1_SWEEP_SHIFT);
 
     // A restart reloads the shifter and clears the adder input latches.
     // The local restart propagates through FARE/FYTE, two 1 MHz edges.
@@ -986,7 +981,7 @@ static void apu_tick_period_latches()
         sweep_restart_shifts == 0)
     {
         sweep_restart_sum_pending = false;
-        calculate_sq1_sweep(false, sweep_restart_operand);
+        apu_latch_sweep_sum(sweep_restart_operand);
     }
     else if ((apu_phase & 3) == 3 && SQ1_SWEEP_SHIFT &&
         sweep_restart_shifts)
@@ -1152,7 +1147,9 @@ static void apu_restart_sq1()
 	sq1_env_counter = (~SQ1_ENV_PERIOD) & 7;
 	env1_latch = {};
 
-	// Sweep initialization. FEMU may still be set by BEXA or FYTE;
+    // KABA/KYNY asynchronously reset the two adder input banks.
+    sweep_adder_a = sweep_adder_b = 0;
+    // Sweep initialization. FEMU may still be set by BEXA or FYTE;
     // a reload then resumes shifting as soon as FEKU releases.
     const bool shifter_running = sweep_sum_clocks != 0 ||
         (sweep_restart_sum_pending && sweep_restart_delay == 0);
@@ -1164,7 +1161,6 @@ static void apu_restart_sq1()
 	sq1_sweep_enabled =
 		(SQ1_SWEEP_PERIOD != 0 || SQ1_SWEEP_SHIFT != 0);
 
-	sq1_sweep_negate_used = false;
 
 	// Length initialization
 	if (sq1_length_counter == 0)
@@ -1309,7 +1305,8 @@ static void apu_tick_trigger_latches()
 
 bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 {
-    if (addr != 0xFF14 && addr != 0xFF19 && addr != 0xFF1E && addr != 0xFF23)
+    // CENU opens during T3, as do the NRx4 trigger write latches.
+    if (addr != 0xFF10 && addr != 0xFF14 && addr != 0xFF19 && addr != 0xFF1E && addr != 0xFF23)
         return false;
     plan = { false, 1, { { 3, value }, { 0, 0 } } };
     return true;
@@ -1345,18 +1342,17 @@ void apu_write(uint16_t addr, uint8_t value)
 	// Square 1
 	if (addr == 0xFF10)
 	{
-		const bool prev_negate =
-			(audio_registers->nr1[0] & 0x08) != 0;
-
-		audio_registers->nr1[0] = value;
-
-		const bool new_negate = (value & 0x08) != 0;
-
-		if (prev_negate && !new_negate &&
-			sq1_sweep_negate_used)
-		{
-			SET_APU_STATUS_SQ1(0);
-		}
+        // CENU opens NR10 while the data bus is still precharged high.
+        // ARYL asserts before the actual D3 arrives: the ripple adder
+        // sees carry-in 1 with its two previously latched operands.
+        // On a positive write ARYL removes the overflow mask before
+        // CORU's carry can settle, and BERY resets the active SR latch.
+        // Resolve that sub-T pulse at the register write boundary;
+        // it does not consume any extra CPU/APU clocks.
+        const bool carry_with_precharge = sweep_adder_sum(true) > 0x7FF;
+        audio_registers->nr1[0] = value;
+        if (!(value & 8) && carry_with_precharge)
+            SET_APU_STATUS_SQ1(0);
 	}
 	else if (addr == 0xFF11)
 	{
@@ -1514,7 +1510,7 @@ void apu_write(uint16_t addr, uint8_t value)
             sq1_phase = sq2_phase = 0;
             sq1_env_counter = sq2_env_counter = noise_env_counter = 0;
             sq1_sweep_counter = 0;
-            sq1_sweep_enabled = sq1_sweep_negate_used = false;
+            sq1_sweep_enabled = false;
 			memset(audio_registers->nr1, 0, sizeof(audio_registers->nr1));
 			memset(audio_registers->nr2, 0, sizeof(audio_registers->nr2));
 			memset(audio_registers->nr3, 0, sizeof(audio_registers->nr3));
