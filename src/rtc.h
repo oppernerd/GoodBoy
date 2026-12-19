@@ -2,8 +2,6 @@
 #include <stdint.h>
 #include <chrono>
 
-// One RTC for the currently loaded cartridge.
-// GOODBOY_RTC_MODE=emulated selects emulated time; default is monotonic.
 void rtc_init();
 // Supply elapsed DMG T-clocks (including HALT/STOP); no-op in monotonic mode.
 void rtc_advance_clocks(uint32_t clocks);
