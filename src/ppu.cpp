@@ -67,9 +67,34 @@ struct ppu_dmg_mode_signals
 };
 static ppu_dmg_mode_signals dmg_modes;
 
+// Samples of the raw PPU ownership pins, not STAT or renderer modes.
+// Keep DMA's current ownership in the combinational decoder: retaining
+// the DMA flag here would incorrectly extend its CPU bus-release window.
+struct ppu_bus_clock_samples
+{
+    bool render_before_dot = false;
+    bool scan_before_dot = false;
+    bool scan_two_dots_ago = false;
+
+    // OAM has a two-byte data latch shared by scanning, OBJ fetching
+    // and CPU reads. Its render address mux retains the selected pair.
+    uint8_t render_pair = 0x9E;
+    bool release_read_latched = false;
+    uint8_t release_data[2] = { 0xFF, 0xFF };
+
+    void sample(const ppu_dmg_mode_signals& pins)
+    {
+        release_read_latched = false;
+        render_before_dot = pins.mode3;
+        scan_two_dots_ago = scan_before_dot;
+        scan_before_dot = pins.oam_parsing;
+    }
+};
+
 struct ppu_clock_latches
 {
-	uint8_t sampled_mode = 0;
+	uint8_t sampled_mode = 0; // debug trace only
+	ppu_bus_clock_samples bus;
 	// Independently clocked STAT source inputs (active-high representation).
 	bool lyc_source = true;
 	uint8_t source_pins = 0;
@@ -584,6 +609,7 @@ void ppu_init()
 void ppu_reset()
 {
     dmg_modes = {}; // post-boot physical VBlank, mode1 set
+    ppu_clocks.bus = {};
 
 #if CORE_RENDER_PPU_DEBUG
 	ppu_debug_clear_capture();
@@ -678,37 +704,40 @@ uint8_t ppu_read_stat()
 
 struct ppu_bus_gates
 {
-	bool vram_read;
-	bool vram_write;
-	bool oam_read;
-	bool oam_write;
+    bool vram_read;
+    bool vram_write;
+    bool oam_read;
+    bool oam_write;
 };
 
-// Decode ownership from the current internal mode and its one-dot
-// sampled copy. Neither the STAT interrupt wire nor CPU-visible
-// STAT mode is used as the authority for bus access.
+// DMG XEDU: the renderer owns the VRAM address bus during XYMU.
+// ASAM/AJUJ: CPU OAM addresses/data are isolated while parsing,
+// rendering, or DMA owns OAM. The DMA source-bus conflict itself is
+// handled by memory_bus before these PPU gates are queried.
+//
+// A CPU write succeeds if its strobe overlaps an available bus
+// interval (including the brief BESU -> XYMU handoff), not merely
+// if the bus is free at the final read observation. Project that
+// aperture onto existing integer T boundaries using local pin history.
+// HRESET starts BESU one dot ahead of the renderer's scanline origin,
+// so the OAM parsing write aperture reaches back two samples.
 static inline ppu_bus_gates ppu_decode_bus_gates()
 {
-	if (!LCDC_ENABLE_LCD)
-		return {};
+    if (!LCDC_ENABLE_LCD)
+        return {};
 
-	const uint8_t mode = LCDS_PPU_MODE;
-	const uint8_t sampled = ppu_clocks.sampled_mode;
-	const bool startup = ppu_first_frame_after_lcd_enable &&
-		ppu_lcd_registers->ly == 0;
-	const bool m2 = mode == LCDS_MODE_2_OAM_SEARCH;
-	const bool m3 = mode == LCDS_MODE_3_DRAWING;
-	const bool sampled_m2 = sampled == LCDS_MODE_2_OAM_SEARCH;
-	const bool sampled_m3 = sampled == LCDS_MODE_3_DRAWING;
-	const bool write_tail = mode == LCDS_MODE_0_H_BLANK &&
-		sampled_m3 && !startup;
-	const bool vram_write = (m3 && !sampled_m2) || write_tail;
-	return {
-		m3 || (!startup && sampled_m3),
-		vram_write,
-		startup ? (m2 || m3) : (m2 || sampled_m2 || sampled_m3),
-		(m2 && sampled != LCDS_MODE_0_H_BLANK) || vram_write
-	};
+    const bool render_owner = dmg_modes.mode3;
+    const bool scan_owner = dmg_modes.mode2_pin();
+    const bool vram_write_block = render_owner && ppu_clocks.bus.render_before_dot;
+    const bool oam_scan_write_block = dmg_modes.oam_parsing &&
+        ppu_clocks.bus.scan_two_dots_ago;
+
+    return {
+        render_owner,
+        vram_write_block,
+        scan_owner || render_owner || dma_active,
+        oam_scan_write_block || vram_write_block
+    };
 }
 
 bool ppu_vram_read_blocked() { return ppu_decode_bus_gates().vram_read; }
@@ -759,6 +788,15 @@ void ppu_oam_bus_conflict(const uint16_t addr, const ppu_oam_access access)
 bool ppu_oam_write_blocked() { return ppu_decode_bus_gates().oam_write; }
 bool ppu_oam_read_blocked() { return ppu_decode_bus_gates().oam_read; }
 
+uint8_t ppu_read_cpu_oam(uint16_t addr)
+{
+    if (ppu_oam_read_blocked())
+        return 0xFF;
+    if (LCDC_ENABLE_LCD && ppu_clocks.bus.release_read_latched)
+        return ppu_clocks.bus.release_data[addr & 1];
+    return memory[addr];
+}
+
 // Local clock phase after ROPO's comparator observation and before
 // raster work. Native measurements relative to NYPE rise:
 // VCLK2 rises -1.994 T, HRESET falls -0.996 T on visible lines,
@@ -793,7 +831,17 @@ static void ppu_advance_mode_signals()
     const unsigned line_end = short_line ? 452 : 456;
     const unsigned dot = unsigned(ppu_scanline_dot) + 1;
     if (dmg_modes.mode3_release.advance())
+    {
+        // Native BOTA/ASYT/BODE closes the OAM data latch just
+        // before XYMU releases the render address bus. AMAB then
+        // enables the CPU data drivers: the byte comes from the
+        // old selected OAM pair, not from the newly requested address.
+        const uint16_t addr = OBJECT_ATTRIBUTE_ADDRESS + ppu_clocks.bus.render_pair;
+        ppu_clocks.bus.release_data[0] = memory[addr];
+        ppu_clocks.bus.release_data[1] = memory[addr + 1];
+        ppu_clocks.bus.release_read_latched = true;
         dmg_modes.mode3 = false;
+    }
     // STOP_OAM_PARSING releases BESU and sets XYMU. Native startup
     // rise is ~78.47T from LCD enable; ordinary rise ~79.03T from
     // NYPE. Quantize on the existing startup/normal raster origins.
@@ -802,6 +850,10 @@ static void ppu_advance_mode_signals()
     {
         dmg_modes.oam_parsing = false;
         dmg_modes.mode3 = true;
+        // The parsing address counter ran through 40 entries. In the
+        // absence of an OBJ selection, the mux keeps its final index;
+        // render forces address bit 1 high (tile/attribute pair).
+        ppu_clocks.bus.render_pair = 0x9E;
     }
     if (dot == line_end - 2)
     {
@@ -857,6 +909,7 @@ void ppu_advance_clocks()
 #endif
 
 	ppu_clocks.sampled_mode = LCDS_PPU_MODE;
+	ppu_clocks.bus.sample(dmg_modes);
 
 
 	++ppu_total_clocks;
@@ -1303,6 +1356,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 #endif
 
 	dmg_modes = {};
+	ppu_clocks.bus = {};
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
     ppu_lcd_registers->ly = 0;
@@ -1680,6 +1734,8 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id);
 
 			ppu_fetcher_tile_no = sprite->tile_id;
+            ppu_clocks.bus.render_pair =
+                ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id + 2;
 		}
 		else
 		{

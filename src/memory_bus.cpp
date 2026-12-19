@@ -230,8 +230,7 @@ uint8_t memory_bus_read(
 		return memory[addr - 0x2000];
 
 	if (addr <= 0xFE9F) // OAM
-		return (!dma_access && ppu_oam_read_blocked())
-		? 0xFF : memory[addr];
+		return dma_access ? memory[addr] : ppu_read_cpu_oam(addr);
 
 	if (addr <= 0xFEFF) // Unusable area (DMG)
 		return memory_bus_oam_blocked() ? 0xFF : 0x00;
