@@ -56,7 +56,7 @@ struct ppu_dmg_mode_signals
     ppu_phase_event hreset_fall;
     ppu_phase_event nype_rise;
 
-    bool mode2_pin() const { return oam_parsing && !dma_active; } // ACYL/BOGE
+    bool mode2_pin() const { return oam_parsing && !dma_ppu_owns_oam_bus(); } // ACYL/BOGE
     uint8_t read_mode() const
     {
         // SADU/XATY encoding, including overlapping physical pins.
@@ -123,6 +123,7 @@ uint8_t ppu_fetcher_internal_clock = 0;
 bool ppu_fetcher_sprite_active = false;
 uint8_t ppu_oam_sprite_fetcher_index = 0;
 uint8_t ppu_fetcher_tile_no = 0;
+static uint8_t ppu_fetcher_sprite_flags = 0;
 bool ppu_fetcher_window_pixels = false;
 uint8_t ppu_fetcher_internal_x_pos = 0;
 uint8_t ppu_fetcher_window_line_counter = 0xFF;
@@ -1525,6 +1526,13 @@ void ppu_oam_search_tick()
 		ppu_oam_buffer_count == 10)
 		return;
 
+	// ACYL/BOGE disables the OAM parsing data latch when DMA owns
+	// OAM. The scan address counter itself continues to advance.
+	if (dma_ppu_owns_oam_bus())
+	{
+		++ppu_oam_search_index;
+		return;
+	}
 	const uint8_t* oam_sprite_data =
 		memory + OBJECT_ATTRIBUTE_ADDRESS;
 
@@ -1548,6 +1556,10 @@ void ppu_oam_search_tick()
 		ppu_oam_buffer[ppu_oam_buffer_count].oam_id =
 			attribute_data_index;
 
+		// SAVE_SPRITE_X/Y retain the selected X and the four-bit
+		// line offset; later DMA writes to OAM cannot change them.
+		ppu_oam_buffer[ppu_oam_buffer_count].x = sprite->pos_x;
+		ppu_oam_buffer[ppu_oam_buffer_count].row = uint8_t(ly - pos_y) & 0x0F;
 		ppu_oam_buffer[ppu_oam_buffer_count].drawn = false;
 		ppu_oam_buffer_count++;
 	}
@@ -1734,6 +1746,7 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id);
 
 			ppu_fetcher_tile_no = sprite->tile_id;
+            ppu_fetcher_sprite_flags = sprite->flags;
             ppu_clocks.bus.render_pair =
                 ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id + 2;
 		}
@@ -1746,7 +1759,7 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 						: ppu_fetcher_bg_scx_high)) & 0x1F;
 
 			ppu_fetcher_tile_no =
-				memory[ppu_fetcher_tile_map_row_address + tile_x_offset];
+				dma_ppu_vram_read(ppu_fetcher_tile_map_row_address + tile_x_offset);
 		}
 	}
 	else if (advance &&
@@ -1757,14 +1770,6 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 
 		if (sprite_fetch)
 		{
-			const uint8_t* oam_sprite_data =
-				memory + OBJECT_ATTRIBUTE_ADDRESS;
-
-			const object_attribute_data* sprite =
-				(object_attribute_data*)
-				(oam_sprite_data +
-					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id);
-
 			const uint8_t* tile_data = memory + 0x8000;
 
 			const bool sprite_size_16 = LCDC_SPRITE_SIZE;
@@ -1780,11 +1785,9 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 				sprite_size_16 ? 0x0F : 0x07;
 
 			uint8_t row =
-				static_cast<uint8_t>(
-					ppu_lcd_registers->ly + 16 - sprite->pos_y)
-				& row_mask;
+				ppu_oam_buffer[ppu_oam_sprite_fetcher_index].row & row_mask;
 
-			if (CHECK_BIT(sprite->flags, 6))
+			if (CHECK_BIT(ppu_fetcher_sprite_flags, 6))
 			{
 				row ^= row_mask;
 			}
@@ -1793,7 +1796,7 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 				tile_data_offset + row * 2 + (high_byte ? 1 : 0);
 
 			ppu_fetcher_tile_data[high_byte] =
-				tile_data[pixel_data_address];
+				dma_ppu_vram_read(uint16_t(tile_data - memory + pixel_data_address));
 		}
 		else
 		{
@@ -1816,7 +1819,7 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 					tile_data_offset + offset + (high_byte ? 1 : 0);
 
 				ppu_fetcher_tile_data[high_byte] =
-					tile_data[pixel_data_address];
+					dma_ppu_vram_read(uint16_t(tile_data - memory + pixel_data_address));
 			}
 			else
 			{
@@ -1827,7 +1830,7 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 					tile_data_offset + offset + (high_byte ? 1 : 0);
 
 				ppu_fetcher_tile_data[high_byte] =
-					tile_data[pixel_data_address];
+					dma_ppu_vram_read(uint16_t(tile_data - memory + pixel_data_address));
 			}
 		}
 	}
@@ -1836,22 +1839,14 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 	{
 		if (sprite_fetch)
 		{
-			const uint8_t* oam_sprite_data =
-				memory + OBJECT_ATTRIBUTE_ADDRESS;
-
-			const object_attribute_data* sprite =
-				(object_attribute_data*)
-				(oam_sprite_data +
-					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id);
-
 			const bool sprite_uses_palette_1 =
-				CHECK_BIT(sprite->flags, 4);
+				CHECK_BIT(ppu_fetcher_sprite_flags, 4);
 
 			const bool sprite_flip_x =
-				CHECK_BIT(sprite->flags, 5);
+				CHECK_BIT(ppu_fetcher_sprite_flags, 5);
 
 			const bool sprite_bg_priority =
-				CHECK_BIT(sprite->flags, 7);
+				CHECK_BIT(ppu_fetcher_sprite_flags, 7);
 
 			for (uint8_t column = 0; column < 8; column++)
 			{
@@ -1866,7 +1861,7 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 				const uint8_t pixel_value_sprite =
 					(left_bit << 1) | right_bit;
 
-				const int16_t offset = (int16_t)sprite->pos_x - 8 +
+				const int16_t offset = (int16_t)ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x - 8 +
 					(sprite_flip_x ? 7 - column : column) -
 					ppu_shifter_pixel_x;
 
@@ -1886,14 +1881,14 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 
 				// DMG OBJ priority: smaller X, then smaller OAM index.
 				if (pixel.color == 0 ||
-					sprite->pos_x < pixel.sprite_x ||
-					(sprite->pos_x == pixel.sprite_x &&
+					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x < pixel.sprite_x ||
+					(ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x == pixel.sprite_x &&
 						oam_id < pixel.oam_id))
 				{
 					pixel.color = pixel_value_sprite;
 					pixel.palette = sprite_uses_palette_1;
 					pixel.bg_priority = sprite_bg_priority;
-					pixel.sprite_x = sprite->pos_x;
+					pixel.sprite_x = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x;
 					pixel.oam_id = oam_id;
 				}
 			}
@@ -2128,24 +2123,17 @@ void ppu_shifter_tick()
 	// Sprite fetching.
 	if (LCDC_SPRITE_ENABLE && ppu_oam_buffer_count > 0)
 	{
-		const uint8_t* oam_sprite_data =
-			memory + OBJECT_ATTRIBUTE_ADDRESS;
-
 		for (uint8_t i = 0; i < ppu_oam_buffer_count; i++)
 		{
 			if (ppu_oam_buffer[i].drawn)
 				continue;
 
-			const object_attribute_data* sprite =
-				(object_attribute_data*)
-				(oam_sprite_data + ppu_oam_buffer[i].oam_id);
-
-			if (sprite->pos_x <= ppu_shifter_pixel_x + 8 &&
-				sprite->pos_x > ppu_shifter_pixel_x)
+			if (ppu_oam_buffer[i].x <= ppu_shifter_pixel_x + 8 &&
+				ppu_oam_buffer[i].x > ppu_shifter_pixel_x)
 			{
 				ppu_fetcher_sprite_alignment_clocks =
 					ppu_get_sprite_alignment_penalty(
-						sprite->pos_x);
+						ppu_oam_buffer[i].x);
 
 				ppu_fetcher_last_sprite_x = ppu_shifter_pixel_x;
 
@@ -2170,7 +2158,7 @@ void ppu_shifter_tick()
 					"OAM=%u OAMX=%u ALIGN=%u BG_FETCH=%u",
 					static_cast<unsigned>(
 						ppu_oam_buffer[i].oam_id / 4),
-					static_cast<unsigned>(sprite->pos_x),
+					static_cast<unsigned>(ppu_oam_buffer[i].x),
 					static_cast<unsigned>(
 						ppu_fetcher_sprite_alignment_clocks),
 					static_cast<unsigned>(bg_clock));

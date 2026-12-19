@@ -52,6 +52,8 @@ struct object_attribute_data {
 struct oam_buffer_data {
 	uint8_t oam_id;
 	bool drawn;
+	uint8_t x;
+	uint8_t row;
 };
 
 struct pixel_fifo_data {
