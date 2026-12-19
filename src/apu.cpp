@@ -1126,6 +1126,192 @@ static bool apu_envelope_gate(const apu_envelope_latch& latch, uint8_t period)
 	return latch.tick || latch.stopped || !period;
 }
 
+// The restart load may close before the cleared direction's complementary
+// select rises. The two storage nodes inside each TFF and the two output
+// paths must remain independent until this reset propagation has settled.
+// These profiles are derived from the routed DMG-CPU B cell models (ps,
+// not emulated clocks). They are pin delays, not register-value outcomes.
+// Their events are resolved locally during the existing NR52 write phase;
+// no oscillator ticks, peripheral ticks, or host time are consumed.
+struct apu_envelope_reset_bit
+{
+	int mux[2];             // AO22: rise, fall
+	int q[3][2];            // TFFNL: data, load, clock
+	int q_n[3][2];
+};
+struct apu_envelope_reset_path
+{
+	int reg_clear[8], direction_n, restart_close, disable_rise;
+	int tick_clear, stop_clear, gate[2];
+	apu_envelope_reset_bit bits[4];
+};
+static constexpr apu_envelope_reset_path apu_envelope_reset_paths[] =
+{
+	{ // CH1
+		{1160, 1142, 1149, 1699, 1264, 1334, 1294, 1248}, 2255, 2744, 2642, 1118, 497, {808, 796},
+		{
+			{{307, 367}, {{1993, 1930}, {2300, 2011}, {2711, 2660}}, {{2014, 1460}, {2096, 1767}, {933, 1123}}},
+			{{554, 498}, {{1705, 1776}, {2013, 1858}, {2423, 2507}}, {{2005, 1455}, {2086, 1762}, {924, 1118}}},
+			{{387, 409}, {{1811, 1833}, {2118, 1914}, {2529, 2563}}, {{1998, 1451}, {2079, 1758}, {916, 1114}}},
+			{{305, 366}, {{1730, 1789}, {2037, 1871}, {2447, 2520}}, {}},
+		}
+	},
+	{ // CH2
+		{1050, 1027, 1035, 1518, 1172, 1113, 1108, 1138}, 1994, 2460, 1788, 1054, 453, {902, 846},
+		{
+			{{334, 381}, {{1864, 1861}, {2171, 1942}, {2581, 2591}}, {{1991, 1447}, {2072, 1755}, {910, 1111}}},
+			{{323, 376}, {{1898, 1879}, {2205, 1961}, {2616, 2609}}, {{2028, 1467}, {2110, 1775}, {947, 1131}}},
+			{{326, 377}, {{2042, 1955}, {2349, 2037}, {2759, 2686}}, {{2035, 1471}, {2117, 1778}, {954, 1134}}},
+			{{329, 379}, {{1896, 1878}, {2203, 1960}, {2614, 2608}}, {}},
+		}
+	},
+	{ // CH4
+		{1448, 1453, 1444, 1997, 1532, 1540, 1585, 1572}, 2506, 2151, 3146, 1135, 498, {413, 586},
+		{
+			{{355, 393}, {{1522, 1679}, {1829, 1761}, {2240, 2409}}, {{2002, 1453}, {2084, 1760}, {921, 1117}}},
+			{{325, 377}, {{1404, 1616}, {1711, 1698}, {2122, 2347}}, {{2010, 1458}, {2092, 1765}, {929, 1121}}},
+			{{348, 389}, {{1390, 1609}, {1697, 1690}, {2108, 2339}}, {{1990, 1447}, {2072, 1754}, {909, 1110}}},
+			{{331, 380}, {{1266, 1543}, {1573, 1624}, {1983, 2273}}, {}},
+		}
+	},
+};
+
+// Each wire has an ideal value, a pin value and at most one pending
+// transition (inertial propagation). Cancel the transition when its
+// input returns to the pin's current value before propagation completes.
+static uint8_t apu_envelope_close_restart(unsigned channel, uint8_t reg,
+	uint8_t volume, const apu_envelope_latch& latch)
+{
+	const auto& p = apu_envelope_reset_paths[channel];
+	enum { D0, D3 = D0 + 3, D4, DN = D0 + 8, LOAD, DISABLE,
+		TICK, STOP, GATE, Q0, QN0 = Q0 + 4, C0 = QN0 + 4, N = C0 + 4 };
+	enum { DATA, LOAD_EDGE, CLOCK_EDGE };
+	struct wire
+	{
+		bool pin = false, ideal = false;
+		int at = -1, order = 0;
+	} w[N];
+	bool q[4], master[4];
+	int now = 0, order = 0;
+	auto init = [&](int n, bool v) { w[n].pin = w[n].ideal = v; };
+	auto drive = [&](int n, bool v, int delay)
+	{
+		if (w[n].ideal == v) return;
+		w[n].ideal = v;
+		w[n].at = w[n].pin == v ? -1 : now + delay;
+		w[n].order = ++order;
+	};
+	for (int i = 0; i < 8; ++i) init(D0 + i, reg & (1 << i));
+	init(DN, !(reg & 8));
+	init(LOAD, true);
+	init(DISABLE, !(reg & 7));
+	init(TICK, latch.tick);
+	init(STOP, latch.stopped);
+	init(GATE, latch.tick || latch.stopped || !(reg & 7));
+	for (int i = 0; i < 4; ++i)
+	{
+		q[i] = master[i] = (volume & (1 << i)) != 0;
+		init(Q0 + i, q[i]);
+		init(QN0 + i, !q[i]);
+		init(C0 + i, i == 0 ? w[GATE].pin :
+			((reg & 8) ? q[i - 1] : !q[i - 1]));
+	}
+	for (int i = 0; i < 8; ++i) drive(D0 + i, false, p.reg_clear[i]);
+	drive(DN, true, p.direction_n);
+	drive(LOAD, false, p.restart_close);
+	drive(TICK, false, p.tick_clear);
+	drive(STOP, false, p.stop_clear);
+
+	auto drive_clocks = [&]()
+	{
+		for (int i = 0; i < 4; ++i)
+		{
+			const bool a = i == 0 ? w[GATE].pin : w[Q0 + i - 1].pin;
+			const bool b = i == 0 ? w[GATE].pin : w[QN0 + i - 1].pin;
+			const bool v = (w[D3].pin && a) || (w[DN].pin && b);
+			drive(C0 + i, v, p.bits[i].mux[!v]);
+		}
+	};
+	auto drive_tff = [&](int i, int source)
+	{
+		const bool old_q = q[i];
+		// TFFNL is a loadable pair of level-sensitive storage nodes,
+		// not an edge-only TFF while its asynchronous load is changing.
+		if (w[LOAD].pin)
+			q[i] = master[i] = w[D4 + i].pin;
+		else if (w[C0 + i].pin)
+			master[i] = !q[i];
+		else
+			q[i] = master[i];
+		if (old_q == q[i]) return;
+		drive(Q0 + i, q[i], p.bits[i].q[source][!q[i]]);
+		if (i != 3)
+			drive(QN0 + i, !q[i], p.bits[i].q_n[source][q[i]]);
+	};
+	// Only called on power-off during the existing channel restart
+	// aperture. The ripple network is acyclic between storage stages.
+	for (;;)
+	{
+		int n = -1;
+		for (int i = 0; i < N; ++i)
+			if (w[i].at >= 0 && (n < 0 || w[i].at < w[n].at ||
+				(w[i].at == w[n].at && w[i].order < w[n].order)))
+				n = i;
+		if (n < 0) break;
+		now = w[n].at;
+		w[n].at = -1;
+		w[n].pin = w[n].ideal;
+		if (n < D3)
+			drive(DISABLE, !(w[D0].pin || w[D0 + 1].pin || w[D0 + 2].pin),
+				p.disable_rise);
+		else if (n == DISABLE || n == TICK || n == STOP)
+		{
+			const bool v = w[DISABLE].pin || w[TICK].pin || w[STOP].pin;
+			drive(GATE, v, p.gate[!v]);
+		}
+		else if (n == LOAD)
+			for (int i = 0; i < 4; ++i) drive_tff(i, LOAD_EDGE);
+		else if (n >= D4 && n < DN)
+			drive_tff(n - D4, DATA);
+		else if (n >= C0)
+			drive_tff(n - C0, CLOCK_EDGE);
+		else
+			drive_clocks();
+	}
+	volume = 0;
+	for (int i = 0; i < 4; ++i)
+		volume |= uint8_t(w[Q0 + i].pin) << i;
+	return volume;
+}
+
+// NRx2 is cleared by APU_RESET, not by opening the CPU write latch.
+// The volume and period TFFs themselves do not have reset inputs.
+static void apu_envelope_power_off(const apu_envelope_latch& latch,
+	uint8_t reg, uint8_t& volume, uint8_t& count, bool restart, unsigned channel)
+{
+	if (restart)
+		volume = apu_envelope_close_restart(channel, reg, volume, latch);
+	else
+	{
+		// The tick/stop reset arrives ahead of the period-zero decoder.
+		// Preserve that falling gate edge independently of the direction edge.
+		const bool period_disabled = !(reg & 7);
+		apu_envelope_drive_volume(volume,
+			apu_envelope_gate(latch, reg & 7), reg & 8,
+			period_disabled, reg & 8);
+		apu_envelope_drive_volume(volume, period_disabled, reg & 8,
+			true, false);
+	}
+
+	// KAZA/HYLY/ENEC hold the complemented period load open when
+	// restart or EG_TICK is high. The NRx2 reset can reach that load
+	// before it closes; the power-off falling frame clock is separate.
+	if (restart || latch.tick)
+		count = 7;
+	else if (apu_frame_ripple & 4)
+		count = (count + 1) & 7;
+}
+
 // KERA/KENU/JOVA, JEVY/JONA/JORE and DOGO/COFE/CUNA are
 // three-bit incrementing counters with an asynchronous complemented load.
 // The terminal state is sampled on HORU; the falling tick drives volume.
@@ -1766,9 +1952,14 @@ void apu_write(uint16_t addr, uint8_t value)
 #endif
 		if (prev_power_status && !new_power_status)
 		{
+			apu_envelope_power_off(env1_latch, audio_registers->nr1[2],
+				sq1_env_volume, sq1_env_counter, apu_restart_high & 1, 0);
+			apu_envelope_power_off(env2_latch, audio_registers->nr2[2],
+				sq2_env_volume, sq2_env_counter, apu_restart_high & 2, 1);
+			apu_envelope_power_off(env4_latch, audio_registers->nr4[2],
+				noise_env_volume, noise_env_counter, apu_restart_high & 8, 2);
 			apu_reset_trigger_latches();
 			sq1_phase = sq2_phase = 0;
-			sq1_env_counter = sq2_env_counter = noise_env_counter = 0;
 			sq1_sweep_counter = 0;
 			sq1_sweep_enabled = false;
 			memset(audio_registers->nr1, 0, sizeof(audio_registers->nr1));
