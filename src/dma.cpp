@@ -181,18 +181,15 @@ bool dma_cpu_conflict_write(uint16_t& addr, const uint8_t value)
 		addr = source;
 		return false;
 	}
-	if (source < 0x8000)
-	{
-		// The DMA address is driven on the cart/VRAM bus. The normal
-		// write decoder handles ROM mapper registers and VRAM access.
-		// The sampled OAM byte and the source read latch are unchanged.
-		addr = source;
-		return false;
-	}
-
-	// External RAM/WRAM (including the echo/high source aliases):
-	// the CPU write value combines with the OAM byte on the bus.
-	// Neither the original CPU address nor the source RAM is written.
-	memory[0xFE00 + index] &= value;
+	// LUMA selects the DMA external address; PUVA forces /WR high
+	// and TYMU forces /RD low. CPU writes still drive the data pads,
+	// but must never become writes to the selected external device.
+	// Resolve simultaneous drivers at the OAM sampling point. DMG08
+	// hardware tests show CPU data wins against cartridge devices,
+	// whereas onboard WRAM (including high aliases) resolves low.
+	if (source < 0xC000)
+		memory[0xFE00 + index] = value;
+	else
+		memory[0xFE00 + index] &= value;
 	return true;
 }
