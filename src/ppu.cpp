@@ -17,7 +17,39 @@ static uint8_t ppu_fetcher_saved_bg_clock = 0;
 static uint8_t ppu_fetcher_saved_bg_tile_no = 0;
 static uint16_t ppu_fetcher_tile_map_row_address = 0x9800;
 static uint8_t ppu_fetcher_bg_y = 0;
-static uint8_t ppu_fetcher_bg_scx_high = 0;
+// Horizontal pixel-pipe counter and the address-setup observation.
+// XEHO/SAVY/XODU/XYDO count CLKPIPE; TOCA clocks the upper nibble.
+// The fine-scroll clock gate (ROXY) holds this counter while fine
+// pixels are discarded. OBJ stalls and window restarts also hold it.
+// Keep the address-phase H sample separate from the tile-data latch.
+struct ppu_horizontal_address_phases
+{
+    uint8_t count = 0;
+    uint8_t address_h = 0;
+    bool fine_compare_leads_shifter = false;
+
+    void reset()
+    {
+        count = address_h = 0;
+        fine_compare_leads_shifter = false;
+    }
+    void start_mode3(bool render_already_active)
+    {
+        reset();
+        // XYMU can lead the software renderer's first fetch clock.
+        // Preserve that phase relationship for RONE/PUXA sampling.
+        fine_compare_leads_shifter = render_already_active;
+    }
+    void shift() { ++count; }
+    void begin_map_read() { address_h = count; }
+
+    uint8_t bg_column(uint8_t scx) const
+    {
+        // ATAD/BEHU/APYH carry into BABE..ACUL: eight-bit sum.
+        return uint8_t(address_h + scx) >> 3;
+    }
+};
+static ppu_horizontal_address_phases ppu_horizontal;
 static uint8_t ppu_fetcher_saved_bg_tile_data[2] = {};
 int16_t ppu_fetcher_last_sprite_x = -32768;
 lcd_registers* ppu_lcd_registers = (lcd_registers*)(memory + 0xFF40);
@@ -170,7 +202,10 @@ static sprite_fifo_data ppu_sprite_fifo[16] = {};
 uint8_t ppu_pixel_fifo_occupancy = 0;
 bool ppu_fetcher_first_scanline_steps = false;
 int16_t ppu_shifter_pixel_x = -8;
-uint8_t ppu_discard_pixels = 0;
+// ROXY holds CLKPIPE high until the live SCX[2:0] comparison
+// (RONE/PUXA/NYZE) releases it. RYKU/ROGA/RUBU count the
+// fine-scroll pulses separately from the main horizontal counter.
+static uint8_t ppu_fine_count = 0;
 static bool ppu_scx_discard_pending = false;
 bool ppu_window_y_triggered = false;
 // LY readout, coincidence comparison and its STAT interrupt source
@@ -962,15 +997,14 @@ void ppu_advance_clocks()
 		{
 			ppu_set_lcd_mode(LCDS_MODE_3_DRAWING);
 
-			ppu_discard_pixels =
-				ppu_lcd_registers->scx % 8;
+			ppu_fine_count = 0;
 
 			ppu_scx_discard_pending = true;
 
 			ppu_trace(
 				"M3_START",
 				"DISCARD=%u OAM=%u FIRST=%u",
-				static_cast<unsigned>(ppu_discard_pixels),
+				static_cast<unsigned>(ppu_lcd_registers->scx & 7),
 				static_cast<unsigned>(ppu_oam_buffer_count),
 				static_cast<unsigned>(
 					ppu_fetcher_first_scanline_steps)
@@ -995,15 +1029,14 @@ void ppu_advance_clocks()
 			{
 				ppu_set_lcd_mode(LCDS_MODE_3_DRAWING);
 
-				ppu_discard_pixels =
-					ppu_lcd_registers->scx % 8;
+				ppu_fine_count = 0;
 
 				ppu_scx_discard_pending = true;
 
 				ppu_trace(
 					"M3_START",
 					"DISCARD=%u OAM=%u FIRST=%u",
-					static_cast<unsigned>(ppu_discard_pixels),
+					static_cast<unsigned>(ppu_lcd_registers->scx & 7),
 					static_cast<unsigned>(ppu_oam_buffer_count),
 					static_cast<unsigned>(
 						ppu_fetcher_first_scanline_steps)
@@ -1237,6 +1270,7 @@ void ppu_set_lcd_mode(uint8_t new_mode)
             ppu_fetcher_internal_x_pos = ppu_fetcher_window_pixels ? 1 : 0;
 
 			ppu_shifter_pixel_x = -8;
+            ppu_horizontal.start_mode3(ppu_clocks.bus.render_before_dot);
 		}
 	}
 }
@@ -1599,6 +1633,7 @@ static uint8_t ppu_get_sprite_alignment_penalty(
 
 void ppu_fetcher_reset()
 {
+    ppu_horizontal.reset();
 	ppu_fetcher_sprite_active = false;
 	ppu_fetcher_sprite_alignment_clocks = 0;
 	ppu_shifter_pixel_x = -8;
@@ -1724,12 +1759,21 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 				(ppu_lcd_registers->scx & 7)) / 8;
 	}
 
+    // Address setup and tile-data capture are distinct phases of the
+    // existing two-dot map cycle. Observe H before this dot's shift;
+    // SCX/SCY and LCDC remain live at the effective VRAM read phase.
+    // The DMG drives the adder directly onto MA during TM_CY and
+    // captures MD in the LABU-clocked tile-number flops. This is a
+    // dot-domain representation of the address/data timing, not a
+    // claim that the chip contains a separate H address register.
+    if (!sprite_fetch && advance && ppu_fetcher_internal_clock == 1)
+        ppu_horizontal.begin_map_read();
+
 	// Effective address sampling: SCX/SCY adders and LCDC select
 	// are live on the selected VRAM bus, not per-tile register latches.
 	if (!sprite_fetch && advance && ppu_fetcher_internal_clock == 2)
 	{
 		ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_lcd_registers->scy);
-		ppu_fetcher_bg_scx_high = ppu_lcd_registers->scx >> 3;
 		ppu_fetcher_tile_map_row_address = ppu_fetcher_window_pixels
 			? (LCDC_WINDOW_TILE_MAP_SELECT ? 0x9C00 : 0x9800) +
 				32 * (ppu_fetcher_window_line_counter / 8)
@@ -1764,10 +1808,9 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 		else
 		{
 			const uint8_t tile_x_offset =
-				(ppu_fetcher_internal_x_pos +
-					(ppu_fetcher_window_pixels
-						? 0
-						: ppu_fetcher_bg_scx_high)) & 0x1F;
+				ppu_fetcher_window_pixels
+                    ? (ppu_fetcher_internal_x_pos & 31)
+                    : ppu_horizontal.bg_column(ppu_lcd_registers->scx);
 
 			ppu_fetcher_tile_no =
 				dma_ppu_vram_read(ppu_fetcher_tile_map_row_address + tile_x_offset);
@@ -2036,31 +2079,42 @@ void ppu_shifter_tick()
 	if (ppu_pixel_fifo_occupancy == 0)
 		return;
 
-	if (ppu_scx_discard_pending)
-	{
-		ppu_scx_discard_pending = false;
+    if (ppu_scx_discard_pending &&
+        (!ppu_fetcher_window_pixels || ppu_window_terminal_latch))
+    {
+        if (ppu_fine_count == (ppu_lcd_registers->scx & 7))
+        {
+            // The match opens the horizontal clock gate.
+            ppu_scx_discard_pending = false;
+        }
+        else
+        {
+            ppu_trace("SCX_DROP", "FINE=%u TARGET=%u",
+                static_cast<unsigned>(ppu_fine_count),
+                static_cast<unsigned>(ppu_lcd_registers->scx & 7));
 
-		ppu_discard_pixels =
-			ppu_lcd_registers->scx % 8;
-	}
+            // ROZE inhibits the ripple input at seven; PANY/SEKO
+            // feed the PASO reset path. Quantize that terminal reset
+            // to the end of the missed-match dot, not a free-running
+            // eight-bit counter. The shifter's H clock stays held.
+            if (ppu_fine_count == 7)
+                ppu_fine_count = 0;
+            else
+                ++ppu_fine_count;
 
-	// Discard initial background pixels for SCX alignment.
-	if (ppu_discard_pixels > 0 && (!ppu_fetcher_window_pixels || ppu_window_terminal_latch))
-	{
-		ppu_trace("SCX_DROP", "REMAINING=%u",
-			static_cast<unsigned>(ppu_discard_pixels));
+            // At a raw-mode lead, the comparator observes the updated
+            // fine counter before the next renderer step / CPU write.
+            // Otherwise observe it at the next step's opening phase.
+            if (ppu_horizontal.fine_compare_leads_shifter &&
+                ppu_fine_count == (ppu_lcd_registers->scx & 7))
+                ppu_scx_discard_pending = false;
 
-		ppu_discard_pixels--;
-
-		ppu_sprite_fifo[ppu_pixel_fifo_cursor] = {};
-
-		ppu_pixel_fifo_occupancy--;
-
-		ppu_pixel_fifo_cursor =
-			(ppu_pixel_fifo_cursor + 1) % 16;
-
-		return;
-	}
+            ppu_sprite_fifo[ppu_pixel_fifo_cursor] = {};
+            --ppu_pixel_fifo_occupancy;
+            ppu_pixel_fifo_cursor = (ppu_pixel_fifo_cursor + 1) % 16;
+            return;
+        }
+    }
 
 	// Window switch BEFORE sprite fetching.
 	// The late comparison is inhibited on the dot
@@ -2221,6 +2275,7 @@ void ppu_shifter_tick()
         LCDC_WINDOW_ENABLE && ppu_window_y_triggered && !ppu_fetcher_window_pixels)
         ++ppu_fetcher_window_line_counter;
     ppu_shifter_pixel_x++;
+    ppu_horizontal.shift();
 
 	ppu_pixel_fifo_occupancy--;
 
@@ -2241,6 +2296,7 @@ void ppu_shifter_tick()
 	if (ppu_shifter_pixel_x == 160)
 	{
 		ppu_shifter_pixel_x = -8;
+        ppu_horizontal.reset();
 
 		ppu_pixel_fifo_cursor = 0;
 		ppu_pixel_fifo_occupancy = 0;
