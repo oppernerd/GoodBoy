@@ -399,6 +399,21 @@ void apu_reset()
 	audio_registers->nr1[2] = 0xF3;
 	audio_registers->nr1[3] = 0xC1;
 	audio_registers->nr1[4] = 0x07;
+    // Both DMG boot-chime triggers leave the frequency clock running.
+    // Replaying their intervals modulo complete eight-position periods
+    // gives ESUT/EROS/DAPE = 010 and DUWO = 0 at the cartridge handoff.
+    // Raw divider = 2041; the next PWM sampling edge is 27 T-clocks away
+    // in the existing T-clock projection (the native edge is ~26.4 T).
+    sq1_phase = 2;
+    sq1_pwm_latch = 0;
+    sq1_freq_counter = 27;
+    // The full boot write timeline (without compressing the low-frequency
+    // clocks) leaves the period counters at these complemented-counter
+    // residues. The envelope has reached zero and its stop latch is set.
+    sq1_env_counter = 6;
+    sq1_sweep_counter = 2;
+    sq1_sweep_frequency = SQ1_FREQUENCY;
+    sq1_sweep_negate_used = false;
 	audio_registers->nr2[0] = 0;
 	audio_registers->nr2[1] = 0;
 	audio_registers->nr2[2] = 0;
