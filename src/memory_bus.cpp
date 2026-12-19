@@ -121,6 +121,14 @@ static bool memory_bus_eram_address(
 bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	cpu_bus_write_plan& plan)
 {
+	// DIV reset is asserted during the T2 write aperture. All consumers
+	// observe the same divider transition, not an APU-specific early edge.
+	if (addr == 0xFF04)
+	{
+		plan = { false, 1, { { 2, value }, { 0, 0 } } };
+		return true;
+	}
+
 	// IF is latched one clock before the cycle completes. Peripheral
 	// requests asserted on the final clock survive this CPU write.
 	if (addr == ADDR_IO_IF)

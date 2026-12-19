@@ -116,6 +116,12 @@ struct wave_cpu_port
 };
 static wave_cpu_port wave_cpu;
 
+// The wave SRAM's variant-B sense amplifier has cross-coupled NOR
+// gates. When both differential bit lines are precharged high, their
+// outputs are both low and the inverted DOUT is high. This is separate
+// from the AZUS-controlled sample latch, and from CPU bus readback.
+static uint8_t wave_sram_dout = 0xff;
+
 void apu_open_wave_cpu_read(uint16_t addr)
 {
 	wave_cpu.read_index = uint8_t(addr & 15);
@@ -439,6 +445,7 @@ void apu_reset()
 	wave_sample_latch = 0;
 	wave_fetch = {};
 	wave_cpu = {};
+	wave_sram_dout = 0xff;
 	wave_clock = {};
 	sq1_env_volume = sq2_env_volume = noise_env_volume = 0;
 	sq1_env_counter = sq2_env_counter = noise_env_counter = 0;
@@ -1159,31 +1166,44 @@ static void apu_tick_wave_ram()
 		}
 		if (wave_clock.gyra && WAVE_DAC_POWER)
 			wave_clock.frequency_enabled = true;
-		SET_APU_STATUS_WAVE(wave_clock.fozu);
+	}
+
+	// AZUS closes on the APU 4MHz phase preceding AJER's rising
+	// edge. Use the old DAVO state for the SRAM sample; the new
+	// ownership takes effect after that latch closes.
+	if (!APU_STATUS_WAVE)
+	{
+		// DAVO selects the CPU port. Its read/write strobe releases
+		// precharge and enables a word line. With neither asserted,
+		// BORY passes the CPU precharge phase (also held in HALT).
+		// The charged bit lines retain their state through the short
+		// release at the M-cycle boundary until a cell drives them.
+		const uint8_t index = wave_cpu.write_index != 0xff
+			? wave_cpu.write_index : wave_cpu.read_index;
+		if (index != 0xff)
+			wave_sram_dout = wave_table[index];
+		else if ((apu_phase & 3) || !cpu_data_clock_running())
+			wave_sram_dout = 0xff;
 	}
 
 	if (wave_fetch.data_pending)
 	{
 		wave_position = wave_fetch.data_position;
 		wave_fetch.access_index = wave_position >> 1;
-		// AZUS clocks CYFO/CESY/... regardless of DAVO. DAVO only
-		// selects the SRAM address and read/word-line strobes.
 		if (APU_STATUS_WAVE)
 		{
-			wave_sample_latch = wave_table[wave_fetch.access_index];
+			wave_sram_dout = wave_table[wave_fetch.access_index];
 			wave_fetch.data_latch = true;
 		}
-		else
-		{
-			// With the CPU owning RAM, capture its selected byte when a
-			// read or write strobe is driving the SRAM output. Undriven
-			// precharge/keeper transients are not resolved at T granularity.
-			const uint8_t index = wave_cpu.write_index != 0xff
-				? wave_cpu.write_index : wave_cpu.read_index;
-			if (index != 0xff)
-				wave_sample_latch = wave_table[index];
-		}
+
+		// AZUS samples DOUT independently of whether DAVO selects
+		// playback or CPU ownership.
+		wave_sample_latch = wave_sram_dout;
 	}
+
+	if (!(apu_phase & 1))
+		SET_APU_STATUS_WAVE(wave_clock.fozu);
+
 	// BYZA was committed at T3; its driven interval ends after T4.
 	wave_cpu.write_index = 0xff;
 	wave_fetch.data_pending = wave_fetch.wordline_pending;
@@ -1218,9 +1238,15 @@ static void apu_restart_wave_ram()
 				wave_table[i] = wave_table[row + i];
 		}
 		// The data latch remains transparent across the address reset.
-		wave_sample_latch = wave_table[0];
+		wave_sample_latch = wave_sram_dout = wave_table[0];
 	}
-	wave_fetch = {};
+	// GARA resets the HUNO address counters, not BUSA/BANO/AZUS:
+	// their reset is BAMA (APU power reset). Let existing pulses
+	// propagate with the newly reset playback address.
+	wave_fetch.position = 0;
+	wave_fetch.wordline_index = 0;
+	wave_fetch.data_position = 0;
+	wave_fetch.access_index = 0;
 }
 
 static void apu_envelope_write(
@@ -1417,6 +1443,15 @@ static void apu_tick_trigger_latches()
 
 bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 {
+	// GEJO enables the transparent GUXE latch when FF1A and APU_WR
+	// are high, from the end of T2. FOZU/GUGU see the DAC reset then,
+	// before DAVO samples FOZU on the next AJER edge.
+	if (addr == 0xFF1A)
+	{
+		plan = { false, 1, { { 2, value }, { 0, 0 } } };
+		return true;
+	}
+
 	// CENU opens during T3, as do the NRx4 trigger write latches.
 	if (!(addr >= 0xFF30 && addr <= 0xFF3F) && addr != 0xFF10 && addr != 0xFF14 &&
 		addr != 0xFF19 && addr != 0xFF1D && addr != 0xFF1E && addr != 0xFF23)
@@ -1642,6 +1677,7 @@ void apu_write(uint16_t addr, uint8_t value)
 			wave_sample_latch = 0;
 			wave_fetch = {};
 			wave_cpu = {};
+			wave_sram_dout = 0xff;
 			wave_clock = {};
 
 		}
