@@ -147,12 +147,11 @@ bool dma_cpu_fetch_needs_end_sample(const uint16_t addr)
 }
 
 // Called only for a CPU read which conflicts with an owned DMA bus.
-// The OAM address page is unavailable, rather than driven by the source bus. CPU reads
-// during the special FE/FF source pages retain the old result until the
-// high-source decoding and conflict behavior are verified separately.
+// OAM is unavailable. External-bus reads observe the DMA source data,
+// including FE/FF source pages that select the corresponding WRAM cells.
 uint8_t dma_cpu_conflict_read(const uint16_t addr)
 {
-	if (addr >= 0xFE00 || dma_source_addr >= 0xFE00)
+	if (addr >= 0xFE00)
 		return 0xFF;
 
 	return dma_data_latch;
