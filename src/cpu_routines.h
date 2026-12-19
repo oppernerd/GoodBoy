@@ -40,6 +40,24 @@ static inline uint8_t cpu_read_sp_mcycle(
 // One write M-cycle. The implementation chooses the bus write phase.
 void cpu_write_mcycle(const uint16_t addr, const uint8_t value);
 
+// CPU-internal events alongside the memory bus write. Clock is relative
+// to the start of the M-cycle, after any retained fetch clocks.
+// Supply events in increasing clock order (0 through 4).
+struct cpu_cycle_event
+{
+    uint8_t clock;
+    void (*action)(void*);
+    // Before means publish the CPU pin before advancing the peripheral
+    // clock at this boundary. Default is the existing after-clock phase.
+    bool before_peripherals = false;
+};
+
+void cpu_idle_mcycle_with_events(const cpu_cycle_event* events,
+    uint8_t count, void* context);
+
+void cpu_write_mcycle_with_events(uint16_t addr, uint8_t value,
+    const cpu_cycle_event* events, uint8_t count, void* context);
+
 
 #define cpu_routine_ld_8(reg8)                                                   \
 {                                                                                \

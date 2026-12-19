@@ -6,7 +6,6 @@
 #include "timer.h"
 #include "interrupts.h"
 #include "debug_log.h"
-#include "cart.h"
 
 #include <stdio.h>
 
@@ -137,41 +136,84 @@ __declspec(noinline)
 #elif defined(__GNUC__)
 __attribute__((noinline))
 #endif
+static void cpu_execute_cycle_plan(const uint16_t addr,
+    const cpu_bus_write_plan& plan, const cpu_cycle_event* events,
+    uint8_t count, void* context)
+{
+    uint8_t tail = 0;
+    if (plan.overlap_fetch_tail)
+    {
+        tail = cpu_pending_fetch_clocks;
+        cpu_pending_fetch_clocks = 0;
+    }
+    else
+    {
+        cpu_flush_pending_clocks();
+    }
+
+    const uint8_t clocks = 4 + tail;
+    uint8_t elapsed = 0, bus = 0, internal = 0;
+    // Bus and CPU events share the same clock, including retained tails.
+    while (bus < plan.count || internal < count)
+    {
+        // Even phases are after a peripheral tick; odd phases are
+        // before the following tick. A before-Tn pin event is ordered
+        // after all after-T(n-1) events, without consuming another clock.
+        const uint8_t bus_phase = bus < plan.count
+            ? 2 * plan.events[bus].clock : 0xFF;
+        const uint8_t cpu_phase = internal < count
+            ? 2 * (tail + events[internal].clock) -
+                (events[internal].before_peripherals ? 1 : 0)
+            : 0xFF;
+        const uint8_t next_phase = bus_phase < cpu_phase ? bus_phase : cpu_phase;
+        const uint8_t next = next_phase / 2;
+        if (next != elapsed)
+            core_advance_cpu_clocks(next - elapsed);
+        elapsed = next;
+
+        // In the existing after-clock phase, bus commit precedes the
+        // internal sample/reset. Before-clock CPU pins are seen by
+        // all peripheral work on the following tick.
+        if (bus_phase == next_phase)
+            memory_bus_write(addr, plan.events[bus++].value);
+        if (cpu_phase == next_phase)
+            events[internal++].action(context);
+    }
+    if (elapsed < clocks)
+        core_advance_cpu_clocks(clocks - elapsed);
+}
+
+// An internal M-cycle uses the same scheduler, but has no bus writes.
+void cpu_idle_mcycle_with_events(const cpu_cycle_event* events,
+    uint8_t count, void* context)
+{
+    const cpu_bus_write_plan no_bus = { false, 0, {} };
+    cpu_execute_cycle_plan(0, no_bus, events, count, context);
+}
+
 static void cpu_write_phased_mcycle(const uint16_t addr, const uint8_t value)
 {
-	cpu_bus_write_plan plan;
-	if (!memory_bus_plan_io_write(addr, value, plan))
-	{
-		cpu_write_t4(addr, value);
-		return;
-	}
+    cpu_bus_write_plan plan;
+    if (!memory_bus_plan_io_write(addr, value, plan))
+    {
+        cpu_write_t4(addr, value);
+        return;
+    }
+    cpu_execute_cycle_plan(addr, plan, nullptr, 0, nullptr);
+}
 
-	uint8_t clocks = 4;
-	if (plan.overlap_fetch_tail)
-	{
-		clocks += cpu_pending_fetch_clocks;
-		cpu_pending_fetch_clocks = 0;
-	}
-	else
-	{
-		cpu_flush_pending_clocks();
-	}
-
-	uint8_t elapsed = 0;
-	for (uint8_t i = 0; i < plan.count; ++i)
-	{
-		const cpu_bus_write_event& event = plan.events[i];
-		const uint8_t step = event.clock - elapsed;
-
-		if (step)
-			core_advance_cpu_clocks(step);
-
-		memory_bus_write(addr, event.value);
-		elapsed = event.clock;
-	}
-
-	if (elapsed < clocks)
-		core_advance_cpu_clocks(clocks - elapsed);
+void cpu_write_mcycle_with_events(uint16_t addr, uint8_t value,
+    const cpu_cycle_event* events, uint8_t count, void* context)
+{
+    if ((addr & 0xFF00) == 0xFE00)
+    {
+        cpu_flush_pending_clocks();
+        ppu_oam_bus_conflict(addr, ppu_oam_access::write);
+    }
+    cpu_bus_write_plan plan;
+    if (!memory_bus_plan_io_write(addr, value, plan))
+        plan = { false, 1, { { 4, value }, { 0, 0 } } };
+    cpu_execute_cycle_plan(addr, plan, events, count, context);
 }
 
 // Execute one bus write M-cycle. All register-specific bus events are
@@ -200,7 +242,7 @@ void cpu_start_debug()
 void cpu_reset()
 {
 	// DMG post-boot register values.
-	cpu_registers.af  = cartridge_data[0x014D] == 0? 0x0180: 0x01B0;
+	cpu_registers.af = 0x01B0;
 	cpu_registers.bc = 0x0013;
 	cpu_registers.de = 0x00D8;
 	cpu_registers.hl = 0x014D;

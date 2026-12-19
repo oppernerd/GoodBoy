@@ -3,16 +3,21 @@
 #include "memory_bus.h"
 #include "emulator_core.h"
 #include "cpu.h"
+#include "cpu_routines.h"
 #include "ppu.h"
 
 extern uint16_t timer_internal_sysclk;
 extern uint8_t cpu_halt_count;
+extern bool cpu_halt_bug;
 extern void ppu_trace_cpu_event(const char* event);
-extern void cpu_write_mcycle(const uint16_t addr, const uint8_t value);
 
 bool interrupt_master_enable = false;
 uint8_t interrupt_enable_ime_delay = 0;
 bool interrupt_stat_signal = false;
+
+// Active-low IF reset from the CPU's priority encoder, represented as
+// an active-high mask. An edge during the reset pulse is discarded.
+static uint8_t interrupt_ack_mask = 0;
 
 void interrupt_enable_write(uint8_t value)
 {
@@ -21,98 +26,127 @@ void interrupt_enable_write(uint8_t value)
 
 void interrupt_flag_write(uint8_t value)
 {
-    memory[ADDR_IO_IF] = value;
+    memory[ADDR_IO_IF] = value & ~interrupt_ack_mask;
 }
 
 void interrupt_raise_flag(uint8_t flag)
 {
-    memory[ADDR_IO_IF] |= flag;
+    memory[ADDR_IO_IF] |= flag & ~interrupt_ack_mask;
+}
+
+// CPU-side interrupt-entry latches. The request input and vector
+// selection are distinct from the outgoing IF reset line.
+struct interrupt_entry_state
+{
+    uint8_t request = 0;
+    uint8_t selected = 0;
+
+    static void sample(void* context)
+    {
+        auto& state = *static_cast<interrupt_entry_state*>(context);
+        state.request = memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
+        state.selected = state.request & -state.request;
+    }
+
+    static void assert_ack(void* context)
+    {
+        interrupt_ack_mask = static_cast<interrupt_entry_state*>(context)->selected;
+        memory[ADDR_IO_IF] &= ~interrupt_ack_mask;
+        ppu_trace_cpu_event("IRQ_ACK");
+    }
+
+    static void release_ack(void*)
+    {
+        interrupt_ack_mask = 0;
+    }
+
+    uint16_t vector() const
+    {
+        for (uint8_t bit = 0; bit < 5; ++bit)
+            if (selected == (1 << bit))
+                return 0x0040 + bit * 8;
+        return 0;
+    }
+};
+
+// Clock coordinates are relative to the beginning of the discarded fetch.
+// Compatibility policy retains the tested bus timing. The experimental
+// circuit policy uses M4/M5 stack writes and T18/T19/T20 latch/ACK phases.
+static constexpr uint8_t irq_push_high_cycle = 3;
+static constexpr uint8_t irq_sample_clock = 14;
+static constexpr uint8_t irq_assert_clock = 15;
+static constexpr uint8_t irq_release_clock = 16;
+
+static_assert(irq_sample_clock <= irq_assert_clock &&
+    irq_assert_clock < irq_release_clock && irq_release_clock <= 20,
+    "Invalid interrupt-entry phase order");
+
+static void interrupt_entry_mcycle(uint8_t mcycle, uint8_t stack_value,
+    bool stack_write, interrupt_entry_state& state)
+{
+    const cpu_cycle_event absolute[] = {
+        { irq_sample_clock, interrupt_entry_state::sample },
+        { irq_assert_clock, interrupt_entry_state::assert_ack, false },
+        { irq_release_clock, interrupt_entry_state::release_ack, false }
+    };
+    cpu_cycle_event events[3];
+    uint8_t count = 0;
+    const uint8_t start = (mcycle - 1) * 4;
+    for (const auto& event : absolute)
+    {
+        // A clock exactly at the end of one cycle belongs to that
+        // cycle, not also to the start of the next cycle.
+        if (event.clock > start && event.clock <= start + 4)
+            events[count++] = { static_cast<uint8_t>(event.clock - start), event.action, event.before_peripherals };
+    }
+    if (stack_write)
+    {
+        --cpu_registers.sp;
+        if (count)
+            cpu_write_mcycle_with_events(cpu_registers.sp, stack_value, events, count, &state);
+        else
+            cpu_write_mcycle(cpu_registers.sp, stack_value);
+    }
+    else if (count)
+        cpu_idle_mcycle_with_events(events, count, &state);
+    else
+        core_advance_cpu_clocks(4);
 }
 
 void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
 {
     interrupt_master_enable = false;
+    if (cpu_halt_bug)
+    {
+        --cpu_registers.pc;
+        cpu_halt_bug = false;
+    }
 
     const uint8_t pchi = (cpu_registers.pc >> 8) & 0xFF;
     const uint8_t pclo = cpu_registers.pc & 0xFF;
-
+    interrupt_entry_state state;
     ppu_trace_cpu_event("IRQ_START");
 
-    // M1: discarded instruction fetch. If acceptance occurred
-    // during the fetch, its first two clocks and bus activity
-    // have already been accounted for.
+    // M1: finish the discarded fetch, including any previously consumed tail.
     if (fetch_clocks_elapsed == 0)
-    {
-        ppu_oam_bus_conflict(
-            cpu_registers.pc,
-            ppu_oam_access::read_idu);
-    }
-
+        ppu_oam_bus_conflict(cpu_registers.pc, ppu_oam_access::read_idu);
     core_advance_cpu_clocks(4 - fetch_clocks_elapsed);
 
-    // M2: internal address activity, including stack preparation.
-    ppu_oam_bus_conflict(
-        cpu_registers.pc + 1,
-        ppu_oam_access::write);
-
-    ppu_oam_bus_conflict(
-        cpu_registers.sp,
-        ppu_oam_access::write);
-
+    // M2: internal IDU/stack activity, unchanged from the baseline.
+    ppu_oam_bus_conflict(cpu_registers.pc + 1, ppu_oam_access::write);
+    ppu_oam_bus_conflict(cpu_registers.sp, ppu_oam_access::write);
     core_advance_cpu_clocks(4);
 
-    // M3: push PC high.
-    cpu_registers.sp--;
-
-    cpu_write_mcycle(cpu_registers.sp, pchi);
-
-    // Reevaluate pending interrupts after pushing PC high.
-    // The stack write may have modified IE at 0xFFFF.
-    const uint8_t pending =
-        memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
-
-    // If no interrupt remains pending, dispatch to 0x0000
-    // without acknowledging any interrupt flag.
-    uint16_t addr = 0x0000;
-
-    if (CHECK_BIT(pending, 0))
+    // M3-M5: stack bus operations and internal latch transitions share
+    // a single CPU phase schedule. No interrupt source has a timing exception.
+    for (uint8_t mcycle = 3; mcycle <= 5; ++mcycle)
     {
-        CLEAR_BIT(memory[ADDR_IO_IF], 0);
-        addr = INTERRUPT_HANDLER_V_BLANK;
-    }
-    else if (CHECK_BIT(pending, 1))
-    {
-        CLEAR_BIT(memory[ADDR_IO_IF], 1);
-        addr = INTERRUPT_HANDLER_LCD_STATUS;
-    }
-    else if (CHECK_BIT(pending, 2))
-    {
-        CLEAR_BIT(memory[ADDR_IO_IF], 2);
-        addr = INTERRUPT_HANDLER_TIMER;
-    }
-    else if (CHECK_BIT(pending, 3))
-    {
-        CLEAR_BIT(memory[ADDR_IO_IF], 3);
-        addr = INTERRUPT_HANDLER_SERIAL;
-    }
-    else if (CHECK_BIT(pending, 4))
-    {
-        CLEAR_BIT(memory[ADDR_IO_IF], 4);
-        addr = INTERRUPT_HANDLER_JOYPAD;
+        const bool high = mcycle == irq_push_high_cycle;
+        const bool low = mcycle == irq_push_high_cycle + 1;
+        interrupt_entry_mcycle(mcycle, high ? pchi : pclo, high || low, state);
     }
 
-    ppu_trace_cpu_event("IRQ_ACK");
-
-    // M4: push PC low.
-    cpu_registers.sp--;
-
-    cpu_write_mcycle(cpu_registers.sp, pclo);
-
-    // M5: complete interrupt dispatch.
-    core_advance_cpu_clocks(4);
-
-    cpu_registers.pc = addr;
-
+    cpu_registers.pc = state.vector();
     ppu_trace_cpu_event("IRQ_END");
 }
 
@@ -141,6 +175,6 @@ void interrupt_service_routine()
     }
 
     // Accept interrupt dispatch, but defer vector selection
-    // and interrupt acknowledgement until M3.
+    // and interrupt acknowledgement until M4.
     interrupt_jump_to(0);
 }
