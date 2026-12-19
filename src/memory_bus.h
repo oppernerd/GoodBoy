@@ -91,7 +91,8 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 static inline bool memory_bus_cpu_write_may_be_phased(const uint16_t addr)
 {
 	return addr == ADDR_IO_IF || (addr >= 0xFF40 && addr <= 0xFF4B) ||
-        addr == 0xFF10 || addr == 0xFF14 || addr == 0xFF19 || addr == 0xFF1E || addr == 0xFF23;
+        (addr >= 0xFF30 && addr <= 0xFF3F) ||
+        addr == 0xFF10 || addr == 0xFF14 || addr == 0xFF19 || addr == 0xFF1D || addr == 0xFF1E || addr == 0xFF23;
 }
 
 extern uint8_t memory[MEMORY_SIZE];
