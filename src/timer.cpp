@@ -1,7 +1,6 @@
 #include "timer.h"
 #include "memory_bus.h"
 #include "interrupts.h"
-#include "apu.h"
 #include <stdio.h>
 #include "cpu.h"
 #include "serial.h"
@@ -62,12 +61,6 @@ void timer_check_clock_edges(const uint16_t prev_sysclk)
 {
 	// Expose the upper eight bits of the internal divider.
 	timer_registers->timer_div = timer_internal_sysclk >> 8;
-
-	// APU frame sequencer: falling edge of internal DIV bit 12.
-	if ((prev_sysclk & 0x1000) && !(timer_internal_sysclk & 0x1000))
-	{
-		apu_counter_tick();
-	}
 
 	const uint8_t tac = timer_registers->timer_tac;
 	if (timer_get_input_signal(prev_sysclk, tac) &&

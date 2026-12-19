@@ -343,8 +343,6 @@ const uint8_t read_or_table_nr3[5] = { 0x7F, 0xFF, 0x9F, 0xFF, 0xBF };
 const uint8_t read_or_table_nr4[5] = { 0xFF, 0xFF, 0x00, 0x00, 0xBF };
 const uint8_t read_or_table_nr5[3] = { 0x00, 0x00, 0x70 };
 
-uint8_t apu_clock_counter = 0;
-
 uint16_t sq1_freq_counter = 0;
 uint8_t sq1_length_counter = 0;
 uint8_t sq1_phase = 0;
@@ -445,8 +443,6 @@ void apu_reset()
 	apu_div_latched = true;
 	apu_frame_ripple = 2;
 	env1_latch.stopped = true;
-	apu_clock_counter = 0;
-
 
 	apu_sample_clock = 0;
 	apu_out_accumulator = 0;
@@ -1346,6 +1342,26 @@ static void apu_envelope_period_tick(apu_envelope_latch& latch,
 		count = (~period) & 7;
 }
 
+// CARU's transition from high to low drives all four length gates
+// through CULO/BEZE/COFU/BUFY. A new NRx4 length-enable while
+// BUFY is low is itself a clock edge.
+static bool apu_length_clock_low()
+{
+	return !(apu_frame_ripple & 1);
+}
+
+static void apu_clock_lengths()
+{
+	if (SQ1_LENGTH_ENABLE && sq1_length_counter > 0)
+		apu_clock_sq1_length();
+	if (SQ2_LENGTH_ENABLE && sq2_length_counter > 0)
+		apu_clock_sq2_length();
+	if (WAVE_LENGTH_ENABLE && wave_length_counter > 0)
+		apu_clock_wave_length();
+	if (NOISE_LENGTH_ENABLE && noise_length_counter > 0)
+		apu_clock_noise_length();
+}
+
 static void apu_tick_period_latches()
 {
 	bool bure_rising = false, horu_rising = false;
@@ -1361,6 +1377,8 @@ static void apu_tick_period_latches()
 		{
 			const uint8_t old = apu_frame_ripple;
 			apu_frame_ripple = (old + 1) & 7;
+			if (old & 1)
+				apu_clock_lengths();
 			sweep_ripple = (old & 2) && !(apu_frame_ripple & 2);
 			envelope_ripple = (old & 4) && !(apu_frame_ripple & 4);
 		}
@@ -1377,32 +1395,6 @@ static void apu_tick_period_latches()
 		envelope_ripple, horu_rising, bure_rising);
 
 	apu_tick_sweep_shifter(sweep_ripple);
-}
-
-// Clocked exclusively by timer.cpp on falling edges of internal DIV bit 12.
-void apu_counter_tick()
-{
-	if (!APU_POWER_STATUS)
-		return;
-
-	// Length counters (256 Hz, steps 0, 2, 4, 6)
-	if ((apu_clock_counter & 1) == 0)
-	{
-		if (SQ1_LENGTH_ENABLE && sq1_length_counter > 0)
-			apu_clock_sq1_length();
-
-		if (SQ2_LENGTH_ENABLE && sq2_length_counter > 0)
-			apu_clock_sq2_length();
-
-		if (WAVE_LENGTH_ENABLE && wave_length_counter > 0)
-			apu_clock_wave_length();
-
-		if (NOISE_LENGTH_ENABLE && noise_length_counter > 0)
-			apu_clock_noise_length();
-	}
-
-	// Advance to the next frame sequencer step.
-	apu_clock_counter = (apu_clock_counter + 1) & 7;
 }
 
 uint8_t apu_read(uint16_t addr)
@@ -1617,7 +1609,7 @@ static void apu_restart_sq1()
 	{
 		sq1_length_counter = 64;
 
-		if (SQ1_LENGTH_ENABLE && (apu_clock_counter & 1))
+		if (SQ1_LENGTH_ENABLE && apu_length_clock_low())
 			--sq1_length_counter;
 	}
 
@@ -1642,7 +1634,7 @@ static void apu_restart_sq2()
 	if (sq2_length_counter == 0)
 	{
 		sq2_length_counter = 64;
-		if (SQ2_LENGTH_ENABLE && (apu_clock_counter & 1))
+		if (SQ2_LENGTH_ENABLE && apu_length_clock_low())
 			--sq2_length_counter;
 	}
 	const bool sq2_dac_power = SQ2_DAC_POWER;
@@ -1658,7 +1650,7 @@ static void apu_restart_wave()
 		wave_length_counter = 256;
 
 		if (WAVE_LENGTH_ENABLE &&
-			(apu_clock_counter & 1))
+			apu_length_clock_low())
 		{
 			--wave_length_counter;
 		}
@@ -1685,7 +1677,7 @@ static void apu_restart_noise()
 	if (noise_length_counter == 0)
 	{
 		noise_length_counter = 64;
-		if (NOISE_LENGTH_ENABLE && (apu_clock_counter & 1))
+		if (NOISE_LENGTH_ENABLE && apu_length_clock_low())
 			--noise_length_counter;
 	}
 	const bool noise_dac_power = NOISE_DAC_POWER;
@@ -1699,7 +1691,7 @@ static void apu_write_control(unsigned ch, uint8_t value)
 		&audio_registers->nr3[4], &audio_registers->nr4[4] };
 	const bool length_enable_prev = (*regs[ch] & 0x40) != 0;
 	*regs[ch] = value & 0x7f;
-	if (!length_enable_prev && (value & 0x40) && (apu_clock_counter & 1))
+	if (!length_enable_prev && (value & 0x40) && apu_length_clock_low())
 	{
 		switch (ch)
 		{
@@ -1967,7 +1959,6 @@ void apu_write(uint16_t addr, uint8_t value)
 			memset(audio_registers->nr3, 0, sizeof(audio_registers->nr3));
 			memset(audio_registers->nr4, 0, sizeof(audio_registers->nr4));
 			memset(audio_registers->nr5, 0, sizeof(audio_registers->nr5));
-			apu_clock_counter = 0;
 			wave_freq_counter = 0;
 			wave_position = 0;
 			wave_sample_latch = 0;
@@ -1987,9 +1978,6 @@ void apu_write(uint16_t addr, uint8_t value)
 		{
 			apu_reset_trigger_latches();
 			audio_registers->nr5[2] = 0b10000000;
-			apu_clock_counter = 0;
-
-
 		}
 	}
 }

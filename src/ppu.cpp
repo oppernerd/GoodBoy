@@ -128,6 +128,8 @@ bool ppu_fetcher_window_pixels = false;
 uint8_t ppu_fetcher_internal_x_pos = 0;
 uint8_t ppu_fetcher_window_line_counter = 0xFF;
 static bool ppu_window_start_pending = false;
+// Independent window-select latch retained at the terminal horizontal count.
+static bool ppu_window_terminal_latch = false;
 static bool ppu_window_blank_suppressed = false;
 static bool ppu_window_start_delay = false;
 static uint8_t ppu_previous_wx = 0;
@@ -666,6 +668,7 @@ void ppu_reset()
 	ppu_oam_search_index = 0;
 
 	ppu_fetcher_window_line_counter = 0xFF;
+	ppu_window_terminal_latch = false;
 	ppu_fetcher_window_pixels = false;
 }
 
@@ -1198,7 +1201,9 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 			ppu_fetcher_reset();
 
 			ppu_window_y_triggered = false;
-			ppu_fetcher_window_line_counter = 0xFF;
+			// REPU resets the window Y chain, not the PYNU select latch.
+            // A terminal match at the previous line end can survive VBlank.
+            ppu_fetcher_window_line_counter = ppu_window_terminal_latch ? 0 : 0xFF;
 		}
 		else if (new_mode == LCDS_MODE_2_OAM_SEARCH)
 		{
@@ -1226,7 +1231,10 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 			ppu_pixel_fifo_cursor = 0;
 
 			ppu_fetcher_internal_clock = 0;
-			ppu_fetcher_internal_x_pos = 0;
+			// A terminal match can leave the window selected across HBlank.
+            // Start the next scanline with the window column advanced once.
+            ppu_fetcher_window_pixels = ppu_window_terminal_latch && LCDC_WINDOW_ENABLE;
+            ppu_fetcher_internal_x_pos = ppu_fetcher_window_pixels ? 1 : 0;
 
 			ppu_shifter_pixel_x = -8;
 		}
@@ -1309,6 +1317,8 @@ void ppu_on_lcd_control_write(const uint8_t value)
 		ppu_window_blank_suppressed = true;
 	}
 
+	if (!(value & 0x20))
+        ppu_window_terminal_latch = false;
 	ppu_lcd_registers->control = value;
 
 	const bool new_lcd_enabled = LCDC_ENABLE_LCD;
@@ -1360,6 +1370,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	ppu_clocks.bus = {};
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
+    ppu_window_terminal_latch = false;
     ppu_lcd_registers->ly = 0;
 	ppu_window_y_triggered = false;
 
@@ -2034,7 +2045,7 @@ void ppu_shifter_tick()
 	}
 
 	// Discard initial background pixels for SCX alignment.
-	if (ppu_discard_pixels > 0 && !ppu_fetcher_window_pixels)
+	if (ppu_discard_pixels > 0 && (!ppu_fetcher_window_pixels || ppu_window_terminal_latch))
 	{
 		ppu_trace("SCX_DROP", "REMAINING=%u",
 			static_cast<unsigned>(ppu_discard_pixels));
@@ -2057,6 +2068,7 @@ void ppu_shifter_tick()
 	if (LCDC_WINDOW_ENABLE &&
 		ppu_window_y_triggered &&
 		!ppu_fetcher_window_pixels &&
+        ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6 &&
 		(ppu_shifter_pixel_x ==
 			(int16_t)ppu_lcd_registers->wx - 7 ||
 			(!ppu_wx_changed &&
@@ -2202,7 +2214,13 @@ void ppu_shifter_tick()
 	// Advance shifter. Retire the OBJ slot even for off-screen pixels.
 	ppu_sprite_fifo[ppu_pixel_fifo_cursor] = {};
 
-	ppu_shifter_pixel_x++;
+	// Terminal horizontal match occurs after the final visible pixel
+    // has been selected; it cannot restart this scanline's FIFO.
+    if (ppu_shifter_pixel_x + 7 == ppu_lcd_registers->wx &&
+        ppu_shifter_pixel_x == LCD_PIXELS_WIDTH - 1 &&
+        LCDC_WINDOW_ENABLE && ppu_window_y_triggered && !ppu_fetcher_window_pixels)
+        ++ppu_fetcher_window_line_counter;
+    ppu_shifter_pixel_x++;
 
 	ppu_pixel_fifo_occupancy--;
 
@@ -2231,7 +2249,13 @@ void ppu_shifter_tick()
 		ppu_fetcher_internal_clock = 0;
 		ppu_fetcher_first_scanline_steps = true;
 
-		ppu_fetcher_window_pixels = false;
+		// The terminal comparator is separate from the shifter reset.
+        // Its delayed selection is retained for the following scanline.
+        ppu_window_terminal_latch = LCDC_WINDOW_ENABLE && ppu_window_y_triggered &&
+            ppu_lcd_registers->wx == LCD_PIXELS_WIDTH + 6;
+        if (ppu_window_terminal_latch)
+            ++ppu_fetcher_window_line_counter;
+        ppu_fetcher_window_pixels = false;
 
         // WODU rises at the fetch/shift completion boundary. The
         // renderer transition evaluates the new independent STAT wire.

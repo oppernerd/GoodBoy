@@ -30,8 +30,8 @@ using clock_phase_action = void (*)(void*, clock_phase);
 void core_advance_cpu_clock_phased(clock_phase_action action, void* context);
 
 // Single shared peripheral tick, usable by the emulator and the test runners.
-// DIV edges can clock the frame sequencer during the timer step; the APU's
-// own channel/sample tick comes later, exactly as in the original loop.
+// The timer updates DIV first; the APU samples its own divider and
+// clocks the length, envelope and sweep latches during its later step.
 template<typename Timer, typename Ppu, typename Apu, typename Dma,
     typename Serial, typename Link, typename Observe>
 inline void clock_peripheral_tick(bool active, Timer timer, Ppu ppu,
