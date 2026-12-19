@@ -28,6 +28,13 @@ bool cpu_debug_instructions = false;
 static constexpr bool cpu_early_ppu_write_phase = true;
 static uint8_t cpu_pending_fetch_clocks = 0;
 static bool cpu_halt_decode_pending = false;
+
+// BELU gates the CPU data clock using the SM83 HALT output.
+// HALT decode is pending until the next bus M-cycle closes (ynkw).
+bool cpu_data_clock_running()
+{
+    return cpu_halt_count == 0 || cpu_halt_decode_pending;
+}
 static bool cpu_halt_decode_ime = false;
 static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced);
 
@@ -399,7 +406,6 @@ void cpu_tick()
     if (cpu_halt_count == 1 && !cpu_crashed)
     {
         const bool first = cpu_halt_decode_pending;
-        cpu_halt_decode_pending = false;
         // The first M-cycle after HALT decode is the next opcode bus
         // cycle (SM83 ynkw sets only at its closing M-clock edge).
         const bool prefetch = first;
@@ -419,6 +425,7 @@ void cpu_tick()
         }
         else
             wake = cpu_sample_halt_wake(4);
+        cpu_halt_decode_pending = false;
         if (wake)
         {
             cpu_halt_count = 0;

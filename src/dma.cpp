@@ -1,4 +1,5 @@
 #include "dma.h"
+#include "cpu.h"
 #include "memory_bus.h"
 #include "ppu.h"
 #include <stdio.h>
@@ -40,6 +41,13 @@ void dma_start(uint8_t value)
 
 void dma_advance_clocks()
 {
+	// BELU gates the CPU data clock feeding UVYT (DMA_PHI).
+	// HALT stops the counter, but leaves DMA_PHI high after its
+	// closing edge. A terminal-counter write already sampled
+	// still completes its normal MATU run-pin/bus release.
+	if (!cpu_data_clock_running() && !dma_release_delay)
+		return;
+
 	if (dma_release_delay > 0)
 	{
 		if (--dma_release_delay == 2)
@@ -77,7 +85,9 @@ void dma_advance_clocks()
 		{
 			dma_transfer_index = 0;
 			dma_clock_counter = 0;
-			dma_data_latch = 0xFF;
+			// A restart resets the byte counter, not the driven source bus.
+			if (!dma_active)
+				dma_data_latch = 0xFF;
 			dma_release_delay = 0;
 			dma_active = true;
 		}

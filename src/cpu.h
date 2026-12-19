@@ -579,3 +579,5 @@ void cpu_cb_set_7_h();	// 0xFC
 void cpu_cb_set_7_l();	// 0xFD
 void cpu_cb_set_7_hl();	// 0xFE
 void cpu_cb_set_7_a();	// 0xFF
+// The data clock is gated by the SM83 HALT latch.
+bool cpu_data_clock_running();
