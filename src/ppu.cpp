@@ -27,10 +27,16 @@ struct ppu_horizontal_address_phases
     uint8_t count = 0;
     uint8_t address_h = 0;
     bool fine_compare_leads_shifter = false;
+    bool terminal_decode_edge = false;
+
+    // XANO is not a full equality comparator. It observes H0/H1/H2/H5/H7.
+    bool terminal_decode() const { return (count & 0xA7) == 0xA7; }
+
 
     void reset()
     {
         count = address_h = 0;
+        terminal_decode_edge = false;
         fine_compare_leads_shifter = false;
     }
     void start_mode3(bool render_already_active)
@@ -40,7 +46,18 @@ struct ppu_horizontal_address_phases
         // Preserve that phase relationship for RONE/PUXA sampling.
         fine_compare_leads_shifter = render_already_active;
     }
-    void shift() { ++count; }
+    void shift()
+    {
+        const bool previous = terminal_decode();
+        ++count;
+        terminal_decode_edge = !previous && terminal_decode();
+    }
+    bool take_terminal_decode_edge()
+    {
+        const bool pending = terminal_decode_edge;
+        terminal_decode_edge = false;
+        return pending;
+    }
     void begin_map_read() { address_h = count; }
 
     uint8_t bg_column(uint8_t scx) const
@@ -160,8 +177,20 @@ bool ppu_fetcher_window_pixels = false;
 uint8_t ppu_fetcher_internal_x_pos = 0;
 uint8_t ppu_fetcher_window_line_counter = 0xFF;
 static bool ppu_window_start_pending = false;
+// The sampled match is separate from the window-start fetch reset.
+// PYCO -> NUNU -> PYNU/NOPA produces a pulse, not a combinational FIFO clear.
+static bool ppu_window_select_request = false;
+// A delayed observation must use the previous comparison, not live WY.
+static bool ppu_window_previous_match = false;
+// NUNU is the second sampled WXY stage, distinct from the PYNU select.
+static bool ppu_window_nunu_match = false;
 // Independent window-select latch retained at the terminal horizontal count.
 static bool ppu_window_terminal_latch = false;
+// PYCO/NUNU retain the last horizontal match independently of PYNU.
+static bool ppu_window_terminal_match = false;
+// A selection restored before ATEJ asserts has not yet been counted
+// through the WAZY falling-select clock at horizontal reset.
+static bool ppu_window_reselected_before_hreset = false;
 static bool ppu_window_blank_suppressed = false;
 static bool ppu_window_start_delay = false;
 static uint8_t ppu_previous_wx = 0;
@@ -208,6 +237,10 @@ int16_t ppu_shifter_pixel_x = -8;
 static uint8_t ppu_fine_count = 0;
 static bool ppu_scx_discard_pending = false;
 bool ppu_window_y_triggered = false;
+// SARY samples the WY comparator on HCLK; REJO retains its output.
+static bool ppu_wy_sample = false;
+// Horizontal comparison observes the pre-HCLK REJO output.
+static bool ppu_wy_before_hclk = false;
 // LY readout, coincidence comparison and its STAT interrupt source
 // are independent during the final VBlank scanline.
 static constexpr int16_t ppu_ly_compare_invalid = -1;
@@ -686,6 +719,8 @@ void ppu_reset()
 
 	// LCDC starts with the window disabled.
 	ppu_window_y_triggered = false;
+    ppu_wy_sample = false;
+    ppu_wy_before_hclk = false;
 
 	interrupt_drive_stat(false);
 	ppu_clocks.source_pins = 0;
@@ -703,7 +738,12 @@ void ppu_reset()
 	ppu_oam_search_index = 0;
 
 	ppu_fetcher_window_line_counter = 0xFF;
+    ppu_window_select_request = false;
+    ppu_window_previous_match = false;
+    ppu_window_nunu_match = false;
 	ppu_window_terminal_latch = false;
+    ppu_window_terminal_match = false;
+    ppu_window_reselected_before_hreset = false;
 	ppu_fetcher_window_pixels = false;
 }
 
@@ -855,6 +895,12 @@ static void ppu_advance_mode_signals()
     {
         dmg_modes.stop_mode3 = false;
         dmg_modes.oam_parsing = true;
+        // ATEJ/XOFO resets selection; WAZY clocks the Y counter.
+        // The carried terminal selection's ordinary reset is already
+        // represented by the renderer's end-of-line advance.
+        if (ppu_window_reselected_before_hreset)
+            ++ppu_fetcher_window_line_counter;
+        ppu_window_reselected_before_hreset = false;
         changed = true;
     }
     bool vblank_rise = false;
@@ -933,16 +979,6 @@ void ppu_advance_clocks()
 	if (!LCDC_ENABLE_LCD)
 		return;
 
-	// WY can only trigger while the window is enabled.
-	// Once triggered, keep the latch until VBlank or LCD disable.
-	if (!ppu_window_y_triggered &&
-		LCDC_WINDOW_ENABLE &&
-		LCDS_PPU_MODE != LCDS_MODE_1_V_BLANK &&
-		ppu_lcd_registers->ly == ppu_lcd_registers->wy)
-	{
-		ppu_window_y_triggered = true;
-	}
-
 #if CORE_TIMING_DEBUG
 	timing_debug.ppu_active_clocks++;
 #endif
@@ -979,6 +1015,10 @@ void ppu_advance_clocks()
 	if (clock_lyc_source && --ppu_clocks.hclk_count == 0)
 	{
 		ppu_clocks.hclk_count = 4;
+        // PALO gates the raw V-counter comparison with LCDC.5.
+        // SARY uses the very same HCLK edge as ROPO, not visible LY.
+        ppu_wy_sample = LCDC_WINDOW_ENABLE &&
+            ppu_ly_compare_input == ppu_lcd_registers->wy;
 		if (ppu_clocks.comparator_valid)
 		{
 			ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
@@ -987,7 +1027,21 @@ void ppu_advance_clocks()
 		}
 	}
 
+    // MEHE samples the prior PYCO value on the local oscillator,
+    // including dots where ROCO/HCLK is held by the fetcher.
+    ppu_window_nunu_match = ppu_window_previous_match;
     ppu_advance_mode_signals();
+
+    // The gated horizontal comparison observes the previously
+    // established REJO output on a coincident HCLK edge. A new SARY
+    // sample cannot retroactively qualify the preceding WX comparison.
+    ppu_wy_before_hclk = ppu_window_y_triggered;
+    // REJO is reset by REPU (physical MODE1 or PPU reset).
+    // LCDC.5 gates SARY's input, not a previously set REJO.
+    if (dmg_modes.mode1)
+        ppu_window_y_triggered = false;
+    else if (ppu_wy_sample)
+        ppu_window_y_triggered = true;
 
 	if (ppu_mode == LCDS_MODE_2_OAM_SEARCH)
 	{
@@ -1070,9 +1124,6 @@ void ppu_advance_clocks()
 			if (ppu_lcd_registers->ly == 144)
 			{
 				ppu_set_lcd_mode(LCDS_MODE_1_V_BLANK);
-
-
-				ppu_window_y_triggered = false;
 			}
 			else
 			{
@@ -1138,8 +1189,6 @@ void ppu_advance_clocks()
 				ppu_set_lcd_mode(LCDS_MODE_2_OAM_SEARCH);
 
 				ppu_first_frame_after_lcd_enable = false;
-
-				ppu_window_y_triggered = false;
 
 				ppu_fetcher_window_pixels = false;
 			}
@@ -1231,9 +1280,9 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 
 		if (new_mode == LCDS_MODE_1_V_BLANK)
 		{
+            ppu_window_reselected_before_hreset = false;
 			ppu_fetcher_reset();
 
-			ppu_window_y_triggered = false;
 			// REPU resets the window Y chain, not the PYNU select latch.
             // A terminal match at the previous line end can survive VBlank.
             ppu_fetcher_window_line_counter = ppu_window_terminal_latch ? 0 : 0xFF;
@@ -1247,6 +1296,8 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 		{
 			// Reset per-scanline window state.
 			ppu_window_start_pending = false;
+            ppu_window_select_request = false;
+            ppu_window_nunu_match = false;
 			ppu_window_start_delay = false;
 			ppu_window_blank_suppressed = false;
 
@@ -1337,6 +1388,11 @@ void ppu_on_lcd_control_write(const uint8_t value)
 {
 	const bool prev_lcd_enabled = LCDC_ENABLE_LCD;
 	const bool prev_obj_enabled = LCDC_SPRITE_ENABLE;
+    // The WXY request held this dot's pixel edge before the fetch reset.
+    // A falling window enable at the CPU write aperture releases that edge.
+    const bool release_window_gate = ppu_window_select_request &&
+        LCDC_WINDOW_ENABLE && !(value & 0x20) &&
+        (value & 0x80) && prev_lcd_enabled;
 
 	ppu_trace("LCDC_WRITE", "OLD=%02X NEW=%02X",
 		static_cast<unsigned>(ppu_lcd_registers->control),
@@ -1346,14 +1402,58 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	// been shifted suppresses blank pixel insertion.
 	if ((ppu_lcd_registers->control & 0x20) &&
 		!(value & 0x20) &&
-		ppu_window_start_pending)
+		(ppu_window_start_pending || ppu_window_select_request))
 	{
 		ppu_window_blank_suppressed = true;
 	}
 
 	if (!(value & 0x20))
+    {
         ppu_window_terminal_latch = false;
-	ppu_lcd_registers->control = value;
+        ppu_window_reselected_before_hreset = false;
+    }
+    // A rising enable can select a still-sampled WXY match before
+    // NUNU is replaced. Do not compare the already advanced X again.
+    else if (ppu_window_nunu_match && !LCDC_WINDOW_ENABLE &&
+        !ppu_wx_changed && !ppu_fetcher_window_pixels &&
+        LCDS_PPU_MODE == LCDS_MODE_3_DRAWING &&
+        ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6)
+    {
+        ppu_window_select_request = true;
+        ppu_window_start_delay = false;
+    }
+    else if (ppu_window_terminal_match && !ppu_window_terminal_latch)
+    {
+        // XOFO releases PYNU; NUNU can still be high even after the
+        // raw horizontal counter has reset. Preserve that selection in
+        // the existing fetcher, rather than requiring another WX match.
+        ppu_window_terminal_latch = true;
+        // SYNY (/REPU) holds the Y ripple chain reset during MODE1.
+        // Keep the existing software row-index convention (FF before
+        // first selection, 0 for an already-selected reset row).
+        if (!dmg_modes.mode1)
+            ++ppu_fetcher_window_line_counter;
+        else
+            ppu_fetcher_window_line_counter = 0;
+        // HRESET will interrupt a selection restored in HBlank.
+        // WAZY clocks the corresponding Y transition at that phase.
+        ppu_window_reselected_before_hreset =
+            dmg_modes.stop_mode3 && !dmg_modes.mode1;
+        if (LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
+        {
+            ppu_fetcher_window_pixels = true;
+            ppu_fetcher_internal_x_pos = 1;
+        }
+    }
+    ppu_lcd_registers->control = value;
+    if (release_window_gate)
+    {
+        ppu_window_select_request = false;
+        ppu_window_start_delay = false;
+        // Resume the deferred edge at the write boundary, preserving
+        // normal OBJ arbitration. No additional oscillator tick elapses.
+        ppu_shifter_tick();
+    }
 
 	const bool new_lcd_enabled = LCDC_ENABLE_LCD;
 
@@ -1404,9 +1504,16 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	ppu_clocks.bus = {};
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
+    ppu_window_select_request = false;
+    ppu_window_previous_match = false;
+    ppu_window_nunu_match = false;
     ppu_window_terminal_latch = false;
+    ppu_window_terminal_match = false;
+    ppu_window_reselected_before_hreset = false;
     ppu_lcd_registers->ly = 0;
 	ppu_window_y_triggered = false;
+    ppu_wy_sample = false;
+    ppu_wy_before_hclk = false;
 
 	// Set Mode 0 without prematurely evaluating STAT.
 	ppu_lcd_registers->status &= 0b11111100;
@@ -1640,6 +1747,9 @@ void ppu_fetcher_reset()
 	ppu_fetcher_internal_clock = 0;
 	ppu_fetcher_internal_x_pos = 0;
 	ppu_fetcher_window_pixels = false;
+    ppu_window_select_request = false;
+    ppu_window_previous_match = false;
+    ppu_window_nunu_match = false;
 	ppu_fetcher_tile_no = 0;
 	ppu_fetcher_last_sprite_x = -32768;
 	memset(ppu_fetcher_tile_data, 0, sizeof(ppu_fetcher_tile_data));
@@ -2030,6 +2140,31 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 
 void ppu_fetcher_tick()
 {
+    if (ppu_window_select_request)
+    {
+        ppu_window_select_request = false;
+        // The next fetch phase observes the selection pulse. XOFO
+        // can reset PYNU before this aperture: leave the old BG FIFO
+        // and fetch address intact rather than clearing them early.
+        if (LCDC_WINDOW_ENABLE)
+        {
+            memset(ppu_pixel_fifo, 0, sizeof(ppu_pixel_fifo));
+#if CORE_RENDER_PPU_DEBUG
+            memset(ppu_debug_fifo_sources, 0, sizeof(ppu_debug_fifo_sources));
+#endif
+            ppu_pixel_fifo_occupancy = 0;
+            // Keep the cursor and pending OBJ pixels across the switch.
+            ppu_fetcher_internal_clock = 0;
+            ppu_fetcher_internal_x_pos = 0;
+            ppu_fetcher_first_scanline_steps = false;
+            ++ppu_fetcher_window_line_counter;
+            ppu_fetcher_window_pixels = true;
+            ppu_window_start_pending = true;
+        }
+        else
+            ppu_window_start_delay = false;
+    }
+
 	// WX=0 with fractional SCX introduces an additional
 	// dot of window startup latency.
 	if (ppu_window_start_delay)
@@ -2079,6 +2214,10 @@ void ppu_shifter_tick()
 	if (ppu_pixel_fifo_occupancy == 0)
 		return;
 
+    // Dot-domain approximation of the next ROCO aperture: once
+    // shifting can resume, the retained terminal comparison is replaced.
+    ppu_window_terminal_match = false;
+
     if (ppu_scx_discard_pending &&
         (!ppu_fetcher_window_pixels || ppu_window_terminal_latch))
     {
@@ -2117,42 +2256,25 @@ void ppu_shifter_tick()
     }
 
 	// Window switch BEFORE sprite fetching.
-	// The late comparison is inhibited on the dot
-	// during which the WX register changes.
+    // Keep the existing late-comparison aperture, but use the
+    // previously sampled WXY match for it. A new WY latch value cannot
+    // manufacture a match at a horizontal position already retired.
+    // WX writes still inhibit this late aperture.
 	if (LCDC_WINDOW_ENABLE &&
-		ppu_window_y_triggered &&
+		ppu_wy_before_hclk &&
 		!ppu_fetcher_window_pixels &&
         ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6 &&
 		(ppu_shifter_pixel_x ==
 			(int16_t)ppu_lcd_registers->wx - 7 ||
-			(!ppu_wx_changed &&
+			(!ppu_wx_changed && ppu_window_previous_match &&
 				ppu_shifter_pixel_x ==
 				(int16_t)ppu_lcd_registers->wx - 6)))
 	{
-		memset(ppu_pixel_fifo, 0, sizeof(ppu_pixel_fifo));
-#if CORE_RENDER_PPU_DEBUG
-		memset(ppu_debug_fifo_sources, 0, sizeof(ppu_debug_fifo_sources));
-#endif
-
-		ppu_pixel_fifo_occupancy = 0;
-
-		// Preserve the cursor and pending OBJ pixels
-		// across the window switch.
-		ppu_fetcher_internal_clock = 0;
-		ppu_fetcher_internal_x_pos = 0;
-		ppu_fetcher_first_scanline_steps = false;
-
-		ppu_fetcher_window_line_counter++;
-
-		ppu_fetcher_window_pixels = true;
-		ppu_window_start_pending = true;
-
-		// WX=0 with a nonzero fine-scroll offset requires
-		// one additional dot before window fetching.
-		ppu_window_start_delay =
-			ppu_lcd_registers->wx == 0 &&
-			(ppu_lcd_registers->scx & 7) != 0;
-
+        ppu_window_select_request = true;
+        // Retain the previous startup delay calculation at match time.
+        ppu_window_start_delay =
+            ppu_lcd_registers->wx == 0 &&
+            (ppu_lcd_registers->scx & 7) != 0;
 		return;
 	}
 
@@ -2209,6 +2331,22 @@ void ppu_shifter_tick()
 				ppu_oam_sprite_fetcher_index = i;
 
 				ppu_fetcher_sprite_active = true;
+                // XANO's short H decode can reach WODU before the
+                // longer sprite comparator path clears XENA. TARU
+                // drives the asynchronous STAT wire, but VOGA samples
+                // the settled stop signal. Quantize the propagation
+                // pulse to the first OBJ selection at this H edge.
+                // Further sprites at the same H do not clock XANO again.
+                if (ppu_oam_buffer[i].x == ppu_horizontal.count &&
+                    ppu_horizontal.take_terminal_decode_edge() &&
+                    !dmg_modes.stop_mode3)
+                {
+                    dmg_modes.stop_mode3 = true;
+                    ppu_check_stat_signal();
+                    dmg_modes.stop_mode3 = false;
+                    ppu_check_stat_signal();
+                }
+
 
 				// Enter the OBJ fetch immediately only if the BG
 				// fetcher has already reached its alignment point.
@@ -2274,6 +2412,8 @@ void ppu_shifter_tick()
         ppu_shifter_pixel_x == LCD_PIXELS_WIDTH - 1 &&
         LCDC_WINDOW_ENABLE && ppu_window_y_triggered && !ppu_fetcher_window_pixels)
         ++ppu_fetcher_window_line_counter;
+    ppu_window_previous_match = ppu_wy_before_hclk &&
+        ppu_shifter_pixel_x + 7 == ppu_lcd_registers->wx;
     ppu_shifter_pixel_x++;
     ppu_horizontal.shift();
 
@@ -2307,8 +2447,10 @@ void ppu_shifter_tick()
 
 		// The terminal comparator is separate from the shifter reset.
         // Its delayed selection is retained for the following scanline.
-        ppu_window_terminal_latch = LCDC_WINDOW_ENABLE && ppu_window_y_triggered &&
+        ppu_window_reselected_before_hreset = false;
+        ppu_window_terminal_match = ppu_window_y_triggered &&
             ppu_lcd_registers->wx == LCD_PIXELS_WIDTH + 6;
+        ppu_window_terminal_latch = LCDC_WINDOW_ENABLE && ppu_window_terminal_match;
         if (ppu_window_terminal_latch)
             ++ppu_fetcher_window_line_counter;
         ppu_fetcher_window_pixels = false;
