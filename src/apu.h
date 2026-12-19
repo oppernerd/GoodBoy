@@ -109,5 +109,8 @@ unsigned apu_host_playback_wait_budget_ms();
 void apu_on_frame_end();
 void apu_counter_tick();
 
+// CPU read strobe, separate from the final data-bus sample/debug reads.
+void apu_open_wave_cpu_read(uint16_t addr);
+void apu_close_wave_cpu_read();
 uint8_t apu_read(uint16_t addr);
 void apu_write(uint16_t addr, uint8_t value);

@@ -159,7 +159,26 @@ static inline uint8_t cpu_execute_read_mcycle(
 	pos.clock += prefix_clocks;
 
 	uint8_t value = 0;
-    if (plan.discharge_mask)
+    if (plan.drive_aperture)
+    {
+        clock_position event = plan.aperture;
+        event.clock += prefix_clocks;
+        cpu_execute_phases(pos.clock, [&]() { return event; },
+            [&](clock_position p) {
+                if (p.key() == pos.key())
+                {
+                    value = cpu_sample_read<kind>(addr);
+                    memory_bus_close_cpu_read(addr);
+                    event.clock = 0xFF;
+                }
+                else
+                {
+                    memory_bus_open_cpu_read(addr);
+                    event = pos;
+                }
+            });
+    }
+    else if (plan.discharge_mask)
     {
         // Precharge, observe the driven bus during the read aperture,
         // then commit the final sample. Only the final sample advances PC.
@@ -420,7 +439,12 @@ void cpu_tick()
             interrupt_open_request_latch();
             core_advance_cpu_clocks(2);
             early_request = interrupt_close_request_latch();
+            const uint16_t addr = cpu_registers.pc;
+            if (memory_bus_cpu_read_has_strobe(addr))
+                memory_bus_open_cpu_read(addr);
             core_advance_cpu_clocks(2);
+            if (memory_bus_cpu_read_has_strobe(addr))
+                memory_bus_close_cpu_read(addr);
             wake = cpu_pending_interrupt_pins();
         }
         else
@@ -497,14 +521,23 @@ static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced)
 		}
 
 		// The second opcode byte is subject to the same bus timing.
-		if (dma_active && dma_cpu_fetch_needs_end_sample(cpu_registers.pc))
-		{
-			core_advance_cpu_clocks(4);
-			fetch_clocks_advanced = 4;
-		}
+        const bool strobe = memory_bus_cpu_read_has_strobe(cpu_registers.pc);
+        if (strobe)
+        {
+            core_advance_cpu_clocks(2);
+            memory_bus_open_cpu_read(cpu_registers.pc);
+            core_advance_cpu_clocks(2);
+            memory_bus_close_cpu_read(cpu_registers.pc);
+            fetch_clocks_advanced = 4;
+        }
+        else if (dma_active && dma_cpu_fetch_needs_end_sample(cpu_registers.pc))
+        {
+            core_advance_cpu_clocks(4);
+            fetch_clocks_advanced = 4;
+        }
 
-		const uint8_t cpu_current_op_code_cb =
-			memory_bus_read(cpu_registers.pc++);
+        const uint8_t cpu_current_op_code_cb =
+            memory_bus_read(cpu_registers.pc++);
 		const gb_cpu_pre_cb_instruction& cb_instruction =
 			cb_instructions[cpu_current_op_code_cb];
 		cpu_current_instruction_execute =
@@ -562,8 +595,9 @@ bool cpu_fetch()
 
 	// Keep the normal early fetch for stable memory. While DMA owns
 	// this bus, sample at T4 to observe the current transfer and release.
-	const bool late_sample = dma_active &&
-		dma_cpu_fetch_needs_end_sample(fetch_pc);
+    const bool strobe = memory_bus_cpu_read_has_strobe(fetch_pc);
+    const bool late_sample = strobe || (dma_active &&
+        dma_cpu_fetch_needs_end_sample(fetch_pc));
 	if (!late_sample)
 		cpu_current_op_code = memory_bus_read(fetch_pc);
 
@@ -595,12 +629,21 @@ bool cpu_fetch()
 		}
 	}
 
-	if (late_sample)
-	{
-		core_advance_cpu_clocks(4 - fetch_clocks_advanced);
-		fetch_clocks_advanced = 4;
-		cpu_current_op_code = memory_bus_read(fetch_pc);
-	}
+    if (late_sample)
+    {
+        if (strobe)
+        {
+            if (fetch_clocks_advanced < 2)
+                core_advance_cpu_clocks(2 - fetch_clocks_advanced);
+            memory_bus_open_cpu_read(fetch_pc);
+            core_advance_cpu_clocks(2);
+            memory_bus_close_cpu_read(fetch_pc);
+        }
+        else
+            core_advance_cpu_clocks(4 - fetch_clocks_advanced);
+        fetch_clocks_advanced = 4;
+        cpu_current_op_code = memory_bus_read(fetch_pc);
+    }
 
     return cpu_decode_fetched_opcode(fetch_clocks_advanced);
 }

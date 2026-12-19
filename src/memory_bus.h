@@ -42,7 +42,18 @@ struct cpu_bus_read_plan
     // Zero disables the additional observation.
     uint8_t discharge_mask = 0;
     clock_position aperture = { 0xFF };
+    // A peripheral can observe an asserted read strobe before the
+    // CPU samples data. Ordinary debug/bus peeks do not assert it.
+    bool drive_aperture = false;
 };
+
+void memory_bus_open_cpu_read(uint16_t addr);
+void memory_bus_close_cpu_read(uint16_t addr);
+
+static inline bool memory_bus_cpu_read_has_strobe(uint16_t addr)
+{
+    return addr >= 0xFF30 && addr <= 0xFF3F;
+}
 
 static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
     const uint16_t addr, const cpu_bus_read_kind kind,
@@ -54,6 +65,10 @@ static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
     // discrete clock pipeline; enable bits are stable during a read.
     if (addr == 0xFF41)
         return { { 4 }, false, 0x07, { 2 } };
+
+    // BENA/CAZU select wave RAM during the CPU read aperture.
+    if (memory_bus_cpu_read_has_strobe(addr))
+        return { { 4 }, false, 0, { 2 }, true };
 
     if (kind == cpu_bus_read_kind::data)
         return { { uint8_t(addr == ADDR_IO_IF ? 2 : 4) }, false };

@@ -107,6 +107,25 @@ struct wave_fetch_pipeline
 };
 static wave_fetch_pipeline wave_fetch;
 
+// DAVO muxes the CPU/playback addresses at the SRAM. The sample latch
+// sees the SRAM's own DOUT pins, not the CPU data-bus read driver.
+struct wave_cpu_port
+{
+	uint8_t read_index = 0xff;
+	uint8_t write_index = 0xff;
+};
+static wave_cpu_port wave_cpu;
+
+void apu_open_wave_cpu_read(uint16_t addr)
+{
+	wave_cpu.read_index = uint8_t(addr & 15);
+}
+
+void apu_close_wave_cpu_read()
+{
+	wave_cpu.read_index = 0xff;
+}
+
 // CH3 has independent activity and frequency-clock paths. FOZU is the
 // asynchronous run latch; DAVO samples it on AJER. GUGU gates HEFO and
 // is reset by DAC power loss, not by the length timer.
@@ -419,6 +438,7 @@ void apu_reset()
 	sq1_phase = sq2_phase = wave_position = 0;
 	wave_sample_latch = 0;
 	wave_fetch = {};
+	wave_cpu = {};
 	wave_clock = {};
 	sq1_env_volume = sq2_env_volume = noise_env_volume = 0;
 	sq1_env_counter = sq2_env_counter = noise_env_counter = 0;
@@ -1146,14 +1166,26 @@ static void apu_tick_wave_ram()
 	{
 		wave_position = wave_fetch.data_position;
 		wave_fetch.access_index = wave_position >> 1;
-		// DAVO, not GUGU, owns the wave RAM playback address mux.
-		// An inactive oscillator still advances its address and fetch strobes.
+		// AZUS clocks CYFO/CESY/... regardless of DAVO. DAVO only
+		// selects the SRAM address and read/word-line strobes.
 		if (APU_STATUS_WAVE)
 		{
 			wave_sample_latch = wave_table[wave_fetch.access_index];
 			wave_fetch.data_latch = true;
 		}
+		else
+		{
+			// With the CPU owning RAM, capture its selected byte when a
+			// read or write strobe is driving the SRAM output. Undriven
+			// precharge/keeper transients are not resolved at T granularity.
+			const uint8_t index = wave_cpu.write_index != 0xff
+				? wave_cpu.write_index : wave_cpu.read_index;
+			if (index != 0xff)
+				wave_sample_latch = wave_table[index];
+		}
 	}
+	// BYZA was committed at T3; its driven interval ends after T4.
+	wave_cpu.write_index = 0xff;
 	wave_fetch.data_pending = wave_fetch.wordline_pending;
 	if (wave_fetch.wordline_pending)
 		wave_fetch.data_position = wave_fetch.position;
@@ -1407,6 +1439,8 @@ void apu_write(uint16_t addr, uint8_t value)
 		else
 		{
 			wave_table[addr - 0xFF30] = value;
+			if (APU_POWER_STATUS)
+				wave_cpu.write_index = uint8_t(addr & 15);
 		}
 
 		return;
@@ -1607,6 +1641,7 @@ void apu_write(uint16_t addr, uint8_t value)
 			wave_position = 0;
 			wave_sample_latch = 0;
 			wave_fetch = {};
+			wave_cpu = {};
 			wave_clock = {};
 
 		}

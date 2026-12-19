@@ -136,6 +136,18 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	return ppu_plan_cpu_write(addr, value, plan);
 }
 
+void memory_bus_open_cpu_read(uint16_t addr)
+{
+    if (memory_bus_cpu_read_has_strobe(addr) && !dma_cpu_bus_blocked(addr))
+        apu_open_wave_cpu_read(addr);
+}
+
+void memory_bus_close_cpu_read(uint16_t addr)
+{
+    if (memory_bus_cpu_read_has_strobe(addr))
+        apu_close_wave_cpu_read();
+}
+
 uint8_t memory_bus_read(
 	const uint16_t addr,
 	const bool dma_access)
