@@ -40,6 +40,11 @@ struct apu_envelope_latch
 static apu_envelope_latch env1_latch, env2_latch, env4_latch;
 static bool sweep_tick_latch = false;
 static uint8_t sweep_sum_clocks = 0;
+// FEKU -> FARE -> FYTE starts FEMU's 1 MHz shift clock. BYTE
+// captures terminal count on AJER only after the serial shifts.
+static uint8_t sweep_restart_delay = 0, sweep_restart_shifts = 0;
+static bool sweep_restart_sum_pending = false;
+static uint16_t sweep_restart_operand = 0;
 static bool apu_wave_collision_pending = false;
 static bool sq1_clock_enabled = false, sq2_clock_enabled = false;
 static uint8_t sq1_pwm_latch = 0, sq2_pwm_latch = 0;
@@ -52,6 +57,9 @@ static void apu_reset_trigger_latches()
     env1_latch = env2_latch = env4_latch = {};
     sweep_tick_latch = false;
     sweep_sum_clocks = 0;
+    sweep_restart_delay = sweep_restart_shifts = 0;
+    sweep_restart_sum_pending = false;
+    sweep_restart_operand = 0;
     apu_wave_collision_pending = false;
     sq1_clock_enabled = sq2_clock_enabled = false;
     sq1_pwm_latch = sq2_pwm_latch = 0;
@@ -848,11 +856,8 @@ void apu_clock_noise_length()
 	}
 }
 
-void calculate_sq1_sweep(bool write)
+static void calculate_sq1_sweep(bool write, uint16_t delta)
 {
-	const uint16_t delta =
-		sq1_sweep_frequency >> SQ1_SWEEP_SHIFT;
-
 	uint16_t new_frequency;
 
 	if (SQ1_SWEEP_NEGATE)
@@ -895,7 +900,9 @@ static void apu_apply_sweep()
     // The following sum is not yet available: BEXA reloads the shifter,
     // then BYTE samples its terminal count on the local AJER clock.
     if (SQ1_SWEEP_SHIFT != 0)
-        calculate_sq1_sweep(true);
+        calculate_sq1_sweep(true, sq1_sweep_frequency >> SQ1_SWEEP_SHIFT);
+    sweep_restart_sum_pending = false;
+    sweep_restart_shifts = sweep_restart_delay = 0;
     sweep_sum_clocks = SQ1_SWEEP_SHIFT + 2;
 }
 
@@ -968,7 +975,25 @@ static void apu_tick_period_latches()
     if (apu_restart_high & 1)
         sweep_sum_clocks = 0;
     else if ((apu_phase & 1) && sweep_sum_clocks && --sweep_sum_clocks == 0)
-        calculate_sq1_sweep(false);
+        calculate_sq1_sweep(false, sq1_sweep_frequency >> SQ1_SWEEP_SHIFT);
+
+    // A restart reloads the shifter and clears the adder input latches.
+    // The local restart propagates through FARE/FYTE, two 1 MHz edges.
+    // BYTE samples the terminal state on AJER after the last shift.
+    if (sweep_restart_delay)
+        --sweep_restart_delay;
+    else if ((apu_phase & 1) && sweep_restart_sum_pending &&
+        sweep_restart_shifts == 0)
+    {
+        sweep_restart_sum_pending = false;
+        calculate_sq1_sweep(false, sweep_restart_operand);
+    }
+    else if ((apu_phase & 3) == 3 && SQ1_SWEEP_SHIFT &&
+        sweep_restart_shifts)
+    {
+        sweep_restart_operand >>= 1;
+        --sweep_restart_shifts;
+    }
 
     if (apu_restart_high & 1 || sweep_tick_latch)
         sq1_sweep_counter = (~SQ1_SWEEP_PERIOD) & 7;
@@ -1127,7 +1152,10 @@ static void apu_restart_sq1()
 	sq1_env_counter = (~SQ1_ENV_PERIOD) & 7;
 	env1_latch = {};
 
-	// Sweep initialization
+	// Sweep initialization. FEMU may still be set by BEXA or FYTE;
+    // a reload then resumes shifting as soon as FEKU releases.
+    const bool shifter_running = sweep_sum_clocks != 0 ||
+        (sweep_restart_sum_pending && sweep_restart_delay == 0);
 	sq1_sweep_frequency = SQ1_FREQUENCY;
 	sq1_sweep_counter = (~SQ1_SWEEP_PERIOD) & 7;
 	sweep_tick_latch = false;
@@ -1157,11 +1185,14 @@ static void apu_restart_sq1()
 		sq1_dac_power && sq1_length_enable
 	);
 
-	// Initial sweep overflow calculation
-	if (SQ1_SWEEP_SHIFT != 0)
-	{
-		calculate_sq1_sweep(false);
-	}
+    // Shift zero reaches terminal during restart, while the sum input
+    // flops are reset. A nonzero shift reaches it on a later clock edge.
+    sweep_restart_operand = sq1_sweep_frequency;
+    sweep_restart_shifts = SQ1_SWEEP_SHIFT;
+    sweep_restart_sum_pending = sweep_restart_shifts != 0;
+    // With FEMU already set, the FEKU load is the only delay.
+    // Otherwise FARE/FYTE add a further 1 MHz cycle before shifting.
+    sweep_restart_delay = shifter_running ? 5 : 9;
 }
 
 static void apu_restart_sq2()
