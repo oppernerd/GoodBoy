@@ -114,7 +114,7 @@ static void apu_control_audio_queue(int queued_before, int queued_after,
     audio_last_submission = now;
     audio_have_submission_time = true;
 
-    if (audio_playback_started &&
+    if (audio_playback_started  &&
         queued_before >= 0 && queued_after >= 0 &&
         audio_queue_control.observe(queued_before / audio_queue_bytes_per_second,
             dt, wall_gap))

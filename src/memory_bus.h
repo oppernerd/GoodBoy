@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include "dma.h"
+#include "clock_phase.h"
 
 #define CLEAR_BIT(number, bit)		number &= ~(1UL << bit)
 #define CHECK_BIT(number, bit)		((number >> bit) & 1U)
@@ -29,44 +30,48 @@ enum class cpu_bus_read_kind : uint8_t
 	pc_operand
 };
 
-enum class cpu_bus_read_phase : uint8_t
+struct cpu_bus_read_plan
 {
-	end_of_cycle,
-	mid_cycle_complete,
-	mid_cycle_retain
+    clock_position sample;
+    bool retain_tail;
+    // A changing internal I/O driver may discharge the precharged
+    // CPU data bus during the read aperture, before the final sample.
+    // Zero disables the additional observation.
+    uint8_t discharge_mask = 0;
+    clock_position aperture = { 0xFF };
 };
 
-static inline cpu_bus_read_phase memory_bus_plan_cpu_read(
-	const uint16_t addr, const cpu_bus_read_kind kind,
-	const bool allow_retained_tail)
+static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
+    const uint16_t addr, const cpu_bus_read_kind kind,
+    const bool allow_retained_tail)
 {
-	if (kind == cpu_bus_read_kind::data)
-	{
-		// IF data is sampled before the end-of-cycle interrupt poll.
-		return addr == ADDR_IO_IF
-			? cpu_bus_read_phase::mid_cycle_complete
-			: cpu_bus_read_phase::end_of_cycle;
-	}
+    // TOBE enables the independent STAT mode/coincidence drivers
+    // (TEBY, WUGA, SEGO). The precharged SM83 bus retains lows
+    // throughout the read aperture. Observe T2–T4 on the existing
+    // discrete clock pipeline; enable bits are stable during a read.
+    if (addr == 0xFF41)
+        return { { 4 }, false, 0x07, { 2 } };
 
-	// Only stable PC operand regions can retain the final two clocks.
-	// DMA may change bus visibility during those clocks.
-	const bool stable_memory =
-		addr < 0x8000 ||
-		(addr >= 0xC000 && addr < 0xFE00) ||
-		(addr >= 0xFF80 && addr < 0xFFFF);
+    if (kind == cpu_bus_read_kind::data)
+        return { { uint8_t(addr == ADDR_IO_IF ? 2 : 4) }, false };
 
-	return allow_retained_tail && stable_memory && !dma_active
-		? cpu_bus_read_phase::mid_cycle_retain
-		: cpu_bus_read_phase::end_of_cycle;
+    // DMA can change bus visibility during a retained fetch tail.
+    const bool stable_memory =
+        addr < 0x8000 ||
+        (addr >= 0xC000 && addr < 0xFE00) ||
+        (addr >= 0xFF80 && addr < 0xFFFF);
+    const bool retain = allow_retained_tail && stable_memory && !dma_active;
+    return { { uint8_t(retain ? 2 : 4) }, retain };
 }
 
 // CPU write timing is described by bus events, not by CPU instructions.
-// Each event is a bus value committed after the indicated number of clocks.
+// Each event is a bus value committed at an explicit clock/phase boundary.
 // A plan can begin at the retained fetch tail or at the normal M-cycle start.
 struct cpu_bus_write_event
 {
 	uint8_t clock;
 	uint8_t value;
+	clock_phase phase = clock_phase::after_tick;
 };
 
 struct cpu_bus_write_plan

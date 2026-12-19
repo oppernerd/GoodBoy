@@ -170,6 +170,7 @@
     <ClInclude Include="src\apu.h" />
     <ClInclude Include="src\cart.h" />
     <ClInclude Include="src\cart_type.h" />
+    <ClInclude Include="src\clock_phase.h" />
     <ClInclude Include="src\cpu.h" />
     <ClInclude Include="src\cpu_instructions.h" />
     <ClInclude Include="src\cpu_routines.h" />

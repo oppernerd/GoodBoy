@@ -1,4 +1,4 @@
-﻿#include "memory_bus.h"
+#include "memory_bus.h"
 #include "cart.h"
 #include "cart_type.h"
 #include "timer.h"

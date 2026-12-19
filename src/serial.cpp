@@ -37,8 +37,7 @@ void serial_set_exchange_callback(serial_exchange_bit_callback callback,
     serial_exchange_context = callback ? context : nullptr;
 }
 
-void serial_set_control_callback(serial_control_callback callback,
-    void* context)
+void serial_set_control_callback(serial_control_callback callback, void* context)
 {
     serial_control = callback;
     serial_control_context = callback ? context : nullptr;

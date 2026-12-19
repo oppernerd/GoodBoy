@@ -100,6 +100,8 @@ void apu_init();
 void apu_reset();
 void apu_tick();
 void apu_shutdown();
+// Host-only discretionary wait budget, in milliseconds.
+unsigned apu_host_playback_wait_budget_ms();
 
 void apu_on_frame_end();
 void apu_counter_tick();

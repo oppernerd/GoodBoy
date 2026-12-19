@@ -134,5 +134,8 @@
     <ClInclude Include="src\host_audio_pacing.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\clock_phase.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

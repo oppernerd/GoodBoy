@@ -19,19 +19,78 @@ bool interrupt_stat_signal = false;
 // an active-high mask. An edge during the reset pulse is discarded.
 static uint8_t interrupt_ack_mask = 0;
 
+// dmg_cpu_b: lalu samples a rising STAT pin, regardless of the previous
+// IF value. SM83: irq_latch_inst0..4 capture IF & IE during data_phase_n.
+// Represent the active-low hardware inputs as an active-high mask.
+struct interrupt_request_latch
+{
+    bool transparent = false;
+    uint8_t value = 0;
+
+    void refresh()
+    {
+        if (transparent)
+            value = memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
+    }
+
+    void open()
+    {
+        transparent = true;
+        refresh();
+    }
+
+    uint8_t close()
+    {
+        refresh();
+        transparent = false;
+        return value;
+    }
+};
+
+static interrupt_request_latch cpu_irq_request;
+
+void interrupt_reset_latches()
+{
+    cpu_irq_request = {};
+    interrupt_ack_mask = 0;
+    interrupt_stat_signal = false;
+}
+
+void interrupt_open_request_latch()
+{
+    cpu_irq_request.open();
+}
+
+uint8_t interrupt_close_request_latch()
+{
+    return cpu_irq_request.close();
+}
+
 void interrupt_enable_write(uint8_t value)
 {
     memory[ADDR_IO_IE] = value;
+    cpu_irq_request.refresh();
 }
 
 void interrupt_flag_write(uint8_t value)
 {
     memory[ADDR_IO_IF] = value & ~interrupt_ack_mask;
+    cpu_irq_request.refresh();
 }
 
 void interrupt_raise_flag(uint8_t flag)
 {
     memory[ADDR_IO_IF] |= flag & ~interrupt_ack_mask;
+    cpu_irq_request.refresh();
+}
+
+void interrupt_drive_stat(bool level)
+{
+    const bool rising = level && !interrupt_stat_signal;
+    // The pin remains high even if IF is cleared or ACK is asserted.
+    interrupt_stat_signal = level;
+    if (rising)
+        interrupt_raise_flag(INTERRUPT_FLAG_STAT);
 }
 
 // CPU-side interrupt-entry latches. The request input and vector
@@ -41,10 +100,15 @@ struct interrupt_entry_state
     uint8_t request = 0;
     uint8_t selected = 0;
 
+    static void open(void*)
+    {
+        interrupt_open_request_latch();
+    }
+
     static void sample(void* context)
     {
         auto& state = *static_cast<interrupt_entry_state*>(context);
-        state.request = memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
+        state.request = interrupt_close_request_latch();
         state.selected = state.request & -state.request;
     }
 
@@ -52,6 +116,7 @@ struct interrupt_entry_state
     {
         interrupt_ack_mask = static_cast<interrupt_entry_state*>(context)->selected;
         memory[ADDR_IO_IF] &= ~interrupt_ack_mask;
+        cpu_irq_request.refresh();
         ppu_trace_cpu_event("IRQ_ACK");
     }
 
@@ -72,10 +137,10 @@ struct interrupt_entry_state
 // Clock coordinates are relative to the beginning of the discarded fetch.
 // Compatibility policy retains the tested bus timing. The experimental
 // circuit policy uses M4/M5 stack writes and T18/T19/T20 latch/ACK phases.
-static constexpr uint8_t irq_push_high_cycle = 3;
-static constexpr uint8_t irq_sample_clock = 14;
-static constexpr uint8_t irq_assert_clock = 15;
-static constexpr uint8_t irq_release_clock = 16;
+static constexpr uint8_t irq_push_high_cycle = 4;
+static constexpr uint8_t irq_sample_clock = 18;
+static constexpr uint8_t irq_assert_clock = 19;
+static constexpr uint8_t irq_release_clock = 20;
 
 static_assert(irq_sample_clock <= irq_assert_clock &&
     irq_assert_clock < irq_release_clock && irq_release_clock <= 20,
@@ -85,11 +150,12 @@ static void interrupt_entry_mcycle(uint8_t mcycle, uint8_t stack_value,
     bool stack_write, interrupt_entry_state& state)
 {
     const cpu_cycle_event absolute[] = {
+        { uint8_t(irq_sample_clock - 1), interrupt_entry_state::open, clock_phase::before_tick },
         { irq_sample_clock, interrupt_entry_state::sample },
-        { irq_assert_clock, interrupt_entry_state::assert_ack, false },
-        { irq_release_clock, interrupt_entry_state::release_ack, false }
+        { irq_assert_clock, interrupt_entry_state::assert_ack, clock_phase::after_tick },
+        { irq_release_clock, interrupt_entry_state::release_ack, clock_phase::after_tick }
     };
-    cpu_cycle_event events[3];
+    cpu_cycle_event events[4];
     uint8_t count = 0;
     const uint8_t start = (mcycle - 1) * 4;
     for (const auto& event : absolute)
@@ -97,7 +163,7 @@ static void interrupt_entry_mcycle(uint8_t mcycle, uint8_t stack_value,
         // A clock exactly at the end of one cycle belongs to that
         // cycle, not also to the start of the next cycle.
         if (event.clock > start && event.clock <= start + 4)
-            events[count++] = { static_cast<uint8_t>(event.clock - start), event.action, event.before_peripherals };
+            events[count++] = { static_cast<uint8_t>(event.clock - start), event.action, event.phase };
     }
     if (stack_write)
     {

@@ -21,6 +21,15 @@ extern bool interrupt_stat_signal;
 void interrupt_enable_write(uint8_t value);
 void interrupt_flag_write(uint8_t value);
 
+// STAT clocks the IF flip-flop on a rising pin, independently of IF writes.
+void interrupt_drive_stat(bool level);
+void interrupt_reset_latches();
+
+// The SM83 request latch is transparent during the low data phase and
+// retains its captured input through the high data phase.
+void interrupt_open_request_latch();
+uint8_t interrupt_close_request_latch();
+
 void interrupt_raise_flag(uint8_t flag);
 void interrupt_jump_to(uint8_t fetch_clocks_elapsed);
 

@@ -42,14 +42,12 @@ void cpu_write_mcycle(const uint16_t addr, const uint8_t value);
 
 // CPU-internal events alongside the memory bus write. Clock is relative
 // to the start of the M-cycle, after any retained fetch clocks.
-// Supply events in increasing clock order (0 through 4).
+// Supply events in increasing clock/phase order (0 through 4).
 struct cpu_cycle_event
 {
     uint8_t clock;
     void (*action)(void*);
-    // Before means publish the CPU pin before advancing the peripheral
-    // clock at this boundary. Default is the existing after-clock phase.
-    bool before_peripherals = false;
+    clock_phase phase = clock_phase::after_tick;
 };
 
 void cpu_idle_mcycle_with_events(const cpu_cycle_event* events,

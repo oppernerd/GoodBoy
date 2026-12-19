@@ -195,23 +195,10 @@ void core_on_frame()
 	core_previous_linked = link_bgb_connected;
 }
 
-void core_advance_cpu_clocks(const uint8_t clocks)
+static void core_account_clocks(const uint8_t clocks, bool active)
 {
-	if (cpu_halt_count != 2)
-	{
-#if CORE_TIMING_DEBUG
-		timing_debug.master_clocks += clocks;
-#endif
-		for (int c = 0; c < clocks; c++)
-		{
-			timer_advance_clocks();
-			ppu_advance_clocks();
-			apu_tick();
-			dma_advance_clocks();
-			serial_advance_clocks();
-			if (link_bgb_connected)
-				link_bgb_tick();
-		}
+    if (active)
+    {
 #if CORE_TIMING_DEBUG
 		static uint32_t debug_clock_counter = 0;
 
@@ -237,6 +224,36 @@ void core_advance_cpu_clocks(const uint8_t clocks)
 		frame_clock_counter -= host_frame_pacer::clocks_per_frame;
 		core_on_frame();
 	}
+}
+
+template<typename Observe>
+static void core_advance_cpu_clocks_impl(const uint8_t clocks, Observe observe)
+{
+    const bool active = cpu_halt_count != 2;
+#if CORE_TIMING_DEBUG
+    if (active) timing_debug.master_clocks += clocks;
+#endif
+    for (int c = 0; c < clocks; ++c)
+    {
+        clock_peripheral_tick(active, timer_advance_clocks,
+            ppu_advance_clocks, apu_tick, dma_advance_clocks,
+            serial_advance_clocks, []() {
+                if (link_bgb_connected) link_bgb_tick();
+            }, observe);
+    }
+    core_account_clocks(clocks, active);
+}
+
+void core_advance_cpu_clocks(const uint8_t clocks)
+{
+    core_advance_cpu_clocks_impl(clocks, [](clock_phase) {});
+}
+
+void core_advance_cpu_clock_phased(clock_phase_action action, void* context)
+{
+    core_advance_cpu_clocks_impl(1, [=](clock_phase phase) {
+        action(context, phase);
+    });
 }
 
 void core_init_gfx_contexts()

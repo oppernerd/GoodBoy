@@ -12,7 +12,10 @@ uint8_t previous_latch = 0xFF;
 // Default runtime time is monotonic; emulated time is opt-in.
 // Persisted timestamps always use wall time.
 using rtc_clock = std::chrono::steady_clock;
+static rtc_clock::time_point last_update;
 // Elapsed divider time, independent of the host-clock sampling anchor.
+static rtc_clock::duration fractional{};
+static bool rtc_emulated_clock = false;
 static uint32_t fractional_clocks = 0;
 constexpr uint32_t clocks_per_second = 4194304;
 constexpr uint64_t day_seconds = 86400;
@@ -163,14 +166,59 @@ void advance(uint64_t elapsed)
 extern char current_rom[MAX_PATH];
 
 
+// Match the existing BGB link convention: configure once at cartridge startup.
+static bool use_emulated_clock_from_environment()
+{
+#ifdef _MSC_VER
+    char* value = nullptr;
+    if (_dupenv_s(&value, nullptr, "GOODBOY_RTC_MODE") != 0)
+    {
+        std::free(value);
+        return false;
+    }
+#else
+    const char* value = std::getenv("GOODBOY_RTC_MODE");
+#endif
+    const bool emulated = value && std::strcmp(value, "emulated") == 0;
+    if (value && *value && !emulated && std::strcmp(value, "monotonic") != 0)
+        std::fprintf(stderr, "Invalid GOODBOY_RTC_MODE; using monotonic\n");
+#ifdef _MSC_VER
+    std::free(value);
+#endif
+    return emulated;
+}
+
 void rtc_init()
 {
 	std::memset(live, 0, sizeof(live));
 	std::memset(latched, 0, sizeof(latched));
 	previous_latch = 0xFF;
-	last_walltime = wall_time_now();
+	rtc_emulated_clock = use_emulated_clock_from_environment();
+	last_update = rtc_clock::now();
+	if (rtc_emulated_clock) last_walltime = wall_time_now();
 	rtc_stamp_pending = false;
+	fractional = {};
 	fractional_clocks = 0;
+}
+
+// Wall-clock updates cannot advance an emulated-clock RTC.
+void rtc_update()
+{
+	if (rtc_emulated_clock)
+		return;
+
+	const auto now = rtc_clock::now();
+	const auto elapsed = now - last_update;
+	last_update = now;
+
+	// Discard time spent halted, but preserve the divider phase.
+	if (live[4] & 0x40)
+		return;
+
+	fractional += elapsed;
+	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(fractional);
+	fractional -= seconds;
+	advance(static_cast<uint64_t>(seconds.count()));
 }
 
 // Commit the timestamp at a CPU/host boundary, before any unclocked wait.
@@ -185,7 +233,7 @@ void rtc_checkpoint()
 
 void rtc_advance_clocks(uint32_t clocks, bool defer_stamp)
 {
-	if (!clocks || (live[4] & 0x40))
+	if (!rtc_emulated_clock || !clocks || (live[4] & 0x40))
 		return;
 
 	// Keep the divider remainder in T-clocks. A widened sum also
@@ -207,7 +255,7 @@ void rtc_advance_clocks(uint32_t clocks)
 // for their real-time deadline. Do not count that pacing wait again on load.
 void rtc_pacing_complete(rtc_clock::time_point deadline)
 {
-    if (!(live[4] & 0x40))
+    if (rtc_emulated_clock && !(live[4] & 0x40))
     {
         last_walltime = wall_time_now(deadline - rtc_clock::now());
         rtc_stamp_pending = false;
@@ -224,23 +272,29 @@ uint8_t rtc_read(uint8_t reg)
 void rtc_write(uint8_t reg, uint8_t value)
 { 
 	if (reg < 0x08 || reg > 0x0C) return;
+	rtc_update();
 	constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
 	live[reg - 0x08] = value & masks[reg - 0x08];
 
 	// Only writing the seconds register resets the divider.
 	if (reg == 0x08)
 	{
+		fractional = {};
 		fractional_clocks = 0;
 	}
 	// A register write can reset the divider or change the halt state.
-    rtc_stamp_pending = true;
-	rtc_checkpoint();
+	if (rtc_emulated_clock)
+	{
+		rtc_stamp_pending = true;
+		rtc_checkpoint();
+	}
 }
 
 void rtc_latch(uint8_t value)
 {
 	if (previous_latch == 0 && value == 1)
 	{
+		rtc_update();
 		std::memcpy(latched, live, sizeof(live));
 	}
 	previous_latch = value;
@@ -290,17 +344,24 @@ bool rtc_save()
     if (strlen(current_rom) == 0) return false;
     make_rtc_path(current_rom, rtc_path, sizeof(rtc_path));
     printf("Saving RTC state: %s\n", rtc_path);
-    rtc_checkpoint();
+    if (rtc_emulated_clock)
+        rtc_checkpoint();
+    else
+        rtc_update();
 
-    const uint32_t phase = static_cast<uint32_t>(uint64_t(fractional_clocks) * phase_units_per_clock);
+    const auto stamp = rtc_emulated_clock ? last_walltime : wall_time_now();
+    const uint32_t phase = rtc_emulated_clock ?
+        static_cast<uint32_t>(uint64_t(fractional_clocks) * phase_units_per_clock) :
+        phase_from_nanoseconds(static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(fractional).count()));
 
     uint8_t data[rtc_v2_size] = { 'G','B','R',2 };
     memcpy(data + 4, live, 5);
     memcpy(data + 9, latched, 5);
     data[14] = previous_latch;
-    write_le(data + 15, last_walltime.seconds, 8);
+    write_le(data + 15, stamp.seconds, 8);
     write_le(data + 23, phase, 4);
-    write_le(data + 27, last_walltime.nanoseconds, 4);
+    write_le(data + 27, stamp.nanoseconds, 4);
     std::ofstream file(rtc_path, std::ios::binary | std::ios::trunc);
     if (!file.write(reinterpret_cast<const char*>(data), sizeof(data))) return false;
     file.close();
@@ -341,6 +402,7 @@ bool rtc_load()
     memcpy(live, data + 4, 5);
     memcpy(latched, data + 9, 5);
     previous_latch = data[14];
+    fractional = {};
     fractional_clocks = 0;
 
     // Offline advancement is independent of the runtime clock source.
@@ -357,8 +419,14 @@ bool rtc_load()
     }
 
     const auto remainder = static_cast<uint32_t>(total_phase % phase_scale);
+    if (rtc_emulated_clock)
         fractional_clocks = phase_to_clocks(remainder);
-    last_walltime = now;
+    else
+        fractional = std::chrono::duration_cast<rtc_clock::duration>(
+            std::chrono::nanoseconds(phase_to_nanoseconds(remainder)));
+
+    last_update = steady_now;
+    if (rtc_emulated_clock) last_walltime = now;
     rtc_stamp_pending = false;
     return true;
 }
