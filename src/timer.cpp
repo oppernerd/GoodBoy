@@ -6,14 +6,13 @@
 #include "cpu.h"
 #include "serial.h"
 
-static bool timer_interrupt_raised = false;
+static bool timer_previous_msb = false;
 
 extern uint8_t cpu_halt_count;
 
 const uint16_t timer_tac_edge_bits[4] = { 9, 3, 5, 7 };
 gb_timer_registers* timer_registers = (gb_timer_registers*)(memory + 0xFF04);
 uint16_t timer_internal_sysclk = 0;
-uint8_t timer_interrupt_delay = 0;
 
 static bool timer_reload_cycle = false;
 
@@ -22,34 +21,40 @@ static inline bool timer_get_input_signal(const uint16_t sysclk, const uint8_t t
 	return (tac & 0x04) && ((sysclk >> timer_tac_edge_bits[tac & 0x03]) & 1);
 }
 
-static inline void timer_complete_reload()
-{
-	timer_interrupt_delay = 0;
-	timer_registers->timer_tima = timer_registers->timer_tma;
-	timer_reload_cycle = true;
-}
-
 void timer_init()
 {
-	timer_internal_sysclk = 0xABC8;
+	// The two low bits encode the T-clock phase of the physical
+	// 1 MHz divider clock. Start with the shared two-clock alignment
+	// previously applied only to serial.
+	timer_internal_sysclk = 0xABC8 | 2;
 	timer_registers->timer_div = timer_internal_sysclk >> 8;
-	timer_interrupt_raised = false;
+	timer_previous_msb = false;
 	timer_registers->timer_tac = 0;
 	timer_registers->timer_tima = 0;
 	timer_registers->timer_tma = 0;
 
-	timer_interrupt_delay = 0;
 	timer_reload_cycle = false;
 }
 
 void timer_tick_tima()
 {
-	if (timer_interrupt_delay || timer_reload_cycle)
-		return;
+	if (!timer_reload_cycle)
+		++timer_registers->timer_tima;
+}
 
-	if (++timer_registers->timer_tima == 0)
+// nydu samples the previous high bit; moba detects high-to-low
+// and drives the reload gate and the timer interrupt together.
+static inline void timer_sample_reload()
+{
+	const bool high = (timer_registers->timer_tima & 0x80) != 0;
+	const bool reload = timer_previous_msb && !high;
+	timer_previous_msb = high && !timer_reload_cycle;
+	timer_reload_cycle = reload;
+	if (reload)
 	{
-		timer_interrupt_delay = 4;
+		timer_registers->timer_tima = timer_registers->timer_tma;
+		timer_previous_msb = false;
+		interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
 	}
 }
 
@@ -74,20 +79,10 @@ void timer_check_clock_edges(const uint16_t prev_sysclk)
 
 static inline void timer_tick()
 {
-	timer_reload_cycle = false;
-
-	if (timer_interrupt_delay > 0)
-	{
-		--timer_interrupt_delay;
-
-		// Make the IRQ visible at the CPU's mid-M-cycle interrupt check
-		// without moving the four-T-cycle TIMA reload.
-		if (timer_interrupt_delay == 2)
-			interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
-
-		if (timer_interrupt_delay == 0)
-			timer_complete_reload();
-	}
+	// Sample the timer latches before the divider ripple at this
+	// M-clock edge. Overflow on that edge is visible on the next one.
+	if ((timer_internal_sysclk & 3) == 3)
+		timer_sample_reload();
 
 	const uint16_t prev_sysclk = timer_internal_sysclk;
 
@@ -109,7 +104,8 @@ void timer_on_div_write(const uint8_t _value)
 {
 	(void)_value;
 	const uint16_t prev_sysclk = timer_internal_sysclk;
-	timer_internal_sysclk = 0;
+	// Reset the physical divider stages, not the oscillator phase.
+	timer_internal_sysclk &= 3;
 	timer_check_clock_edges(prev_sysclk);
 	serial_on_div_reset(prev_sysclk);
 }
@@ -120,9 +116,9 @@ void timer_on_tima_write(const uint8_t value)
 	if (timer_reload_cycle)
 		return;
 
-	// A write during the overflow delay cancels the pending reload
-	// and any IRQ request that has not already been asserted.
-	timer_interrupt_delay = 0;
+	// The TIMA load gate resets the sampled high-bit latch,
+	// cancelling an overflow that has not reached the reload pulse.
+	timer_previous_msb = false;
 	timer_registers->timer_tima = value;
 }
 
@@ -150,21 +146,5 @@ void timer_on_tac_write(const uint8_t value)
 	);
 
 	if (prev_signal && !curr_signal)
-	{
-		const bool overflow =
-			timer_registers->timer_tima == 0xFF &&
-			timer_interrupt_delay == 0 &&
-			!timer_reload_cycle;
-
 		timer_tick_tima();
-
-		// Complete the reload at the CPU instruction boundary.
-		// Compensates for TAC writes being processed at the end
-		// of the write M-cycle in GoodBoy's scheduling model.
-		if (overflow)
-		{
-			timer_complete_reload();
-			interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
-		}
-	}
 }

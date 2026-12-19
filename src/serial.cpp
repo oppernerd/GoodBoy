@@ -10,9 +10,6 @@ static bool serial_transfer_active = false;
 static uint8_t serial_bits_shifted = 0;
 // DMG serial clock: toggle on every falling edge of internal DIV bit 7.
 static bool serial_clock_high = true;
-// Two-T-clock phase compensation for GoodBoy's CPU bus scheduler.
-// Keep the same phase convention for normal DIV increments and DIV writes.
-static constexpr uint16_t serial_div_phase = 2;
 
 static serial_exchange_bit_callback serial_exchange = nullptr;
 static void* serial_exchange_context = nullptr;
@@ -40,7 +37,8 @@ void serial_set_exchange_callback(serial_exchange_bit_callback callback,
     serial_exchange_context = callback ? context : nullptr;
 }
 
-void serial_set_control_callback(serial_control_callback callback, void* context)
+void serial_set_control_callback(serial_control_callback callback,
+    void* context)
 {
     serial_control = callback;
     serial_control_context = callback ? context : nullptr;
@@ -131,15 +129,13 @@ uint16_t serial_clocks_until_internal_edge()
 {
     if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
         return 0;
-    const uint16_t until_toggle = 256 - ((timer_internal_sysclk + serial_div_phase) & 0xFF);
+    const uint16_t until_toggle = 256 - (timer_internal_sysclk & 0xFF);
     return until_toggle + (serial_clock_high ? 0 : 256);
 }
 
 static void serial_on_div_change(uint16_t previous, uint16_t current)
 {
     // DIV writes (including STOP) can also produce this falling edge.
-    previous += serial_div_phase;
-    current += serial_div_phase;
     if (!(previous & 0x80) || (current & 0x80))
         return;
 
@@ -160,5 +156,5 @@ void serial_advance_clocks()
 void serial_on_div_reset(uint16_t previous)
 {
     // Handle a CPU DIV write immediately, not at the next ordinary T-clock.
-    serial_on_div_change(previous, 0);
+    serial_on_div_change(previous, timer_internal_sysclk);
 }
