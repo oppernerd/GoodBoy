@@ -1,5 +1,7 @@
 #include "timing_debug.h"
 #include "apu.h"
+#include "timer.h"
+#include "cpu.h"
 #include "host_audio_pacing.h"
 #include "memory_bus.h"
 #include "debug_log.h"
@@ -16,6 +18,50 @@ const uint32_t APU_SAMPLES_PER_FRAME = 17556;
 const uint32_t APU_OUT_SAMPLES_PER_FRAME = (APU_SAMPLE_RATE / 60);
 const uint32_t APU_INTERNAL_SAMPLE_RATE = 4194304 / 4;
 static uint8_t apu_sample_clock = 0;
+// Four copies of the DMG trigger path:
+// D7 write latch -> DOVA/APU_PHI start FF -> SR latch -> channel restart FF.
+// Bit 6 is sampled by ANUJ (clk_t4 & apu_wr), one T before APU_PHI.
+// Channel-local phase counters continue in HALT and reset with NR52 power.
+// Phase 0 is the completed CPU M-cycle, as measured in the DMG-CPU B netlist.
+static uint8_t apu_phase = 0;
+static uint8_t apu_trigger_write = 0;
+static uint8_t apu_trigger_start = 0;
+static uint8_t apu_trigger_sr = 0;
+static uint8_t apu_restart_high = 0;
+// BARA samples inverted DIV12. CARU, BYLU and the envelope clock FFs
+// constitute the three-bit low-frequency ripple clock.
+static bool apu_div_latched = false;
+static uint8_t apu_frame_ripple = 0;
+struct apu_envelope_latch
+{
+    bool tick = false;
+    bool stopped = false;
+};
+static apu_envelope_latch env1_latch, env2_latch, env4_latch;
+static bool sweep_tick_latch = false;
+static uint8_t sweep_sum_clocks = 0;
+static bool apu_wave_collision_pending = false;
+static bool sq1_clock_enabled = false, sq2_clock_enabled = false;
+static uint8_t sq1_pwm_latch = 0, sq2_pwm_latch = 0;
+
+static void apu_reset_trigger_latches()
+{
+    apu_phase = 0;
+    apu_div_latched = false;
+    apu_frame_ripple = 0;
+    env1_latch = env2_latch = env4_latch = {};
+    sweep_tick_latch = false;
+    sweep_sum_clocks = 0;
+    apu_wave_collision_pending = false;
+    sq1_clock_enabled = sq2_clock_enabled = false;
+    sq1_pwm_latch = sq2_pwm_latch = 0;
+    apu_trigger_write = apu_trigger_start = apu_trigger_sr = apu_restart_high = 0;
+}
+
+static void apu_tick_trigger_latches();
+static void apu_tick_period_latches();
+static void apu_corrupt_wave_ram();
+
 
 #if CORE_RENDER_APU_DEBUG
 #include "ppu.h"
@@ -114,7 +160,7 @@ static void apu_control_audio_queue(int queued_before, int queued_after,
     audio_last_submission = now;
     audio_have_submission_time = true;
 
-    if (audio_playback_started  &&
+    if (audio_playback_started &&
         queued_before >= 0 && queued_after >= 0 &&
         audio_queue_control.observe(queued_before / audio_queue_bytes_per_second,
             dt, wall_gap))
@@ -210,11 +256,13 @@ static void apu_control_audio_queue(int queued_before, int queued_after,
 
 audio_register_set* audio_registers = (audio_register_set*)(memory + 0xFF10);
 
+// DMG DUNA/EXES decoder truth table in duty-counter order.
+// DUWO/DOME capture the decoded bit before the counter advances.
 const uint8_t square_duty_cycles[32] = {
-	0, 0, 0, 0, 0, 0, 0, 1,
-	1, 0, 0, 0, 0, 0, 0, 1,
-	1, 0, 0, 0, 0, 1, 1, 1,
-	0, 1, 1, 1, 1, 1, 1, 0
+	0, 0, 0, 0, 0, 0, 1, 0,
+	0, 0, 0, 0, 0, 0, 1, 1,
+	0, 0, 0, 0, 1, 1, 1, 1,
+	1, 1, 1, 1, 1, 1, 0, 0
 };
 
 const uint8_t wave_volume_shifts[4] = { 4, 0, 1, 2 };
@@ -308,6 +356,12 @@ void apu_init()
 
 void apu_reset()
 {
+    apu_reset_trigger_latches();
+    // At the DMG boot handoff DIV12 is low. The VRAM clear precedes
+    // NR52 power-on, leaving CARU/BYLU/envelope divider at binary 010.
+    apu_div_latched = true;
+    apu_frame_ripple = 2;
+    env1_latch.stopped = true;
 	apu_clock_counter = 0;
 
 
@@ -341,6 +395,7 @@ void apu_reset()
 	audio_registers->nr1[1] = 0x80;
 	// Channel 1 remains active with its full length, but length is disabled.
 	sq1_length_counter = 64;
+    sq1_clock_enabled = true;
 	audio_registers->nr1[2] = 0xF3;
 	audio_registers->nr1[3] = 0xC1;
 	audio_registers->nr1[4] = 0x07;
@@ -434,15 +489,19 @@ void apu_tick()
 
 	if (APU_POWER_STATUS)
 	{
-		if (sq1_freq_counter == 0 || --sq1_freq_counter == 0)
+        apu_tick_trigger_latches();
+        apu_tick_period_latches();
+		if (sq1_clock_enabled && (sq1_freq_counter == 0 || --sq1_freq_counter == 0))
 		{
 			sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY);
+			sq1_pwm_latch = square_duty_cycles[SQ1_DUTY * 8 + sq1_phase];
 			sq1_phase = (sq1_phase + 1) % 8;
 		}
 
-		if (sq2_freq_counter == 0 || --sq2_freq_counter == 0)
+		if (sq2_clock_enabled && (sq2_freq_counter == 0 || --sq2_freq_counter == 0))
 		{
 			sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY);
+			sq2_pwm_latch = square_duty_cycles[SQ2_DUTY * 8 + sq2_phase];
 			sq2_phase = (sq2_phase + 1) % 8;
 		}
 
@@ -468,7 +527,13 @@ void apu_tick()
 			wave_ram_access_clocks = 0;
 		}
 
-		if (noise_freq_counter == 0 || --noise_freq_counter == 0)
+		if (apu_wave_collision_pending)
+        {
+            if (APU_STATUS_WAVE && wave_freq_counter == 2) apu_corrupt_wave_ram();
+            apu_wave_collision_pending = false;
+        }
+
+        if (noise_freq_counter == 0 || --noise_freq_counter == 0)
 		{
 			noise_freq_counter =
 				noise_divisors[NOISE_DIVISOR_CODE] << NOISE_CLOCK_SHIFT;
@@ -489,10 +554,8 @@ void apu_tick()
 
 		if (APU_STATUS_SQ1)
 		{
-			const uint8_t duty_index = (SQ1_DUTY * 8) + sq1_phase;
-
 			sq1_sample_latest =
-				square_duty_cycles[duty_index] * sq1_env_volume;
+				sq1_pwm_latch * sq1_env_volume;
 		}
 		else
 		{
@@ -501,10 +564,8 @@ void apu_tick()
 
 		if (APU_STATUS_SQ2)
 		{
-			const uint8_t duty_index = (SQ2_DUTY * 8) + sq2_phase;
-
 			sq2_sample_latest =
-				square_duty_cycles[duty_index] * sq2_env_volume;
+				sq2_pwm_latch * sq2_env_volume;
 		}
 		else
 		{
@@ -808,27 +869,109 @@ void calculate_sq1_sweep(bool write)
 	}
 }
 
-void apu_clock_sq1_sweep()
+// The sweep calculation datapath is fed by BEXA, rather than directly
+// by the 128 Hz divider. Keep the existing frequency/overflow datapath.
+static void apu_apply_sweep()
 {
-	if (!sq1_sweep_enabled)
-		return;
+    if (!sq1_sweep_enabled || SQ1_SWEEP_PERIOD == 0)
+        return;
 
-	if (sq1_sweep_counter > 0)
-		--sq1_sweep_counter;
+    // A nonzero shift permits the existing sum to enter the accumulator.
+    // The following sum is not yet available: BEXA reloads the shifter,
+    // then BYTE samples its terminal count on the local AJER clock.
+    if (SQ1_SWEEP_SHIFT != 0)
+        calculate_sq1_sweep(true);
+    sweep_sum_clocks = SQ1_SWEEP_SHIFT + 2;
+}
 
-	if (sq1_sweep_counter != 0)
-		return;
+// KERA/KENU/JOVA, JEVY/JONA/JORE and DOGO/COFE/CUNA are
+// three-bit incrementing counters with an asynchronous complemented load.
+// The terminal state is sampled on HORU; the falling tick drives volume.
+static void apu_envelope_period_tick(apu_envelope_latch& latch,
+    uint8_t& count, uint8_t& volume, uint8_t period, bool add,
+    bool restart, bool ripple, bool horu_rising, bool bure_rising)
+{
+    if (restart)
+    {
+        count = (~period) & 7;
+        latch = {};
+        return;
+    }
+    if (!period)
+        latch.tick = false;
+    if (bure_rising && latch.tick)
+    {
+        latch.tick = false;
+        if (!latch.stopped)
+            volume = uint8_t(add ? volume + 1 : volume - 1) & 15;
+    }
+    if (ripple)
+        count = (count + 1) & 7;
+    if (horu_rising && period && count == 7)
+    {
+        latch.tick = true;
+        // KYNO/HEPO/FYNO sample the terminal volume on the rising tick.
+        latch.stopped |= add ? volume == 15 : volume == 0;
+    }
+    if (latch.tick)
+        count = (~period) & 7;
+}
 
-	sq1_sweep_counter =
-		SQ1_SWEEP_PERIOD != 0 ? SQ1_SWEEP_PERIOD : 8;
+static void apu_tick_period_latches()
+{
+    bool bure_rising = false, horu_rising = false;
+    bool sweep_ripple = false, envelope_ripple = false;
+    // BARA and BEXA use opposite phases of the local 2 MHz clock.
+    if (!(apu_phase & 1))
+    {
+        const bool div_latched = !(timer_internal_sysclk & 0x1000);
+        bure_rising = div_latched && !apu_div_latched;
+        horu_rising = !div_latched && apu_div_latched;
+        apu_div_latched = div_latched;
+        if (bure_rising)
+        {
+            const uint8_t old = apu_frame_ripple;
+            apu_frame_ripple = (old + 1) & 7;
+            sweep_ripple = (old & 2) && !(apu_frame_ripple & 2);
+            envelope_ripple = (old & 4) && !(apu_frame_ripple & 4);
+        }
+    }
 
-	if (SQ1_SWEEP_PERIOD == 0)
-		return;
+    apu_envelope_period_tick(env1_latch, sq1_env_counter, sq1_env_volume,
+        SQ1_ENV_PERIOD, SQ1_ENV_ADD, apu_restart_high & 1,
+        envelope_ripple, horu_rising, bure_rising);
+    apu_envelope_period_tick(env2_latch, sq2_env_counter, sq2_env_volume,
+        SQ2_ENV_PERIOD, SQ2_ENV_ADD, apu_restart_high & 2,
+        envelope_ripple, horu_rising, bure_rising);
+    apu_envelope_period_tick(env4_latch, noise_env_counter, noise_env_volume,
+        NOISE_ENV_PERIOD, NOISE_ENV_ADD, apu_restart_high & 8,
+        envelope_ripple, horu_rising, bure_rising);
 
-	calculate_sq1_sweep(true);
+    // Two AJER edges for load/release and the sum latch, plus one
+    // edge for each serial shift. For shift zero overflow is visible
+    // four T-clocks after BEXA; for shift one it is six.
+    if (apu_restart_high & 1)
+        sweep_sum_clocks = 0;
+    else if ((apu_phase & 1) && sweep_sum_clocks && --sweep_sum_clocks == 0)
+        calculate_sq1_sweep(false);
 
-	if (SQ1_SWEEP_SHIFT != 0)
-		calculate_sq1_sweep(false);
+    if (apu_restart_high & 1 || sweep_tick_latch)
+        sq1_sweep_counter = (~SQ1_SWEEP_PERIOD) & 7;
+    else if (sweep_ripple)
+        sq1_sweep_counter = (sq1_sweep_counter + 1) & 7;
+
+    if (!SQ1_SWEEP_PERIOD)
+        sweep_tick_latch = false;
+    else if (apu_phase & 1)
+    {
+        const bool terminal = sq1_sweep_counter == 7 && !(apu_restart_high & 1);
+        if (terminal && !sweep_tick_latch)
+        {
+            sq1_sweep_counter = (~SQ1_SWEEP_PERIOD) & 7;
+            apu_apply_sweep();
+        }
+        sweep_tick_latch = terminal;
+    }
 }
 
 // Clocked exclusively by timer.cpp on falling edges of internal DIV bit 12.
@@ -851,67 +994,6 @@ void apu_counter_tick()
 
 		if (NOISE_LENGTH_ENABLE && noise_length_counter > 0)
 			apu_clock_noise_length();
-	}
-
-	// Square 1 frequency sweep (128 Hz, steps 2 and 6)
-	if (apu_clock_counter == 2 || apu_clock_counter == 6)
-	{
-		apu_clock_sq1_sweep();
-	}
-
-	// Volume envelopes (64 Hz, step 7)
-	if (apu_clock_counter == 7)
-	{
-		// Square 1 envelope
-		if (APU_STATUS_SQ1 && SQ1_ENV_PERIOD > 0)
-		{
-			if (sq1_env_counter > 0)
-				--sq1_env_counter;
-
-			if (sq1_env_counter == 0)
-			{
-				sq1_env_counter = SQ1_ENV_PERIOD;
-
-				if (SQ1_ENV_ADD && sq1_env_volume < 15)
-					++sq1_env_volume;
-				else if (!SQ1_ENV_ADD && sq1_env_volume > 0)
-					--sq1_env_volume;
-			}
-		}
-
-		// Square 2 envelope
-		if (APU_STATUS_SQ2 && SQ2_ENV_PERIOD > 0)
-		{
-			if (sq2_env_counter > 0)
-				--sq2_env_counter;
-
-			if (sq2_env_counter == 0)
-			{
-				sq2_env_counter = SQ2_ENV_PERIOD;
-
-				if (SQ2_ENV_ADD && sq2_env_volume < 15)
-					++sq2_env_volume;
-				else if (!SQ2_ENV_ADD && sq2_env_volume > 0)
-					--sq2_env_volume;
-			}
-		}
-
-		// Noise envelope
-		if (APU_STATUS_NOISE && NOISE_ENV_PERIOD > 0)
-		{
-			if (noise_env_counter > 0)
-				--noise_env_counter;
-
-			if (noise_env_counter == 0)
-			{
-				noise_env_counter = NOISE_ENV_PERIOD;
-
-				if (NOISE_ENV_ADD && noise_env_volume < 15)
-					++noise_env_volume;
-				else if (!NOISE_ENV_ADD && noise_env_volume > 0)
-					--noise_env_volume;
-			}
-		}
 	}
 
 	// Advance to the next frame sequencer step.
@@ -1010,6 +1092,183 @@ static void apu_envelope_write(
 	volume = static_cast<uint8_t>(new_volume & 0x0F);
 }
 
+// The local PWM sample is taken on the half-cycle preceding the duty
+// counter's falling edge. The frequency clock additionally waits one
+// complete 1 MHz cycle when FDIS was set (FYTE/CAZA delayed restart).
+// Include the current T tick because apu_tick decrements after restart.
+static constexpr uint16_t square_restart_offset(bool running)
+{
+    constexpr uint16_t local_period = 4;
+    return local_period / 2 + (running ? 0 : local_period) + 1;
+}
+
+static void apu_restart_sq1()
+{
+	sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY) + square_restart_offset(sq1_clock_enabled);
+	sq1_clock_enabled = SQ1_DAC_POWER;
+
+	// Envelope initialization
+	sq1_env_volume = SQ1_ENV_VOLUME;
+	sq1_env_counter = (~SQ1_ENV_PERIOD) & 7;
+	env1_latch = {};
+
+	// Sweep initialization
+	sq1_sweep_frequency = SQ1_FREQUENCY;
+	sq1_sweep_counter = (~SQ1_SWEEP_PERIOD) & 7;
+	sweep_tick_latch = false;
+	sweep_sum_clocks = 0;
+
+	sq1_sweep_enabled =
+		(SQ1_SWEEP_PERIOD != 0 || SQ1_SWEEP_SHIFT != 0);
+
+	sq1_sweep_negate_used = false;
+
+	// Length initialization
+	if (sq1_length_counter == 0)
+	{
+		sq1_length_counter = 64;
+
+		if (SQ1_LENGTH_ENABLE && (apu_clock_counter & 1))
+			--sq1_length_counter;
+	}
+
+	// Channel activation
+	const bool sq1_dac_power = SQ1_DAC_POWER;
+
+	const bool sq1_length_enable =
+		!SQ1_LENGTH_ENABLE || sq1_length_counter > 0;
+
+	SET_APU_STATUS_SQ1(
+		sq1_dac_power && sq1_length_enable
+	);
+
+	// Initial sweep overflow calculation
+	if (SQ1_SWEEP_SHIFT != 0)
+	{
+		calculate_sq1_sweep(false);
+	}
+}
+
+static void apu_restart_sq2()
+{
+	sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY) + square_restart_offset(sq2_clock_enabled);
+	sq2_clock_enabled = SQ2_DAC_POWER;
+	sq2_env_volume = SQ2_ENV_VOLUME;
+	sq2_env_counter = (~SQ2_ENV_PERIOD) & 7;
+	env2_latch = {};
+	if (sq2_length_counter == 0)
+	{
+		sq2_length_counter = 64;
+		if (SQ2_LENGTH_ENABLE && (apu_clock_counter & 1))
+			--sq2_length_counter;
+	}
+	const bool sq2_dac_power = SQ2_DAC_POWER;
+	const bool sq2_length_enable = (!SQ2_LENGTH_ENABLE || (SQ2_LENGTH_ENABLE && sq2_length_counter));
+	SET_APU_STATUS_SQ2(sq2_dac_power && sq2_length_enable);
+}
+
+static void apu_restart_wave()
+{
+	if (wave_length_counter == 0)
+	{
+		wave_length_counter = 256;
+
+		if (WAVE_LENGTH_ENABLE &&
+			(apu_clock_counter & 1))
+		{
+			--wave_length_counter;
+		}
+	}
+
+	const bool wave_length_enable =
+		!WAVE_LENGTH_ENABLE || wave_length_counter > 0;
+
+	SET_APU_STATUS_WAVE(
+		WAVE_DAC_POWER && wave_length_enable
+	);
+
+	wave_position = 0;
+
+	wave_freq_counter =
+		2 * (2048 - WAVE_FREQUENCY) + 6;
+
+	wave_ram_access_clocks = 0;
+}
+
+static void apu_restart_noise()
+{
+	noise_prng = 0x7FFF;   // 15-bit LFSR
+	noise_freq_counter = noise_divisors[NOISE_DIVISOR_CODE] << NOISE_CLOCK_SHIFT;
+	noise_env_volume = NOISE_ENV_VOLUME;
+	noise_env_counter = (~NOISE_ENV_PERIOD) & 7;
+	env4_latch = {};
+	if (noise_length_counter == 0)
+	{
+		noise_length_counter = 64;
+		if (NOISE_LENGTH_ENABLE && (apu_clock_counter & 1))
+			--noise_length_counter;
+	}
+	const bool noise_dac_power = NOISE_DAC_POWER;
+	const bool noise_length_enable = (!NOISE_LENGTH_ENABLE || (NOISE_LENGTH_ENABLE && noise_length_counter));
+	SET_APU_STATUS_NOISE(noise_dac_power && noise_length_enable);
+}
+
+static void apu_write_control(unsigned ch, uint8_t value)
+{
+    uint8_t* const regs[] = { &audio_registers->nr1[4], &audio_registers->nr2[4],
+        &audio_registers->nr3[4], &audio_registers->nr4[4] };
+    const bool length_enable_prev = (*regs[ch] & 0x40) != 0;
+    *regs[ch] = value & 0x7f;
+    if (!length_enable_prev && (value & 0x40) && (apu_clock_counter & 1))
+    {
+        switch (ch)
+        {
+        case 0: apu_clock_sq1_length(); break;
+        case 1: apu_clock_sq2_length(); break;
+        case 2: apu_clock_wave_length(); break;
+        case 3: apu_clock_noise_length(); break;
+        }
+    }
+    const uint8_t mask = uint8_t(1u << ch);
+    // The D7 latch is transparent during the CPU write and reset by start.
+    apu_trigger_write = (apu_trigger_write & ~mask) | ((value & 0x80) ? mask : 0);
+}
+
+static void apu_tick_trigger_latches()
+{
+    apu_phase = (apu_phase + 1) & 7;
+    // Rising APU_PHI at the end of T4. Only this stage is gated by HALT.
+    if (!(apu_phase & 3) && cpu_data_clock_running())
+    {
+        apu_trigger_start = apu_trigger_write;
+        apu_trigger_write = 0;
+        apu_trigger_sr |= apu_trigger_start;
+        // Observe the wave RAM collision after this T's playback tick.
+        // Restart itself is synchronized by GARA on the next local edge.
+        apu_wave_collision_pending = (apu_trigger_start & 4) != 0;
+    }
+    // Local channel restart FFs sample independently of the CPU clock.
+    uint8_t channel_edges = 0;
+    if ((apu_phase & 3) == 1) channel_edges |= 3;
+    if (apu_phase & 1) channel_edges |= 4;
+    if (apu_phase == 3) channel_edges |= 8;
+    const uint8_t rising = channel_edges & apu_trigger_sr & ~apu_restart_high;
+    apu_trigger_sr &= ~channel_edges;
+    apu_restart_high = (apu_restart_high & ~channel_edges) | rising;
+    if (rising & 1) apu_restart_sq1();
+    if (rising & 2) apu_restart_sq2();
+    if (rising & 4) apu_restart_wave();
+    if (rising & 8) apu_restart_noise();
+}
+
+bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
+{
+    if (addr != 0xFF14 && addr != 0xFF19 && addr != 0xFF1E && addr != 0xFF23)
+        return false;
+    plan = { false, 1, { { 3, value }, { 0, 0 } } };
+    return true;
+}
+
 void apu_write(uint16_t addr, uint8_t value)
 {
 	if (addr >= 0xFF30 && addr <= 0xFF3F)
@@ -1065,13 +1324,16 @@ void apu_write(uint16_t addr, uint8_t value)
 			value,
 			sq1_env_volume,
 			APU_STATUS_SQ1,
-			sq1_env_counter != 0
+			!env1_latch.stopped
 		);
 
 		audio_registers->nr1[2] = value;
 
 		if (!SQ1_DAC_POWER)
-			SET_APU_STATUS_SQ1(0);
+        {
+            sq1_clock_enabled = false;
+            SET_APU_STATUS_SQ1(0);
+        }
 	}
 	else if (addr == 0xFF13)
 	{
@@ -1084,76 +1346,21 @@ void apu_write(uint16_t addr, uint8_t value)
 			value,
 			sq2_env_volume,
 			APU_STATUS_SQ2,
-			sq2_env_counter != 0
+			!env2_latch.stopped
 		);
 
 		audio_registers->nr2[2] = value;
 
 		if (!SQ2_DAC_POWER)
-			SET_APU_STATUS_SQ2(0);
+        {
+            sq2_clock_enabled = false;
+            SET_APU_STATUS_SQ2(0);
+        }
 	}
 	else if (addr == 0xFF14)
 	{
-		const bool length_enable_prev = SQ1_LENGTH_ENABLE;
-
-		audio_registers->nr1[4] = value;
-
-		if (!length_enable_prev && SQ1_LENGTH_ENABLE &&
-			(apu_clock_counter & 1))
-		{
-			apu_clock_sq1_length();
-		}
-
-		if (SQ1_TRIGGER)
-		{
-			SET_SQ1_TRIGGER(0);
-
-			sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY);
-
-			// Envelope initialization
-			sq1_env_volume = SQ1_ENV_VOLUME;
-			sq1_env_counter = SQ1_ENV_PERIOD > 0
-				? SQ1_ENV_PERIOD : 8;
-
-			if (apu_clock_counter == 7)
-				++sq1_env_counter;
-
-			// Sweep initialization
-			sq1_sweep_frequency = SQ1_FREQUENCY;
-			sq1_sweep_counter = SQ1_SWEEP_PERIOD > 0
-				? SQ1_SWEEP_PERIOD : 8;
-
-			sq1_sweep_enabled =
-				(SQ1_SWEEP_PERIOD != 0 || SQ1_SWEEP_SHIFT != 0);
-
-			sq1_sweep_negate_used = false;
-
-			// Length initialization
-			if (sq1_length_counter == 0)
-			{
-				sq1_length_counter = 64;
-
-				if (SQ1_LENGTH_ENABLE && (apu_clock_counter & 1))
-					--sq1_length_counter;
-			}
-
-			// Channel activation
-			const bool sq1_dac_power = SQ1_DAC_POWER;
-
-			const bool sq1_length_enable =
-				!SQ1_LENGTH_ENABLE || sq1_length_counter > 0;
-
-			SET_APU_STATUS_SQ1(
-				sq1_dac_power && sq1_length_enable
-			);
-
-			// Initial sweep overflow calculation
-			if (SQ1_SWEEP_SHIFT != 0)
-			{
-				calculate_sq1_sweep(false);
-			}
-		}
-	}
+        apu_write_control(0, value);
+    }
 	// Square 2
 	else if (addr == 0xFF15)
 	{
@@ -1170,29 +1377,8 @@ void apu_write(uint16_t addr, uint8_t value)
 	}
 	else if (addr == 0xFF19)
 	{
-		const bool length_enable_prev = SQ2_LENGTH_ENABLE;
-		audio_registers->nr2[4] = value;
-		if (!length_enable_prev && SQ2_LENGTH_ENABLE && (apu_clock_counter & 1))
-			apu_clock_sq2_length();
-		if (SQ2_TRIGGER)
-		{
-			SET_SQ2_TRIGGER(0);
-			sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY);
-			sq2_env_volume = SQ2_ENV_VOLUME;
-			sq2_env_counter = SQ2_ENV_PERIOD > 0 ? SQ2_ENV_PERIOD : 8;
-			if (apu_clock_counter == 7)
-				++sq2_env_counter;
-			if (sq2_length_counter == 0)
-			{
-				sq2_length_counter = 64;
-				if (SQ2_LENGTH_ENABLE && (apu_clock_counter & 1))
-					--sq2_length_counter;
-			}
-			const bool sq2_dac_power = SQ2_DAC_POWER;
-			const bool sq2_length_enable = (!SQ2_LENGTH_ENABLE || (SQ2_LENGTH_ENABLE && sq2_length_counter));
-			SET_APU_STATUS_SQ2(sq2_dac_power && sq2_length_enable);
-		}
-	}
+        apu_write_control(1, value);
+    }
 	// Wave
 	else if (addr == 0xFF1A)
 	{
@@ -1219,55 +1405,8 @@ void apu_write(uint16_t addr, uint8_t value)
 	}
 	else if (addr == 0xFF1E)
 	{
-		const bool length_enable_prev = WAVE_LENGTH_ENABLE;
-
-		// DMG wave RAM corruption on retrigger.
-		// Check the old playback state before resetting it.
-		if ((value & 0x80) &&
-			APU_STATUS_WAVE &&
-			wave_freq_counter == 2)
-		{
-			apu_corrupt_wave_ram();
-		}
-
-		audio_registers->nr3[4] = value;
-
-		if (!length_enable_prev && WAVE_LENGTH_ENABLE &&
-			(apu_clock_counter & 1))
-		{
-			apu_clock_wave_length();
-		}
-
-		if (WAVE_TRIGGER)
-		{
-			SET_WAVE_TRIGGER(0);
-
-			if (wave_length_counter == 0)
-			{
-				wave_length_counter = 256;
-
-				if (WAVE_LENGTH_ENABLE &&
-					(apu_clock_counter & 1))
-				{
-					--wave_length_counter;
-				}
-			}
-
-			const bool wave_length_enable =
-				!WAVE_LENGTH_ENABLE || wave_length_counter > 0;
-
-			SET_APU_STATUS_WAVE(
-				WAVE_DAC_POWER && wave_length_enable
-			);
-
-			wave_position = 0;
-
-			wave_freq_counter =
-				2 * (2048 - WAVE_FREQUENCY) + 6;
-
-			wave_ram_access_clocks = 0;
-		}
-	}
+        apu_write_control(2, value);
+    }
 	// Noise
 	else if (addr == 0xFF1F)
 	{
@@ -1285,7 +1424,7 @@ void apu_write(uint16_t addr, uint8_t value)
 			value,
 			noise_env_volume,
 			APU_STATUS_NOISE,
-			noise_env_counter != 0
+			!env4_latch.stopped
 		);
 
 		audio_registers->nr4[2] = value;
@@ -1299,30 +1438,8 @@ void apu_write(uint16_t addr, uint8_t value)
 	}
 	else if (addr == 0xFF23)
 	{
-		const bool length_enable_prev = NOISE_LENGTH_ENABLE;
-		audio_registers->nr4[4] = value;
-		if (!length_enable_prev && NOISE_LENGTH_ENABLE && (apu_clock_counter & 1))
-			apu_clock_noise_length();
-		if (NOISE_TRIGGER)
-		{
-			SET_NOISE_TRIGGER(0);
-			noise_prng = 0x7FFF;   // 15-bit LFSR
-			noise_freq_counter = noise_divisors[NOISE_DIVISOR_CODE] << NOISE_CLOCK_SHIFT;
-			noise_env_volume = NOISE_ENV_VOLUME;
-			noise_env_counter = NOISE_ENV_PERIOD > 0 ? NOISE_ENV_PERIOD : 8;
-			if (apu_clock_counter == 7)
-				++noise_env_counter;
-			if (noise_length_counter == 0)
-			{
-				noise_length_counter = 64;
-				if (NOISE_LENGTH_ENABLE && (apu_clock_counter & 1))
-					--noise_length_counter;
-			}
-			const bool noise_dac_power = NOISE_DAC_POWER;
-			const bool noise_length_enable = (!NOISE_LENGTH_ENABLE || (NOISE_LENGTH_ENABLE && noise_length_counter));
-			SET_APU_STATUS_NOISE(noise_dac_power && noise_length_enable);
-		}
-	}
+        apu_write_control(3, value);
+    }
 	else if (addr == 0xFF24)
 	{
 		audio_registers->nr5[0] = value;
@@ -1347,6 +1464,11 @@ void apu_write(uint16_t addr, uint8_t value)
 #endif
 		if (prev_power_status && !new_power_status)
 		{
+            apu_reset_trigger_latches();
+            sq1_phase = sq2_phase = 0;
+            sq1_env_counter = sq2_env_counter = noise_env_counter = 0;
+            sq1_sweep_counter = 0;
+            sq1_sweep_enabled = sq1_sweep_negate_used = false;
 			memset(audio_registers->nr1, 0, sizeof(audio_registers->nr1));
 			memset(audio_registers->nr2, 0, sizeof(audio_registers->nr2));
 			memset(audio_registers->nr3, 0, sizeof(audio_registers->nr3));
@@ -1362,6 +1484,7 @@ void apu_write(uint16_t addr, uint8_t value)
 		}
 		else if (!prev_power_status && new_power_status)
 		{
+            apu_reset_trigger_latches();
 			audio_registers->nr5[2] = 0b10000000;
 			apu_clock_counter = 0;
 
@@ -1511,7 +1634,7 @@ void render_channels_debug_info()
 		(unsigned)SQ1_ENV_VOLUME,
 		(unsigned)sq1_env_volume,
 		(unsigned)SQ1_ENV_PERIOD,
-		(unsigned)sq1_env_counter
+		(unsigned)(7 - sq1_env_counter)
 	);
 	SDL_RenderDebugTextFormat(gfx_debug_ctx->renderer, 8, 52, "SQ2 - Status: %s, %s, Duty: %i",
 		APU_STATUS_SQ2 ? "1" : "0",
@@ -1530,7 +1653,7 @@ void render_channels_debug_info()
 		(unsigned)SQ2_ENV_VOLUME,
 		(unsigned)sq2_env_volume,
 		(unsigned)SQ2_ENV_PERIOD,
-		(unsigned)sq2_env_counter
+		(unsigned)(7 - sq2_env_counter)
 	);
 	SDL_RenderDebugTextFormat(gfx_debug_ctx->renderer, 8, 100, "Wave - Status: %s, %s, DAC: %s",
 		APU_STATUS_WAVE ? "1" : "0",
