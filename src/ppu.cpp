@@ -563,7 +563,7 @@ void ppu_debug_capture_scroll_write(uint16_t addr)
 void ppu_oam_search_tick();
 void ppu_fetcher_tick();
 void ppu_shifter_tick(bool write_aperture = false);
-static void ppu_retire_shifter_edge(bool write_aperture);
+static inline void ppu_retire_shifter_edge(bool write_aperture);
 static void ppu_close_window_shift()
 {
     bool write_aperture;
@@ -3052,14 +3052,36 @@ void ppu_shifter_tick(bool write_aperture)
     ppu_retire_shifter_edge(write_aperture);
 }
 
-static void ppu_retire_shifter_edge(bool write_aperture)
+static inline void ppu_begin_pixel_retirement()
 {
-	// The first window pixel has reached the shifter.
-	// Clear this even when the pixel is off-screen.
-	ppu_window_start_pending = false;
+    // Retire the window-start and OBJ signals, even for off-screen pixels.
+    ppu_window_start_pending = false;
+    ppu_sprite_fifo[ppu_pixel_fifo_cursor] = {};
+}
 
-	// Advance shifter. Retire the OBJ slot even for off-screen pixels.
-	ppu_sprite_fifo[ppu_pixel_fifo_cursor] = {};
+static inline void ppu_advance_pixel_position(bool write_aperture)
+{
+    ++ppu_shifter_pixel_x;
+    // The XANO pulse must still be sampled on every retired H edge.
+    ppu_horizontal.shift(write_aperture);
+}
+
+static inline void ppu_retire_pixel_fifo()
+{
+    --ppu_pixel_fifo_occupancy;
+    ppu_pixel_fifo_cursor = (ppu_pixel_fifo_cursor + 1) % 16;
+}
+
+// Keep the infrequent terminal path out of the ordinary retirement
+// path, as for the CPU/APU slow paths.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void ppu_retire_exceptional_pixel(bool write_aperture)
+{
+    ppu_begin_pixel_retirement();
 
 	// Terminal horizontal match occurs after the final visible pixel
     // has been selected; it cannot restart this scanline's FIFO.
@@ -3067,8 +3089,7 @@ static void ppu_retire_shifter_edge(bool write_aperture)
         ppu_shifter_pixel_x == LCD_PIXELS_WIDTH - 1 &&
         LCDC_WINDOW_ENABLE && ppu_window_y_triggered && !ppu_fetcher_window_pixels)
         ++ppu_fetcher_window_line_counter;
-    ppu_shifter_pixel_x++;
-    ppu_horizontal.shift(write_aperture);
+    ppu_advance_pixel_position(write_aperture);
 
     // XANO is decoded from H, not from the last visible pixel.
     // When the gate has released a deferred edge at a register write,
@@ -3093,10 +3114,7 @@ static void ppu_retire_shifter_edge(bool write_aperture)
         }
     }
 
-	ppu_pixel_fifo_occupancy--;
-
-	ppu_pixel_fifo_cursor =
-		(ppu_pixel_fifo_cursor + 1) % 16;
+    ppu_retire_pixel_fifo();
 
     // WODU is independent of the XYMU mode-3 readout. The coarse
     // startup quantization retains the established first-line fetch edge.
@@ -3147,6 +3165,22 @@ static void ppu_retire_shifter_edge(bool write_aperture)
             dmg_modes.events.schedule(ppu_mode_event::mode3_release, 1);
         ppu_set_lcd_mode(LCDS_MODE_0_H_BLANK);
 	}
+}
+
+static inline void ppu_retire_shifter_edge(bool write_aperture)
+{
+    // Before x=157, no renderer-position terminal event can occur.
+    // A CPU write aperture may lead H independently of that position.
+    if (ppu_shifter_pixel_x < LCD_PIXELS_WIDTH - 3 &&
+        !write_aperture && !ppu_horizontal.write_aperture_edge)
+    {
+        ppu_begin_pixel_retirement();
+        ppu_advance_pixel_position(false);
+        ppu_retire_pixel_fifo();
+        return;
+    }
+
+    ppu_retire_exceptional_pixel(write_aperture);
 }
 
 #if CORE_RENDER_PPU_DEBUG
