@@ -1013,6 +1013,36 @@ static constexpr unsigned ppu_startup_mode3_dot = 78;
 static constexpr unsigned ppu_normal_mode3_dot = 80;
 static constexpr unsigned ppu_final_vblank_clear_dot = 5;
 
+// Decode only the horizontal positions with a possible mode or
+// vertical-input transition. This is a conservative combinational
+// mask, not a sampled pin or a scheduled event. All actual
+// line-kind, mode and VBL qualification remains at its old aperture.
+enum ppu_dot_decode : uint8_t
+{
+    ppu_dot_mode_edge = 1,
+    ppu_dot_vertical_input = 2
+};
+
+struct ppu_dot_decode_table
+{
+    uint8_t flags[ppu_normal_line_dots] = {};
+    constexpr ppu_dot_decode_table()
+    {
+        flags[ppu_final_vblank_clear_dot - 1] |= ppu_dot_mode_edge;
+        flags[ppu_startup_mode3_dot - 1] |= ppu_dot_mode_edge;
+        flags[ppu_normal_mode3_dot - 1] |= ppu_dot_mode_edge;
+        flags[ppu_startup_line_dots - 3] |= ppu_dot_mode_edge;
+        flags[ppu_normal_line_dots - 3] |= ppu_dot_mode_edge;
+        flags[ppu_startup_line_dots - 2] |= ppu_dot_vertical_input;
+        flags[ppu_normal_line_dots - 2] |= ppu_dot_vertical_input;
+    }
+    uint8_t at(unsigned dot) const
+    {
+        return dot < ppu_normal_line_dots ? flags[dot] : 0;
+    }
+};
+static constexpr ppu_dot_decode_table ppu_dot_decodes{};
+
 static unsigned ppu_mode_line_end()
 {
     const bool short_line = ppu_first_frame_after_lcd_enable &&
@@ -1239,13 +1269,19 @@ void ppu_advance_clocks()
 	ppu_debug_capture_dot(ppu_mode);
 #endif
 
-    // vclk updates the vertical ripple counter before HRESET.
-    const bool short_start = ppu_first_frame_after_lcd_enable &&
-        ppu_lcd_registers->ly == 0 && ppu_mode == LCDS_MODE_0_H_BLANK;
-    const unsigned line_end = short_start ? 452 : 456;
-    if ((ppu_mode == LCDS_MODE_0_H_BLANK || ppu_mode == LCDS_MODE_1_V_BLANK) &&
-        !ppu_final_vblank_line && ppu_scanline_dot == line_end - 2)
-        ppu_set_ly_compare_input(uint8_t(ppu_lcd_registers->ly + 1));
+    // VCLK updates the vertical ripple counter before HRESET.
+    // Only the two possible line-end positions can drive this input.
+    const uint8_t dot_decode = ppu_dot_decodes.at(ppu_scanline_dot);
+    if ((dot_decode & ppu_dot_vertical_input) &&
+        (ppu_mode == LCDS_MODE_0_H_BLANK || ppu_mode == LCDS_MODE_1_V_BLANK) &&
+        !ppu_final_vblank_line)
+    {
+        const bool short_start = ppu_first_frame_after_lcd_enable &&
+            ppu_lcd_registers->ly == 0 && ppu_mode == LCDS_MODE_0_H_BLANK;
+        const unsigned line_end = short_start ? ppu_startup_line_dots : ppu_normal_line_dots;
+        if (ppu_scanline_dot == line_end - 2)
+            ppu_set_ly_compare_input(uint8_t(ppu_lcd_registers->ly + 1));
+    }
     
 	// ropo samples the comparator on local hclk. The oscillator is
 	// started by LCD enable, not by CPU DIV or the renderer's mode.
@@ -1281,11 +1317,7 @@ void ppu_advance_clocks()
     // The local mode pins can change on a queued edge or one of
     // these horizontal decodes. Between them there is no event-bank
     // countdown or VCLK/HRESET/XYMU transition to process.
-    const unsigned mode_dot = unsigned(ppu_scanline_dot) + 1;
-    if (dmg_modes.events.any_pending() ||
-        mode_dot == ppu_final_vblank_clear_dot ||
-        mode_dot == ppu_startup_mode3_dot || mode_dot == ppu_normal_mode3_dot ||
-        mode_dot == ppu_startup_line_dots - 2 || mode_dot == ppu_normal_line_dots - 2)
+    if (dmg_modes.events.any_pending() || (dot_decode & ppu_dot_mode_edge))
         ppu_advance_mode_signals();
 
     // The gated horizontal comparison observes the previously
