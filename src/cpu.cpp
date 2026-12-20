@@ -306,7 +306,7 @@ void cpu_reset()
 static constexpr clock_position cpu_halt_sample_phase = { 4, clock_phase::after_tick };
 static inline uint8_t cpu_pending_interrupt_pins()
 {
-    return memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
+    return interrupt_enabled_requests(memory[ADDR_IO_IE], memory[ADDR_IO_IF]);
 }
 
 static uint8_t cpu_sample_halt_wake(uint8_t remaining)
@@ -354,15 +354,8 @@ static void cpu_finish_instruction()
 
 		// EI becomes effective after the following
 		// instruction has completed.
-		if (interrupt_enable_ime_delay > 0)
-		{
-			interrupt_enable_ime_delay--;
-
-			if (interrupt_enable_ime_delay == 0)
-			{
-				interrupt_master_enable = true;
-			}
-		}
+		if (clock_countdown_edge(interrupt_enable_ime_delay))
+			interrupt_master_enable = true;
 	}
 }
 
@@ -555,7 +548,7 @@ bool cpu_fetch()
 	// is deferred by DMA. A discarded fetch does not execute.
 	uint8_t fetch_clocks_advanced = 0;
 	if (interrupt_master_enable &&
-		(memory[ADDR_IO_IE] & 0x1F) &&
+		(memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK) &&
 		!halt_bug_fetch)
 	{
 		interrupt_open_request_latch();

@@ -8,6 +8,13 @@ const uint8_t INTERRUPT_FLAG_TIMER	= (1 << 2);
 const uint8_t INTERRUPT_FLAG_SERIAL = (1 << 3);
 const uint8_t INTERRUPT_FLAG_JOYPAD = (1 << 4);
 
+// Only the five real interrupt request pins participate in dispatch.
+constexpr uint8_t INTERRUPT_REQUEST_MASK = 0x1F;
+inline constexpr uint8_t interrupt_enabled_requests(uint8_t enabled, uint8_t flags)
+{
+    return enabled & flags & INTERRUPT_REQUEST_MASK;
+}
+
 const uint16_t INTERRUPT_HANDLER_V_BLANK = 0x0040;
 const uint16_t INTERRUPT_HANDLER_LCD_STATUS = 0x0048;
 const uint16_t INTERRUPT_HANDLER_TIMER = 0x0050;

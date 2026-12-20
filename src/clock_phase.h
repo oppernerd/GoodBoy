@@ -136,20 +136,64 @@ inline constexpr bool clock_falling_edge(bool previous, bool current)
     return previous && !current;
 }
 
-// A retained electrical level, distinct from a pending one-shot pulse.
-// Sampling can report the falling edge without consuming the level.
-class clock_level_latch
+inline constexpr bool clock_rising_edge(bool previous, bool current)
 {
-    bool held;
+    return !previous && current;
+}
+
+// Retained electrical levels or multi-bit signal banks. Unlike the
+// pulse/data handoff primitives, a read never consumes the stored level.
+template<typename T>
+class clock_retained_latch
+{
+    T held;
 public:
-    explicit constexpr clock_level_latch(bool initial = false) : held(initial) {}
-    bool level() const { return held; }
-    void sample(bool value) { held = value; }
+    explicit constexpr clock_retained_latch(T initial = T{}) : held(initial) {}
+    T level() const { return held; }
+    void sample(T value) { held = value; }
+};
+
+// Boolean specialization with edge observation. Sampling changes the
+// pin only when the owner supplies the new level, not on a CPU advance.
+class clock_level_latch : public clock_retained_latch<bool>
+{
+public:
+    explicit constexpr clock_level_latch(bool initial = false)
+        : clock_retained_latch<bool>(initial) {}
     bool sample_falling(bool value)
     {
-        const bool falling = clock_falling_edge(held, value);
+        const bool falling = clock_falling_edge(level(), value);
         sample(value);
         return falling;
+    }
+};
+
+// A level-sensitive transparent data latch. Opening immediately
+// samples the input. Changes propagate while open; closing observes
+// the last input only if the latch was open, then holds the output.
+template<typename T>
+class clock_transparent_latch
+{
+    clock_retained_latch<T> storage;
+    bool transparent = false;
+public:
+    bool is_open() const { return transparent; }
+    T level() const { return storage.level(); }
+    void drive(T value)
+    {
+        if (transparent)
+            storage.sample(value);
+    }
+    void open(T value)
+    {
+        transparent = true;
+        drive(value);
+    }
+    T close(T value)
+    {
+        drive(value);
+        transparent = false;
+        return level();
     }
 };
 

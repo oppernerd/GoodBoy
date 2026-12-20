@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include "interrupts.h"
+#include "clock_phase.h"
 #include "memory_bus.h"
 #include "emulator_core.h"
 #include "cpu.h"
@@ -17,76 +18,69 @@ bool interrupt_stat_signal = false;
 
 // Active-low IF reset from the CPU's priority encoder, represented as
 // an active-high mask. An edge during the reset pulse is discarded.
-static uint8_t interrupt_ack_mask = 0;
+static clock_retained_latch<uint8_t> interrupt_ack_mask;
 
 // dmg_cpu_b: lalu samples a rising STAT pin, regardless of the previous
 // IF value. SM83: irq_latch_inst0..4 capture IF & IE during data_phase_n.
 // Represent the active-low hardware inputs as an active-high mask.
-struct interrupt_request_latch
+static clock_transparent_latch<uint8_t> cpu_irq_request;
+
+static inline uint8_t interrupt_request_pins()
 {
-    bool transparent = false;
-    uint8_t value = 0;
+    return interrupt_enabled_requests(memory[ADDR_IO_IE], memory[ADDR_IO_IF]);
+}
 
-    void refresh()
-    {
-        if (transparent)
-            value = memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
-    }
+static inline void interrupt_refresh_request_latch()
+{
+    // IF/IE change the input pins, not the clock opening the latch.
+    cpu_irq_request.drive(interrupt_request_pins());
+}
 
-    void open()
-    {
-        transparent = true;
-        refresh();
-    }
-
-    uint8_t close()
-    {
-        refresh();
-        transparent = false;
-        return value;
-    }
-};
-
-static interrupt_request_latch cpu_irq_request;
+// ACK is a retained reset level. Mask an IF write/request while the
+// outgoing reset is asserted; releasing it never regenerates an edge.
+static inline uint8_t interrupt_unacknowledged(uint8_t value)
+{
+    return value & ~interrupt_ack_mask.level();
+}
 
 void interrupt_reset_latches()
 {
     cpu_irq_request = {};
-    interrupt_ack_mask = 0;
+    interrupt_ack_mask.sample(0);
     interrupt_stat_signal = false;
 }
 
 void interrupt_open_request_latch()
 {
-    cpu_irq_request.open();
+    cpu_irq_request.open(interrupt_request_pins());
 }
 
 uint8_t interrupt_close_request_latch()
 {
-    return cpu_irq_request.close();
+    return cpu_irq_request.close(interrupt_request_pins());
 }
 
 void interrupt_enable_write(uint8_t value)
 {
     memory[ADDR_IO_IE] = value;
-    cpu_irq_request.refresh();
+    interrupt_refresh_request_latch();
 }
 
 void interrupt_flag_write(uint8_t value)
 {
-    memory[ADDR_IO_IF] = value & ~interrupt_ack_mask;
-    cpu_irq_request.refresh();
+    memory[ADDR_IO_IF] = interrupt_unacknowledged(value);
+    interrupt_refresh_request_latch();
 }
 
 void interrupt_raise_flag(uint8_t flag)
 {
-    memory[ADDR_IO_IF] |= flag & ~interrupt_ack_mask;
-    cpu_irq_request.refresh();
+    memory[ADDR_IO_IF] |= interrupt_unacknowledged(flag);
+    interrupt_refresh_request_latch();
 }
 
 void interrupt_drive_stat(bool level)
 {
-    const bool rising = level && !interrupt_stat_signal;
+    const bool rising = clock_rising_edge(interrupt_stat_signal, level);
     // The pin remains high even if IF is cleared or ACK is asserted.
     interrupt_stat_signal = level;
     if (rising)
@@ -97,8 +91,7 @@ void interrupt_drive_stat(bool level)
 // selection are distinct from the outgoing IF reset line.
 struct interrupt_entry_state
 {
-    uint8_t request = 0;
-    uint8_t selected = 0;
+    clock_retained_latch<uint8_t> selected;
 
     static void open(void*)
     {
@@ -108,35 +101,35 @@ struct interrupt_entry_state
     static void sample(void* context)
     {
         auto& state = *static_cast<interrupt_entry_state*>(context);
-        state.request = interrupt_close_request_latch();
-        state.selected = state.request & -state.request;
+        const uint8_t request = interrupt_close_request_latch();
+        state.selected.sample(request & -request);
     }
 
     static void assert_ack(void* context)
     {
-        interrupt_ack_mask = static_cast<interrupt_entry_state*>(context)->selected;
-        memory[ADDR_IO_IF] &= ~interrupt_ack_mask;
-        cpu_irq_request.refresh();
+        interrupt_ack_mask.sample(static_cast<interrupt_entry_state*>(context)->selected.level());
+        memory[ADDR_IO_IF] = interrupt_unacknowledged(memory[ADDR_IO_IF]);
+        interrupt_refresh_request_latch();
         ppu_trace_cpu_event("IRQ_ACK");
     }
 
     static void release_ack(void*)
     {
-        interrupt_ack_mask = 0;
+        interrupt_ack_mask.sample(0);
     }
 
     uint16_t vector() const
     {
         for (uint8_t bit = 0; bit < 5; ++bit)
-            if (selected == (1 << bit))
+            if (selected.level() == (1 << bit))
                 return 0x0040 + bit * 8;
         return 0;
     }
 };
 
 // Clock coordinates are relative to the beginning of the discarded fetch.
-// Compatibility policy retains the tested bus timing. The experimental
-// circuit policy uses M4/M5 stack writes and T18/T19/T20 latch/ACK phases.
+// M4/M5 stack writes and T18/T19/T20 latch/ACK phases retain the
+// existing bus timing.
 static constexpr uint8_t irq_push_high_cycle = 4;
 static constexpr uint8_t irq_sample_clock = 18;
 static constexpr uint8_t irq_assert_clock = 19;
@@ -221,8 +214,7 @@ void interrupt_service_routine()
     if (cpu_halt_count == 2)
         return;
 
-    const uint8_t pending =
-        memory[ADDR_IO_IE] & memory[ADDR_IO_IF] & 0x1F;
+    const uint8_t pending = interrupt_request_pins();
 
     if (pending == 0)
     {
@@ -240,7 +232,7 @@ void interrupt_service_routine()
         return;
     }
 
-    // Accept interrupt dispatch, but defer vector selection
-    // and interrupt acknowledgement until M4.
+    // Accept interrupt dispatch, but defer vector selection and
+    // acknowledgement to the existing T18/T19 entry phases.
     interrupt_jump_to(0);
 }
