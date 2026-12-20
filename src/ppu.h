@@ -98,7 +98,7 @@ void ppu_on_palette_write(const uint16_t addr, const uint8_t value);
 uint8_t ppu_read_stat();
 bool ppu_oam_read_blocked();
 uint8_t ppu_read_cpu_oam(uint16_t addr);
-bool ppu_oam_cpu_read_needs_aperture();
+bool ppu_oam_cpu_read_needs_aperture(uint16_t addr);
 void ppu_open_cpu_oam_read(uint16_t addr);
 void ppu_close_cpu_oam_read();
 void ppu_write_cpu_oam(uint16_t addr, uint8_t value);

@@ -221,16 +221,16 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	return false;
 }
 
-bool memory_bus_oam_read_needs_aperture()
+bool memory_bus_oam_read_needs_aperture(uint16_t addr)
 {
-    return ppu_oam_cpu_read_needs_aperture();
+    return ppu_oam_cpu_read_needs_aperture(addr);
 }
 
 void memory_bus_open_cpu_read(uint16_t addr)
 {
     if (dma_cpu_bus_blocked(addr))
         return;
-    if (addr >= 0xFE00 && addr <= 0xFE9F)
+    if (addr >= 0xFE00 && addr <= 0xFEFF)
         ppu_open_cpu_oam_read(addr);
     else if (addr >= 0xFF30 && addr <= 0xFF3F)
         apu_open_wave_cpu_read(addr);
@@ -238,7 +238,7 @@ void memory_bus_open_cpu_read(uint16_t addr)
 
 void memory_bus_close_cpu_read(uint16_t addr)
 {
-    if (addr >= 0xFE00 && addr <= 0xFE9F)
+    if (addr >= 0xFE00 && addr <= 0xFEFF)
         ppu_close_cpu_oam_read();
     else if (addr >= 0xFF30 && addr <= 0xFF3F)
         apu_close_wave_cpu_read();

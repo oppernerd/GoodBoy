@@ -9,8 +9,6 @@
 uint8_t live[5] = {};
 uint8_t latched[5] = {};
 uint8_t previous_latch = 0xFF;
-// Default runtime time is monotonic; emulated time is opt-in.
-// Persisted timestamps always use wall time.
 using rtc_clock = std::chrono::steady_clock;
 // Elapsed divider time, independent of the host-clock sampling anchor.
 static uint32_t fractional_clocks = 0;
@@ -30,7 +28,6 @@ struct rtc_wall_time
 };
 
 // Emulated RTC wall-time anchor, paired with the current divider phase.
-// Monotonic mode samples wall time only when saving or loading.
 static rtc_wall_time last_walltime{};
 static bool rtc_stamp_pending = false;
 

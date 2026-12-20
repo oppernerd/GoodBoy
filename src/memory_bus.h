@@ -53,11 +53,11 @@ struct cpu_bus_read_plan
 
 void memory_bus_open_cpu_read(uint16_t addr);
 void memory_bus_close_cpu_read(uint16_t addr);
-bool memory_bus_oam_read_needs_aperture();
+bool memory_bus_oam_read_needs_aperture(uint16_t addr);
 
 static inline bool memory_bus_cpu_read_has_strobe(uint16_t addr)
 {
-    return (addr >= 0xFE00 && addr <= 0xFE9F && memory_bus_oam_read_needs_aperture()) ||
+    return (addr >= 0xFE00 && addr <= 0xFEFF && memory_bus_oam_read_needs_aperture(addr)) ||
         (addr >= 0xFF30 && addr <= 0xFF3F);
 }
 

@@ -3,7 +3,6 @@
 #include <chrono>
 
 void rtc_init();
-// Supply elapsed DMG T-clocks (including HALT/STOP); no-op in monotonic mode.
 void rtc_advance_clocks(uint32_t clocks);
 // Core batches defer host sampling until a frame, link wait or run exit.
 void rtc_advance_clocks(uint32_t clocks, bool defer_stamp);

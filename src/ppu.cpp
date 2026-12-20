@@ -117,11 +117,11 @@ struct ppu_dmg_mode_signals
 };
 static ppu_dmg_mode_signals dmg_modes;
 
-// Local SRAM model for a CPU-to-parser ownership overlap. WOVU and
-// WAHE precharge the bit lines and word-line drivers independently.
-// A second selected word line observes the retained bits of the first.
-// The sub-T overlap is resolved at the existing CPU bus sample; normally
-// the word lines never overlap and the fast byte access remains sufficient.
+// OAM SRAM ownership handoffs. WOVU and WAHE precharge the bit
+// lines and word-line drivers independently. A later selected word
+// line observes the retained bits of the first. Resolve the sub-T
+// overlap on existing bus/PPU phase events; ordinary byte accesses
+// remain on the fast path.
 struct ppu_oam_sram_row
 {
     uint8_t bytes[8];
@@ -132,8 +132,10 @@ struct ppu_oam_sram_handoff
     clock_retained_latch<uint32_t> selected_rows{ 0 };
     clock_retained_latch<ppu_oam_sram_row> bit_lines{ ppu_oam_sram_row{} };
     clock_pulse_latch bit_lines_live;
-    // Only an actual read strobe (not a debug peek or IDU) arms this.
+    // Only actual read strobes (not debug peeks or IDU-only cycles)
+    // arm these opposite ownership handoffs.
     clock_retained_latch<uint16_t> cpu_read_address{ 0xFFFF };
+    clock_retained_latch<uint16_t> parser_release_address{ 0xFFFF };
 
     void select_row(unsigned row)
     {
@@ -154,13 +156,19 @@ struct ppu_oam_sram_handoff
         selected_rows.sample(selected_rows.level() | mask);
     }
 
-    // CPU write strobe precedes the second word-line selection.
+    // The CPU drives one column in every currently enabled word line.
     void write_byte(uint16_t addr, uint8_t value)
     {
         auto bits = bit_lines.level();
         bits.bytes[addr & 7] = value;
         bit_lines.sample(bits);
-        memory[addr] = value;
+        // All enabled word lines receive the driven column. Normally
+        // just the CPU row is selected; an overlapping decode can
+        // leave another row selected until WAHE precharges it.
+        const uint32_t rows = selected_rows.level();
+        for (unsigned row = 0; row < 20; ++row)
+            if (rows & (uint32_t(1) << row))
+                memory[OBJECT_ATTRIBUTE_ADDRESS + row * 8 + (addr & 7)] = value;
     }
 
     void precharge_wordlines() { selected_rows.sample(0); }
@@ -968,8 +976,9 @@ static inline ppu_bus_gates ppu_decode_bus_gates()
 bool ppu_vram_read_blocked() { return ppu_decode_bus_gates().vram_read; }
 bool ppu_vram_write_blocked() { return ppu_decode_bus_gates().vram_write; }
 
-// OAM is scanned as 20 rows of 8 bytes. The first row is immune
-// to the corruption, and the CPU address selects the OAM bus, not a row.
+// OAM is scanned as 20 rows of 8 bytes. Row zero cannot be the next
+// parser row, but can be selected transiently by an address transition.
+// The CPU address selects the OAM bus, not the parser row.
 void ppu_oam_bus_conflict(const uint16_t addr, const ppu_oam_access access)
 {
 	if ((addr & 0xFF00) != 0xFE00 ||
@@ -982,17 +991,33 @@ void ppu_oam_bus_conflict(const uint16_t addr, const ppu_oam_access access)
 	uint8_t* current = memory + OBJECT_ATTRIBUTE_ADDRESS + row * 8;
 	uint8_t* previous = current - 8;
 
-	if (access == ppu_oam_access::read_idu && row >= 4 && row < 19)
+	if (access != ppu_oam_access::write && (row & 1u) == 0)
 	{
 		uint8_t* before_previous = current - 16;
-		for (unsigned i = 0; i < 2; ++i)
+		// The old two-cell differential remains on the sense amplifier
+		// while the first-word column opens. Every ripple-selected
+		// word line joins contention before precharge; extend the
+		// established secondary-read approximation to all of them.
+		uint8_t any[2] = { uint8_t(current[0] | previous[4]),
+						   uint8_t(current[1] | previous[5]) };
+		uint8_t all[2] = { uint8_t(current[0] & previous[4]),
+						   uint8_t(current[1] & previous[5]) };
+		unsigned intermediate = row - 1;
+		for (unsigned bit = 1; intermediate & bit; bit <<= 1)
 		{
-			const uint8_t a = before_previous[i];
-			const uint8_t b = previous[i];
-			const uint8_t c = current[i];
-			const uint8_t d = previous[i + 4];
-			previous[i] = (b & (a | c | d)) | (a & c & d);
+			intermediate &= ~bit;
+			const auto* cells = memory + OBJECT_ATTRIBUTE_ADDRESS + intermediate * 8;
+			for (unsigned i = 0; i < 2; ++i)
+			{
+				any[i] |= cells[i];
+				all[i] &= cells[i];
+			}
 		}
+		// Retain the preceding row unless the other inputs unanimously
+		// resolve the opposite level. This is a digital approximation,
+		// not a calibrated model of differential cell/bit-line voltages.
+		for (unsigned i = 0; i < 2; ++i)
+			previous[i] = (previous[i] & any[i]) | all[i];
 		memcpy(current, previous, 8);
 		memcpy(before_previous, previous, 8);
 	}
@@ -1008,6 +1033,32 @@ void ppu_oam_bus_conflict(const uint16_t addr, const ppu_oam_access access)
 			: b | (a & c);
 	}
 	memcpy(current + 2, previous + 2, 6);
+    // A CPU read inhibits WAHE (word-line precharge) as well as WOVU
+    // (bit-line precharge). The parser's ripple address can briefly
+    // select additional word lines before settling at the next row.
+    // In the DMG-CPU B default-delay netlist, the trailing set bits
+    // clear in order: e.g. 7 -> 6 -> 4 -> 0 -> 8.
+    //
+    // The enabled word lines share the resolved bit lines. Use the
+    // existing first-word contention equations above before spreading
+    // the result to all selected rows; a literal digital SRAM copy
+    // would lose the real-hardware first-word effect. The equations
+    // remain an approximation for more complex multi-row contention.
+    // Writes and IDU-only cycles precharge the word lines normally.
+    if (access != ppu_oam_access::write)
+    {
+        auto& sram = ppu_clocks.bus.sram;
+        sram.select_row(row);
+        sram.select_row(row - 1);
+        unsigned intermediate = row - 1;
+        for (unsigned bit = 1; intermediate & bit; bit <<= 1)
+        {
+            intermediate &= ~bit;
+            sram.select_row(intermediate);
+        }
+        sram.precharge_wordlines();
+        sram.precharge_bitlines();
+    }
 }
 
 bool ppu_oam_write_blocked() { return ppu_decode_bus_gates().oam_write; }
@@ -1063,13 +1114,24 @@ static uint8_t ppu_mode_next_vertical()
     return ppu_final_vblank_line ? 0 : uint8_t(ppu_lcd_registers->ly + 1);
 }
 
-// A read needs an explicit SRAM strobe only if the parser may acquire
-// the CPU bus during its M-cycle. Other reads keep the existing CPU
-// sample policy, including the DMA startup/retained-opcode windows.
-// This is a lookahead of the same HRESET event, not a second clock.
-bool ppu_oam_cpu_read_needs_aperture()
+// An explicit SRAM read strobe is needed only if a parser ownership
+// handoff can occur during the M-cycle. Keep the existing CPU sample
+// policy for other reads, including DMA startup/retained-opcode windows.
+// These are lookaheads of HRESET and STOP_OAM_PARSING, not extra clocks.
+bool ppu_oam_cpu_read_needs_aperture(uint16_t addr)
 {
-    if (!LCDC_ENABLE_LCD || dma_active || dmg_modes.oam_parsing || dmg_modes.mode3)
+    if (!LCDC_ENABLE_LCD || dma_active || dmg_modes.mode3)
+        return false;
+
+    // A read strobe can hold the parser's last word line through the
+    // ASAM gap before XYMU takes ownership of the address mux.
+    if (dmg_modes.oam_parsing)
+        return ppu_scanline_dot < ppu_normal_mode3_dot &&
+            ppu_normal_mode3_dot - ppu_scanline_dot <= 4;
+
+    // Unused FE addresses do not open a CPU SRAM word line. Only
+    // the parser-release transition above can expose their decoder.
+    if (addr >= 0xFEA0)
         return false;
 
     const unsigned pending = dmg_modes.events.remaining(ppu_mode_event::hreset_fall);
@@ -1092,16 +1154,84 @@ static bool ppu_oam_sram_overlap()
         !ppu_clocks.bus.scan_two_dots_ago;
 }
 
+// ASAM's CPU-to-parser address transition is not atomic. With the
+// DMG-CPU B default-delay netlist, a few CPU row addresses briefly
+// decode another valid word line before the parser selects row zero.
+// These are the intermediate selections observed across a complete
+// sweep of the CPU's 19 nonzero OAM rows, not a general MBC/PPU rule.
+// Physical silicon and other delay conditions may differ.
+static constexpr unsigned ppu_oam_handoff_intermediate_row(unsigned cpu_row)
+{
+    switch (cpu_row)
+    {
+    case 5:
+    case 6:
+    case 7:  return 4;
+    case 9:  return 8;
+    case 13: return 12;
+    default: return 0; // No distinct intermediate word line observed.
+    }
+}
+
 static void ppu_oam_complete_overlap(uint16_t addr, bool write, uint8_t value = 0)
 {
     auto& sram = ppu_clocks.bus.sram;
-    sram.select_row((addr - OBJECT_ATTRIBUTE_ADDRESS) / 8);
+    const unsigned cpu_row = (addr - OBJECT_ATTRIBUTE_ADDRESS) / 8;
+    sram.select_row(cpu_row);
     if (write)
         sram.write_byte(addr, value);
-    // ASAM transfers ownership to the reset parser address. Both word
-    // lines see the same retained bit-line values before WAHE clears the
-    // driver selection. WOVU precharges the bit lines afterwards.
+
+    // ASAM transfers ownership while WOVU keeps the old bit lines live.
+    // A transient decoded word line receives the retained row, just as
+    // the final parser word line does. No extra emulated T-clock passes.
+    const unsigned intermediate = ppu_oam_handoff_intermediate_row(cpu_row);
+    if (intermediate != 0)
+        sram.select_row(intermediate);
+
+    // On the write handoff WAHE can clear the driver selection before
+    // the parser opens its word line; the retained bit lines survive.
+    if (write)
+        sram.precharge_wordlines();
     sram.select_row(0);
+    sram.precharge_wordlines();
+    sram.precharge_bitlines();
+}
+
+// STOP_OAM_PARSING releases BESU slightly before XYMU is asserted.
+// While a CPU read keeps WOVU's bit lines live, ASAM can expose the
+// CPU address and briefly select additional rows. The last parser
+// row is 19 (10011). Falling low address bits can retain their old
+// selection; A7 can do the same when neither A5 nor A6 rises.
+// This is the default-delay DMG-B netlist's decoder overlap, not
+// a timing claim about all physical SRAM or silicon revisions.
+static void ppu_oam_parser_release_overlap()
+{
+    auto& sram = ppu_clocks.bus.sram;
+    const uint16_t addr = sram.parser_release_address.level();
+    sram.parser_release_address.sample(0xFFFF);
+    if (addr == 0xFFFF || dma_active)
+        return;
+
+    const unsigned row = (addr - OBJECT_ATTRIBUTE_ADDRESS) / 8;
+    sram.select_row(19);
+    if (row < 20)
+    {
+        const unsigned old_bits = ((row & 0x0C) ? 0x03u : 0x13u) & ~row;
+        for (unsigned bits = old_bits;; bits = (bits - 1) & old_bits)
+        {
+            sram.select_row(row | bits);
+            if (!bits)
+                break;
+        }
+    }
+    else if (row == 22)
+    {
+        // The FE-range decoder is still active, although row 22
+        // has no SRAM word line. During 10011 -> 10110 the decoder
+        // transiently selects row 18 in the default-delay DMG-B
+        // netlist (WL mask C0000, including the last parser row).
+        sram.select_row(18);
+    }
     sram.precharge_wordlines();
     sram.precharge_bitlines();
 }
@@ -1109,8 +1239,10 @@ static void ppu_oam_complete_overlap(uint16_t addr, bool write, uint8_t value = 
 void ppu_open_cpu_oam_read(uint16_t addr)
 {
     auto& sram = ppu_clocks.bus.sram;
+    sram.parser_release_address.sample(
+        LCDC_ENABLE_LCD && !dma_active && dmg_modes.oam_parsing ? addr : 0xFFFF);
     // The CPU must have owned the SRAM before the parser acquired it.
-    const bool owned = LCDC_ENABLE_LCD && !dma_active && !ppu_oam_read_blocked();
+    const bool owned = addr < 0xFEA0 && LCDC_ENABLE_LCD && !dma_active && !ppu_oam_read_blocked();
     sram.cpu_read_address.sample(owned ? addr : 0xFFFF);
 }
 
@@ -1119,6 +1251,7 @@ void ppu_close_cpu_oam_read()
     auto& sram = ppu_clocks.bus.sram;
     const uint16_t addr = sram.cpu_read_address.level();
     sram.cpu_read_address.sample(0xFFFF);
+    sram.parser_release_address.sample(0xFFFF);
     if (addr != 0xFFFF && ppu_oam_sram_overlap())
         ppu_oam_complete_overlap(addr, false);
 }
@@ -1129,6 +1262,26 @@ void ppu_write_cpu_oam(uint16_t addr, uint8_t value)
         return;
     if (ppu_oam_sram_overlap())
         ppu_oam_complete_overlap(addr, true, value);
+    else if (LCDC_ENABLE_LCD && !dma_active &&
+        dmg_modes.mode3 && !ppu_clocks.bus.render_before_dot &&
+        ppu_clocks.bus.scan_before_dot)
+    {
+        // At BESU -> XYMU, WAHE has cleared the last parser word
+        // line but WOVU retains its bit-line contents. The open CPU
+        // write selects a new row and drives only its addressed byte.
+        auto& sram = ppu_clocks.bus.sram;
+        sram.select_row(19);
+        sram.precharge_wordlines();
+        const unsigned row = (addr - OBJECT_ATTRIBUTE_ADDRESS) / 8;
+        // A3's old high decoder input can briefly select the paired
+        // odd row while the write gate opens. Unlike the read aperture,
+        // WAHE has already cleared the parser word line.
+        sram.select_row(row | 1);
+        sram.select_row(row);
+        sram.write_byte(addr, value);
+        sram.precharge_wordlines();
+        sram.precharge_bitlines();
+    }
     else
         memory[addr] = value;
 }
@@ -1200,6 +1353,8 @@ static void ppu_advance_mode_signals()
     // The following CPU read aperture, not this pin, retains old lows.
     if (!dmg_modes.mode1 && dot == (short_line ? ppu_startup_mode3_dot : ppu_normal_mode3_dot))
     {
+        if (dmg_modes.oam_parsing)
+            ppu_oam_parser_release_overlap();
         dmg_modes.oam_parsing = false;
         dmg_modes.mode3 = true;
         // The parsing address counter ran through 40 entries. In the
