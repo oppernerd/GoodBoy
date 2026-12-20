@@ -51,6 +51,13 @@ static uint8_t sweep_shift_count = 0;
 static bool sweep_fare = false, sweep_fyte = false;
 static bool sweep_previous_restart = false;
 static bool sweep_femu = false, sweep_byte = false, sweep_shift_clock = true;
+// Cache the existing settled-clock predicate. Only FEKU, NR10, a frame
+// ripple or reset can wake a settled sweep circuit; keep processing until
+// the existing latch/clock levels have settled again.
+static bool sweep_clock_pending = true;
+// Cache the existing idle SRAM/oscillator predicate, not DAVO's
+// channel-active bit. The CPU port and restart propagation can wake it.
+static bool wave_clock_pending = true;
 static bool sq1_clock_enabled = false, sq2_clock_enabled = false;
 static uint8_t sq1_pwm_latch = 0, sq2_pwm_latch = 0;
 
@@ -67,6 +74,8 @@ static void apu_reset_trigger_latches()
 	sweep_fare = sweep_fyte = sweep_previous_restart = false;
 	sweep_femu = sweep_byte = false;
 	sweep_shift_clock = true;
+	sweep_clock_pending = true;
+	wave_clock_pending = true;
 	sq1_clock_enabled = sq2_clock_enabled = false;
 	sq1_pwm_latch = sq2_pwm_latch = 0;
 	apu_trigger_write = {};
@@ -127,11 +136,13 @@ static clock_retained_latch<uint8_t> wave_sram_dout{ 0xff };
 
 void apu_open_wave_cpu_read(uint16_t addr)
 {
+	wave_clock_pending = true;
 	wave_cpu.read_index.sample(uint8_t(addr & 15));
 }
 
 void apu_close_wave_cpu_read()
 {
+	wave_clock_pending = true;
 	wave_cpu.read_index.sample(0xff);
 }
 
@@ -150,6 +161,7 @@ static wave_clock_pipeline wave_clock;
 
 static void apu_stop_wave_dac()
 {
+	wave_clock_pending = true;
 	wave_clock.fozu = false;
 	wave_clock.frequency_enabled = false;
 }
@@ -808,7 +820,8 @@ void apu_tick()
 			sq2_phase = (sq2_phase + 1) % 8;
 		}
 
-		apu_tick_wave_ram();
+		if (wave_clock_pending)
+			apu_tick_wave_ram();
 
 		apu_tick_noise(old_noise_restart);
 	}
@@ -1033,6 +1046,7 @@ void apu_clock_wave_length()
 	if (clock_countdown_edge(wave_length_counter))
 	{
 		// FEXU/GEDO reset FOZU. The independent GUGU clock keeps running.
+		wave_clock_pending = true;
 		wave_clock.fozu = false;
 	}
 }
@@ -1130,7 +1144,14 @@ static void apu_tick_sweep_shifter(bool sweep_ripple)
 		(!apu_counter3::terminal(sq1_sweep_counter) || !SQ1_SWEEP_PERIOD) &&
 		sweep_byte == apu_counter3::terminal(sweep_shift_count) &&
 		sweep_shift_clock == !SQ1_SWEEP_SHIFT)
+	{
+		sweep_clock_pending = false;
 		return;
+	}
+
+	// A frame ripple can wake the circuit even if it was settled.
+	// Keep the gate open until the original settled predicate holds.
+	sweep_clock_pending = true;
 
 	// FARE samples the preceding FEKU state, FYTE samples FARE.
 	if ((apu_phase & 3) == 1)
@@ -1475,12 +1496,11 @@ static void apu_tick_period_latches()
 		}
 	}
 
-	// With no restart load, held tick or qualifying frame edge, the
-	// envelope period and volume latches cannot change. Keep the
-	// transparent reload path live even between frame edges (NRx2
-	// writes can change the input or clear a held tick on any T-clock).
-	if (envelope_ripple || horu_rising || (apu_restart_high & 0x0B) ||
-		env1_latch.tick || env2_latch.tick || env4_latch.tick)
+	// An EG_TICK-held period load already tracks NRx2 through
+	// apu_envelope_write(). Between frame edges and restart loads,
+	// repeating the held reload cannot change either TFF bank.
+	// BURE must still clear the held tick on its falling volume edge.
+	if (bure_rising || horu_rising || (apu_restart_high & 0x0B))
 	{
 		apu_envelope_period_tick(env1_latch, sq1_env_counter, sq1_env_volume,
 			SQ1_ENV_PERIOD, SQ1_ENV_ADD, apu_restart_high & 1,
@@ -1493,7 +1513,8 @@ static void apu_tick_period_latches()
 			envelope_ripple, horu_rising, bure_rising);
 	}
 
-	apu_tick_sweep_shifter(sweep_ripple);
+	if (sweep_clock_pending || sweep_ripple)
+		apu_tick_sweep_shifter(sweep_ripple);
 }
 
 uint8_t apu_read(uint16_t addr)
@@ -1552,7 +1573,12 @@ static void apu_tick_wave_ram()
 		!wave_fetch.data_latch && !wave_fetch.access_tail &&
 		wave_cpu.read_index.level() == 0xff &&
 		wave_cpu.write_index.level() == 0xff && wave_sram_dout.level() == 0xff)
+	{
+		// A held GARA can still propagate to GYTA on the next FABO
+		// edge even though no SRAM or oscillator state changes now.
+		wave_clock_pending = (apu_restart_high & 4) != 0;
 		return;
+	}
 
 	wave_fetch.access_tail = wave_fetch.data_latch;
 	wave_fetch.data_latch = false;
@@ -1711,6 +1737,7 @@ static bool apu_restart_length(T& count, T full_length, bool enabled)
 
 static void apu_restart_sq1()
 {
+	sweep_clock_pending = true;
 	sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY) + square_restart_offset(sq1_clock_enabled);
 	sq1_clock_enabled = SQ1_DAC_POWER;
 
@@ -1750,6 +1777,7 @@ static void apu_restart_sq2()
 
 static void apu_restart_wave()
 {
+	wave_clock_pending = true;
 	apu_restart_wave_ram();
 	const bool wave_length_enable =
 		apu_restart_length(wave_length_counter, uint16_t(256), WAVE_LENGTH_ENABLE);
@@ -1866,7 +1894,10 @@ void apu_write(uint16_t addr, uint8_t value)
 		{
 			wave_table[addr - 0xFF30] = value;
 			if (APU_POWER_STATUS)
+			{
+				wave_clock_pending = true;
 				wave_cpu.write_index.sample(uint8_t(addr & 15));
+			}
 		}
 
 		return;
@@ -1885,6 +1916,7 @@ void apu_write(uint16_t addr, uint8_t value)
 	// Square 1
 	if (addr == 0xFF10)
 	{
+		sweep_clock_pending = true;
 		// CENU opens NR10 while the data bus is still precharged high.
 		// ARYL asserts before the actual D3 arrives: the ripple adder
 		// sees carry-in 1 with its two previously latched operands.
