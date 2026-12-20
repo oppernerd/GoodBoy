@@ -969,11 +969,17 @@ bool ppu_oam_read_blocked() { return ppu_decode_bus_gates().oam_read; }
 
 // Derived from the same horizontal and vertical ripple-counter edges
 // that schedule VCLK and HRESET in ppu_advance_mode_signals().
+static constexpr unsigned ppu_startup_line_dots = 452;
+static constexpr unsigned ppu_normal_line_dots = 456;
+static constexpr unsigned ppu_startup_mode3_dot = 78;
+static constexpr unsigned ppu_normal_mode3_dot = 80;
+static constexpr unsigned ppu_final_vblank_clear_dot = 5;
+
 static unsigned ppu_mode_line_end()
 {
     const bool short_line = ppu_first_frame_after_lcd_enable &&
         ppu_lcd_registers->ly == 0 && !ppu_final_vblank_line;
-    return short_line ? 452 : 456;
+    return short_line ? ppu_startup_line_dots : ppu_normal_line_dots;
 }
 
 static uint8_t ppu_mode_next_vertical()
@@ -1116,7 +1122,7 @@ static void ppu_advance_mode_signals()
     // rise is ~78.47T from LCD enable; ordinary rise ~79.03T from
     // NYPE. Quantize on the existing startup/normal raster origins.
     // The following CPU read aperture, not this pin, retains old lows.
-    if (!dmg_modes.mode1 && dot == (short_line ? 78 : 80))
+    if (!dmg_modes.mode1 && dot == (short_line ? ppu_startup_mode3_dot : ppu_normal_mode3_dot))
     {
         dmg_modes.oam_parsing = false;
         dmg_modes.mode3 = true;
@@ -1142,7 +1148,7 @@ static void ppu_advance_mode_signals()
     }
     // Final-line raw vertical counter clears via MYTA before POPU is
     // clocked again. It does not terminate the latched VBlank mode.
-    if (ppu_final_vblank_line && dot == 5)
+    if (ppu_final_vblank_line && dot == ppu_final_vblank_clear_dot)
         dmg_modes.vbl = false;
 
     if (changed)
@@ -1176,8 +1182,11 @@ void ppu_advance_clocks()
 
 
 	++ppu_total_clocks;
-    active_palette_transition = {};
-    lcd_palette_transition.take(active_palette_transition);
+    // The transition holds for one dot. No need to clear an already
+    // disconnected palette driver (address zero is the idle state).
+    if (!lcd_palette_transition.take(active_palette_transition) &&
+        active_palette_transition.addr != 0)
+        active_palette_transition = {};
 
 	ppu_sample_palette_output();
 
@@ -1213,14 +1222,33 @@ void ppu_advance_clocks()
 		{
 			ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
             CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
+            // ROPO still samples on every HCLK edge. The other STAT
+            // sources are driven at their own transitions and writes.
+            // If the sampled source and combined wire are unchanged,
+            // there is no STAT mux edge. The source mask also catches
+            // the initial post-boot evaluation (mask not yet driven).
+#if CORE_RENDER_PPU_DEBUG
             ppu_check_stat_signal();
+#else
+            if (bool(ppu_clocks.source_pins & 0x40) != ppu_clocks.lyc_source ||
+                bool(ppu_clocks.source_pins & ppu_lcd_registers->status) != interrupt_stat_signal)
+                ppu_check_stat_signal();
+#endif
 		}
 	}
 
     // MEHE samples the prior PYCO value on the local oscillator,
     // including dots where ROCO/HCLK is held by the fetcher.
     ppu_window_nunu_match = ppu_window_previous_match;
-    ppu_advance_mode_signals();
+    // The local mode pins can change on a queued edge or one of
+    // these horizontal decodes. Between them there is no event-bank
+    // countdown or VCLK/HRESET/XYMU transition to process.
+    const unsigned mode_dot = unsigned(ppu_scanline_dot) + 1;
+    if (dmg_modes.events.any_pending() ||
+        mode_dot == ppu_final_vblank_clear_dot ||
+        mode_dot == ppu_startup_mode3_dot || mode_dot == ppu_normal_mode3_dot ||
+        mode_dot == ppu_startup_line_dots - 2 || mode_dot == ppu_normal_line_dots - 2)
+        ppu_advance_mode_signals();
 
     // The gated horizontal comparison observes the previously
     // established REJO output on a coincident HCLK edge. A new SARY
@@ -1429,8 +1457,12 @@ void ppu_check_stat_signal()
 	ppu_debug_capture_stat(interrupt_stat_signal, current);
 #endif
 
+	// A retained STAT wire does not clock the IF latch.
+	if (current == interrupt_stat_signal)
+		return;
+
 	// Rising edge.
-	if (current && !interrupt_stat_signal)
+	if (current)
 	{
 		ppu_trace("STAT_RISE", "STAT=%02X",
 			static_cast<unsigned>(ppu_lcd_registers->status));
@@ -2113,10 +2145,24 @@ static void ppu_fetcher_try_cancel_obj(bool write_aperture)
 // six while a completed BG tile waits for an empty FIFO.
 static void ppu_fetcher_step(const bool sprite_fetch)
 {
+	// A completed BG tile holds its address and data until FIFO
+	// space opens. The OBJ alignment countdown is handled by the
+	// caller, even while this local fetch clock is held.
+	if (!sprite_fetch && ppu_fetcher_internal_clock >= 6 &&
+		ppu_pixel_fifo_occupancy != 0)
+		return;
+
 	const bool advance = ppu_fetcher_internal_clock < 6;
 
 	if (advance)
-		ppu_fetcher_internal_clock++;
+	{
+		++ppu_fetcher_internal_clock;
+		// Phase three drives no modeled latch. OBJ's odd phases
+		// also have no data capture; BG's phases one and five do.
+		if (ppu_fetcher_internal_clock == 3 ||
+			(sprite_fetch && (ppu_fetcher_internal_clock & 1)))
+			return;
+	}
 
 	// The window/BG map select can change until the map address/data
     // capture (phase two). Do not complete another window tile using
