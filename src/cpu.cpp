@@ -523,7 +523,8 @@ static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced)
 				ppu_oam_access::read_idu);
 		}
 
-		// The second opcode byte is subject to the same bus timing.
+		// The second opcode byte is subject to the same bus timing,
+        // including live I/O read data.
         const bool strobe = memory_bus_cpu_read_has_strobe(cpu_registers.pc);
         if (strobe)
         {
@@ -533,7 +534,8 @@ static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced)
             memory_bus_close_cpu_read(cpu_registers.pc);
             fetch_clocks_advanced = 4;
         }
-        else if (dma_active && dma_cpu_fetch_needs_end_sample(cpu_registers.pc))
+        else if ((cpu_registers.pc >= 0xFF00 && cpu_registers.pc < 0xFF80) ||
+            (dma_active && dma_cpu_fetch_needs_end_sample(cpu_registers.pc)))
         {
             core_advance_cpu_clocks(4);
             fetch_clocks_advanced = 4;
@@ -596,10 +598,12 @@ bool cpu_fetch()
 			: ppu_oam_access::read_idu);
 	}
 
-	// Keep the normal early fetch for stable memory. While DMA owns
-	// this bus, sample at T4 to observe the current transfer and release.
+	// Keep the normal early fetch for stable memory. Live I/O registers
+    // are driven on the read aperture, so their opcode value may change
+    // during M1. Like a DMA-owned bus, sample at T4, not at M1 entry.
     const bool strobe = memory_bus_cpu_read_has_strobe(fetch_pc);
-    const bool late_sample = strobe || (dma_active &&
+    const bool late_sample = strobe || (fetch_pc >= 0xFF00 && fetch_pc < 0xFF80) ||
+        (dma_active &&
         dma_cpu_fetch_needs_end_sample(fetch_pc));
 	if (!late_sample)
 		cpu_current_op_code = memory_bus_read(fetch_pc);
