@@ -20,6 +20,10 @@ extern uint8_t memory[MEMORY_SIZE];
 // Call on cold power-up, not a CPU-only reset or state load.
 void memory_bus_init_wram();
 
+// Refresh both derived cartridge address decoders after load/close or
+// direct restoration of cartridge/MBC state. Not a clocked event.
+void memory_bus_refresh_cartridge_mapping();
+
 uint8_t memory_bus_read(const uint16_t addr,
 	const bool dma_access = false);
 

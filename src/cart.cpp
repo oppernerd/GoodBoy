@@ -377,6 +377,7 @@ bool cart_load(const char* filename)
 		cartridge_loaded = false;
 		cartridge_rom_size = 0;
 		cartridge_rom_bank_count = 0;
+		memory_bus_refresh_cartridge_mapping();
 
 		return false;
 	}
@@ -445,6 +446,7 @@ bool cart_load(const char* filename)
 		cartridge_rom_bank_count = 0;
 		cartridge_ram_size = 0;
 		cartridge_ram_bank_count = 0;
+		memory_bus_refresh_cartridge_mapping();
 
 		return false;
 	}
@@ -462,6 +464,8 @@ bool cart_load(const char* filename)
 				0x30) == 0;
 	}
 
+	memory_bus_refresh_cartridge_mapping();
+
 	printf(
 		"ROM %s loaded, size: %zu bytes\n",
 		filename,
@@ -474,4 +478,5 @@ void cart_close()
 {
 	strcpy_s(current_rom, "");
 	cartridge_mbc1_multicart = false;
+	memory_bus_refresh_cartridge_mapping();
 }

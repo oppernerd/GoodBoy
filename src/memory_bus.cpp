@@ -22,6 +22,46 @@ uint8_t eram[ERAM_SIZE] = { 0x00 };
 extern size_t cartridge_ram_size;
 uint32_t sram_write_count[4] = {};
 
+// Derived ROM address decoder outputs, not additional MBC register state.
+// A null window is undriven. The cartridge buffer has a stable address.
+static const uint8_t* rom_windows[2] = {
+    cartridge_data, cartridge_data + 0x4000
+};
+
+static void memory_bus_refresh_rom_mapping()
+{
+    const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
+    // Preserve unbanked and unsupported-controller mappings even when
+    // no cartridge is loaded, just like the original decoder.
+    rom_windows[0] = cartridge_data;
+    rom_windows[1] = type == CART_TYPE::NO_MBC
+        ? cartridge_data + 0x4000 : nullptr;
+
+    if (type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
+        type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5)
+        return;
+
+    const uint16_t num_banks = cart_get_rom_bank_count();
+    if (!num_banks)
+    {
+        rom_windows[0] = nullptr;
+        return;
+    }
+
+    uint16_t lower = 0;
+    uint16_t upper = rom_bank_number;
+    if (type == CART_TYPE::MBC1)
+    {
+        const uint8_t high_shift = cartridge_mbc1_multicart ? 4 : 5;
+        const uint8_t low_mask = cartridge_mbc1_multicart ? 0x0F : 0x1F;
+        const uint16_t high = mbc1_bank_high << high_shift;
+        lower = rom_ram_mode_select ? high : 0;
+        upper = high | (rom_bank_number & low_mask);
+    }
+    rom_windows[0] = cartridge_data + 0x4000u * (lower % num_banks);
+    rom_windows[1] = cartridge_data + 0x4000u * (upper % num_banks);
+}
+
 void memory_bus_init_wram()
 {
 	// Deterministic DMG cold-power WRAM profile. Real SRAM power-on
@@ -45,12 +85,6 @@ static inline bool memory_bus_has_rtc()
 	return type == 0x0F || type == 0x10;
 }
 
-static inline bool memory_bus_rtc_selected()
-{
-	return memory_bus_has_rtc() &&
-		ram_bank_number >= 0x08 && ram_bank_number <= 0x0C;
-}
-
 // MBC5 rumble variants use bit 3 for motor control, not RAM banking.
 static inline bool memory_bus_has_rumble()
 {
@@ -58,64 +92,105 @@ static inline bool memory_bus_has_rumble()
 	return type >= 0x1C && type <= 0x1E;
 }
 
-static bool memory_bus_eram_address(
-	const uint16_t addr, uint32_t& offset)
+// Derived cartridge RAM/RTC decoder outputs. An empty span is undriven.
+// MBC2 drives only four data bits; force_high describes its open high bits.
+struct eram_window_mapping
 {
-	const cart_type_info& cart_info =
-		cart_type_data[cartridge_header->cartridge_type];
+    uint8_t* base = nullptr;
+    uint32_t* write_counter = nullptr;
+    uint16_t mask = 0x1FFF;
+    uint16_t limit = 0;
+    uint8_t force_high = 0;
+    uint8_t rtc_register = 0;
+};
+static eram_window_mapping eram_window;
 
-	// MBC2 has 512 internal 4-bit RAM cells.
-	if (cart_info.type == CART_TYPE::MBC2)
-	{
-		if (!ram_enabled) return false;
+static void memory_bus_refresh_eram_mapping()
+{
+    eram_window = {};
+    const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
 
-		offset = addr & 0x01FF;
-		return offset < ERAM_SIZE;
-	}
+    // RTC selection precedes physical RAM size/availability. It can exist
+    // even on cartridges with no external RAM. Never cache RTC data.
+    if (memory_bus_has_rtc() && ram_bank_number >= 0x08 && ram_bank_number <= 0x0C)
+    {
+        if (ram_enabled)
+            eram_window.rtc_register = static_cast<uint8_t>(ram_bank_number);
+        return;
+    }
 
-	const uint16_t ram_banks = cart_get_ram_bank_count();
+    // MBC2 has its own 512 four-bit cells independently of the RAM header.
+    if (type == CART_TYPE::MBC2)
+    {
+        if (ram_enabled)
+        {
+            eram_window.base = eram;
+            eram_window.mask = 0x01FF;
+            eram_window.limit = 0x0200;
+            eram_window.force_high = 0xF0;
+        }
+        return;
+    }
 
-	if (ram_banks == 0) return false;
+    const uint16_t ram_banks = cart_get_ram_bank_count();
+    if (!ram_banks || (type != CART_TYPE::NO_MBC && !ram_enabled))
+        return;
 
-	offset = addr - 0xA000;
+    uint16_t bank = 0;
+    switch (type)
+    {
+    case CART_TYPE::NO_MBC:
+        break;
+    case CART_TYPE::MBC1:
+        if (rom_ram_mode_select && !cartridge_mbc1_multicart)
+            bank = mbc1_bank_high % ram_banks;
+        break;
+    case CART_TYPE::MBC3:
+        if (ram_bank_number > 0x03) return;
+        bank = ram_bank_number % ram_banks;
+        break;
+    case CART_TYPE::MBC5:
+        bank = ram_bank_number % ram_banks;
+        break;
+    default:
+        return;
+    }
 
-	if (cart_info.type == CART_TYPE::MBC1)
-	{
-		if (!ram_enabled) return false;
+    uint32_t offset = bank * 0x2000u;
+    if (cartridge_header->ram_size == 0x01)
+    {
+        // Legacy 2 KiB SRAM mirrors throughout the window, including
+        // the bank bits, just as in the original address decoder.
+        eram_window.mask = 0x07FF;
+        offset = 0;
+    }
 
-		const uint16_t bank =
-			rom_ram_mode_select && !cartridge_mbc1_multicart
-			? mbc1_bank_high % ram_banks
-			: 0;
+    const size_t size = cartridge_ram_size < ERAM_SIZE ? cartridge_ram_size : ERAM_SIZE;
+    if (offset >= size) return;
+    const size_t remaining = size - offset;
+    const uint16_t span = eram_window.mask + 1;
+    eram_window.base = eram + offset;
+    eram_window.limit = static_cast<uint16_t>(remaining < span ? remaining : span);
 
-		offset += bank * 0x2000u;
-	}
-	else if (cart_info.type == CART_TYPE::MBC3)
-	{
-		// RTC and invalid register selections must not alias SRAM.
-		if (!ram_enabled || ram_bank_number > 0x03)
-			return false;
+    // Keep diagnostic write counts indexed by the selected register,
+    // not the physical bank after mirroring/modulo.
+    if (type == CART_TYPE::MBC3)
+        eram_window.write_counter = &sram_write_count[ram_bank_number];
+}
 
-		offset += (ram_bank_number % ram_banks) * 0x2000u;
-	}
-	else if (cart_info.type == CART_TYPE::MBC5)
-	{
-		if (!ram_enabled) return false;
+void memory_bus_refresh_cartridge_mapping()
+{
+    memory_bus_refresh_rom_mapping();
+    memory_bus_refresh_eram_mapping();
+}
 
-		offset += (ram_bank_number % ram_banks) * 0x2000u;
-	}
-	else if (cart_info.type != CART_TYPE::NO_MBC)
-	{
-		return false;
-	}
-
-	if (cartridge_header->ram_size == 0x01)
-	{
-		offset &= 0x07FF;
-	}
-
-	return offset < cartridge_ram_size &&
-		offset < ERAM_SIZE;
+template<void (*Refresh)(), typename T, typename U>
+static inline void memory_bus_set_mapping_latch(T& latch, U value)
+{
+    const T next = static_cast<T>(value);
+    if (latch == next) return;
+    latch = next;
+    Refresh();
 }
 
 bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
@@ -176,97 +251,30 @@ uint8_t memory_bus_read(
 	// A CPU read on the DMA-owned source bus sees the transferred
 	// byte, not the contents of its requested address. OAM remains
 	// inaccessible and the independent bus/internal I/O are unaffected.
-	if (!dma_access && dma_cpu_bus_blocked(addr))
+	if (!dma_access && dma_active && dma_cpu_bus_blocked(addr))
 		return dma_cpu_conflict_read(addr);
 
 	if (addr <= 0x7FFF)
-	{
-		const cart_type_info& cart_info =
-			cart_type_data[cartridge_header->cartridge_type];
-
-		if (cart_info.type == CART_TYPE::MBC1)
-		{
-			const uint16_t num_banks =
-				cart_get_rom_bank_count();
-
-			if (num_banks == 0) return 0xFF;
-
-			uint16_t bank = 0;
-
-			const uint8_t high_shift =
-				cartridge_mbc1_multicart ? 4 : 5;
-
-			const uint8_t low_mask =
-				cartridge_mbc1_multicart ? 0x0F : 0x1F;
-
-			if (addr < 0x4000)
-			{
-				if (rom_ram_mode_select)
-				{
-					bank =
-						(mbc1_bank_high << high_shift) %
-						num_banks;
-				}
-			}
-			else
-			{
-				bank =
-					((mbc1_bank_high << high_shift) |
-						(rom_bank_number & low_mask)) %
-					num_banks;
-			}
-
-			return cartridge_data[
-				0x4000u * bank + (addr & 0x3FFF)];
-		}
-
-		if (cart_info.type == CART_TYPE::MBC2 ||
-			cart_info.type == CART_TYPE::MBC3 ||
-			cart_info.type == CART_TYPE::MBC5)
-		{
-			const uint16_t num_banks =
-				cart_get_rom_bank_count();
-
-			if (num_banks == 0) return 0xFF;
-
-			const uint16_t bank =
-				addr < 0x4000 ? 0 :
-				rom_bank_number % num_banks;
-
-			return cartridge_data[
-				0x4000u * bank + (addr & 0x3FFF)];
-		}
-
-		if (addr < 0x4000 || cart_info.type == CART_TYPE::NO_MBC)
-			return cartridge_data[addr];
-
-		return 0xFF;
-	}
+    {
+        // Both CPU and DMA sample the current decoded window, after
+        // normal bus arbitration. No bank arithmetic on the read path.
+        const uint8_t* window = rom_windows[addr >> 14];
+        return window ? window[addr & 0x3FFF] : 0xFF;
+    }
 
 	if (addr <= 0x9FFF) // VRAM
 		return (!dma_access && ppu_vram_read_blocked())
 		? 0xFF : memory[addr];
 
 	if (addr <= 0xBFFF) // External RAM / RTC
-	{
-		if (memory_bus_rtc_selected())
-			return ram_enabled
-			? rtc_read(static_cast<uint8_t>(ram_bank_number))
-			: 0xFF;
+    {
+        if (eram_window.rtc_register)
+            return rtc_read(eram_window.rtc_register);
 
-		uint32_t offset;
-
-		if (!memory_bus_eram_address(addr, offset))
-			return 0xFF;
-
-		const cart_type_info& cart_info =
-			cart_type_data[cartridge_header->cartridge_type];
-
-		if (cart_info.type == CART_TYPE::MBC2)
-			return 0xF0 | (eram[offset] & 0x0F);
-
-		return eram[offset];
-	}
+        const uint16_t offset = addr & eram_window.mask;
+        if (offset >= eram_window.limit) return 0xFF;
+        return eram_window.base[offset] | eram_window.force_high;
+    }
 
 	if (addr <= 0xDFFF) // WRAM
 		return memory[addr];
@@ -334,54 +342,54 @@ void memory_bus_write(uint16_t addr,
 		if (cart_info.type == CART_TYPE::MBC1)
 		{
 			if (addr <= 0x1FFF)
-				ram_enabled = (value & 0x0F) == 0x0A;
+				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_enabled, (value & 0x0F) == 0x0A);
 			else if (addr <= 0x3FFF)
 			{
-				rom_bank_number = value & 0x1F;
-				if (rom_bank_number == 0) rom_bank_number = 1;
+				const uint16_t bank = value & 0x1F;
+				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, bank ? bank : 1);
 			}
 			else if (addr <= 0x5FFF)
-				mbc1_bank_high = value & 0x03;
+				memory_bus_set_mapping_latch<memory_bus_refresh_cartridge_mapping>(mbc1_bank_high, value & 0x03);
 			else
-				rom_ram_mode_select = (value & 1) != 0;
+				memory_bus_set_mapping_latch<memory_bus_refresh_cartridge_mapping>(rom_ram_mode_select, (value & 1) != 0);
 		}
 		else if (cart_info.type == CART_TYPE::MBC2 && addr <= 0x3FFF)
 		{
 			// A8 selects the register; writes to 4000-7FFF are ignored.
 			if (addr & 0x0100)
 			{
-				rom_bank_number = value & 0x0F;
-				if (rom_bank_number == 0) rom_bank_number = 1;
+				const uint16_t bank = value & 0x0F;
+				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, bank ? bank : 1);
 			}
 			else
-				ram_enabled = (value & 0x0F) == 0x0A;
+				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_enabled, (value & 0x0F) == 0x0A);
 		}
 		else if (cart_info.type == CART_TYPE::MBC3)
 		{
 			if (addr <= 0x1FFF)
-				ram_enabled = (value & 0x0F) == 0x0A;
+				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_enabled, (value & 0x0F) == 0x0A);
 			else if (addr <= 0x3FFF)
 			{
-				rom_bank_number = value & 0x7F;
-				if (rom_bank_number == 0) rom_bank_number = 1;
+				const uint16_t bank = value & 0x7F;
+				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, bank ? bank : 1);
 			}
 			else if (addr <= 0x5FFF)
-				ram_bank_number = value;
+				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_bank_number, value);
 			else if (memory_bus_has_rtc())
 				rtc_latch(value);
 		}
 		else if (cart_info.type == CART_TYPE::MBC5)
 		{
 			if (addr <= 0x1FFF)
-				ram_enabled = (value & 0x0F) == 0x0A;
+				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_enabled, (value & 0x0F) == 0x0A);
 			else if (addr <= 0x2FFF)
-				rom_bank_number = (rom_bank_number & 0x100) | value;
+				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, (rom_bank_number & 0x100) | value);
 			else if (addr <= 0x3FFF)
-				rom_bank_number = (rom_bank_number & 0xFF) | ((value & 1) << 8);
+				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, (rom_bank_number & 0xFF) | ((value & 1) << 8));
 			else if (addr <= 0x5FFF)
 			{
 				// Rumble motor output is not implemented.
-				ram_bank_number = value & (memory_bus_has_rumble() ? 0x07 : 0x0F);
+				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_bank_number, value & (memory_bus_has_rumble() ? 0x07 : 0x0F));
 			}
 			// 6000-7FFF: ignored. ROM bank zero is valid.
 		}
@@ -393,26 +401,23 @@ void memory_bus_write(uint16_t addr,
 		return;
 	}
 	if (addr <= 0xBFFF) // External RAM / RTC
-	{
-		if (memory_bus_rtc_selected())
-		{
-			if (ram_enabled) rtc_write(static_cast<uint8_t>(ram_bank_number), value);
-			return;
-		}
+    {
+        if (eram_window.rtc_register)
+        {
+            rtc_write(eram_window.rtc_register, value);
+            return;
+        }
 
-		uint32_t offset;
-		if (memory_bus_eram_address(addr, offset))
-		{
-			const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
-			if (cart_info.type == CART_TYPE::MBC3 &&
-				ram_bank_number < 4)
-			{
-				sram_write_count[ram_bank_number]++;
-			}
-			eram[offset] = cart_info.type == CART_TYPE::MBC2 ? value & 0x0F : value;
-		}
-		return;
-	}
+        const uint16_t offset = addr & eram_window.mask;
+        if (offset < eram_window.limit)
+        {
+            if (eram_window.write_counter)
+                ++*eram_window.write_counter;
+            eram_window.base[offset] = value & ~eram_window.force_high;
+        }
+        return;
+    }
+
 	if (addr <= 0xDFFF) // WRAM
 	{
 		memory[addr] = value;
