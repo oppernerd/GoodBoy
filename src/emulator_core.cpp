@@ -25,6 +25,8 @@ extern uint8_t cpu_halt_count;
 
 bool core_quit_requested = false;
 static host_frame_pacer core_frame_pacer;
+// Cartridge hardware is fixed for the duration of a run.
+static bool core_cartridge_has_rtc = false;
 // Link state at the previous host frame.
 static bool core_previous_linked = false;
 
@@ -86,7 +88,8 @@ void core_run()
 	core_previous_linked = link_bgb_connected;
 	link_bgb_take_host_wait();
 	// Load the RTC at the emulation boundary, after host initialization.
-	if (cart_has_rtc())
+	core_cartridge_has_rtc = cart_has_rtc();
+	if (core_cartridge_has_rtc)
 	{
 		rtc_init();
 		rtc_load();
@@ -96,7 +99,7 @@ void core_run()
 	{
 		if (link_bgb_connected && link_bgb_poll_reply())
 		{
-			rtc_checkpoint();
+			if (core_cartridge_has_rtc) rtc_checkpoint();
 			// Game Boy time is suspended at an instruction boundary.
 			if (!core_link_wait_events(nullptr))
 			{
@@ -111,7 +114,7 @@ void core_run()
 		}
 		cpu_tick();
 	}
-	rtc_checkpoint();
+	if (core_cartridge_has_rtc) rtc_checkpoint();
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_host_frame_pacing(false);
 }
@@ -134,12 +137,13 @@ void core_shutdown()
 		rtc_save();
 	}
 	cart_close(); // zeroes current_rom
+	core_cartridge_has_rtc = false;
 	SDL_Quit();
 }
 
 void core_on_frame()
 {
-	rtc_checkpoint();
+	if (core_cartridge_has_rtc) rtc_checkpoint();
 	while (SDL_PollEvent(&gfx_render_ctx->event))
 	{
 		switch (gfx_render_ctx->event.type)
@@ -184,7 +188,7 @@ void core_on_frame()
 	if (target > now)
 	{
 		core_sleep_until(target);
-		rtc_pacing_complete(target);
+		if (core_cartridge_has_rtc) rtc_pacing_complete(target);
 	}
 	// Compare peer time after the ordinary host wait. Peer throttling
 	// must not merely replace time the host would have slept anyway.
@@ -214,7 +218,7 @@ static void core_account_clocks(const uint8_t clocks, bool active)
 	}
 
 	// The cartridge oscillator continues while the CPU is in HALT or STOP.
-	rtc_advance_clocks(clocks, true);
+	if (core_cartridge_has_rtc) rtc_advance_clocks(clocks, true);
 
 	static uint32_t frame_clock_counter = 0;
 
