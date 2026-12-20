@@ -2,6 +2,79 @@
 #include <stdint.h>
 #include <assert.h>
 
+// Shared clock-phase pipeline -- usage guide
+//
+// Coordinate system and schedule ownership
+// ----------------------------------------
+// A clock_position names a point on a CPU T-clock timeline. {0} is the
+// current completed-clock boundary, {n} is after the nth T-clock, and
+// {n, clock_phase::before_tick} is just before Tn (n >= 1). The interior
+// phases observe the timer, PPU, APU, DMA and serial steps in that order;
+// they do not represent extra clocks or independent physical oscillators.
+// Use clock_position::end() only as an exhausted-stream sentinel; never
+// schedule it. Keep finite coordinates below 0xff and inside the window.
+// Offset a relative event by an elapsed prefix with position.offset(prefix).
+//
+// CPU / bus timeline
+// ------------------
+//   clock_execute_at(4, {3, clock_phase::after_timer}, [&] {
+//       // sample or commit at the selected hardware observation point
+//   });
+// This advances exactly four T-clocks, not three plus another four.
+// For multiple events, use clock_execute_events(): Next returns the next
+// sorted position (or end()), Fire performs AND consumes that event.
+// At identical positions, caller order is preserved. Consume all events;
+// never advance the core from within Fire or return an event in the past.
+// For an immutable event array, clock_event_cursor supplies position()
+// and take(); an optional prefix shifts positions, not payloads. Use
+// clock_value_event<T>::at(position, value) for captured write data and
+// clock_execute_joined_events() to merge two sorted cursors; at a tie,
+// consume one from the first stream, then one from the second.
+// Use clock_window<N> for an explicitly retained partial window: its
+// constructor's completed count is already elapsed; sample_at() advances
+// only the difference and finish() advances the outstanding tail. The
+// window owner hands off remaining() clocks exactly once.
+//
+// Local-domain state (does NOT advance the emulator)
+// -------------------------------------------------
+//   clock_retained_latch<T>   sample(value), level(): retained pin/data.
+//   clock_level_latch        sample_falling(value): store and detect edge.
+//   clock_transparent_latch  open(input), drive(input), close(input):
+//                           follow input only while open, then retain it.
+//   clock_precharged_bus<T>   precharge(), observe(value, mask), resolve:
+//                           masked low bits persist until next precharge.
+//   clock_pulse_latch         sample()/clear(), pending(), take(): a
+//                           sampled one-shot; take consumes it.
+//   clock_pulse_bank          set()/sample(mask,value), take(mask):
+//                           independent pulses; unrelated bits retained.
+//   clock_data_latch<T>       capture(value), pending(), peek(), take(out):
+//                           one pending payload, newer capture replaces
+//                           it; peek requires pending; take consumes it.
+//   clock_delayed_events<E>   E is a zero-based enum ending in count
+//                           (1..32 slots). schedule(event, delay) replaces
+//                           the delay; zero cancels; advance() consumes
+//                           one supplied local edge and returns all due
+//                           events. Use due[event] in owner-defined order.
+//   clock_countdown_edge     one-shot: zero stays zero, true on 1 -> 0.
+//   clock_period_edge        periodic: true at zero or on 1 -> 0; owner
+//                           reloads the period when it receives true.
+//   clock_ripple_counter<N>  fixed-width arithmetic (1..16 bits); owner
+//                           selects clock, reset, load and carry priority.
+//   clock_rising_edge / clock_falling_edge compare levels; no time passes.
+//
+// Hardware mapping
+// ----------------
+// Choose the primitive matching the signal's retention semantics. The
+// subsystem owns gate polarity, reset, load priority, and storage lifetime;
+// do not substitute a consuming pulse for a held level or advance a local
+// counter on every T-clock unless the hardware's gate actually permits it.
+// The core calls clock_peripheral_tick() once per shared step; when inactive
+// (STOP), observation callbacks still run but peripheral ticks are gated.
+// Prefer ordinary after_tick samples and bulk advances when no interior
+// phase is needed. Do not tailor phases to individual tests: map the
+// source signal/edge, keep the same total clocks and verify all consumers.
+//
+
 // Ordered observation points within a single oscillator T-clock.
 // These are scheduler boundaries, not additional hardware clocks or
 // a claim that the hardware blocks run sequentially in this order.
