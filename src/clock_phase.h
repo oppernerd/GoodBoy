@@ -129,6 +129,38 @@ inline void clock_execute_at(uint8_t clocks, clock_position pos, Fire fire)
 // the relevant clock edge; none of these helpers advances the CPU or
 // assumes that a fetcher, shifter and free-running oscillator share a gate.
 
+// Local clock edges, not elapsed-time scheduling. A length/one-shot
+// counter disarms at zero; a periodic divider treats zero as a reload
+// request. Keep the two terminal conditions explicit.
+template<typename T>
+inline bool clock_countdown_edge(T& count)
+{
+    return count != 0 && --count == 0;
+}
+
+template<typename T>
+inline bool clock_period_edge(T& count)
+{
+    return count == 0 || clock_countdown_edge(count);
+}
+
+// Arithmetic of a fixed-width incrementing (possibly complemented-load)
+// counter. The caller still supplies the gate, load precedence, clock
+// polarity and sampling instant of the actual ripple circuit.
+template<unsigned Bits>
+struct clock_ripple_counter
+{
+    static_assert(Bits > 0 && Bits <= 16, "Invalid counter width");
+    static constexpr uint32_t mask = (uint32_t(1) << Bits) - 1;
+
+    static constexpr uint32_t complemented_load(uint32_t value)
+    { return (~value) & mask; }
+    static constexpr uint32_t next(uint32_t value)
+    { return (value + 1) & mask; }
+    static constexpr bool terminal(uint32_t value)
+    { return value == mask; }
+};
+
 // A bank of independent one-shot delays, indexed by a circuit's signals.
 // A zero delay cancels a slot. Rescheduling replaces its remaining delay;
 // simultaneous expirations are observed together, in caller-defined order.
@@ -177,7 +209,7 @@ public:
         due_events due = {};
         if (!armed) return due;
         for (unsigned i = 0; i < count; ++i)
-            if (delays[i] && --delays[i] == 0)
+            if (clock_countdown_edge(delays[i]))
                 due.mask |= uint32_t(1) << i;
         armed &= ~due.mask;
         return due;
@@ -197,6 +229,27 @@ public:
     {
         const bool value = held;
         clear();
+        return value;
+    }
+};
+
+// Independent sampled pulses sharing a clock edge mask. Sampling one
+// input does not affect the other channels; consuming a subset leaves
+// unrelated pending requests armed.
+class clock_pulse_bank
+{
+    uint8_t held = 0;
+public:
+    void sample(uint8_t mask, bool value)
+    {
+        held = (held & ~mask) | (value ? mask : 0);
+    }
+    void set(uint8_t mask) { held |= mask; }
+    uint8_t pending() const { return held; }
+    uint8_t take(uint8_t mask = 0xff)
+    {
+        const uint8_t value = held & mask;
+        held &= ~mask;
         return value;
     }
 };

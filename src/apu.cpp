@@ -1,4 +1,5 @@
 #include "timing_debug.h"
+#include "clock_phase.h"
 #include "apu.h"
 #include "timer.h"
 #include "cpu.h"
@@ -23,10 +24,11 @@ static uint8_t apu_sample_clock = 0;
 // Bit 6 is sampled by ANUJ (clk_t4 & apu_wr), one T before APU_PHI.
 // Channel-local phase counters continue in HALT and reset with NR52 power.
 // Phase 0 is the completed CPU M-cycle, as measured in the DMG-CPU B netlist.
+using apu_counter3 = clock_ripple_counter<3>;
 static uint8_t apu_phase = 0;
-static uint8_t apu_trigger_write = 0;
+static clock_pulse_bank apu_trigger_write;
 static uint8_t apu_trigger_start = 0;
-static uint8_t apu_trigger_sr = 0;
+static clock_pulse_bank apu_trigger_sr;
 static uint8_t apu_restart_high = 0;
 // BARA samples inverted DIV12. CARU, BYLU and the envelope clock FFs
 // constitute the three-bit low-frequency ripple clock.
@@ -67,7 +69,9 @@ static void apu_reset_trigger_latches()
 	sweep_shift_clock = true;
 	sq1_clock_enabled = sq2_clock_enabled = false;
 	sq1_pwm_latch = sq2_pwm_latch = 0;
-	apu_trigger_write = apu_trigger_start = apu_trigger_sr = apu_restart_high = 0;
+	apu_trigger_write = {};
+	apu_trigger_sr = {};
+	apu_trigger_start = apu_restart_high = 0;
 }
 
 static void apu_tick_trigger_latches();
@@ -97,11 +101,9 @@ static uint8_t wave_sample_latch = 0;
 struct wave_fetch_pipeline
 {
 	uint8_t position = 0;
-	uint8_t wordline_index = 0;
-	uint8_t data_position = 0;
 	uint8_t access_index = 0;
-	bool wordline_pending = false;
-	bool data_pending = false;
+	clock_pulse_latch wordline;
+	clock_data_latch<uint8_t> data;
 	bool data_latch = false;
 	bool access_tail = false;
 };
@@ -581,7 +583,7 @@ static void apu_drive_noise_register(uint8_t value)
 	// HUCE is a level-sensitive reload while GONE or GARY is high.
 	const bool restart = (apu_restart_high & 8) != 0;
 	if (restart || noise_clock.gary)
-		noise_clock.prescaler = (~value) & 7;
+		noise_clock.prescaler = apu_counter3::complemented_load(value);
 	apu_drive_noise_tap(value, restart);
 }
 
@@ -590,7 +592,7 @@ static void apu_drive_noise_prescaler(bool restart)
 	const bool jeso = apu_phase >= 3 && apu_phase < 7;
 	const bool clock = !noise_clock.frequency_enabled || jeso;
 	if (noise_clock.prescaler_clock && !clock && !restart && !noise_clock.gary)
-		noise_clock.prescaler = (noise_clock.prescaler + 1) & 7;
+		noise_clock.prescaler = apu_counter3::next(noise_clock.prescaler);
 	noise_clock.prescaler_clock = clock;
 }
 
@@ -613,7 +615,7 @@ static void apu_tick_noise(bool old_restart)
 	{
 		if (noise_clock.gary)
 		{
-			noise_clock.ripple = (noise_clock.ripple + 1) & 0x3fff;
+			noise_clock.ripple = clock_ripple_counter<14>::next(noise_clock.ripple);
 			apu_drive_noise_tap(audio_registers->nr4[3], old_restart);
 		}
 		if (apu_phase == 3)
@@ -635,10 +637,10 @@ static void apu_tick_noise(bool old_restart)
 		noise_clock.feedback = false;
 	}
 	else if ((apu_phase & 3) == 1)
-		noise_clock.gary = noise_clock.prescaler == 7;
+		noise_clock.gary = apu_counter3::terminal(noise_clock.prescaler);
 
 	if (restart || noise_clock.gary)
-		noise_clock.prescaler = (~NOISE_DIVISOR_CODE) & 7;
+		noise_clock.prescaler = apu_counter3::complemented_load(NOISE_DIVISOR_CODE);
 }
 
 float lpf_calculate_alpha(float cutoff_freq, float sample_rate)
@@ -665,14 +667,14 @@ void apu_tick()
 		const bool old_noise_restart = (apu_restart_high & 8) != 0;
 		apu_tick_trigger_latches();
 		apu_tick_period_latches();
-		if (sq1_clock_enabled && (sq1_freq_counter == 0 || --sq1_freq_counter == 0))
+		if (sq1_clock_enabled && clock_period_edge(sq1_freq_counter))
 		{
 			sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY);
 			sq1_pwm_latch = square_duty_cycles[SQ1_DUTY * 8 + sq1_phase];
 			sq1_phase = (sq1_phase + 1) % 8;
 		}
 
-		if (sq2_clock_enabled && (sq2_freq_counter == 0 || --sq2_freq_counter == 0))
+		if (sq2_clock_enabled && clock_period_edge(sq2_freq_counter))
 		{
 			sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY);
 			sq2_pwm_latch = square_duty_cycles[SQ2_DUTY * 8 + sq2_phase];
@@ -936,9 +938,7 @@ void apu_on_frame_end()
 
 void apu_clock_sq1_length()
 {
-	if (sq1_length_counter == 0) return;
-	sq1_length_counter--;
-	if (sq1_length_counter == 0)
+	if (clock_countdown_edge(sq1_length_counter))
 	{
 		SET_APU_STATUS_SQ1(0);
 	}
@@ -946,9 +946,7 @@ void apu_clock_sq1_length()
 
 void apu_clock_sq2_length()
 {
-	if (sq2_length_counter == 0) return;
-	sq2_length_counter--;
-	if (sq2_length_counter == 0)
+	if (clock_countdown_edge(sq2_length_counter))
 	{
 		SET_APU_STATUS_SQ2(0);
 	}
@@ -956,9 +954,7 @@ void apu_clock_sq2_length()
 
 void apu_clock_wave_length()
 {
-	if (wave_length_counter == 0) return;
-	wave_length_counter--;
-	if (wave_length_counter == 0)
+	if (clock_countdown_edge(wave_length_counter))
 	{
 		// FEXU/GEDO reset FOZU. The independent GUGU clock keeps running.
 		wave_clock.fozu = false;
@@ -967,9 +963,7 @@ void apu_clock_wave_length()
 
 void apu_clock_noise_length()
 {
-	if (noise_length_counter == 0) return;
-	noise_length_counter--;
-	if (noise_length_counter == 0)
+	if (clock_countdown_edge(noise_length_counter))
 	{
 		SET_APU_STATUS_NOISE(0);
 	}
@@ -1023,14 +1017,14 @@ static void apu_drive_sweep_shifter(uint8_t shift)
 	const bool load = sweep_tick_latch || (apu_restart_high & 1);
 	if (load)
 	{
-		sweep_shift_count = (~shift) & 7;
+		sweep_shift_count = apu_counter3::complemented_load(shift);
 		sweep_shift_operand = sq1_sweep_frequency;
 	}
 	const bool local_low = (apu_phase & 3) == 3 || (apu_phase & 3) == 0;
 	const bool clock = !shift || (sweep_femu && local_low);
 	if (clock && !sweep_shift_clock && !load)
 	{
-		sweep_shift_count = (sweep_shift_count + 1) & 7;
+		sweep_shift_count = apu_counter3::next(sweep_shift_count);
 		sweep_shift_operand >>= 1;
 	}
 	sweep_shift_clock = clock;
@@ -1051,19 +1045,19 @@ static void apu_tick_sweep_shifter(bool sweep_ripple)
 
 	// The period counter is loaded by the same BEXA/FEKU signals.
 	if (restart || old_bexa)
-		sq1_sweep_counter = (~SQ1_SWEEP_PERIOD) & 7;
+		sq1_sweep_counter = apu_counter3::complemented_load(SQ1_SWEEP_PERIOD);
 	else if (sweep_ripple)
-		sq1_sweep_counter = (sq1_sweep_counter + 1) & 7;
+		sq1_sweep_counter = apu_counter3::next(sq1_sweep_counter);
 
 	if (!SQ1_SWEEP_PERIOD)
 		sweep_tick_latch = false;
 	else if (apu_phase & 1)
 	{
-		sweep_tick_latch = sq1_sweep_counter == 7;
+		sweep_tick_latch = apu_counter3::terminal(sq1_sweep_counter);
 		if (sweep_tick_latch && !old_bexa)
 		{
 			apu_apply_sweep();
-			sq1_sweep_counter = (~SQ1_SWEEP_PERIOD) & 7;
+			sq1_sweep_counter = apu_counter3::complemented_load(SQ1_SWEEP_PERIOD);
 		}
 	}
 
@@ -1073,7 +1067,7 @@ static void apu_tick_sweep_shifter(bool sweep_ripple)
 		sweep_byte = false;
 	else if (!old_bexa && (apu_phase & 1))
 	{
-		const bool terminal = sweep_shift_count == 7;
+		const bool terminal = apu_counter3::terminal(sweep_shift_count);
 		if (terminal && !sweep_byte && !restart)
 			apu_latch_sweep_sum(sweep_shift_operand);
 		sweep_byte = terminal;
@@ -1305,7 +1299,7 @@ static void apu_envelope_power_off(const apu_envelope_latch& latch,
 	if (restart || latch.tick)
 		count = 7;
 	else if (apu_frame_ripple & 4)
-		count = (count + 1) & 7;
+		count = apu_counter3::next(count);
 }
 
 // KERA/KENU/JOVA, JEVY/JONA/JORE and DOGO/COFE/CUNA are
@@ -1317,7 +1311,7 @@ static void apu_envelope_period_tick(apu_envelope_latch& latch,
 {
 	if (restart)
 	{
-		count = (~period) & 7;
+		count = apu_counter3::complemented_load(period);
 		latch = {};
 		return;
 	}
@@ -1331,15 +1325,15 @@ static void apu_envelope_period_tick(apu_envelope_latch& latch,
 			apu_envelope_drive_volume(volume, true, add, false, add);
 	}
 	if (ripple)
-		count = (count + 1) & 7;
-	if (horu_rising && period && count == 7)
+		count = apu_counter3::next(count);
+	if (horu_rising && period && apu_counter3::terminal(count))
 	{
 		latch.tick = true;
 		// KYNO/HEPO/FYNO sample the terminal volume on the rising tick.
 		latch.stopped |= add ? volume == 15 : volume == 0;
 	}
 	if (latch.tick)
-		count = (~period) & 7;
+		count = apu_counter3::complemented_load(period);
 }
 
 // CARU's transition from high to low drives all four length gates
@@ -1376,7 +1370,7 @@ static void apu_tick_period_latches()
 		if (bure_rising)
 		{
 			const uint8_t old = apu_frame_ripple;
-			apu_frame_ripple = (old + 1) & 7;
+			apu_frame_ripple = apu_counter3::next(old);
 			if (old & 1)
 				apu_clock_lengths();
 			sweep_ripple = (old & 2) && !(apu_frame_ripple & 2);
@@ -1483,9 +1477,8 @@ static void apu_tick_wave_ram()
 			wave_sram_dout = 0xff;
 	}
 
-	if (wave_fetch.data_pending)
+	if (wave_fetch.data.take(wave_position))
 	{
-		wave_position = wave_fetch.data_position;
 		wave_fetch.access_index = wave_position >> 1;
 		if (APU_STATUS_WAVE)
 		{
@@ -1503,17 +1496,14 @@ static void apu_tick_wave_ram()
 
 	// BYZA was committed at T3; its driven interval ends after T4.
 	wave_cpu.write_index = 0xff;
-	wave_fetch.data_pending = wave_fetch.wordline_pending;
-	if (wave_fetch.wordline_pending)
-		wave_fetch.data_position = wave_fetch.position;
-	wave_fetch.wordline_pending = false;
+	if (wave_fetch.wordline.take())
+		wave_fetch.data.capture(wave_fetch.position);
 
-	if (count && (wave_freq_counter == 0 || --wave_freq_counter == 0))
+	if (count && clock_period_edge(wave_freq_counter))
 	{
 		wave_freq_counter = 2 * (2048 - WAVE_FREQUENCY);
 		wave_fetch.position = (wave_fetch.position + 1) & 31;
-		wave_fetch.wordline_index = wave_fetch.position >> 1;
-		wave_fetch.wordline_pending = true;
+		wave_fetch.wordline.sample();
 	}
 }
 
@@ -1523,9 +1513,9 @@ static void apu_tick_wave_ram()
 // a change within row zero couples only the selected byte to col 0.
 static void apu_restart_wave_ram()
 {
-	if (APU_STATUS_WAVE && wave_fetch.wordline_pending)
+	if (APU_STATUS_WAVE && wave_fetch.wordline.pending())
 	{
-		const uint8_t selected = wave_fetch.wordline_index;
+		const uint8_t selected = wave_fetch.position >> 1;
 		if (selected < 4)
 			wave_table[0] = wave_table[selected];
 		else
@@ -1541,8 +1531,9 @@ static void apu_restart_wave_ram()
 	// their reset is BAMA (APU power reset). Let existing pulses
 	// propagate with the newly reset playback address.
 	wave_fetch.position = 0;
-	wave_fetch.wordline_index = 0;
-	wave_fetch.data_position = 0;
+	// The address reset is visible to an already-open data latch.
+	if (wave_fetch.data.pending())
+		wave_fetch.data.capture(0);
 	wave_fetch.access_index = 0;
 }
 
@@ -1555,7 +1546,7 @@ static void apu_envelope_write(apu_envelope_latch& latch,
 	if (restart)
 	{
 		volume = value >> 4;
-		count = (~value) & 7;
+		count = apu_counter3::complemented_load(value);
 		latch = {};
 	}
 	else
@@ -1568,7 +1559,7 @@ static void apu_envelope_write(apu_envelope_latch& latch,
 		apu_envelope_drive_volume(volume, old_gate, reg & 8,
 			precharge_gate, true);
 		if (latch.tick)
-			count = (~value) & 7;
+			count = apu_counter3::complemented_load(value);
 		if (!(value & 7))
 			latch.tick = false;
 		apu_envelope_drive_volume(volume, precharge_gate, true,
@@ -1587,6 +1578,18 @@ static constexpr uint16_t square_restart_offset(bool running)
 	return local_period / 2 + (running ? 0 : local_period) + 1;
 }
 
+template<typename T>
+static bool apu_restart_length(T& count, T full_length, bool enabled)
+{
+	if (count == 0)
+	{
+		count = full_length;
+		if (enabled && apu_length_clock_low())
+			--count;
+	}
+	return !enabled || count > 0;
+}
+
 static void apu_restart_sq1()
 {
 	sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY) + square_restart_offset(sq1_clock_enabled);
@@ -1594,30 +1597,19 @@ static void apu_restart_sq1()
 
 	// Envelope initialization
 	sq1_env_volume = SQ1_ENV_VOLUME;
-	sq1_env_counter = (~SQ1_ENV_PERIOD) & 7;
+	sq1_env_counter = apu_counter3::complemented_load(SQ1_ENV_PERIOD);
 	env1_latch = {};
 
 	// KABA/KYNY asynchronously reset the two adder input banks.
 	// FEKU loads the common shifter; BEXA/FEMU are separate latches.
 	sweep_adder_a = sweep_adder_b = 0;
 	sq1_sweep_frequency = SQ1_FREQUENCY;
-	sq1_sweep_counter = (~SQ1_SWEEP_PERIOD) & 7;
+	sq1_sweep_counter = apu_counter3::complemented_load(SQ1_SWEEP_PERIOD);
 	sq1_sweep_enabled = (SQ1_SWEEP_PERIOD != 0 || SQ1_SWEEP_SHIFT != 0);
 
-	// Length initialization
-	if (sq1_length_counter == 0)
-	{
-		sq1_length_counter = 64;
-
-		if (SQ1_LENGTH_ENABLE && apu_length_clock_low())
-			--sq1_length_counter;
-	}
-
-	// Channel activation
-	const bool sq1_dac_power = SQ1_DAC_POWER;
-
 	const bool sq1_length_enable =
-		!SQ1_LENGTH_ENABLE || sq1_length_counter > 0;
+		apu_restart_length(sq1_length_counter, uint8_t(64), SQ1_LENGTH_ENABLE);
+	const bool sq1_dac_power = SQ1_DAC_POWER;
 
 	SET_APU_STATUS_SQ1(
 		sq1_dac_power && sq1_length_enable
@@ -1629,35 +1621,19 @@ static void apu_restart_sq2()
 	sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY) + square_restart_offset(sq2_clock_enabled);
 	sq2_clock_enabled = SQ2_DAC_POWER;
 	sq2_env_volume = SQ2_ENV_VOLUME;
-	sq2_env_counter = (~SQ2_ENV_PERIOD) & 7;
+	sq2_env_counter = apu_counter3::complemented_load(SQ2_ENV_PERIOD);
 	env2_latch = {};
-	if (sq2_length_counter == 0)
-	{
-		sq2_length_counter = 64;
-		if (SQ2_LENGTH_ENABLE && apu_length_clock_low())
-			--sq2_length_counter;
-	}
+	const bool sq2_length_enable =
+		apu_restart_length(sq2_length_counter, uint8_t(64), SQ2_LENGTH_ENABLE);
 	const bool sq2_dac_power = SQ2_DAC_POWER;
-	const bool sq2_length_enable = (!SQ2_LENGTH_ENABLE || (SQ2_LENGTH_ENABLE && sq2_length_counter));
 	SET_APU_STATUS_SQ2(sq2_dac_power && sq2_length_enable);
 }
 
 static void apu_restart_wave()
 {
 	apu_restart_wave_ram();
-	if (wave_length_counter == 0)
-	{
-		wave_length_counter = 256;
-
-		if (WAVE_LENGTH_ENABLE &&
-			apu_length_clock_low())
-		{
-			--wave_length_counter;
-		}
-	}
-
 	const bool wave_length_enable =
-		!WAVE_LENGTH_ENABLE || wave_length_counter > 0;
+		apu_restart_length(wave_length_counter, uint16_t(256), WAVE_LENGTH_ENABLE);
 
 	wave_clock.fozu = WAVE_DAC_POWER && wave_length_enable;
 	wave_clock.restart_pending = true;
@@ -1672,16 +1648,11 @@ static void apu_restart_wave()
 static void apu_restart_noise()
 {
 	noise_env_volume = NOISE_ENV_VOLUME;
-	noise_env_counter = (~NOISE_ENV_PERIOD) & 7;
+	noise_env_counter = apu_counter3::complemented_load(NOISE_ENV_PERIOD);
 	env4_latch = {};
-	if (noise_length_counter == 0)
-	{
-		noise_length_counter = 64;
-		if (NOISE_LENGTH_ENABLE && apu_length_clock_low())
-			--noise_length_counter;
-	}
+	const bool noise_length_enable =
+		apu_restart_length(noise_length_counter, uint8_t(64), NOISE_LENGTH_ENABLE);
 	const bool noise_dac_power = NOISE_DAC_POWER;
-	const bool noise_length_enable = (!NOISE_LENGTH_ENABLE || (NOISE_LENGTH_ENABLE && noise_length_counter));
 	SET_APU_STATUS_NOISE(noise_dac_power && noise_length_enable);
 }
 
@@ -1703,18 +1674,17 @@ static void apu_write_control(unsigned ch, uint8_t value)
 	}
 	const uint8_t mask = uint8_t(1u << ch);
 	// The D7 latch is transparent during the CPU write and reset by start.
-	apu_trigger_write = (apu_trigger_write & ~mask) | ((value & 0x80) ? mask : 0);
+	apu_trigger_write.sample(mask, (value & 0x80) != 0);
 }
 
 static void apu_tick_trigger_latches()
 {
-	apu_phase = (apu_phase + 1) & 7;
+	apu_phase = apu_counter3::next(apu_phase);
 	// Rising APU_PHI at the end of T4. Only this stage is gated by HALT.
 	if (!(apu_phase & 3) && cpu_data_clock_running())
 	{
-		apu_trigger_start = apu_trigger_write;
-		apu_trigger_write = 0;
-		apu_trigger_sr |= apu_trigger_start;
+		apu_trigger_start = apu_trigger_write.take();
+		apu_trigger_sr.set(apu_trigger_start);
 	}
 	// Local channel restart FFs sample independently of the CPU clock.
 	uint8_t channel_edges = 0;
@@ -1726,8 +1696,7 @@ static void apu_tick_trigger_latches()
 		channel_edges |= 4;
 	}
 	if (apu_phase == 3) channel_edges |= 8;
-	const uint8_t rising = channel_edges & apu_trigger_sr & ~apu_restart_high;
-	apu_trigger_sr &= ~channel_edges;
+	const uint8_t rising = apu_trigger_sr.take(channel_edges) & ~apu_restart_high;
 	apu_restart_high = (apu_restart_high & ~channel_edges) | rising;
 	if (rising & 1) apu_restart_sq1();
 	if (rising & 2) apu_restart_sq2();
@@ -1762,8 +1731,8 @@ void apu_write(uint16_t addr, uint8_t value)
 		{
 			// BYZA opens during T3, ahead of the AZUS data latch.
 			// Charge the selected column before the next fetch captures it.
-			if (wave_fetch.data_pending)
-				wave_table[wave_fetch.data_position >> 1] = value;
+			if (wave_fetch.data.pending())
+				wave_table[wave_fetch.data.peek() >> 1] = value;
 		}
 		else
 		{
