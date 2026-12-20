@@ -1,6 +1,7 @@
 #include "timing_debug.h"
 #include "clock_phase.h"
 #include "apu.h"
+#include "apu_clock.h"
 #include "timer.h"
 #include "cpu.h"
 #include "host_audio_pacing.h"
@@ -14,11 +15,23 @@
 #include <chrono>
 #include <cstdlib>
 
+// Keep uncommon or lower-frequency work out of the per-T dispatcher.
+// This boundary affects host code generation, not the emulated clocks.
+#if defined(_MSC_VER)
+#define APU_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define APU_NOINLINE __attribute__((noinline))
+#else
+#define APU_NOINLINE
+#endif
+
+using namespace apu_clock_detail;
+
 const uint32_t APU_SAMPLE_RATE = 48000;
 const uint32_t APU_SAMPLES_PER_FRAME = 17556;
 const uint32_t APU_OUT_SAMPLES_PER_FRAME = (APU_SAMPLE_RATE / 60);
 const uint32_t APU_INTERNAL_SAMPLE_RATE = 4194304 / 4;
-static uint8_t apu_sample_clock = 0;
+uint8_t apu_clock_detail::apu_sample_clock = 0;
 // The last materialized square-clock position in this four-T raw sample.
 static uint8_t square_clock_checkpoint = 0;
 // Four copies of the DMG trigger path:
@@ -26,9 +39,8 @@ static uint8_t square_clock_checkpoint = 0;
 // Bit 6 is sampled by ANUJ (clk_t4 & apu_wr), one T before APU_PHI.
 // Channel-local phase counters continue in HALT and reset with NR52 power.
 // Phase 0 is the completed CPU M-cycle, as measured in the DMG-CPU B netlist.
-using apu_counter3 = clock_ripple_counter<3>;
-static uint8_t apu_phase = 0;
-static clock_quiet_input<uint16_t> apu_control_quiet;
+uint8_t apu_clock_detail::apu_phase = 0;
+clock_quiet_input<uint16_t> apu_clock_detail::apu_control_quiet;
 static clock_pulse_bank apu_trigger_write;
 static uint8_t apu_trigger_start = 0;
 static clock_pulse_bank apu_trigger_sr;
@@ -60,13 +72,13 @@ static bool sweep_femu = false, sweep_byte = false, sweep_shift_clock = true;
 static bool sweep_clock_pending = true;
 // Cache the existing idle SRAM/oscillator predicate, not DAVO's
 // channel-active bit. The CPU port and restart propagation can wake it.
-static bool wave_clock_pending = true;
+bool apu_clock_detail::wave_clock_pending = true;
 // Bit n denotes a live CH4 transition on local phase n. Reset and
 // control wakeups reopen every phase until GONE/GORA/GATY settle.
-static uint8_t noise_live_phases = 0xff;
+uint8_t apu_clock_detail::noise_live_phases = 0xff;
 // With the CPU port disconnected and DAVO/GUGU settled, only the
 // HEFO counter runs until the next SRAM wordline pulse.
-static bool wave_counter_quiet = false;
+bool apu_clock_detail::wave_counter_quiet = false;
 static bool sq1_clock_enabled = false, sq2_clock_enabled = false;
 static uint8_t sq1_pwm_latch = 0, sq2_pwm_latch = 0;
 
@@ -96,8 +108,6 @@ static void apu_reset_trigger_latches()
 
 static void apu_tick_trigger_latches();
 static void apu_tick_period_latches();
-static void apu_tick_wave_ram();
-static inline void apu_wave_frequency_edge();
 
 
 #if CORE_RENDER_APU_DEBUG
@@ -710,12 +720,7 @@ static void apu_tick_noise_transition(bool old_restart)
 		noise_clock.prescaler = apu_counter3::complemented_load(NOISE_DIVISOR_CODE);
 }
 
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-static void apu_tick_noise_slow(bool old_restart)
+static APU_NOINLINE void apu_tick_noise_slow(bool old_restart)
 {
 	apu_tick_noise_transition(old_restart);
 
@@ -736,11 +741,8 @@ static void apu_tick_noise_slow(bool old_restart)
 			apu_counter3::terminal(noise_clock.prescaler)) ? 0xaa : 0x88;
 }
 
-static inline void apu_tick_noise(bool old_restart)
+APU_NOINLINE void apu_clock_detail::apu_tick_noise_live(bool old_restart)
 {
-	if (!(noise_live_phases & (1u << apu_phase)))
-		return;
-
 	// The phase mask certifies that GONE/GORA/GATY are low and
 	// JERY is enabled. CPU writes and control edges revoke it.
 	if (noise_live_phases != 0xff)
@@ -914,163 +916,143 @@ static inline void apu_flush_square_clocks(uint8_t now)
 			audio_registers->nr2, elapsed);
 }
 
-void apu_tick()
+// One raw sample for every four local T-clocks, after channel transitions.
+APU_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
 {
+	apu_flush_square_clocks(4);
+	square_clock_checkpoint = 0;
+	apu_sample_clock = 0;
+
 #if CORE_TIMING_DEBUG
-	timing_debug.apu_clocks++;
+	// Count every internal sample at 1,048,576 Hz.
+	timing_debug.apu_raw_samples++;
 #endif
 
-	if (APU_POWER_STATUS)
+	if (APU_STATUS_SQ1)
 	{
-		const bool old_noise_restart = (apu_restart_high & 8) != 0;
-		// The trigger, envelope and sweep blocks retain their sampled
-		// state while their common inputs remain quiet. Keep the local
-		// oscillator advancing, including in HALT.
-		const uint16_t divider_key = uint16_t((timer_internal_sysclk & 0x1000) | 1);
-		if (apu_control_quiet.quiet(divider_key))
-			apu_phase = apu_counter3::next(apu_phase);
-		else
-		{
-			apu_flush_square_clocks(apu_sample_clock);
-			apu_control_quiet.invalidate();
-			noise_live_phases = 0xff;
-			wave_counter_quiet = false;
-			apu_tick_trigger_latches();
-			apu_tick_period_latches();
-			if (!sweep_clock_pending && !apu_restart_high &&
-				!apu_trigger_start && !apu_trigger_write.pending() &&
-				!apu_trigger_sr.pending() && !wave_clock.gyta &&
-				apu_div_latched == !(divider_key & 0x1000))
-				apu_control_quiet.arm(divider_key);
-		}
-
-		if (wave_counter_quiet)
-		{
-			if (clock_period_edge(wave_freq_counter))
-			{
-				wave_counter_quiet = false;
-				apu_wave_frequency_edge();
-			}
-		}
-		else if (wave_clock_pending)
-			apu_tick_wave_ram();
-
-		apu_tick_noise(old_noise_restart);
+		sq1_sample_latest =
+			sq1_pwm_latch * sq1_env_volume;
+	}
+	else
+	{
+		sq1_sample_latest = 0;
 	}
 
-	if (++apu_sample_clock == 4)
+	if (APU_STATUS_SQ2)
 	{
-		apu_flush_square_clocks(4);
-		square_clock_checkpoint = 0;
-		apu_sample_clock = 0;
+		sq2_sample_latest =
+			sq2_pwm_latch * sq2_env_volume;
+	}
+	else
+	{
+		sq2_sample_latest = 0;
+	}
 
-#if CORE_TIMING_DEBUG
-		// Count every internal sample at 1,048,576 Hz.
-		timing_debug.apu_raw_samples++;
-#endif
+	if (APU_STATUS_WAVE && WAVE_DAC_POWER)
+	{
+		const uint8_t wave_sample = (wave_position & 1)
+			? (wave_sample_latch & 0x0F)
+			: (wave_sample_latch >> 4);
 
-		if (APU_STATUS_SQ1)
-		{
-			sq1_sample_latest =
-				sq1_pwm_latch * sq1_env_volume;
-		}
-		else
-		{
-			sq1_sample_latest = 0;
-		}
+		const uint8_t vol_shift =
+			wave_volume_shifts[WAVE_VOLUME_CODE];
 
-		if (APU_STATUS_SQ2)
-		{
-			sq2_sample_latest =
-				sq2_pwm_latch * sq2_env_volume;
-		}
-		else
-		{
-			sq2_sample_latest = 0;
-		}
+		wave_sample_latest = wave_sample >> vol_shift;
+	}
+	else
+	{
+		wave_sample_latest = 0;
+	}
 
-		if (APU_STATUS_WAVE && WAVE_DAC_POWER)
-		{
-			const uint8_t wave_sample = (wave_position & 1)
-				? (wave_sample_latch & 0x0F)
-				: (wave_sample_latch >> 4);
-
-			const uint8_t vol_shift =
-				wave_volume_shifts[WAVE_VOLUME_CODE];
-
-			wave_sample_latest = wave_sample >> vol_shift;
-		}
-		else
-		{
-			wave_sample_latest = 0;
-		}
-
-		if (APU_STATUS_NOISE)
-		{
-			const bool value = (noise_prng & 1) != 0;
-			noise_sample_latest = value * noise_env_volume;
-		}
-		else
-		{
-			noise_sample_latest = 0;
-		}
+	if (APU_STATUS_NOISE)
+	{
+		const bool value = (noise_prng & 1) != 0;
+		noise_sample_latest = value * noise_env_volume;
+	}
+	else
+	{
+		noise_sample_latest = 0;
+	}
 
 #if CORE_RENDER_APU_DEBUG
-		if (raw_buffer_index < APU_SAMPLES_PER_FRAME)
-		{
-			sq1_sample_buffer[raw_buffer_index] = sq1_sample_latest;
-			sq2_sample_buffer[raw_buffer_index] = sq2_sample_latest;
-			wave_sample_buffer[raw_buffer_index] = wave_sample_latest;
-			noise_sample_buffer[raw_buffer_index] = noise_sample_latest;
+	if (raw_buffer_index < APU_SAMPLES_PER_FRAME)
+	{
+		sq1_sample_buffer[raw_buffer_index] = sq1_sample_latest;
+		sq2_sample_buffer[raw_buffer_index] = sq2_sample_latest;
+		wave_sample_buffer[raw_buffer_index] = wave_sample_latest;
+		noise_sample_buffer[raw_buffer_index] = noise_sample_latest;
 
-			raw_buffer_index++;
-		}
+		raw_buffer_index++;
+	}
 #endif
 
-		float sampleL, sampleR;
-		apu_mix_sample(sampleL, sampleR);
+	float sampleL, sampleR;
+	apu_mix_sample(sampleL, sampleR);
 
-		// Integrate the already high-pass-filtered signal over each
-		// output interval, including DAC transitions within that interval.
+	// Integrate the already high-pass-filtered signal over each
+	// output interval, including DAC transitions within that interval.
 
-		const uint32_t remaining =
-			APU_INTERNAL_SAMPLE_RATE - apu_out_accumulator;
+	const uint32_t remaining =
+		APU_INTERNAL_SAMPLE_RATE - apu_out_accumulator;
 
-		const uint32_t weight =
-			remaining < APU_SAMPLE_RATE ? remaining : APU_SAMPLE_RATE;
+	const uint32_t weight =
+		remaining < APU_SAMPLE_RATE ? remaining : APU_SAMPLE_RATE;
 
-		apu_mix_sumL += (double)sampleL * weight;
-		apu_mix_sumR += (double)sampleR * weight;
+	apu_mix_sumL += (double)sampleL * weight;
+	apu_mix_sumR += (double)sampleR * weight;
 
-		apu_out_accumulator += weight;
+	apu_out_accumulator += weight;
 
-		if (apu_out_accumulator == APU_INTERNAL_SAMPLE_RATE)
-		{
-			apu_out_samples[apu_out_sample_index++] =
-				(float)(apu_mix_sumL / APU_INTERNAL_SAMPLE_RATE);
+	if (apu_out_accumulator == APU_INTERNAL_SAMPLE_RATE)
+	{
+		apu_out_samples[apu_out_sample_index++] =
+			(float)(apu_mix_sumL / APU_INTERNAL_SAMPLE_RATE);
 
-			apu_out_samples[apu_out_sample_index++] =
-				(float)(apu_mix_sumR / APU_INTERNAL_SAMPLE_RATE);
+		apu_out_samples[apu_out_sample_index++] =
+			(float)(apu_mix_sumR / APU_INTERNAL_SAMPLE_RATE);
 
 #if CORE_TIMING_DEBUG
-			// Count one complete 48 kHz stereo sample frame.
-			timing_debug.audio_samples++;
+		// Count one complete 48 kHz stereo sample frame.
+		timing_debug.audio_samples++;
 #endif
 
-			// Carry the fractional remainder into the next output interval.
-			apu_out_accumulator = APU_SAMPLE_RATE - weight;
+		// Carry the fractional remainder into the next output interval.
+		apu_out_accumulator = APU_SAMPLE_RATE - weight;
 
-			apu_mix_sumL = (double)sampleL * apu_out_accumulator;
-			apu_mix_sumR = (double)sampleR * apu_out_accumulator;
+		apu_mix_sumL = (double)sampleL * apu_out_accumulator;
+		apu_mix_sumR = (double)sampleR * apu_out_accumulator;
 
-			if (apu_out_sample_index == APU_OUT_SAMPLES_PER_FRAME * 2)
-			{
-				apu_on_frame_end();
-				apu_out_sample_index = 0;
-			}
+		if (apu_out_sample_index == APU_OUT_SAMPLES_PER_FRAME * 2)
+		{
+			apu_on_frame_end();
+			apu_out_sample_index = 0;
 		}
 	}
 }
+
+// Materialize pending channel state before sampling new control inputs.
+APU_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t divider_key)
+{
+	const bool old_noise_restart = (apu_restart_high & 8) != 0;
+	apu_flush_square_clocks(apu_sample_clock);
+	apu_control_quiet.invalidate();
+	noise_live_phases = 0xff;
+	wave_counter_quiet = false;
+	apu_tick_trigger_latches();
+	apu_tick_period_latches();
+	if (!sweep_clock_pending && !apu_restart_high &&
+		!apu_trigger_start && !apu_trigger_write.pending() &&
+		!apu_trigger_sr.pending() && !wave_clock.gyta &&
+		apu_div_latched == !(divider_key & 0x1000))
+		apu_control_quiet.arm(divider_key);
+	apu_tick_channels(old_noise_restart);
+}
+
+void apu_tick()
+{
+	apu_clock_tick();
+}
+
 void apu_shutdown()
 {
 	SDL_DestroyAudioStream(apu_stream);
@@ -1697,14 +1679,14 @@ uint8_t apu_read(uint16_t addr)
 // A new CH3 address is selected at the local timer edge. The RAM
 // read pulse follows through BUSA/BANO/AZUS. Project its data and CPU
 // access aperture onto consecutive logical T boundaries.
-static inline void apu_wave_frequency_edge()
+void apu_clock_detail::apu_wave_frequency_edge()
 {
 	wave_freq_counter = 2 * (2048 - WAVE_FREQUENCY);
 	wave_fetch.position = (wave_fetch.position + 1) & 31;
 	wave_fetch.wordline.sample();
 }
 
-static void apu_tick_wave_ram()
+APU_NOINLINE void apu_clock_detail::apu_tick_wave_ram()
 {
 	// DAVO and GUGU are independent of the pending SRAM strobes.
 	// Skip only when the oscillator, ownership handoff, fetch pipeline

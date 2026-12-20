@@ -242,7 +242,7 @@ static void core_advance_cpu_clocks_impl(const uint8_t clocks, Observe observe)
     for (int c = 0; c < clocks; ++c)
     {
         clock_peripheral_tick(active, timer_advance_clocks,
-            ppu_advance_clocks, apu_tick, dma_advance_clocks,
+            ppu_advance_clocks, apu_clock_tick, dma_advance_clocks,
             serial_advance_clocks, []() {
                 if (link_bgb_connected) link_bgb_tick();
             }, observe);

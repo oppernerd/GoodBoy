@@ -2,7 +2,7 @@
 #include "clock_phase.h"
 #include "timer.h"
 #include "ppu.h"
-#include "apu.h"
+#include "apu_clock.h"
 #include "dma.h"
 #include "serial.h"
 #include "link_bgb.h"
@@ -26,9 +26,12 @@ inline void clock_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterT
             // occur inside this window. APU still runs in original order.
             if (ppu_try_advance_quiet_clocks(clocks))
             {
-                for (unsigned i = 0; i < clocks; ++i)
+                const unsigned prefix = apu_try_advance_quiet_clocks(clocks);
+                for (unsigned i = 0; i < prefix; ++i)
+                    after_tick();
+                for (unsigned i = prefix; i < clocks; ++i)
                 {
-                    apu_tick();
+                    apu_clock_tick();
                     after_tick();
                 }
                 return;
@@ -36,7 +39,7 @@ inline void clock_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterT
             for (unsigned i = 0; i < clocks; ++i)
             {
                 ppu();
-                apu_tick();
+                apu_clock_tick();
                 after_tick();
             }
             return;
@@ -45,7 +48,7 @@ inline void clock_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterT
         {
             timer_advance_clocks();
             ppu();
-            apu_tick();
+            apu_clock_tick();
             after_tick();
         }
         return;
@@ -53,7 +56,7 @@ inline void clock_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterT
     for (unsigned i = 0; i < clocks; ++i)
     {
         clock_peripheral_tick(active, timer_advance_clocks, ppu,
-            apu_tick, dma_advance_clocks, serial_advance_clocks,
+            apu_clock_tick, dma_advance_clocks, serial_advance_clocks,
             []() { if (link_bgb_connected) link_bgb_tick(); },
             [](clock_phase) {});
         after_tick();
