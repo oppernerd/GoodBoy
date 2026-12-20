@@ -409,6 +409,17 @@ struct apu_dac_state
 
 static apu_dac_state apu_dacs[4] = {};
 
+// Derived mixer result, not a hardware latch. An impossible input key
+// marks reset and every interval with an unpowered DAC still decaying.
+struct apu_mixer_cache
+{
+	static constexpr uint64_t invalid_key = UINT64_MAX;
+	uint64_t key = invalid_key;
+	float left = 0.f, right = 0.f;
+	bool connected = false;
+};
+static apu_mixer_cache mixer_cache;
+
 // Use double for the capacitor, since the four-clock charge increment
 // is small. A disconnected capacitor retains its stored charge.
 double hpf_charge_factor = 0.0;
@@ -470,6 +481,7 @@ void apu_reset()
 	prev_sampleL = prev_sampleR = 0.f;
 	hpf_capacitorL = hpf_capacitorR = 0.0;
 	memset(apu_dacs, 0, sizeof(apu_dacs));
+	mixer_cache = {};
 #if CORE_RENDER_APU_DEBUG
 	raw_buffer_index = 0;
 #endif
@@ -683,6 +695,94 @@ float lpf_process_sample(float input, float alpha, float prev_output)
 }
 
 
+static inline void apu_mix_sample(float& sampleL, float& sampleR)
+{
+	// DAC power and routing change only through apu_write/reset.
+	// Include all four digital sample bytes and the debug mute state.
+	const uint64_t key = uint64_t(sq1_sample_latest) |
+		(uint64_t(sq2_sample_latest) << 8) |
+		(uint64_t(wave_sample_latest) << 16) |
+		(uint64_t(noise_sample_latest) << 24) |
+		(uint64_t(debug_mute_sq1) << 32) |
+		(uint64_t(debug_mute_sq2) << 33) |
+		(uint64_t(debug_mute_wave) << 34) |
+		(uint64_t(debug_mute_noise) << 35);
+
+	// A repeated code with unchanged mixer control needs no new DAC or
+	// routing evaluation, provided every unpowered DAC has settled.
+	if (key != mixer_cache.key)
+	{
+		float left = 0.f;
+		float right = 0.f;
+		const bool sq1_powered = SQ1_DAC_POWER;
+		const bool sq2_powered = SQ2_DAC_POWER;
+		const bool wave_powered = WAVE_DAC_POWER;
+		const bool noise_powered = NOISE_DAC_POWER;
+
+		// Losing the last DAC disconnects both coupling capacitors.
+		const bool mixer_connected = APU_POWER_STATUS &&
+			(sq1_powered || sq2_powered || wave_powered || noise_powered);
+
+		const bool decaying =
+			(!sq1_powered && apu_dacs[0].decay_remaining) ||
+			(!sq2_powered && apu_dacs[1].decay_remaining) ||
+			(!wave_powered && apu_dacs[2].decay_remaining) ||
+			(!noise_powered && apu_dacs[3].decay_remaining);
+		const float sq1_sample = apu_dac_sample(apu_dacs[0], sq1_sample_latest, sq1_powered);
+		const float sq2_sample = apu_dac_sample(apu_dacs[1], sq2_sample_latest, sq2_powered);
+		const float wave_sample = apu_dac_sample(apu_dacs[2], wave_sample_latest, wave_powered);
+		const float noise_sample = apu_dac_sample(apu_dacs[3], noise_sample_latest, noise_powered);
+
+		if (mixer_connected)
+		{
+			if (!debug_mute_sq1)
+			{
+				if (APU_ENABLE_SQ1_LEFT) left += sq1_sample;
+				if (APU_ENABLE_SQ1_RIGHT) right += sq1_sample;
+			}
+
+			if (!debug_mute_sq2)
+			{
+				if (APU_ENABLE_SQ2_LEFT) left += sq2_sample;
+				if (APU_ENABLE_SQ2_RIGHT) right += sq2_sample;
+			}
+
+			if (!debug_mute_wave)
+			{
+				if (APU_ENABLE_WAVE_LEFT) left += wave_sample;
+				if (APU_ENABLE_WAVE_RIGHT) right += wave_sample;
+			}
+
+			if (!debug_mute_noise)
+			{
+				if (APU_ENABLE_NOISE_LEFT) left += noise_sample;
+				if (APU_ENABLE_NOISE_RIGHT) right += noise_sample;
+			}
+
+			const float volL = (APU_VOLUME_LEFT + 1) / 8.f;
+			const float volR = (APU_VOLUME_RIGHT + 1) / 8.f;
+			left = left * volL / 4.f;
+			right = right * volR / 4.f;
+		}
+
+		mixer_cache.key = decaying ? apu_mixer_cache::invalid_key : key;
+		mixer_cache.connected = mixer_connected;
+		mixer_cache.left = left;
+		mixer_cache.right = right;
+	}
+
+	sampleL = mixer_cache.left;
+	sampleR = mixer_cache.right;
+
+	// Even a constant analog input charges the coupling capacitor.
+	// Preserve the original per-sample operation and rounding.
+	if (mixer_cache.connected)
+	{
+		sampleL = hpf_process_sample(sampleL, hpf_capacitorL);
+		sampleR = hpf_process_sample(sampleR, hpf_capacitorR);
+	}
+}
+
 void apu_tick()
 {
 #if CORE_TIMING_DEBUG
@@ -780,59 +880,8 @@ void apu_tick()
 		}
 #endif
 
-		float sampleL = 0.f;
-		float sampleR = 0.f;
-
-		const bool sq1_powered = SQ1_DAC_POWER;
-		const bool sq2_powered = SQ2_DAC_POWER;
-		const bool wave_powered = WAVE_DAC_POWER;
-		const bool noise_powered = NOISE_DAC_POWER;
-
-		const float sq1_sample = apu_dac_sample(apu_dacs[0], sq1_sample_latest, sq1_powered);
-		const float sq2_sample = apu_dac_sample(apu_dacs[1], sq2_sample_latest, sq2_powered);
-		const float wave_sample = apu_dac_sample(apu_dacs[2], wave_sample_latest, wave_powered);
-		const float noise_sample = apu_dac_sample(apu_dacs[3], noise_sample_latest, noise_powered);
-
-		// The last DAC switching off disconnects both sides of the
-		// mixer immediately. No charging occurs in that interval.
-		const bool mixer_connected = APU_POWER_STATUS &&
-			(sq1_powered || sq2_powered || wave_powered || noise_powered);
-
-		if (mixer_connected)
-		{
-			if (!debug_mute_sq1)
-			{
-				if (APU_ENABLE_SQ1_LEFT) sampleL += sq1_sample;
-				if (APU_ENABLE_SQ1_RIGHT) sampleR += sq1_sample;
-			}
-
-			if (!debug_mute_sq2)
-			{
-				if (APU_ENABLE_SQ2_LEFT) sampleL += sq2_sample;
-				if (APU_ENABLE_SQ2_RIGHT) sampleR += sq2_sample;
-			}
-
-			if (!debug_mute_wave)
-			{
-				if (APU_ENABLE_WAVE_LEFT) sampleL += wave_sample;
-				if (APU_ENABLE_WAVE_RIGHT) sampleR += wave_sample;
-			}
-
-			if (!debug_mute_noise)
-			{
-				if (APU_ENABLE_NOISE_LEFT) sampleL += noise_sample;
-				if (APU_ENABLE_NOISE_RIGHT) sampleR += noise_sample;
-			}
-
-			const float volL = (APU_VOLUME_LEFT + 1) / 8.f;
-			const float volR = (APU_VOLUME_RIGHT + 1) / 8.f;
-			sampleL = hpf_process_sample(sampleL * volL / 4.f, hpf_capacitorL);
-			sampleR = hpf_process_sample(sampleR * volR / 4.f, hpf_capacitorR);
-		}
-		else
-		{
-			sampleL = sampleR = 0.f;
-		}
+		float sampleL, sampleR;
+		apu_mix_sample(sampleL, sampleR);
 
 		// Integrate the already high-pass-filtered signal over each
 		// output interval, including DAC transitions within that interval.
@@ -1800,6 +1849,10 @@ bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 
 void apu_write(uint16_t addr, uint8_t value)
 {
+	// All CPU changes of mixer control pass through this aperture.
+	// Invalidate conservatively; the next sample sees the final pins.
+	mixer_cache.key = apu_mixer_cache::invalid_key;
+
 	if (addr >= 0xFF30 && addr <= 0xFF3F)
 	{
 		if (APU_STATUS_WAVE)
