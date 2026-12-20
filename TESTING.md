@@ -195,9 +195,8 @@ be silently substituted for the original test suite.
 ## Reference regression results
 
 Reference audit: 2026-12-20, after the DMG-B PPU sampling patch
-(applied to GoodBoy commit `0288af10d78e28332c9a1c92cedfd65a6d5f8b03`).
+(applied to GoodBoy commit `ffdd54c951640f71a1eb9a08248750300a18f33f`).
 The tested `src/ppu.cpp` SHA-256 is
-`03ad10117657484a35512d203a129481a2043e0c0ea40249393116e92b45e401`.
 These are historical results for that exact revision and test corpus,
 not an assertion that every subsequent commit has been tested.
 
