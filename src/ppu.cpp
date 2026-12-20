@@ -231,6 +231,9 @@ struct ppu_output_latch_data
 };
 
 static clock_data_latch<ppu_output_latch_data> ppu_output_latch;
+// A horizontal edge coincident with an unselected WXY match remains
+// provisional until the CPU write / window-select aperture has closed.
+static clock_data_latch<bool> ppu_pending_window_shift;
 static sprite_fifo_data ppu_sprite_fifo[16] = {};
 
 uint8_t ppu_pixel_fifo_occupancy = 0;
@@ -443,6 +446,13 @@ void ppu_debug_capture_scroll_write(uint16_t addr)
 void ppu_oam_search_tick();
 void ppu_fetcher_tick();
 void ppu_shifter_tick(bool write_aperture = false);
+static void ppu_retire_shifter_edge(bool write_aperture);
+static void ppu_close_window_shift()
+{
+    bool write_aperture;
+    if (ppu_pending_window_shift.take(write_aperture))
+        ppu_retire_shifter_edge(write_aperture);
+}
 void ppu_check_ly_compare();
 void ppu_set_lcd_mode(uint8_t new_mode);
 void ppu_fetcher_reset();
@@ -585,7 +595,13 @@ static inline void ppu_sample_palette_output()
     // pixels use falling CP. Keep the FIFO pixel until that aperture;
     // the first sample observes the live BG/OBJ mux pins.
     const bool first_pixel = pixel.screen_index % LCD_PIXELS_WIDTH == 0;
-    const bool bg_enable = first_pixel ? LCDC_BG_WINDOW_ENABLE : sample.bg_enable;
+    // RAJY/TADE gate the two BG colour bits with LCDC.0 before
+    // palette decoding. For the DMG-B CP aperture, retain the sampled
+    // enable through a falling write, but accept a live rising write.
+    // This is a dot-domain approximation of the observed aperture,
+    // not a measured propagation-delay model of the LCD receiver.
+    const bool bg_enable = first_pixel ? LCDC_BG_WINDOW_ENABLE :
+        (LCDC_BG_WINDOW_ENABLE || sample.bg_enable);
     const bool obj_enable = first_pixel ? LCDC_SPRITE_ENABLE : sample.obj_enable;
     const uint8_t bg_color = bg_enable ? pixel.bg_color : 0;
     const auto& obj = pixel.obj;
@@ -693,6 +709,7 @@ void ppu_init()
 {
     ppu_bg_high_address_held.clear();
 	ppu_output_latch = {};
+    ppu_pending_window_shift = {};
 	lcd_palette_sample = {};
     lcd_palette_transition = {};
     active_palette_transition = {};
@@ -713,6 +730,7 @@ void ppu_reset()
 	ppu_debug_clear_capture();
 #endif
 	ppu_output_latch = {};
+    ppu_pending_window_shift = {};
 	lcd_palette_sample = {};
     lcd_palette_transition = {};
     active_palette_transition = {};
@@ -1002,6 +1020,7 @@ static void ppu_advance_mode_signals()
 
 void ppu_advance_clocks()
 {
+    ppu_close_window_shift();
 #if CORE_TIMING_DEBUG
 	timing_debug.ppu_clocks++;
 #endif
@@ -1501,6 +1520,12 @@ void ppu_on_lcd_control_write(const uint8_t value)
         LCDS_PPU_MODE == LCDS_MODE_3_DRAWING &&
         ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6)
     {
+        // XOFO releases PYNU while PYCO's comparison and the
+        // corresponding pixel edge are still pending. Inhibit that
+        // edge rather than retiring a BG pixel before the window.
+        bool write_aperture;
+        if (ppu_pending_window_shift.take(write_aperture))
+            ppu_output_latch = {};
         ppu_window_select_request.sample();
         ppu_window_start_delay.clear();
     }
@@ -1564,6 +1589,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	// LCD power transitions discard any pending output
 	// or pending STAT source / frame-start handoff.
 	ppu_output_latch = {};
+    ppu_pending_window_shift = {};
 	lcd_palette_sample = {};
     lcd_palette_transition = {};
     active_palette_transition = {};
@@ -2318,6 +2344,7 @@ void ppu_fetcher_tick()
 
 void ppu_shifter_tick(bool write_aperture)
 {
+    ppu_close_window_shift();
     const bool late_obj_match = ppu_clocks.obj_enable_rise.take();
 
     // AROR removes the OBJ match from the VYBO/TYFA pixel gate
@@ -2510,6 +2537,25 @@ void ppu_shifter_tick(bool write_aperture)
 			ppu_output_latch_tick();
 	}
 
+    ppu_window_previous_match = ppu_wy_before_hclk &&
+        ppu_shifter_pixel_x + 7 == ppu_lcd_registers->wx;
+    // Keep an unselected comparison's visible shift open until the
+    // window-select gate settles. Do not defer the terminal pixel
+    // or the independent WODU release edge of the shortened line.
+    if (!LCDC_WINDOW_ENABLE && !ppu_fetcher_window_pixels &&
+        ppu_window_previous_match && ppu_output_latch.pending() &&
+        ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6 &&
+        !(ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0 &&
+          ppu_shifter_pixel_x == LCD_PIXELS_WIDTH - 3))
+    {
+        ppu_pending_window_shift.capture(write_aperture);
+        return;
+    }
+    ppu_retire_shifter_edge(write_aperture);
+}
+
+static void ppu_retire_shifter_edge(bool write_aperture)
+{
 	// The first window pixel has reached the shifter.
 	// Clear this even when the pixel is off-screen.
 	ppu_window_start_pending = false;
@@ -2523,8 +2569,6 @@ void ppu_shifter_tick(bool write_aperture)
         ppu_shifter_pixel_x == LCD_PIXELS_WIDTH - 1 &&
         LCDC_WINDOW_ENABLE && ppu_window_y_triggered && !ppu_fetcher_window_pixels)
         ++ppu_fetcher_window_line_counter;
-    ppu_window_previous_match = ppu_wy_before_hclk &&
-        ppu_shifter_pixel_x + 7 == ppu_lcd_registers->wx;
     ppu_shifter_pixel_x++;
     ppu_horizontal.shift(write_aperture);
 
