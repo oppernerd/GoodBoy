@@ -194,12 +194,6 @@ be silently substituted for the original test suite.
 
 ## Reference regression results
 
-Reference audit: 2026-12-20, after the DMG-B PPU sampling patch
-(applied to GoodBoy commit `ffdd54c951640f71a1eb9a08248750300a18f33f`).
-The tested `src/ppu.cpp` SHA-256 is
-These are historical results for that exact revision and test corpus,
-not an assertion that every subsequent commit has been tested.
-
 | Suite | Preserved / observed passes | Notes |
 | --- | ---: | --- |
 | Blargg | 43 | 1 CGB-oriented expectation; 1 covered by combined ROM; 13 CGB sound entries excluded |
