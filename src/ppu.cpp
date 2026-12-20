@@ -199,7 +199,8 @@ struct ppu_clock_latches
 	// Independently clocked STAT source inputs (active-high representation).
 	bool lyc_source = true;
 	uint8_t source_pins = 0;
-	uint8_t hclk_count = 0;
+	// Low two bits of the local oscillator at its reset-release edge.
+	uint8_t hclk_reset_phase = 0;
 	bool lyc_comparator = false;
 	bool comparator_valid = false;
     // AROR opens the OBJ X-comparator path asynchronously. Retain the
@@ -208,7 +209,14 @@ struct ppu_clock_latches
 };
 
 static ppu_clock_latches ppu_clocks;
-static constexpr uint8_t lcd_hclk_initial = 4;
+static constexpr uint8_t lcd_hclk_mask = clock_ripple_counter<2>::mask;
+
+// ppu_total_clocks advances only while the LCD oscillator is running.
+// Retain the reset phase, not a second counter updated on every dot.
+static inline uint8_t ppu_hclk_phase()
+{
+    return uint8_t(ppu_total_clocks & lcd_hclk_mask);
+}
 static constexpr bool clock_lyc_source = true;
 uint8_t frame_pixels[LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT];
 uint8_t sprite_palette_0[4] = { 0, 1, 2, 3 };
@@ -865,7 +873,7 @@ void ppu_reset()
 	ppu_clocks.lyc_source = true;
 	ppu_clocks.lyc_comparator = true;
 	ppu_clocks.comparator_valid = true;
-	ppu_clocks.hclk_count = lcd_hclk_initial;
+	ppu_clocks.hclk_reset_phase = ppu_hclk_phase();
 
 	extract_palette(0xFF47, background_palette);
 	extract_palette(0xFF48, sprite_palette_0);
@@ -1285,9 +1293,8 @@ void ppu_advance_clocks()
     
 	// ropo samples the comparator on local hclk. The oscillator is
 	// started by LCD enable, not by CPU DIV or the renderer's mode.
-	if (clock_lyc_source && --ppu_clocks.hclk_count == 0)
+	if (clock_lyc_source && ppu_hclk_phase() == ppu_clocks.hclk_reset_phase)
 	{
-		ppu_clocks.hclk_count = 4;
         // PALO gates the raw V-counter comparison with LCDC.5.
         // SARY uses the very same HCLK edge as ROPO, not visible LY.
         ppu_wy_sample = LCDC_WINDOW_ENABLE &&
@@ -1885,7 +1892,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	}
 
 	// LCD enabled. The local hclk divider starts on LCD reset release.
-	ppu_clocks.hclk_count = lcd_hclk_initial;
+	ppu_clocks.hclk_reset_phase = ppu_hclk_phase();
 	ppu_first_frame_after_lcd_enable = true;
 
 	// Restart coincidence comparison.
