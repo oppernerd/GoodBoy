@@ -19,6 +19,8 @@ const uint32_t APU_SAMPLES_PER_FRAME = 17556;
 const uint32_t APU_OUT_SAMPLES_PER_FRAME = (APU_SAMPLE_RATE / 60);
 const uint32_t APU_INTERNAL_SAMPLE_RATE = 4194304 / 4;
 static uint8_t apu_sample_clock = 0;
+// The last materialized square-clock position in this four-T raw sample.
+static uint8_t square_clock_checkpoint = 0;
 // Four copies of the DMG trigger path:
 // D7 write latch -> DOVA/APU_PHI start FF -> SR latch -> channel restart FF.
 // Bit 6 is sampled by ANUJ (clk_t4 & apu_wr), one T before APU_PHI.
@@ -59,6 +61,12 @@ static bool sweep_clock_pending = true;
 // Cache the existing idle SRAM/oscillator predicate, not DAVO's
 // channel-active bit. The CPU port and restart propagation can wake it.
 static bool wave_clock_pending = true;
+// Bit n denotes a live CH4 transition on local phase n. Reset and
+// control wakeups reopen every phase until GONE/GORA/GATY settle.
+static uint8_t noise_live_phases = 0xff;
+// With the CPU port disconnected and DAVO/GUGU settled, only the
+// HEFO counter runs until the next SRAM wordline pulse.
+static bool wave_counter_quiet = false;
 static bool sq1_clock_enabled = false, sq2_clock_enabled = false;
 static uint8_t sq1_pwm_latch = 0, sq2_pwm_latch = 0;
 
@@ -78,6 +86,7 @@ static void apu_reset_trigger_latches()
 	sweep_shift_clock = true;
 	sweep_clock_pending = true;
 	wave_clock_pending = true;
+	wave_counter_quiet = false;
 	sq1_clock_enabled = sq2_clock_enabled = false;
 	sq1_pwm_latch = sq2_pwm_latch = 0;
 	apu_trigger_write = {};
@@ -88,6 +97,7 @@ static void apu_reset_trigger_latches()
 static void apu_tick_trigger_latches();
 static void apu_tick_period_latches();
 static void apu_tick_wave_ram();
+static inline void apu_wave_frequency_edge();
 
 
 #if CORE_RENDER_APU_DEBUG
@@ -139,12 +149,14 @@ static clock_retained_latch<uint8_t> wave_sram_dout{ 0xff };
 void apu_open_wave_cpu_read(uint16_t addr)
 {
 	wave_clock_pending = true;
+	wave_counter_quiet = false;
 	wave_cpu.read_index.sample(uint8_t(addr & 15));
 }
 
 void apu_close_wave_cpu_read()
 {
 	wave_clock_pending = true;
+	wave_counter_quiet = false;
 	wave_cpu.read_index.sample(0xff);
 }
 
@@ -164,6 +176,7 @@ static wave_clock_pipeline wave_clock;
 static void apu_stop_wave_dac()
 {
 	wave_clock_pending = true;
+	wave_counter_quiet = false;
 	wave_clock.fozu = false;
 	wave_clock.frequency_enabled = false;
 }
@@ -440,7 +453,7 @@ double hpf_charge_factor = 0.0;
 double hpf_capacitorL = 0.0;
 double hpf_capacitorR = 0.0;
 
-static void apu_tick_noise(bool old_restart);
+
 float lpf_calculate_alpha(float cutoff_freq, float sample_rate);
 float lpf_process_sample(float input, float alpha, float prev_output);
 
@@ -473,6 +486,7 @@ void apu_reset()
 	env1_latch.stopped = true;
 
 	apu_sample_clock = 0;
+	square_clock_checkpoint = 0;
 	apu_out_accumulator = 0;
 	apu_mix_sumL = apu_mix_sumR = 0.0;
 	apu_out_sample_index = 0;
@@ -647,7 +661,7 @@ static void apu_drive_noise_dac(bool powered)
 	apu_drive_noise_prescaler((apu_restart_high & 8) != 0);
 }
 
-static void apu_tick_noise(bool old_restart)
+static void apu_tick_noise_transition(bool old_restart)
 {
 	const bool restart = (apu_restart_high & 8) != 0;
 	// A stopped JERY still permits a held GARY reload and the
@@ -694,6 +708,30 @@ static void apu_tick_noise(bool old_restart)
 
 	if (restart || noise_clock.gary)
 		noise_clock.prescaler = apu_counter3::complemented_load(NOISE_DIVISOR_CODE);
+}
+
+static inline void apu_tick_noise(bool old_restart)
+{
+	if (!(noise_live_phases & (1u << apu_phase)))
+		return;
+
+	apu_tick_noise_transition(old_restart);
+
+	// GONE and the two restart FFs must settle before a phase may
+	// be omitted. NR43 reload/tap changes wake the control block.
+	if (old_restart || (apu_restart_high & 8) ||
+		noise_clock.gora || noise_clock.gaty)
+		noise_live_phases = 0xff;
+	else if (!noise_clock.frequency_enabled)
+		noise_live_phases = !noise_clock.gary && noise_clock.prescaler_clock &&
+			!apu_counter3::terminal(noise_clock.prescaler) ? 0 : 0xff;
+	else
+		// BAVU rises on 3/7. GARY is sampled on 1/5, but only
+		// a terminal count or an existing reload can change it.
+		// On even phases a held HUCE load is already reflected
+		// in the prescaler and cannot alter its retained value.
+		noise_live_phases = (noise_clock.gary ||
+			apu_counter3::terminal(noise_clock.prescaler)) ? 0xaa : 0x88;
 }
 
 float lpf_calculate_alpha(float cutoff_freq, float sample_rate)
@@ -797,6 +835,43 @@ static inline void apu_mix_sample(float& sampleL, float& sampleR)
 	}
 }
 
+
+// A square counter reload always spans at least four T-clocks. With
+// inputs unchanged, at most one edge can occur between raw samples.
+// Preserve the zero-count convention of clock_period_edge().
+static inline void apu_advance_square_clock(uint16_t& counter, uint8_t& phase,
+	uint8_t& pwm, const uint8_t* regs, unsigned elapsed)
+{
+	if (counter > elapsed)
+		counter -= elapsed;
+	else
+	{
+		const unsigned edge = counter ? counter : 1;
+		const unsigned frequency = ((regs[4] & 7) << 8) | regs[3];
+		counter = 4 * (2048 - frequency) - (elapsed - edge);
+		pwm = square_duty_cycles[(regs[1] >> 6) * 8 + phase];
+		phase = (phase + 1) & 7;
+	}
+}
+
+// Both square duty latches are consumed by the four-T raw sample.
+// Settle them before a CPU write or control transition can change their
+// inputs (including sweep reloads and restart/DAC gating).
+static inline void apu_flush_square_clocks(uint8_t now)
+{
+	const unsigned elapsed = now - square_clock_checkpoint;
+	square_clock_checkpoint = now;
+	if (!elapsed || !APU_POWER_STATUS)
+		return;
+
+	if (sq1_clock_enabled)
+		apu_advance_square_clock(sq1_freq_counter, sq1_phase, sq1_pwm_latch,
+			audio_registers->nr1, elapsed);
+	if (sq2_clock_enabled)
+		apu_advance_square_clock(sq2_freq_counter, sq2_phase, sq2_pwm_latch,
+			audio_registers->nr2, elapsed);
+}
+
 void apu_tick()
 {
 #if CORE_TIMING_DEBUG
@@ -814,7 +889,10 @@ void apu_tick()
 			apu_phase = apu_counter3::next(apu_phase);
 		else
 		{
+			apu_flush_square_clocks(apu_sample_clock);
 			apu_control_quiet.invalidate();
+			noise_live_phases = 0xff;
+			wave_counter_quiet = false;
 			apu_tick_trigger_latches();
 			apu_tick_period_latches();
 			if (!sweep_clock_pending && !apu_restart_high &&
@@ -823,21 +901,16 @@ void apu_tick()
 				apu_div_latched == !(divider_key & 0x1000))
 				apu_control_quiet.arm(divider_key);
 		}
-		if (sq1_clock_enabled && clock_period_edge(sq1_freq_counter))
-		{
-			sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY);
-			sq1_pwm_latch = square_duty_cycles[SQ1_DUTY * 8 + sq1_phase];
-			sq1_phase = (sq1_phase + 1) % 8;
-		}
 
-		if (sq2_clock_enabled && clock_period_edge(sq2_freq_counter))
+		if (wave_counter_quiet)
 		{
-			sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY);
-			sq2_pwm_latch = square_duty_cycles[SQ2_DUTY * 8 + sq2_phase];
-			sq2_phase = (sq2_phase + 1) % 8;
+			if (clock_period_edge(wave_freq_counter))
+			{
+				wave_counter_quiet = false;
+				apu_wave_frequency_edge();
+			}
 		}
-
-		if (wave_clock_pending)
+		else if (wave_clock_pending)
 			apu_tick_wave_ram();
 
 		apu_tick_noise(old_noise_restart);
@@ -845,6 +918,8 @@ void apu_tick()
 
 	if (++apu_sample_clock == 4)
 	{
+		apu_flush_square_clocks(4);
+		square_clock_checkpoint = 0;
 		apu_sample_clock = 0;
 
 #if CORE_TIMING_DEBUG
@@ -1064,6 +1139,7 @@ void apu_clock_wave_length()
 	{
 		// FEXU/GEDO reset FOZU. The independent GUGU clock keeps running.
 		wave_clock_pending = true;
+		wave_counter_quiet = false;
 		wave_clock.fozu = false;
 	}
 }
@@ -1579,6 +1655,13 @@ uint8_t apu_read(uint16_t addr)
 // A new CH3 address is selected at the local timer edge. The RAM
 // read pulse follows through BUSA/BANO/AZUS. Project its data and CPU
 // access aperture onto consecutive logical T boundaries.
+static inline void apu_wave_frequency_edge()
+{
+	wave_freq_counter = 2 * (2048 - WAVE_FREQUENCY);
+	wave_fetch.position = (wave_fetch.position + 1) & 31;
+	wave_fetch.wordline.sample();
+}
+
 static void apu_tick_wave_ram()
 {
 	// DAVO and GUGU are independent of the pending SRAM strobes.
@@ -1661,11 +1744,15 @@ static void apu_tick_wave_ram()
 		wave_fetch.data.capture(wave_fetch.position);
 
 	if (count && clock_period_edge(wave_freq_counter))
-	{
-		wave_freq_counter = 2 * (2048 - WAVE_FREQUENCY);
-		wave_fetch.position = (wave_fetch.position + 1) & 31;
-		wave_fetch.wordline.sample();
-	}
+		apu_wave_frequency_edge();
+
+	// A data/access-tail pulse or live CPU port keeps the entire
+	// SRAM pipeline open. DAVO and FOZU must agree before it sleeps.
+	wave_counter_quiet = wave_clock.frequency_enabled && !wave_clock.restart_pending &&
+		!wave_clock.gyta && !wave_clock.gyra && wave_clock.fozu && APU_STATUS_WAVE &&
+		!wave_fetch.wordline.pending() && !wave_fetch.data.pending() &&
+		!wave_fetch.data_latch && !wave_fetch.access_tail &&
+		wave_cpu.read_index.level() == 0xff && wave_cpu.write_index.level() == 0xff;
 }
 
 // GARA resets the playback address while the SRAM still has its
@@ -1795,6 +1882,7 @@ static void apu_restart_sq2()
 static void apu_restart_wave()
 {
 	wave_clock_pending = true;
+	wave_counter_quiet = false;
 	apu_restart_wave_ram();
 	const bool wave_length_enable =
 		apu_restart_length(wave_length_counter, uint16_t(256), WAVE_LENGTH_ENABLE);
@@ -1894,6 +1982,7 @@ bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 
 void apu_write(uint16_t addr, uint8_t value)
 {
+	apu_flush_square_clocks(apu_sample_clock);
 	apu_control_quiet.invalidate();
 	// All CPU changes of mixer control pass through this aperture.
 	// Invalidate conservatively; the next sample sees the final pins.
@@ -1914,6 +2003,7 @@ void apu_write(uint16_t addr, uint8_t value)
 			if (APU_POWER_STATUS)
 			{
 				wave_clock_pending = true;
+				wave_counter_quiet = false;
 				wave_cpu.write_index.sample(uint8_t(addr & 15));
 			}
 		}
