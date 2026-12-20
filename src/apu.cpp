@@ -526,6 +526,20 @@ static bool debug_mute_wave = false;
 static bool debug_mute_noise = false;
 
 
+// The static DAC transfer function depends only on the digital value.
+// Evaluate the same float expression at compile time. Cover the entire
+// uint8_t input domain, so this is not a clamp or a change to the DAC.
+struct apu_dac_levels
+{
+	float value[256] = {};
+	constexpr apu_dac_levels()
+	{
+		for (unsigned i = 0; i < 256; ++i)
+			value[i] = apu_dac_convert(uint8_t(i), true);
+	}
+};
+static constexpr apu_dac_levels dac_levels{};
+
 // A shutdown ramps the last actual analog level towards zero rather
 // than treating the now-disabled generator's digital zero as +1.
 // Power-on uses the normal transfer function immediately.
@@ -534,7 +548,7 @@ static inline float apu_dac_sample(apu_dac_state& dac,
 {
 	if (powered)
 	{
-		dac.last_level = apu_dac_convert(value, true);
+		dac.last_level = dac_levels.value[value];
 		dac.decay_remaining = DAC_DECAY_SAMPLES;
 		return dac.last_level;
 	}
@@ -610,6 +624,18 @@ static void apu_drive_noise_dac(bool powered)
 static void apu_tick_noise(bool old_restart)
 {
 	const bool restart = (apu_restart_high & 8) != 0;
+	// A stopped JERY still permits a held GARY reload and the
+	// GORA/GATY restart propagation. A terminal prescaler can raise
+	// GARY even with the DAC off. Only a settled gate is idle.
+	if (!noise_clock.frequency_enabled && !restart && !old_restart &&
+		!noise_clock.gary && !noise_clock.gora && !noise_clock.gaty &&
+		noise_clock.prescaler_clock &&
+		!apu_counter3::terminal(noise_clock.prescaler))
+		return;
+	// BAVU and GARY sample on odd phases. A held reload remains
+	// transparent on every phase, including intervening NR43 writes.
+	if (!(apu_phase & 1) && !restart && !noise_clock.gary)
+		return;
 	// Rising BAVU precedes GONE/GORA/GATY. CARY can clock the ripple
 	// divider before the restart pulse resets GARY at this boundary.
 	if ((apu_phase & 3) == 3)
@@ -767,30 +793,6 @@ void apu_tick()
 		const float wave_sample = apu_dac_sample(apu_dacs[2], wave_sample_latest, wave_powered);
 		const float noise_sample = apu_dac_sample(apu_dacs[3], noise_sample_latest, noise_powered);
 
-		if (!debug_mute_sq1)
-		{
-			if (APU_ENABLE_SQ1_LEFT) sampleL += sq1_sample;
-			if (APU_ENABLE_SQ1_RIGHT) sampleR += sq1_sample;
-		}
-
-		if (!debug_mute_sq2)
-		{
-			if (APU_ENABLE_SQ2_LEFT) sampleL += sq2_sample;
-			if (APU_ENABLE_SQ2_RIGHT) sampleR += sq2_sample;
-		}
-
-		if (!debug_mute_wave)
-		{
-			if (APU_ENABLE_WAVE_LEFT) sampleL += wave_sample;
-			if (APU_ENABLE_WAVE_RIGHT) sampleR += wave_sample;
-		}
-
-		if (!debug_mute_noise)
-		{
-			if (APU_ENABLE_NOISE_LEFT) sampleL += noise_sample;
-			if (APU_ENABLE_NOISE_RIGHT) sampleR += noise_sample;
-		}
-
 		// The last DAC switching off disconnects both sides of the
 		// mixer immediately. No charging occurs in that interval.
 		const bool mixer_connected = APU_POWER_STATUS &&
@@ -798,6 +800,30 @@ void apu_tick()
 
 		if (mixer_connected)
 		{
+			if (!debug_mute_sq1)
+			{
+				if (APU_ENABLE_SQ1_LEFT) sampleL += sq1_sample;
+				if (APU_ENABLE_SQ1_RIGHT) sampleR += sq1_sample;
+			}
+
+			if (!debug_mute_sq2)
+			{
+				if (APU_ENABLE_SQ2_LEFT) sampleL += sq2_sample;
+				if (APU_ENABLE_SQ2_RIGHT) sampleR += sq2_sample;
+			}
+
+			if (!debug_mute_wave)
+			{
+				if (APU_ENABLE_WAVE_LEFT) sampleL += wave_sample;
+				if (APU_ENABLE_WAVE_RIGHT) sampleR += wave_sample;
+			}
+
+			if (!debug_mute_noise)
+			{
+				if (APU_ENABLE_NOISE_LEFT) sampleL += noise_sample;
+				if (APU_ENABLE_NOISE_RIGHT) sampleR += noise_sample;
+			}
+
 			const float volL = (APU_VOLUME_LEFT + 1) / 8.f;
 			const float volR = (APU_VOLUME_RIGHT + 1) / 8.f;
 			sampleL = hpf_process_sample(sampleL * volL / 4.f, hpf_capacitorL);
@@ -1035,6 +1061,27 @@ static void apu_tick_sweep_shifter(bool sweep_ripple)
 {
 	const bool restart = (apu_restart_high & 1) != 0;
 	const bool old_bexa = sweep_tick_latch;
+
+	// AJER/FARE/FYTE and the local 1 MHz shift-clock transitions
+	// are on odd APU phases. During the intervening phase the
+	// shifter already sees the same clock level; NR10 writes drive
+	// it separately. Only a ripple or transparent reload may change
+	// the sweep state here. Retain the previous FEKU sample.
+	if (!(apu_phase & 1) && !restart && !old_bexa && !sweep_ripple)
+	{
+		sweep_previous_restart = false;
+		return;
+	}
+
+	// With the restart pipeline empty, the period gate not about
+	// to assert BEXA, and BYTE/FEMU and the shift clock settled,
+	// the shifter has no edge to process. NR10 writes drive it separately.
+	if (!restart && !old_bexa && !sweep_ripple && !sweep_previous_restart &&
+		!sweep_fare && !sweep_fyte && !sweep_femu &&
+		(!apu_counter3::terminal(sq1_sweep_counter) || !SQ1_SWEEP_PERIOD) &&
+		sweep_byte == apu_counter3::terminal(sweep_shift_count) &&
+		sweep_shift_clock == !SQ1_SWEEP_SHIFT)
+		return;
 
 	// FARE samples the preceding FEKU state, FYTE samples FARE.
 	if ((apu_phase & 3) == 1)
@@ -1447,6 +1494,17 @@ uint8_t apu_read(uint16_t addr)
 // access aperture onto consecutive logical T boundaries.
 static void apu_tick_wave_ram()
 {
+	// DAVO and GUGU are independent of the pending SRAM strobes.
+	// Skip only when the oscillator, ownership handoff, fetch pipeline
+	// and CPU/precharge port are all settled.
+	if (!wave_clock.frequency_enabled && !wave_clock.gyta &&
+		!wave_clock.gyra && !wave_clock.fozu && !APU_STATUS_WAVE &&
+		!wave_fetch.wordline.pending() && !wave_fetch.data.pending() &&
+		!wave_fetch.data_latch && !wave_fetch.access_tail &&
+		wave_cpu.read_index.level() == 0xff &&
+		wave_cpu.write_index.level() == 0xff && wave_sram_dout.level() == 0xff)
+		return;
+
 	wave_fetch.access_tail = wave_fetch.data_latch;
 	wave_fetch.data_latch = false;
 
@@ -1482,7 +1540,9 @@ static void apu_tick_wave_ram()
 			? wave_cpu.write_index.level() : wave_cpu.read_index.level();
 		if (index != 0xff)
 			wave_sram_dout.sample(wave_table[index]);
-		else if ((apu_phase & 3) || !cpu_data_clock_running())
+		// Precharging an already-high DOUT is a retained-level no-op.
+		else if (wave_sram_dout.level() != 0xff &&
+			((apu_phase & 3) || !cpu_data_clock_running()))
 			wave_sram_dout.sample(0xff);
 	}
 
@@ -1691,20 +1751,25 @@ static void apu_tick_trigger_latches()
 {
 	apu_phase = apu_counter3::next(apu_phase);
 	// Rising APU_PHI at the end of T4. Only this stage is gated by HALT.
-	if (!(apu_phase & 3) && cpu_data_clock_running())
+	if (!(apu_phase & 1))
 	{
-		apu_trigger_start = apu_trigger_write.take();
-		apu_trigger_sr.set(apu_trigger_start);
+		if (!(apu_phase & 3) && cpu_data_clock_running())
+		{
+			apu_trigger_start = apu_trigger_write.take();
+			apu_trigger_sr.set(apu_trigger_start);
+		}
+		// No channel restart FF samples on an even phase. Preserve
+		// the SR requests and restart levels until their own edge.
+		return;
 	}
+	// GYTA and GARA share FABO; the FF samples the previous GARA.
+	wave_clock.gyta = (apu_restart_high & 4) != 0;
+	// No restart FF can change without a held level or an SR request.
+	if (!apu_restart_high && !apu_trigger_sr.pending())
+		return;
 	// Local channel restart FFs sample independently of the CPU clock.
-	uint8_t channel_edges = 0;
+	uint8_t channel_edges = 4;
 	if ((apu_phase & 3) == 1) channel_edges |= 3;
-	if (apu_phase & 1)
-	{
-		// GYTA and GARA share FABO; the FF samples the previous GARA.
-		wave_clock.gyta = (apu_restart_high & 4) != 0;
-		channel_edges |= 4;
-	}
 	if (apu_phase == 3) channel_edges |= 8;
 	const uint8_t rising = apu_trigger_sr.take(channel_edges) & ~apu_restart_high;
 	apu_restart_high = (apu_restart_high & ~channel_edges) | rising;
