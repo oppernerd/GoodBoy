@@ -49,10 +49,12 @@ struct cpu_bus_read_plan
 
 void memory_bus_open_cpu_read(uint16_t addr);
 void memory_bus_close_cpu_read(uint16_t addr);
+bool memory_bus_oam_read_needs_aperture();
 
 static inline bool memory_bus_cpu_read_has_strobe(uint16_t addr)
 {
-    return addr >= 0xFF30 && addr <= 0xFF3F;
+    return (addr >= 0xFE00 && addr <= 0xFE9F && memory_bus_oam_read_needs_aperture()) ||
+        (addr >= 0xFF30 && addr <= 0xFF3F);
 }
 
 static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
@@ -66,7 +68,7 @@ static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
     if (addr == 0xFF41)
         return { { 4 }, false, 0x07, { 2 } };
 
-    // BENA/CAZU select wave RAM during the CPU read aperture.
+    // ASAM and BENA/CAZU select OAM and wave RAM during CPU read apertures.
     if (memory_bus_cpu_read_has_strobe(addr))
         return { { 4 }, false, 0, { 2 }, true };
 

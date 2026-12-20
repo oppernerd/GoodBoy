@@ -117,6 +117,56 @@ struct ppu_dmg_mode_signals
 };
 static ppu_dmg_mode_signals dmg_modes;
 
+// Local SRAM model for a CPU-to-parser ownership overlap. WOVU and
+// WAHE precharge the bit lines and word-line drivers independently.
+// A second selected word line observes the retained bits of the first.
+// The sub-T overlap is resolved at the existing CPU bus sample; normally
+// the word lines never overlap and the fast byte access remains sufficient.
+struct ppu_oam_sram_row
+{
+    uint8_t bytes[8];
+};
+
+struct ppu_oam_sram_handoff
+{
+    clock_retained_latch<uint32_t> selected_rows{ 0 };
+    clock_retained_latch<ppu_oam_sram_row> bit_lines{ ppu_oam_sram_row{} };
+    clock_pulse_latch bit_lines_live;
+    // Only an actual read strobe (not a debug peek or IDU) arms this.
+    clock_retained_latch<uint16_t> cpu_read_address{ 0xFFFF };
+
+    void select_row(unsigned row)
+    {
+        const uint32_t mask = uint32_t(1) << row;
+        auto* cells = memory + OBJECT_ATTRIBUTE_ADDRESS + row * 8;
+        if (!bit_lines_live.pending())
+        {
+            ppu_oam_sram_row bits;
+            memcpy(bits.bytes, cells, sizeof(bits.bytes));
+            bit_lines.sample(bits);
+            bit_lines_live.sample();
+        }
+        else if (!(selected_rows.level() & mask))
+        {
+            const auto bits = bit_lines.level();
+            memcpy(cells, bits.bytes, sizeof(bits.bytes));
+        }
+        selected_rows.sample(selected_rows.level() | mask);
+    }
+
+    // CPU write strobe precedes the second word-line selection.
+    void write_byte(uint16_t addr, uint8_t value)
+    {
+        auto bits = bit_lines.level();
+        bits.bytes[addr & 7] = value;
+        bit_lines.sample(bits);
+        memory[addr] = value;
+    }
+
+    void precharge_wordlines() { selected_rows.sample(0); }
+    void precharge_bitlines() { bit_lines_live.clear(); }
+};
+
 // Samples of the raw PPU ownership pins, not STAT or renderer modes.
 // Keep DMA's current ownership in the combinational decoder: retaining
 // the DMA flag here would incorrectly extend its CPU bus-release window.
@@ -125,6 +175,7 @@ struct ppu_bus_clock_samples
     bool render_before_dot = false;
     bool scan_before_dot = false;
     bool scan_two_dots_ago = false;
+    ppu_oam_sram_handoff sram;
 
     // OAM has a two-byte data latch shared by scanning, OBJ fetching
     // and CPU reads. Its render address mux retains the selected pair.
@@ -916,6 +967,90 @@ void ppu_oam_bus_conflict(const uint16_t addr, const ppu_oam_access access)
 bool ppu_oam_write_blocked() { return ppu_decode_bus_gates().oam_write; }
 bool ppu_oam_read_blocked() { return ppu_decode_bus_gates().oam_read; }
 
+// Derived from the same horizontal and vertical ripple-counter edges
+// that schedule VCLK and HRESET in ppu_advance_mode_signals().
+static unsigned ppu_mode_line_end()
+{
+    const bool short_line = ppu_first_frame_after_lcd_enable &&
+        ppu_lcd_registers->ly == 0 && !ppu_final_vblank_line;
+    return short_line ? 452 : 456;
+}
+
+static uint8_t ppu_mode_next_vertical()
+{
+    return ppu_final_vblank_line ? 0 : uint8_t(ppu_lcd_registers->ly + 1);
+}
+
+// A read needs an explicit SRAM strobe only if the parser may acquire
+// the CPU bus during its M-cycle. Other reads keep the existing CPU
+// sample policy, including the DMA startup/retained-opcode windows.
+// This is a lookahead of the same HRESET event, not a second clock.
+bool ppu_oam_cpu_read_needs_aperture()
+{
+    if (!LCDC_ENABLE_LCD || dma_active || dmg_modes.oam_parsing || dmg_modes.mode3)
+        return false;
+
+    const unsigned pending = dmg_modes.events.remaining(ppu_mode_event::hreset_fall);
+    if (pending)
+        return !dmg_modes.vbl && pending <= 4;
+
+    const unsigned end = ppu_mode_line_end();
+    if ((ppu_mode_next_vertical() & 0x90) == 0x90 || ppu_scanline_dot >= end - 1)
+        return false;
+    return end - 1 - ppu_scanline_dot <= 4;
+}
+
+// HRESET opens the first parser word line before the previous CPU
+// SRAM pulse has finished precharging. The raw scan-pin history brackets
+// this aperture independently of the delayed STAT readout. The parser
+// address counter has just reset, so its selected SRAM row is zero.
+static bool ppu_oam_sram_overlap()
+{
+    return LCDC_ENABLE_LCD && !dma_active && dmg_modes.mode2_pin() &&
+        !ppu_clocks.bus.scan_two_dots_ago;
+}
+
+static void ppu_oam_complete_overlap(uint16_t addr, bool write, uint8_t value = 0)
+{
+    auto& sram = ppu_clocks.bus.sram;
+    sram.select_row((addr - OBJECT_ATTRIBUTE_ADDRESS) / 8);
+    if (write)
+        sram.write_byte(addr, value);
+    // ASAM transfers ownership to the reset parser address. Both word
+    // lines see the same retained bit-line values before WAHE clears the
+    // driver selection. WOVU precharges the bit lines afterwards.
+    sram.select_row(0);
+    sram.precharge_wordlines();
+    sram.precharge_bitlines();
+}
+
+void ppu_open_cpu_oam_read(uint16_t addr)
+{
+    auto& sram = ppu_clocks.bus.sram;
+    // The CPU must have owned the SRAM before the parser acquired it.
+    const bool owned = LCDC_ENABLE_LCD && !dma_active && !ppu_oam_read_blocked();
+    sram.cpu_read_address.sample(owned ? addr : 0xFFFF);
+}
+
+void ppu_close_cpu_oam_read()
+{
+    auto& sram = ppu_clocks.bus.sram;
+    const uint16_t addr = sram.cpu_read_address.level();
+    sram.cpu_read_address.sample(0xFFFF);
+    if (addr != 0xFFFF && ppu_oam_sram_overlap())
+        ppu_oam_complete_overlap(addr, false);
+}
+
+void ppu_write_cpu_oam(uint16_t addr, uint8_t value)
+{
+    if (ppu_oam_write_blocked())
+        return;
+    if (ppu_oam_sram_overlap())
+        ppu_oam_complete_overlap(addr, true, value);
+    else
+        memory[addr] = value;
+}
+
 uint8_t ppu_read_cpu_oam(uint16_t addr)
 {
     if (ppu_oam_read_blocked())
@@ -963,7 +1098,7 @@ static void ppu_advance_mode_signals()
 
     const bool short_line = ppu_first_frame_after_lcd_enable &&
         ppu_lcd_registers->ly == 0 && !ppu_final_vblank_line;
-    const unsigned line_end = short_line ? 452 : 456;
+    const unsigned line_end = ppu_mode_line_end();
     const unsigned dot = unsigned(ppu_scanline_dot) + 1;
     if (due[ppu_mode_event::mode3_release])
     {
@@ -994,8 +1129,7 @@ static void ppu_advance_mode_signals()
     {
         // VCLK clocks the vertical ripple chain. XYVO decodes v4 & v7.
         // LY's CPU-visible wrap and this raw counter have different phases.
-        const uint8_t next_vertical = ppu_final_vblank_line ? 0 :
-            uint8_t(ppu_lcd_registers->ly + 1);
+        const uint8_t next_vertical = ppu_mode_next_vertical();
         dmg_modes.vbl = (next_vertical & 0x90) == 0x90;
         dmg_modes.vclk = true;
         // CPL is driven by VCLK through KASA/KAHE/KYMO. Begin a new
