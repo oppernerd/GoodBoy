@@ -129,6 +129,30 @@ inline void clock_execute_at(uint8_t clocks, clock_position pos, Fire fire)
 // the relevant clock edge; none of these helpers advances the CPU or
 // assumes that a fetcher, shifter and free-running oscillator share a gate.
 
+// A transition of two sampled levels, including a combinational clock
+// mux transition. It does not imply a T-clock advance.
+inline constexpr bool clock_falling_edge(bool previous, bool current)
+{
+    return previous && !current;
+}
+
+// A retained electrical level, distinct from a pending one-shot pulse.
+// Sampling can report the falling edge without consuming the level.
+class clock_level_latch
+{
+    bool held;
+public:
+    explicit constexpr clock_level_latch(bool initial = false) : held(initial) {}
+    bool level() const { return held; }
+    void sample(bool value) { held = value; }
+    bool sample_falling(bool value)
+    {
+        const bool falling = clock_falling_edge(held, value);
+        sample(value);
+        return falling;
+    }
+};
+
 // Local clock edges, not elapsed-time scheduling. A length/one-shot
 // counter disarms at zero; a periodic divider treats zero as a reload
 // request. Keep the two terminal conditions explicit.
@@ -159,6 +183,10 @@ struct clock_ripple_counter
     { return (value + 1) & mask; }
     static constexpr bool terminal(uint32_t value)
     { return value == mask; }
+    // Number of supplied unit increments before the low Bits wrap.
+    // Includes the terminal increment and accepts a wider divider value.
+    static constexpr uint32_t clocks_until_wrap(uint32_t value)
+    { return (mask + 1) - (value & mask); }
 };
 
 // A bank of independent one-shot delays, indexed by a circuit's signals.

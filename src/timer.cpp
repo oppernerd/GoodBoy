@@ -1,11 +1,12 @@
 #include "timer.h"
+#include "clock_phase.h"
 #include "memory_bus.h"
 #include "interrupts.h"
 #include <stdio.h>
 #include "cpu.h"
 #include "serial.h"
 
-static bool timer_previous_msb = false;
+static clock_level_latch timer_previous_msb;
 
 extern uint8_t cpu_halt_count;
 
@@ -13,7 +14,7 @@ const uint16_t timer_tac_edge_bits[4] = { 9, 3, 5, 7 };
 gb_timer_registers* timer_registers = (gb_timer_registers*)(memory + 0xFF04);
 uint16_t timer_internal_sysclk = 0;
 
-static bool timer_reload_cycle = false;
+static clock_level_latch timer_reload_cycle;
 
 static inline bool timer_get_input_signal(const uint16_t sysclk, const uint8_t tac)
 {
@@ -27,18 +28,18 @@ void timer_init()
 	// previously applied only to serial.
 	timer_internal_sysclk = 0xABC8 | 2;
 	timer_registers->timer_div = timer_internal_sysclk >> 8;
-	timer_previous_msb = false;
+	timer_previous_msb.sample(false);
 	timer_registers->timer_tac = 0;
 	timer_registers->timer_tima = 0;
 	timer_registers->timer_tma = 0;
 
-	timer_reload_cycle = false;
+	timer_reload_cycle.sample(false);
 }
 
 void timer_tick_tima()
 {
-	if (!timer_reload_cycle)
-		++timer_registers->timer_tima;
+	if (!timer_reload_cycle.level())
+		timer_registers->timer_tima = clock_ripple_counter<8>::next(timer_registers->timer_tima);
 }
 
 // nydu samples the previous high bit; moba detects high-to-low
@@ -46,15 +47,22 @@ void timer_tick_tima()
 static inline void timer_sample_reload()
 {
 	const bool high = (timer_registers->timer_tima & 0x80) != 0;
-	const bool reload = timer_previous_msb && !high;
-	timer_previous_msb = high && !timer_reload_cycle;
-	timer_reload_cycle = reload;
+	const bool reload = clock_falling_edge(timer_previous_msb.level(), high);
+	timer_previous_msb.sample(high && !timer_reload_cycle.level());
+	timer_reload_cycle.sample(reload);
 	if (reload)
 	{
 		timer_registers->timer_tima = timer_registers->timer_tma;
-		timer_previous_msb = false;
+		timer_previous_msb.sample(false);
 		interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
 	}
+}
+
+// DIV advances/resets and TAC writes drive the same gated clock input.
+static inline void timer_drive_input(bool previous, bool current)
+{
+	if (clock_falling_edge(previous, current))
+		timer_tick_tima();
 }
 
 void timer_check_clock_edges(const uint16_t prev_sysclk)
@@ -63,11 +71,8 @@ void timer_check_clock_edges(const uint16_t prev_sysclk)
 	timer_registers->timer_div = timer_internal_sysclk >> 8;
 
 	const uint8_t tac = timer_registers->timer_tac;
-	if (timer_get_input_signal(prev_sysclk, tac) &&
-		!timer_get_input_signal(timer_internal_sysclk, tac))
-	{
-		timer_tick_tima();
-	}
+	timer_drive_input(timer_get_input_signal(prev_sysclk, tac),
+		timer_get_input_signal(timer_internal_sysclk, tac));
 }
 
 static inline void timer_tick()
@@ -79,7 +84,7 @@ static inline void timer_tick()
 
 	const uint16_t prev_sysclk = timer_internal_sysclk;
 
-	timer_internal_sysclk++;
+	timer_internal_sysclk = clock_ripple_counter<16>::next(timer_internal_sysclk);
 
 	timer_check_clock_edges(prev_sysclk);
 }
@@ -106,12 +111,12 @@ void timer_on_div_write(const uint8_t _value)
 void timer_on_tima_write(const uint8_t value)
 {
 	// Writes during the reload cycle are ignored.
-	if (timer_reload_cycle)
+	if (timer_reload_cycle.level())
 		return;
 
 	// The TIMA load gate resets the sampled high-bit latch,
 	// cancelling an overflow that has not reached the reload pulse.
-	timer_previous_msb = false;
+	timer_previous_msb.sample(false);
 	timer_registers->timer_tima = value;
 }
 
@@ -120,7 +125,7 @@ void timer_on_tma_write(const uint8_t value)
 	timer_registers->timer_tma = value;
 
 	// During reload, TIMA also receives the newly written TMA value.
-	if (timer_reload_cycle)
+	if (timer_reload_cycle.level())
 		timer_registers->timer_tima = value;
 }
 
@@ -138,6 +143,5 @@ void timer_on_tac_write(const uint8_t value)
 		timer_registers->timer_tac
 	);
 
-	if (prev_signal && !curr_signal)
-		timer_tick_tima();
+	timer_drive_input(prev_signal, curr_signal);
 }

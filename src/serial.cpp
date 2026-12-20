@@ -1,5 +1,6 @@
 #include "stdio.h"
 #include "serial.h"
+#include "clock_phase.h"
 #include "memory_bus.h"
 #include "interrupts.h"
 #include "timer.h"
@@ -7,9 +8,13 @@
 static constexpr uint16_t serial_sb = 0xFF01;
 static constexpr uint16_t serial_sc = 0xFF02;
 static bool serial_transfer_active = false;
-static uint8_t serial_bits_shifted = 0;
+// Remaining shifts in the current byte (8 when the counter is reset).
+// This is the existing transfer count in countdown form, not a new
+// oscillator or an additional clock. Completion disarms it at zero.
+static constexpr uint8_t serial_byte_bits = 8;
+static uint8_t serial_bits_remaining = serial_byte_bits;
 // DMG serial clock: toggle on every falling edge of internal DIV bit 7.
-static bool serial_clock_high = true;
+static clock_level_latch serial_clock(true);
 
 static serial_exchange_bit_callback serial_exchange = nullptr;
 static void* serial_exchange_context = nullptr;
@@ -20,9 +25,9 @@ static void* serial_control_context = nullptr;
 void serial_init()
 {
     serial_transfer_active = false;
-    serial_bits_shifted = 0;
+    serial_bits_remaining = serial_byte_bits;
     // Reconstruct the post-boot serial clock latch.
-    serial_clock_high = true;
+    serial_clock.sample(true);
     serial_exchange = nullptr;
     serial_exchange_context = nullptr;
     serial_console_output = true;
@@ -45,7 +50,7 @@ void serial_set_control_callback(serial_control_callback callback, void* context
 
 bool serial_get_external_byte(uint8_t* outgoing)
 {
-    if (!serial_transfer_active || (memory[serial_sc] & 1) || serial_bits_shifted != 0)
+    if (!serial_transfer_active || (memory[serial_sc] & 1) || serial_bits_remaining != serial_byte_bits)
         return false;
     if (outgoing)
         *outgoing = memory[serial_sb];
@@ -78,12 +83,9 @@ void serial_on_sc_write(uint8_t value)
     // If it was high, the falling edge sees the OLD SC/transfer state.
     // This can shift one bit of an active internal transfer before the
     // new SC value is stored. DIV itself continues running.
-    serial_bits_shifted = 0;
-    if (serial_clock_high)
-    {
-        serial_clock_high = false;
+    serial_bits_remaining = serial_byte_bits;
+    if (serial_clock.sample_falling(false))
         serial_internal_falling_edge();
-    }
 
     memory[serial_sc] = value | 0x7E;
     serial_transfer_active = (value & 0x80) != 0;
@@ -103,7 +105,7 @@ static void serial_shift_bit(bool incoming)
     memory[serial_sb] = static_cast<uint8_t>(
         (memory[serial_sb] << 1) | (incoming ? 1 : 0));
 
-    if (++serial_bits_shifted == 8)
+    if (clock_countdown_edge(serial_bits_remaining))
     {
         serial_transfer_active = false;
         memory[serial_sc] &= 0x7F;
@@ -128,21 +130,17 @@ uint16_t serial_clocks_until_internal_edge()
 {
     if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
         return 0;
-    const uint16_t until_toggle = 256 - (timer_internal_sysclk & 0xFF);
-    return until_toggle + (serial_clock_high ? 0 : 256);
+    using serial_divider = clock_ripple_counter<8>;
+    const uint16_t until_toggle = serial_divider::clocks_until_wrap(timer_internal_sysclk);
+    return until_toggle + (serial_clock.level() ? 0 : serial_divider::mask + 1);
 }
 
 static void serial_on_div_change(uint16_t previous, uint16_t current)
 {
     // DIV writes (including STOP) can also produce this falling edge.
-    if (!(previous & 0x80) || (current & 0x80))
-        return;
-
-    serial_clock_high = !serial_clock_high;
-    if (serial_clock_high)
-        return;
-
-    serial_internal_falling_edge();
+    if (clock_falling_edge(previous & 0x80, current & 0x80) &&
+        serial_clock.sample_falling(!serial_clock.level()))
+        serial_internal_falling_edge();
 }
 
 void serial_advance_clocks()
