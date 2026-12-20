@@ -1,10 +1,13 @@
 #include "dma.h"
+#include "clock_phase.h"
 #include "cpu.h"
 #include "memory_bus.h"
 #include "ppu.h"
 #include <stdio.h>
 bool dma_active = false;
 
+static constexpr uint16_t dma_transfer_bytes = 160;
+using dma_byte_phase = clock_ripple_counter<2>;
 static uint16_t dma_source_addr = 0;
 static uint16_t dma_transfer_index = 0;
 static uint8_t dma_clock_counter = 0;
@@ -13,9 +16,28 @@ static uint8_t dma_clock_counter = 0;
 static uint8_t dma_data_latch = 0xFF;
 
 // MATU: the physical run pin is distinct from CPU access sampling.
-static bool dma_ppu_run = false;
-static uint8_t dma_startup_delay = 0;
-static uint8_t dma_release_delay = 0;
+static clock_level_latch dma_ppu_run;
+enum class dma_event : uint8_t
+{
+	startup,
+	ppu_release,
+	cpu_release,
+	count
+};
+static clock_delayed_events<dma_event> dma_events;
+
+static void dma_schedule_release()
+{
+	// MATU drops midway through the existing CPU bus release interval.
+	dma_events.schedule(dma_event::ppu_release, 2);
+	dma_events.schedule(dma_event::cpu_release, 4);
+}
+
+static void dma_cancel_release()
+{
+	dma_events.cancel(dma_event::ppu_release);
+	dma_events.cancel(dma_event::cpu_release);
+}
 
 void dma_init()
 {
@@ -26,9 +48,8 @@ void dma_init()
 	dma_clock_counter = 0;
 	dma_data_latch = 0xFF;
 
-	dma_ppu_run = false;
-	dma_startup_delay = 0;
-	dma_release_delay = 0;
+	dma_ppu_run.sample(false);
+	dma_events = {};
 }
 
 void dma_start(uint8_t value)
@@ -36,7 +57,7 @@ void dma_start(uint8_t value)
 	// LAVY opens PULA...MARU: source page changes immediately,
 	// independent of the delayed byte-counter reset.
 	dma_source_addr = (uint16_t)value << 8;
-	dma_startup_delay = 4;
+	dma_events.schedule(dma_event::startup, 4);
 }
 
 void dma_advance_clocks()
@@ -45,26 +66,29 @@ void dma_advance_clocks()
 	// HALT stops the counter, but leaves DMA_PHI high after its
 	// closing edge. A terminal-counter write already sampled
 	// still completes its normal MATU run-pin/bus release.
-	if (!cpu_data_clock_running() && !dma_release_delay)
+	const bool releasing = dma_events.pending(dma_event::cpu_release);
+	if (!cpu_data_clock_running() && !releasing)
 		return;
 
-	if (dma_release_delay > 0)
+	// Sample the events armed before this edge. A terminal byte can
+	// schedule release below, but that release cannot count this edge.
+	// While release runs, a pending restart still receives this edge,
+	// even when BELU has gated the ordinary byte counter.
+	const auto due = dma_events.advance();
+	if (releasing)
 	{
-		if (--dma_release_delay == 2)
-			dma_ppu_run = false;
-		if (dma_release_delay == 0)
-		{
+		if (due[dma_event::ppu_release])
+			dma_ppu_run.sample(false);
+		if (due[dma_event::cpu_release])
 			dma_active = false;
-		}
 	}
 	else if (dma_active)
 	{
-		if (++dma_clock_counter == 2 && dma_transfer_index == 0)
-			dma_ppu_run = true;
-		if (dma_clock_counter == 4)
+		dma_clock_counter = dma_byte_phase::next(dma_clock_counter);
+		if (dma_clock_counter == 2 && dma_transfer_index == 0)
+			dma_ppu_run.sample(true);
+		if (dma_clock_counter == 0)
 		{
-			dma_clock_counter = 0;
-
 			uint16_t source =
 				dma_source_addr + dma_transfer_index;
 
@@ -74,51 +98,52 @@ void dma_advance_clocks()
 			dma_data_latch = memory_bus_read(source, true);
 			memory[0xFE00 + dma_transfer_index] = dma_data_latch;
 
-			if (++dma_transfer_index == 160)
-				dma_release_delay = 4;
+			if (++dma_transfer_index == dma_transfer_bytes)
+				dma_schedule_release();
 		}
 	}
 
-	if (dma_startup_delay > 0)
+	// Startup/restart commits last: an old byte or release edge above
+	// still takes effect, then the new counter can cancel that release.
+	if (due[dma_event::startup])
 	{
-		if (--dma_startup_delay == 0)
-		{
-			dma_transfer_index = 0;
-			dma_clock_counter = 0;
-			// A restart resets the byte counter, not the driven source bus.
-			if (!dma_active)
-				dma_data_latch = 0xFF;
-			dma_release_delay = 0;
-			dma_active = true;
-		}
+		dma_transfer_index = 0;
+		dma_clock_counter = 0;
+		// A restart resets the byte counter, not the driven source bus.
+		if (!dma_active)
+			dma_data_latch = 0xFF;
+		dma_cancel_release();
+		dma_active = true;
 	}
 }
 
-static bool dma_source_bus_blocks(const uint16_t source, const uint16_t addr)
+// The CPU decoder distinguishes OAM and internal I/O from the two
+// source buses. DMA's FE/FF source pages still select the external bus.
+enum class dma_bus : uint8_t { external, vram, oam, internal };
+
+static bool dma_address_is_vram(uint16_t addr)
 {
-	// DMA owns the OAM address bus, including the unusable portion
-	// of the FE page. CPU reads anywhere in that page return FF.
-	if ((addr & 0xFF00) == 0xFE00)
-		return true;
+	return (addr & 0xE000) == 0x8000;
+}
 
-	// Internal I/O, HRAM and IE.
+static dma_bus dma_source_bus(uint16_t source)
+{
+	return dma_address_is_vram(source) ? dma_bus::vram : dma_bus::external;
+}
+
+static dma_bus dma_cpu_bus(uint16_t addr)
+{
 	if (addr >= 0xFF00)
-		return false;
+		return dma_bus::internal; // I/O, HRAM, IE
+	if (addr >= 0xFE00)
+		return dma_bus::oam; // including the unusable part of the FE page
+	return dma_source_bus(addr);
+}
 
-	const bool source_vram = (source & 0xE000) == 0x8000;
-
-	const bool address_vram =
-		addr >= 0x8000 &&
-		addr <= 0x9FFF;
-
-	const bool address_external =
-		addr <= 0x7FFF ||
-		(addr >= 0xA000 && addr <= 0xFDFF);
-
-	if (source_vram)
-		return address_vram;
-
-	return address_external;
+static bool dma_source_bus_blocks(uint16_t source, uint16_t addr)
+{
+	const dma_bus bus = dma_cpu_bus(addr);
+	return bus == dma_bus::oam || bus == dma_source_bus(source);
 }
 
 // XANE/XEDU selects the DMA VRAM address ahead of the renderer.
@@ -127,18 +152,18 @@ static bool dma_source_bus_blocks(const uint16_t source, const uint16_t addr)
 // existing CPU bus access policy; the PPU sees the run pin.
 bool dma_ppu_owns_oam_bus()
 {
-	return dma_ppu_run;
+	return dma_ppu_run.level();
 }
 
 bool dma_vram_bus_owned()
 {
-    return dma_ppu_owns_oam_bus() && (dma_source_addr & 0xE000) == 0x8000;
+    return dma_ppu_owns_oam_bus() && dma_source_bus(dma_source_addr) == dma_bus::vram;
 }
 
 uint8_t dma_ppu_vram_read(uint16_t addr)
 {
     if (dma_vram_bus_owned())
-        addr = dma_source_addr + (dma_transfer_index < 160 ? dma_transfer_index : 159);
+        addr = dma_source_addr + (dma_transfer_index < dma_transfer_bytes ? dma_transfer_index : dma_transfer_bytes - 1);
     return memory[addr];
 }
 
@@ -153,7 +178,7 @@ bool dma_cpu_bus_blocked(uint16_t addr)
 // cycle, before the first source byte is driven.
 bool dma_cpu_fetch_needs_end_sample(const uint16_t addr)
 {
-	return dma_active && dma_source_bus_blocks(dma_source_addr, addr);
+	return dma_cpu_bus_blocked(addr);
 }
 
 // Called only for a CPU read which conflicts with an owned DMA bus.
@@ -178,7 +203,7 @@ bool dma_cpu_conflict_write(uint16_t& addr, const uint8_t value)
 	const uint16_t index = dma_transfer_index - 1;
 	const uint16_t source = dma_source_addr + index;
 
-	if (source >= 0x8000 && source < 0xA000)
+	if (dma_address_is_vram(source))
 	{
 		// SERE enables the CPU data bridge to VRAM. DMA keeps the
 		// address selected (XANE/XEDU), and its OAM write strobe
