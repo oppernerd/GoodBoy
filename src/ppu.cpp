@@ -1387,9 +1387,12 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 	}
 
 	// Register storage is transparent under the common decoded PPU_WR.
-	// CPU-visible data and the live address/mux inputs change together.
+	// LCD reset assertion (XONA -> XAPO) inhibits the next HCLK/ROPO
+	// sample at that aperture. Reset release still starts the renderer
+	// at its established T4 origin; it is not the reset assertion edge.
+	// Other LCDC data continues to use the ordinary write aperture.
 	const bool lcdc_data = addr == 0xFF40 &&
-		((ppu_lcd_registers->control ^ value) & 0x80) == 0;
+		(((ppu_lcd_registers->control ^ value) & 0x80) == 0 || !(value & 0x80));
 	if (!lcdc_data && addr != 0xFF42 && addr != 0xFF43 && addr != 0xFF45 &&
 		!(addr >= 0xFF47 && addr <= 0xFF49) &&
 		addr != 0xFF4A && addr != 0xFF4B)
@@ -2479,6 +2482,11 @@ void ppu_shifter_tick(bool write_aperture)
         ppu_shifter_pixel_x == static_cast<int16_t>(LCD_PIXELS_WIDTH) - 2)
     {
         dmg_modes.stop_mode3 = true;
+        // VOGA samples WODU on the following local oscillator step.
+        // On the shortened startup line the raw bus/mode release can
+        // precede the renderer's final-pixel retirement. Use the same
+        // XYMU/OAM release event as on ordinary lines.
+        dmg_modes.mode3_release.schedule(1);
         ppu_check_stat_signal();
     }
 
