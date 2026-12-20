@@ -150,6 +150,9 @@ struct ppu_clock_latches
 	uint8_t hclk_count = 0;
 	bool lyc_comparator = false;
 	bool comparator_valid = false;
+    // AROR opens the OBJ X-comparator path asynchronously. Retain the
+    // preceding horizontal aperture until the next shifter evaluation.
+    bool obj_enable_rise = false;
 };
 
 static ppu_clock_latches ppu_clocks;
@@ -681,6 +684,7 @@ void ppu_reset()
 {
     dmg_modes = {}; // post-boot physical VBlank, mode1 set
     ppu_clocks.bus = {};
+    ppu_clocks.obj_enable_rise = false;
 
 #if CORE_RENDER_PPU_DEBUG
 	ppu_debug_clear_capture();
@@ -1294,6 +1298,7 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 		}
 		else if (new_mode == LCDS_MODE_3_DRAWING)
 		{
+            ppu_clocks.obj_enable_rise = false;
 			// Reset per-scanline window state.
 			ppu_window_start_pending = false;
             ppu_window_select_request = false;
@@ -1446,6 +1451,11 @@ void ppu_on_lcd_control_write(const uint8_t value)
         }
     }
     ppu_lcd_registers->control = value;
+    if (!prev_obj_enabled && LCDC_SPRITE_ENABLE && prev_lcd_enabled &&
+        LCDC_ENABLE_LCD && LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
+        ppu_clocks.obj_enable_rise = true;
+    else if (!LCDC_SPRITE_ENABLE)
+        ppu_clocks.obj_enable_rise = false;
     if (release_window_gate)
     {
         ppu_window_select_request = false;
@@ -1502,6 +1512,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 
 	dmg_modes = {};
 	ppu_clocks.bus = {};
+    ppu_clocks.obj_enable_rise = false;
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
     ppu_window_select_request = false;
@@ -1741,6 +1752,7 @@ static uint8_t ppu_get_sprite_alignment_penalty(
 void ppu_fetcher_reset()
 {
     ppu_horizontal.reset();
+    ppu_clocks.obj_enable_rise = false;
 	ppu_fetcher_sprite_active = false;
 	ppu_fetcher_sprite_alignment_clocks = 0;
 	ppu_shifter_pixel_x = -8;
@@ -1793,7 +1805,9 @@ static void ppu_fetcher_restore_bg_state()
 }
 
 
-// An OBJ fetch is interruptible until the final transfer dot.
+// LCDC.1 gates the X-match and pixel-clock paths independently of
+// the sampled OBJ transfer request. Release the held shifter edge
+// at the write aperture, even when the final transfer is committed.
 // During alignment the live fetcher state still belongs to BG.
 static void ppu_fetcher_try_cancel_obj()
 {
@@ -1801,8 +1815,6 @@ static void ppu_fetcher_try_cancel_obj()
 		return;
 
 	const bool aligning = ppu_fetcher_sprite_alignment_clocks != 0;
-	const bool transfer_not_started =
-		!aligning && ppu_fetcher_internal_clock == 0;
 
 	// Once the first five transfer dots have elapsed, the final
 	// high-plane transfer and FIFO overlay are allowed to finish.
@@ -1810,6 +1822,8 @@ static void ppu_fetcher_try_cancel_obj()
 	{
 		ppu_trace("OBJ_FINALIZE", "FETCH=%u",
 			static_cast<unsigned>(ppu_fetcher_internal_clock));
+        // The committed transfer can complete while the pixel gate is open.
+        ppu_shifter_tick();
 		return;
 	}
 
@@ -1830,20 +1844,15 @@ static void ppu_fetcher_try_cancel_obj()
 		ppu_fetcher_last_sprite_x = -32768;
 	}
 
-	// Retire the interrupted candidate for this scanline. Our OBJ
-	// trigger accepts overlapping X ranges, so leaving it eligible
-	// would incorrectly allow a late retry of this same sprite.
+	// Retire the interrupted candidate for this scanline; do not
+	// manufacture a second selection from the same horizontal edge.
 	ppu_oam_buffer[ppu_oam_sprite_fetcher_index].drawn = true;
 	ppu_fetcher_sprite_alignment_clocks = 0;
 	ppu_fetcher_sprite_active = false;
 
-	// Selection cancelled before the first transfer dot: the shifter
-	// did not lose a transfer cycle. Queue the pixel it deferred.
-	if (transfer_not_started)
-		ppu_shifter_tick();
-
-	// If transfer or alignment clocks were actually spent, retain
-	// that latency; normal shifting resumes on the next PPU dot.
+	// Already elapsed alignment/transfer clocks remain elapsed.
+	// Release only the deferred pixel edge, not another oscillator tick.
+	ppu_shifter_tick();
 }
 
 // Advance the selected fetcher once. The shared clock is held at
@@ -2208,7 +2217,12 @@ void ppu_fetcher_tick()
 
 void ppu_shifter_tick()
 {
-	if (ppu_fetcher_sprite_active)
+    const bool late_obj_match = ppu_clocks.obj_enable_rise;
+    ppu_clocks.obj_enable_rise = false;
+
+    // AROR removes the OBJ match from the VYBO/TYFA pixel gate
+    // even if the transfer request is still in its final phase.
+	if (ppu_fetcher_sprite_active && LCDC_SPRITE_ENABLE)
 		return;
 
 	if (ppu_pixel_fifo_occupancy == 0)
@@ -2316,8 +2330,12 @@ void ppu_shifter_tick()
 			if (ppu_oam_buffer[i].drawn)
 				continue;
 
-			if (ppu_oam_buffer[i].x <= ppu_shifter_pixel_x + 8 &&
-				ppu_oam_buffer[i].x > ppu_shifter_pixel_x)
+			// The DMG X comparator is equality, not sprite coverage.
+            // At a rising enable, the preceding H aperture may still
+            // be observable at the CPU register-write boundary.
+			if (ppu_oam_buffer[i].x == ppu_horizontal.count ||
+                (late_obj_match && ppu_horizontal.count != 0 &&
+                    ppu_oam_buffer[i].x == ppu_horizontal.count - 1))
 			{
 				ppu_fetcher_sprite_alignment_clocks =
 					ppu_get_sprite_alignment_penalty(
