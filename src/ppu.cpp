@@ -2148,6 +2148,32 @@ static void ppu_fetcher_try_cancel_obj(bool write_aperture)
 	ppu_shifter_tick(write_aperture);
 }
 
+// Each table entry disperses one plane into alternating bits, with
+// the leftmost source pixel in the least significant output pair.
+struct ppu_tile_plane_table
+{
+    uint16_t bits[256];
+    constexpr ppu_tile_plane_table() : bits{}
+    {
+        for (unsigned v = 0; v < 256; ++v)
+            for (unsigned col = 0; col < 8; ++col)
+                bits[v] |= uint16_t(((v >> (7 - col)) & 1) << (2 * col));
+    }
+};
+static constexpr ppu_tile_plane_table ppu_tile_plane_bits = {};
+struct ppu_tile_row
+{
+    uint16_t pixels;
+    ppu_tile_row(uint8_t l, uint8_t h)
+        : pixels(uint16_t(ppu_tile_plane_bits.bits[l] | (ppu_tile_plane_bits.bits[h] << 1))) {}
+    uint8_t take()
+    {
+        const uint8_t color = uint8_t(pixels & 3);
+        pixels >>= 2;
+        return color;
+    }
+};
+
 // Advance the selected fetcher once. The shared clock is held at
 // six while a completed BG tile waits for an empty FIFO.
 static void ppu_fetcher_step(const bool sprite_fetch)
@@ -2337,22 +2363,14 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 			const bool sprite_bg_priority =
 				CHECK_BIT(ppu_fetcher_sprite_flags, 7);
 
+			ppu_tile_row row(ppu_fetcher_tile_data[0], ppu_fetcher_tile_data[1]);
+			const uint8_t sprite_x = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x;
+			const uint8_t oam_id = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id;
+			const int base_offset = int(sprite_x) - 8 - ppu_shifter_pixel_x;
 			for (uint8_t column = 0; column < 8; column++)
 			{
-				const uint8_t right_bit =
-					(ppu_fetcher_tile_data[0] &
-						(0b10000000 >> column)) >> (7 - column);
-
-				const uint8_t left_bit =
-					(ppu_fetcher_tile_data[1] &
-						(0b10000000 >> column)) >> (7 - column);
-
-				const uint8_t pixel_value_sprite =
-					(left_bit << 1) | right_bit;
-
-				const int16_t offset = (int16_t)ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x - 8 +
-					(sprite_flip_x ? 7 - column : column) -
-					ppu_shifter_pixel_x;
+				const uint8_t pixel_value_sprite = row.take();
+				const int16_t offset = base_offset + (sprite_flip_x ? 7 - column : column);
 
 				if (pixel_value_sprite == 0 ||
 					offset < 0 || offset >= 8)
@@ -2365,19 +2383,16 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 
 				sprite_fifo_data& pixel = ppu_sprite_fifo[index];
 
-				const uint8_t oam_id =
-					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id;
-
 				// DMG OBJ priority: smaller X, then smaller OAM index.
 				if (pixel.color == 0 ||
-					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x < pixel.sprite_x ||
-					(ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x == pixel.sprite_x &&
+					sprite_x < pixel.sprite_x ||
+					(sprite_x == pixel.sprite_x &&
 						oam_id < pixel.oam_id))
 				{
 					pixel.color = pixel_value_sprite;
 					pixel.palette = sprite_uses_palette_1;
 					pixel.bg_priority = sprite_bg_priority;
-					pixel.sprite_x = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x;
+					pixel.sprite_x = sprite_x;
 					pixel.oam_id = oam_id;
 				}
 			}
@@ -2416,25 +2431,14 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 				return;
 			}
 
+			ppu_tile_row row(ppu_fetcher_tile_data[0], ppu_fetcher_tile_data[1]);
+			// The FIFO is empty and no clock or consumer runs during
+			// insertion. Publish its new occupancy after all eight slots.
+			const uint8_t cursor = ppu_pixel_fifo_cursor;
 			for (uint8_t column = 0; column < 8; column++)
 			{
-				const uint8_t index =
-					(ppu_pixel_fifo_cursor +
-						ppu_pixel_fifo_occupancy) % 16;
-
-				const uint8_t right_bit =
-					(ppu_fetcher_tile_data[0] &
-						(0b10000000 >> column)) >> (7 - column);
-
-				const uint8_t left_bit =
-					(ppu_fetcher_tile_data[1] &
-						(0b10000000 >> column)) >> (7 - column);
-
-				const uint8_t pixel_value_bg =
-					(left_bit << 1) | right_bit;
-
-				ppu_pixel_fifo[index].color =
-					pixel_value_bg;
+				const uint8_t index = (cursor + column) % 16;
+				ppu_pixel_fifo[index].color = row.take();
 
 				ppu_pixel_fifo[index].from_sprite = false;
 #if CORE_RENDER_PPU_DEBUG
@@ -2442,8 +2446,8 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 					? ppu_debug_source::window : ppu_debug_source::bg;
 #endif
 
-				ppu_pixel_fifo_occupancy++;
 			}
+			ppu_pixel_fifo_occupancy = 8;
 
 			if (ppu_fetcher_internal_x_pos <= 1)
 			{
