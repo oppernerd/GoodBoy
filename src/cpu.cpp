@@ -120,46 +120,14 @@ static inline uint8_t cpu_execute_read_mcycle(
 	const auto plan = memory_bus_plan_cpu_read(
 		addr, kind, cpu_early_ppu_write_phase);
     const clock_position sample = plan.sample.offset(prefix_clocks);
-
     uint8_t value = 0;
     if (plan.drive_aperture || plan.discharge_mask)
-    {
-        // The bus policy chooses a driven strobe or repeated precharge
-        // observations. Both share the same final sample and timeline.
-        uint8_t discharged = 0;
-        clock_position event = plan.aperture.offset(prefix_clocks);
-        clock_execute_events(sample.clock, [&]() { return event; },
-            [&](clock_position p) {
-                if (p == sample)
-                {
-                    value = cpu_sample_read<kind>(addr);
-                    value &= uint8_t(~discharged);
-                    if (plan.drive_aperture)
-                        memory_bus_close_cpu_read(addr);
-                    event = clock_position::end();
-                }
-                else if (plan.drive_aperture)
-                {
-                    memory_bus_open_cpu_read(addr);
-                    event = sample;
-                }
-                else
-                {
-                    // Retain lows observed during the read aperture.
-                    discharged |= uint8_t(~memory_bus_read(addr)) &
-                        plan.discharge_mask;
-                    ++event.clock;
-                    if (event.key() >= sample.key())
-                        event = sample;
-                }
-            });
-    }
+        value = memory_bus_execute_read_aperture(addr, plan, prefix_clocks,
+            [&]() { return cpu_sample_read<kind>(addr); });
     else
-    {
         clock_execute_at(sample.clock, sample, [&]() {
             value = cpu_sample_read<kind>(addr);
         });
-    }
 
 	cpu_complete_read_window(cpu_mcycle_window{ plan.sample.clock }, plan.retain_tail);
 
@@ -216,7 +184,7 @@ static void cpu_execute_cycle_plan(const uint16_t addr,
 void cpu_idle_mcycle_with_events(const cpu_cycle_event* events,
     uint8_t count, void* context)
 {
-    const cpu_bus_write_plan no_bus = { false, 0, {} };
+    const auto no_bus = cpu_bus_write_plan::empty();
     cpu_execute_cycle_plan(0, no_bus, events, count, context);
 }
 
@@ -246,7 +214,7 @@ void cpu_write_mcycle_with_events(uint16_t addr, uint8_t value,
     cpu_prepare_write_mcycle(addr);
     cpu_bus_write_plan plan;
     if (!memory_bus_plan_io_write(addr, value, plan))
-        plan = { false, 1, { { cpu_machine_cycle_clocks, value }, { 0, 0 } } };
+        plan = cpu_bus_write_plan::commit({ cpu_machine_cycle_clocks }, value);
     cpu_execute_cycle_plan(addr, plan, events, count, context);
 }
 

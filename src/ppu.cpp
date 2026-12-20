@@ -1372,7 +1372,9 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 		// The real enable data is already transparent at the local
         // H/STAT evaluation edge of T3. Keep the transient all-high
         // aperture at T2, then commit the data before this PPU step.
-        plan = { false, 2, { { 2, 0xFF }, { 3, value, clock_phase::after_timer } } };
+        plan = cpu_bus_write_plan::transition(
+            cpu_bus_write_event::at({ 2 }, 0xFF),
+            cpu_bus_write_event::at({ 3, clock_phase::after_timer }, value));
 		return true;
 	}
 
@@ -1387,7 +1389,7 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 		!(addr >= 0xFF47 && addr <= 0xFF49) &&
 		addr != 0xFF4A && addr != 0xFF4B)
 		return false;
-	plan = { false, 1, { { 3, value }, { 0, 0 } } };
+	plan = cpu_bus_write_plan::commit({ 3 }, value);
 	return true;
 }
 

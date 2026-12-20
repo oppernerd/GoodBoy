@@ -125,7 +125,7 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	// observe the same divider transition, not an APU-specific early edge.
 	if (addr == 0xFF04)
 	{
-		plan = { false, 1, { { 2, value }, { 0, 0 } } };
+		plan = cpu_bus_write_plan::commit({ 2 }, value);
 		return true;
 	}
 
@@ -133,15 +133,17 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	// requests asserted on the final clock survive this CPU write.
 	if (addr == ADDR_IO_IF)
 	{
-		plan = { false, 1, { { 3, value }, { 0, 0 } } };
+		plan = cpu_bus_write_plan::commit({ 3 }, value);
 		return true;
 	}
 
-	// APU and PPU own their CPU-facing write latches.
-	if (apu_plan_cpu_write(addr, value, plan))
-		return true;
-	// Only the PPU knows the LCD-facing register sampling phases.
-	return ppu_plan_cpu_write(addr, value, plan);
+	// Decode the owning I/O domain once. The APU and PPU alone
+	// select the clock phases of their respective write latches.
+	if (addr >= 0xFF10 && addr <= 0xFF3F)
+		return apu_plan_cpu_write(addr, value, plan);
+	if (addr >= 0xFF40 && addr <= 0xFF4B)
+		return ppu_plan_cpu_write(addr, value, plan);
+	return false;
 }
 
 void memory_bus_open_cpu_read(uint16_t addr)

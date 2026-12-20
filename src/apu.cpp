@@ -113,8 +113,9 @@ static wave_fetch_pipeline wave_fetch;
 // sees the SRAM's own DOUT pins, not the CPU data-bus read driver.
 struct wave_cpu_port
 {
-	uint8_t read_index = 0xff;
-	uint8_t write_index = 0xff;
+	// Inactive address drivers use the existing disconnected index.
+	clock_retained_latch<uint8_t> read_index{ 0xff };
+	clock_retained_latch<uint8_t> write_index{ 0xff };
 };
 static wave_cpu_port wave_cpu;
 
@@ -122,16 +123,16 @@ static wave_cpu_port wave_cpu;
 // gates. When both differential bit lines are precharged high, their
 // outputs are both low and the inverted DOUT is high. This is separate
 // from the AZUS-controlled sample latch, and from CPU bus readback.
-static uint8_t wave_sram_dout = 0xff;
+static clock_retained_latch<uint8_t> wave_sram_dout{ 0xff };
 
 void apu_open_wave_cpu_read(uint16_t addr)
 {
-	wave_cpu.read_index = uint8_t(addr & 15);
+	wave_cpu.read_index.sample(uint8_t(addr & 15));
 }
 
 void apu_close_wave_cpu_read()
 {
-	wave_cpu.read_index = 0xff;
+	wave_cpu.read_index.sample(0xff);
 }
 
 // CH3 has independent activity and frequency-clock paths. FOZU is the
@@ -458,7 +459,7 @@ void apu_reset()
 	wave_sample_latch = 0;
 	wave_fetch = {};
 	wave_cpu = {};
-	wave_sram_dout = 0xff;
+	wave_sram_dout.sample(0xff);
 	wave_clock = {};
 	sq1_env_volume = sq2_env_volume = noise_env_volume = 0;
 	sq1_env_counter = sq2_env_counter = noise_env_counter = 0;
@@ -1469,12 +1470,12 @@ static void apu_tick_wave_ram()
 		// BORY passes the CPU precharge phase (also held in HALT).
 		// The charged bit lines retain their state through the short
 		// release at the M-cycle boundary until a cell drives them.
-		const uint8_t index = wave_cpu.write_index != 0xff
-			? wave_cpu.write_index : wave_cpu.read_index;
+		const uint8_t index = wave_cpu.write_index.level() != 0xff
+			? wave_cpu.write_index.level() : wave_cpu.read_index.level();
 		if (index != 0xff)
-			wave_sram_dout = wave_table[index];
+			wave_sram_dout.sample(wave_table[index]);
 		else if ((apu_phase & 3) || !cpu_data_clock_running())
-			wave_sram_dout = 0xff;
+			wave_sram_dout.sample(0xff);
 	}
 
 	if (wave_fetch.data.take(wave_position))
@@ -1482,20 +1483,20 @@ static void apu_tick_wave_ram()
 		wave_fetch.access_index = wave_position >> 1;
 		if (APU_STATUS_WAVE)
 		{
-			wave_sram_dout = wave_table[wave_fetch.access_index];
+			wave_sram_dout.sample(wave_table[wave_fetch.access_index]);
 			wave_fetch.data_latch = true;
 		}
 
 		// AZUS samples DOUT independently of whether DAVO selects
 		// playback or CPU ownership.
-		wave_sample_latch = wave_sram_dout;
+		wave_sample_latch = wave_sram_dout.level();
 	}
 
 	if (!(apu_phase & 1))
 		SET_APU_STATUS_WAVE(wave_clock.fozu);
 
 	// BYZA was committed at T3; its driven interval ends after T4.
-	wave_cpu.write_index = 0xff;
+	wave_cpu.write_index.sample(0xff);
 	if (wave_fetch.wordline.take())
 		wave_fetch.data.capture(wave_fetch.position);
 
@@ -1525,7 +1526,8 @@ static void apu_restart_wave_ram()
 				wave_table[i] = wave_table[row + i];
 		}
 		// The data latch remains transparent across the address reset.
-		wave_sample_latch = wave_sram_dout = wave_table[0];
+		wave_sram_dout.sample(wave_table[0]);
+		wave_sample_latch = wave_sram_dout.level();
 	}
 	// GARA resets the HUNO address counters, not BUSA/BANO/AZUS:
 	// their reset is BAMA (APU power reset). Let existing pulses
@@ -1711,7 +1713,7 @@ bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 	if (addr == 0xFF12 || addr == 0xFF17 || addr == 0xFF1A ||
 		addr == 0xFF21 || addr == 0xFF22)
 	{
-		plan = { false, 1, { { 2, value }, { 0, 0 } } };
+		plan = cpu_bus_write_plan::commit({ 2 }, value);
 		return true;
 	}
 
@@ -1719,7 +1721,7 @@ bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 	if (!(addr >= 0xFF30 && addr <= 0xFF3F) && addr != 0xFF10 && addr != 0xFF14 &&
 		addr != 0xFF19 && addr != 0xFF1D && addr != 0xFF1E && addr != 0xFF23)
 		return false;
-	plan = { false, 1, { { 3, value }, { 0, 0 } } };
+	plan = cpu_bus_write_plan::commit({ 3 }, value);
 	return true;
 }
 
@@ -1738,7 +1740,7 @@ void apu_write(uint16_t addr, uint8_t value)
 		{
 			wave_table[addr - 0xFF30] = value;
 			if (APU_POWER_STATUS)
-				wave_cpu.write_index = uint8_t(addr & 15);
+				wave_cpu.write_index.sample(uint8_t(addr & 15));
 		}
 
 		return;
@@ -1933,7 +1935,7 @@ void apu_write(uint16_t addr, uint8_t value)
 			wave_sample_latch = 0;
 			wave_fetch = {};
 			wave_cpu = {};
-			wave_sram_dout = 0xff;
+			wave_sram_dout.sample(0xff);
 			wave_clock = {};
 			// The prescaler TFFs have load inputs, but no APU reset;
 			// reset the ripple, gate and storage, not those three bits.

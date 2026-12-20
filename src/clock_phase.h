@@ -157,6 +157,20 @@ public:
     }
 };
 
+// A value captured for an explicit clock-phase commit. The event
+// cursor reads it without interpreting or changing the payload.
+template<typename T>
+struct clock_value_event
+{
+    uint8_t clock;
+    T value;
+    clock_phase phase = clock_phase::after_tick;
+    static constexpr clock_value_event at(clock_position pos, T value)
+    {
+        return { pos.clock, value, pos.phase };
+    }
+};
+
 // Read-only event stream, optionally positioned after an elapsed prefix.
 // The event payload is still owned by the caller.
 template<typename Event>
@@ -225,6 +239,24 @@ public:
     explicit constexpr clock_retained_latch(T initial = T{}) : held(initial) {}
     T level() const { return held; }
     void sample(T value) { held = value; }
+};
+
+// Dynamic precharged data lines: an enabled low driver discharges its
+// bit for the rest of the aperture. High observations cannot recharge
+// it. Only a new precharge restores those lines; a final sample resolves
+// the retained lows against the live input. No clock is implied.
+template<typename T>
+class clock_precharged_bus
+{
+    static constexpr T charged = T(~T{});
+    clock_retained_latch<T> lines{ charged };
+public:
+    void precharge() { lines.sample(charged); }
+    void observe(T value, T mask)
+    {
+        lines.sample(T(lines.level() & (value | T(~mask))));
+    }
+    T resolve(T value) const { return T(value & lines.level()); }
 };
 
 // Boolean specialization with edge observation. Sampling changes the

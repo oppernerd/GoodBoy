@@ -82,32 +82,88 @@ static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
     return { { uint8_t(retain ? 2 : 4) }, retain };
 }
 
+// A driven strobe or repeated precharge observations are uncommon.
+// Keep their scheduler out of the usual single-sample read path.
+// The caller supplies the final sample so PC/IDU side effects stay
+// with the CPU. Debug/DMA peeks bypass this CPU-only aperture entirely.
+template<typename Sample>
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+uint8_t memory_bus_execute_read_aperture(uint16_t addr,
+    const cpu_bus_read_plan& plan, uint8_t prefix, Sample sample_data)
+{
+    const clock_position sample = plan.sample.offset(prefix);
+    uint8_t value = 0;
+    clock_precharged_bus<uint8_t> data;
+    clock_position event = plan.aperture.offset(prefix);
+    clock_execute_events(sample.clock, [&]() { return event; },
+        [&](clock_position p) {
+            if (p == sample)
+            {
+                value = data.resolve(sample_data());
+                // Operand/data reads sample while the strobe is held.
+                // Opcode fetch has its own close-before-sample path.
+                if (plan.drive_aperture)
+                    memory_bus_close_cpu_read(addr);
+                event = clock_position::end();
+            }
+            else if (plan.drive_aperture)
+            {
+                memory_bus_open_cpu_read(addr);
+                event = sample;
+            }
+            else
+            {
+                data.observe(memory_bus_read(addr), plan.discharge_mask);
+                ++event.clock;
+                if (event.key() >= sample.key())
+                    event = sample;
+            }
+        });
+    return value;
+}
+
 // CPU write timing is described by bus events, not by CPU instructions.
 // Each event is a bus value committed at an explicit clock/phase boundary.
 // A plan can begin at the retained fetch tail or at the normal M-cycle start.
-struct cpu_bus_write_event
-{
-	uint8_t clock;
-	uint8_t value;
-	clock_phase phase = clock_phase::after_tick;
-};
+using cpu_bus_write_event = clock_value_event<uint8_t>;
 
 struct cpu_bus_write_plan
 {
 	bool overlap_fetch_tail;
 	uint8_t count;
 	cpu_bus_write_event events[2];
+
+    // Captured values, not live references to CPU registers. Each
+    // destination samples at its own phase; no global write delay.
+    static constexpr cpu_bus_write_plan empty()
+    {
+        return { false, 0, {} };
+    }
+    static constexpr cpu_bus_write_plan commit(clock_position pos, uint8_t value,
+        bool overlap = false)
+    {
+        return { overlap, 1, { cpu_bus_write_event::at(pos, value), {} } };
+    }
+    static constexpr cpu_bus_write_plan transition(cpu_bus_write_event first,
+        cpu_bus_write_event second, bool overlap = false)
+    {
+        return { overlap, 2, { first, second } };
+    }
 };
 
 bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	cpu_bus_write_plan& plan);
 
-// The common RAM/cart/ordinary I/O write needs no event sequence.
+// Coarse address decode for the ordinary write fast path. Individual
+// APU/PPU latch phase policies belong only to their owning subsystem.
 static inline bool memory_bus_cpu_write_may_be_phased(const uint16_t addr)
 {
-	return addr == ADDR_IO_IF || addr == 0xFF04 || (addr >= 0xFF40 && addr <= 0xFF4B) ||
-        (addr >= 0xFF30 && addr <= 0xFF3F) ||
-        addr == 0xFF10 || addr == 0xFF12 || addr == 0xFF14 || addr == 0xFF17 || addr == 0xFF19 || addr == 0xFF1A || addr == 0xFF1D || addr == 0xFF1E || addr == 0xFF21 || addr == 0xFF22 || addr == 0xFF23;
+    return addr == ADDR_IO_IF || addr == 0xFF04 ||
+        (addr >= 0xFF10 && addr <= 0xFF4B);
 }
 
 extern uint8_t memory[MEMORY_SIZE];
