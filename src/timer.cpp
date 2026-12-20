@@ -104,6 +104,30 @@ static inline void timer_tick()
 	timer_check_clock_edges(prev_sysclk);
 }
 
+bool timer_try_advance_quiet_clocks(uint8_t clocks)
+{
+    // Exclude DIV byte changes and the selected TAC falling edge. No
+    // overflow, IF edge, serial toggle or APU DIV12 change can occur.
+    if (unsigned(timer_internal_sysclk & 255) + clocks >= 256)
+        return false;
+    if (unsigned(timer_internal_sysclk & timer_fastest_divider::mask) + clocks > timer_fastest_divider::mask)
+    {
+        const uint8_t tac = timer_registers->timer_tac;
+        if (tac & 4)
+        {
+            const unsigned mask = (1u << (timer_tac_edge_bits[tac & 3] + 1)) - 1;
+            if (unsigned(timer_internal_sysclk & mask) + clocks > mask)
+                return false;
+        }
+    }
+    // NYDU/MOBA must be settled if any M-clock sampling edge is crossed.
+    if (unsigned(timer_internal_sysclk & 3) + clocks > 3 &&
+        (timer_reload_cycle.level() || timer_previous_msb.level() != bool(timer_registers->timer_tima & 0x80)))
+        return false;
+    timer_internal_sysclk = uint16_t(timer_internal_sysclk + clocks);
+    return true;
+}
+
 void timer_advance_clocks()
 {
 	// STOP halts the timer clock. HALT must not stop it.

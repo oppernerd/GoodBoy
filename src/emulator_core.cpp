@@ -1,5 +1,6 @@
 #include "timing_debug.h"
 #include "emulator_core.h"
+#include "peripheral_clock.h"
 #include "host_pacing.h"
 #include "rtc.h"
 #include "cart.h"
@@ -251,7 +252,12 @@ static void core_advance_cpu_clocks_impl(const uint8_t clocks, Observe observe)
 
 void core_advance_cpu_clocks(const uint8_t clocks)
 {
-    core_advance_cpu_clocks_impl(clocks, [](clock_phase) {});
+    const bool active = cpu_halt_count != 2;
+#if CORE_TIMING_DEBUG
+    if (active) timing_debug.master_clocks += clocks;
+#endif
+    clock_peripheral_window(active, clocks, ppu_advance_clocks, []() {});
+    core_account_clocks(clocks, active);
 }
 
 void core_advance_cpu_clock_phased(clock_phase_action action, void* context)

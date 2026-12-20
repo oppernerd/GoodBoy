@@ -3,6 +3,16 @@
 
 void serial_init();
 void serial_advance_clocks();
+// Free-running serial divider: even an idle or externally clocked port
+// retains the toggled physical clock latch. Ordinary T-clock windows may
+// omit serial evaluations only before the next divider wrap. DIV writes
+// use serial_on_div_reset instead and must stay at their CPU aperture.
+static constexpr unsigned serial_divider_bits = 8;
+inline bool serial_clock_quiet(uint16_t divider, uint8_t clocks)
+{
+    constexpr unsigned period = 1u << serial_divider_bits;
+    return unsigned(divider & (period - 1)) + clocks < period;
+}
 // An explicit divider reset can cause a serial edge without a T-clock.
 void serial_on_div_reset(uint16_t previous);
 // Read-only hint: 1..512 T-clocks to the next internal edge, or 0

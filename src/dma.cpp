@@ -60,6 +60,11 @@ void dma_start(uint8_t value)
 	dma_events.schedule(dma_event::startup, 4);
 }
 
+bool dma_clock_idle()
+{
+	return !dma_active && !dma_events.any_pending();
+}
+
 void dma_advance_clocks()
 {
 	// With no running byte counter and no pending pin transition,

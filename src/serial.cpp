@@ -14,7 +14,7 @@ static bool serial_transfer_active = false;
 static constexpr uint8_t serial_byte_bits = 8;
 static uint8_t serial_bits_remaining = serial_byte_bits;
 // DMG serial clock: toggle on every falling edge of internal DIV bit 7.
-using serial_divider = clock_ripple_counter<8>;
+using serial_divider = clock_ripple_counter<serial_divider_bits>;
 static clock_level_latch serial_clock(true);
 
 static serial_exchange_bit_callback serial_exchange = nullptr;

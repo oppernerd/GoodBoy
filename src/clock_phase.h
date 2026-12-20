@@ -55,6 +55,11 @@
 //                           the delay; zero cancels; advance() consumes
 //                           one supplied local edge and returns all due
 //                           events. Use due[event] in owner-defined order.
+//   clock_quiet_interval<C>  retain an exclusive local coordinate limit;
+//                           quiet(now), covers(now,count), arm(end),
+//                           invalidate(). No wrap.
+//   clock_quiet_input<K>     nonzero key certifies an unchanged input;
+//                           quiet(key), arm(key), invalidate().
 //   clock_countdown_edge     one-shot: zero stays zero, true on 1 -> 0.
 //   clock_period_edge        periodic: true at zero or on 1 -> 0; owner
 //                           reloads the period when it receives true.
@@ -71,7 +76,9 @@
 // The core calls clock_peripheral_tick() once per shared step; when inactive
 // (STOP), observation callbacks still run but peripheral ticks are gated.
 // Prefer ordinary after_tick samples and bulk advances when no interior
-// phase is needed. Do not tailor phases to individual tests: map the
+// phase is needed. clock_peripheral_window() (peripheral_clock.h) may
+// omit settled domains only across these unobserved, certified spans.
+// Do not tailor phases to individual tests: map the
 // source signal/edge, keep the same total clocks and verify all consumers.
 //
 
@@ -390,6 +397,39 @@ inline bool clock_period_edge(T& count)
 {
     return count == 0 || clock_countdown_edge(count);
 }
+
+// A quiet certificate describes work known not to change state. It does
+// not advance a clock or schedule an interrupt; the owner still advances
+// its timebase and retains the actual observation order.
+// Local ordered interval, end exclusive. Zero disarms it. Do not span
+// a wrap/reset of the owner's coordinate; invalidate before either.
+template<typename Clock>
+class clock_quiet_interval
+{
+    Clock end = 0;
+public:
+    bool quiet(Clock now) const { return now < end; }
+    // Every coordinate in [now, now + count) must be certified.
+    bool covers(Clock now, Clock count) const
+    {
+        return now < end && count <= end - now;
+    }
+    void arm(Clock exclusive_end) { end = exclusive_end; }
+    void invalidate() { end = 0; }
+};
+
+// An input-qualified quiet interval lasts while the captured key remains
+// unchanged. The key must be nonzero; zero is the invalid certificate.
+// Any other input which can wake the circuit must explicitly invalidate.
+template<typename Key>
+class clock_quiet_input
+{
+    Key retained = 0;
+public:
+    bool quiet(Key key) const { return retained == key && key != 0; }
+    void arm(Key key) { retained = key; }
+    void invalidate() { retained = 0; }
+};
 
 // Arithmetic of a fixed-width incrementing (possibly complemented-load)
 // counter. The caller still supplies the gate, load precedence, clock

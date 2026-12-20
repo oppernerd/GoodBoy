@@ -15,6 +15,9 @@ extern uint16_t timer_internal_sysclk;
 
 void timer_init();
 void timer_advance_clocks();
+// Active oscillator only: advance iff all intermediate visible DIV,
+// timer and request-latch samples are quiet. False leaves state untouched.
+bool timer_try_advance_quiet_clocks(uint8_t clocks);
 void timer_on_div_write(const uint8_t _value);
 void timer_tick_tima();
 void timer_on_tima_write(const uint8_t value);

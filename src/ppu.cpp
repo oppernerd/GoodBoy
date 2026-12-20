@@ -231,6 +231,10 @@ uint8_t sprite_palette_0[4] = { 0, 1, 2, 3 };
 uint8_t sprite_palette_1[4] = { 0, 1, 2, 3 };
 uint8_t background_palette[4] = { 0, 1, 2, 3 };
 uint16_t ppu_scanline_dot = 0;
+// Zero means no certified steady-state interval. Bound the interval
+// before any potentially relevant horizontal decode on either line kind.
+static clock_quiet_interval<uint16_t> ppu_quiet_span;
+static uint8_t ppu_quiet_wy = 0;
 uint8_t ppu_pixel_buffer[8] = { 0,0,0,0,0,0,0,0 };
 bool ppu_first_frame_after_lcd_enable = false;
 // Conservative X-match prefilter for the ten latched OAM entries.
@@ -811,6 +815,7 @@ static void ppu_init_boot_vram()
 
 void ppu_init()
 {
+    ppu_quiet_span.invalidate();
     ppu_bg_high_address_held.clear();
 	ppu_output_latch = {};
     ppu_pending_window_shift = {};
@@ -826,6 +831,7 @@ void ppu_init()
 
 void ppu_reset()
 {
+    ppu_quiet_span.invalidate();
     dmg_modes = {}; // post-boot physical VBlank, mode1 set
     ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
@@ -903,6 +909,7 @@ void ppu_reset()
 
 void ppu_check_ly_compare()
 {
+    ppu_quiet_span.invalidate();
 	if (!LCDC_ENABLE_LCD) return;
 
 	const bool coincidence =
@@ -1389,8 +1396,45 @@ static void ppu_advance_mode_signals()
         interrupt_raise_flag(INTERRUPT_FLAG_VBLANK);
 }
 
+bool ppu_try_advance_quiet_clocks(uint8_t clocks)
+{
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+    if (ppu_quiet_span.covers(ppu_scanline_dot, clocks) &&
+        ppu_lcd_registers->wx == ppu_previous_wx &&
+        ppu_lcd_registers->wy == ppu_quiet_wy)
+    {
+        ppu_total_clocks += clocks;
+        ppu_scanline_dot += clocks;
+#if CORE_TIMING_DEBUG
+        timing_debug.ppu_clocks += clocks;
+        timing_debug.ppu_active_clocks += clocks;
+#endif
+        return true;
+    }
+#endif
+    return false;
+}
+
 void ppu_advance_clocks()
 {
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+    // Only the LCD timebase advances on these certified settled dots.
+    // WX and WY are direct CPU writes, so observe their values here;
+    // all other relevant PPU register paths invalidate the interval.
+    if (ppu_quiet_span.quiet(ppu_scanline_dot) &&
+        ppu_lcd_registers->wx == ppu_previous_wx &&
+        ppu_lcd_registers->wy == ppu_quiet_wy)
+    {
+        ++ppu_total_clocks;
+        ++ppu_scanline_dot;
+#if CORE_TIMING_DEBUG
+        ++timing_debug.ppu_clocks;
+        ++timing_debug.ppu_active_clocks;
+#endif
+        return;
+    }
+    ppu_quiet_span.invalidate();
+#endif
     ppu_close_window_shift();
 #if CORE_TIMING_DEBUG
 	timing_debug.ppu_clocks++;
@@ -1656,11 +1700,38 @@ void ppu_advance_clocks()
 		}
 	}
 
-	ppu_scanline_dot++;
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+    // Certify only after the actual HCLK sampling edge. A quiet
+    // interval cannot begin until all pixel, bus and mode stages settle.
+    // Use a conservative fixed interior of a blanking line, including
+    // VBlank; never cover startup, LY153 clear or line-end decodes.
+    if ((ppu_mode == LCDS_MODE_0_H_BLANK || ppu_mode == LCDS_MODE_1_V_BLANK) &&
+        ppu_scanline_dot >= 88 && ppu_scanline_dot < 448 &&
+        ppu_hclk_phase() == ppu_clocks.hclk_reset_phase &&
+        !dmg_modes.events.any_pending() && !dmg_modes.mode3 &&
+        !dmg_modes.oam_parsing &&
+        !ppu_clocks.bus.render_before_dot && !ppu_clocks.bus.scan_before_dot &&
+        !ppu_clocks.bus.scan_two_dots_ago && !ppu_clocks.bus.release_read_latched &&
+        !ppu_fetcher_sprite_active && !ppu_pending_window_shift.pending() && !ppu_output_latch.pending() &&
+        !lcd_palette_sample.pending() && !lcd_palette_transition.pending() &&
+        active_palette_transition.addr == 0 &&
+        !ppu_wx_changed && ppu_window_nunu_match == ppu_window_previous_match &&
+        ppu_wy_before_hclk == ppu_window_y_triggered &&
+        ppu_clocks.comparator_valid &&
+        ppu_clocks.lyc_source == ppu_clocks.lyc_comparator &&
+        bool(ppu_clocks.source_pins & 0x40) == ppu_clocks.lyc_source &&
+        bool(ppu_clocks.source_pins & ppu_lcd_registers->status) == interrupt_stat_signal)
+    {
+        ppu_quiet_wy = ppu_lcd_registers->wy;
+        ppu_quiet_span.arm(449);
+    }
+#endif
+    ppu_scanline_dot++;
 }
 
 void ppu_check_stat_signal()
 {
+    ppu_quiet_span.invalidate();
 	if (!LCDC_ENABLE_LCD)
     {
         // The LCD oscillator stops, but ropo and STAT's enable banks
@@ -1714,6 +1785,7 @@ void ppu_on_lyc_write(const uint8_t value)
 
 void ppu_set_lcd_mode(uint8_t new_mode)
 {
+    ppu_quiet_span.invalidate();
 	const uint8_t ppu_mode = LCDS_PPU_MODE;
 
 	const uint8_t prev_lcd_status =
@@ -1818,6 +1890,7 @@ static bool ppu_lcdc_obj_disable_early()
 // Observe the decoded LCDC OBJ pins without replaying the register write.
 static void ppu_observe_obj_gate(uint8_t value)
 {
+    ppu_quiet_span.invalidate();
     ppu_sample_obj_pins(value);
     if (!ppu_obj_enable_pin.level() && ppu_fetcher_sprite_active)
     {
@@ -1886,6 +1959,7 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 
 void ppu_on_lcd_control_write(const uint8_t value)
 {
+    ppu_quiet_span.invalidate();
 	const bool prev_lcd_enabled = LCDC_ENABLE_LCD;
 	const bool prev_obj_enabled = LCDC_SPRITE_ENABLE;
     // The WXY request held this dot's pixel edge before the fetch reset.
@@ -2061,6 +2135,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 
 void ppu_on_lcd_status_write(const uint8_t value)
 {
+    ppu_quiet_span.invalidate();
 	uint8_t prev_value = ppu_lcd_registers->status;
 	uint8_t new_value = (prev_value & 0b10000111) | (value & 0b01111000);
 	ppu_lcd_registers->status = new_value;
@@ -2068,6 +2143,7 @@ void ppu_on_lcd_status_write(const uint8_t value)
 }
 void ppu_on_palette_write(const uint16_t addr)
 {
+    ppu_quiet_span.invalidate();
 	// A refresh with no preceding PAL_WRITE means the legacy path
 	// was used and no write conflict could have been captured.
 	ppu_trace("PAL_REFRESH", "ADDR=%04X VALUE=%02X",
@@ -2081,6 +2157,7 @@ void ppu_on_palette_write(const uint16_t addr)
 
 void ppu_on_palette_write(const uint16_t addr, const uint8_t value)
 {
+    ppu_quiet_span.invalidate();
 	const uint8_t previous_value = memory[addr];
 
 	ppu_trace("PAL_WRITE", "ADDR=%04X OLD=%02X NEW=%02X",

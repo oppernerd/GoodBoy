@@ -26,6 +26,7 @@ static uint8_t apu_sample_clock = 0;
 // Phase 0 is the completed CPU M-cycle, as measured in the DMG-CPU B netlist.
 using apu_counter3 = clock_ripple_counter<3>;
 static uint8_t apu_phase = 0;
+static clock_quiet_input<uint16_t> apu_control_quiet;
 static clock_pulse_bank apu_trigger_write;
 static uint8_t apu_trigger_start = 0;
 static clock_pulse_bank apu_trigger_sr;
@@ -63,6 +64,7 @@ static uint8_t sq1_pwm_latch = 0, sq2_pwm_latch = 0;
 
 static void apu_reset_trigger_latches()
 {
+	apu_control_quiet.invalidate();
 	apu_phase = 0;
 	apu_div_latched = false;
 	apu_frame_ripple = 0;
@@ -804,8 +806,23 @@ void apu_tick()
 	if (APU_POWER_STATUS)
 	{
 		const bool old_noise_restart = (apu_restart_high & 8) != 0;
-		apu_tick_trigger_latches();
-		apu_tick_period_latches();
+		// The trigger, envelope and sweep blocks retain their sampled
+		// state while their common inputs remain quiet. Keep the local
+		// oscillator advancing, including in HALT.
+		const uint16_t divider_key = uint16_t((timer_internal_sysclk & 0x1000) | 1);
+		if (apu_control_quiet.quiet(divider_key))
+			apu_phase = apu_counter3::next(apu_phase);
+		else
+		{
+			apu_control_quiet.invalidate();
+			apu_tick_trigger_latches();
+			apu_tick_period_latches();
+			if (!sweep_clock_pending && !apu_restart_high &&
+				!apu_trigger_start && !apu_trigger_write.pending() &&
+				!apu_trigger_sr.pending() && !wave_clock.gyta &&
+				apu_div_latched == !(divider_key & 0x1000))
+				apu_control_quiet.arm(divider_key);
+		}
 		if (sq1_clock_enabled && clock_period_edge(sq1_freq_counter))
 		{
 			sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY);
@@ -1877,6 +1894,7 @@ bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 
 void apu_write(uint16_t addr, uint8_t value)
 {
+	apu_control_quiet.invalidate();
 	// All CPU changes of mixer control pass through this aperture.
 	// Invalidate conservatively; the next sample sees the final pins.
 	mixer_cache.key = apu_mixer_cache::invalid_key;
