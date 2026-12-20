@@ -710,11 +710,13 @@ static void apu_tick_noise_transition(bool old_restart)
 		noise_clock.prescaler = apu_counter3::complemented_load(NOISE_DIVISOR_CODE);
 }
 
-static inline void apu_tick_noise(bool old_restart)
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void apu_tick_noise_slow(bool old_restart)
 {
-	if (!(noise_live_phases & (1u << apu_phase)))
-		return;
-
 	apu_tick_noise_transition(old_restart);
 
 	// GONE and the two restart FFs must settle before a phase may
@@ -732,6 +734,46 @@ static inline void apu_tick_noise(bool old_restart)
 		// in the prescaler and cannot alter its retained value.
 		noise_live_phases = (noise_clock.gary ||
 			apu_counter3::terminal(noise_clock.prescaler)) ? 0xaa : 0x88;
+}
+
+static inline void apu_tick_noise(bool old_restart)
+{
+	if (!(noise_live_phases & (1u << apu_phase)))
+		return;
+
+	// The phase mask certifies that GONE/GORA/GATY are low and
+	// JERY is enabled. CPU writes and control edges revoke it.
+	if (noise_live_phases != 0xff)
+	{
+		if ((apu_phase & 3) == 1)
+		{
+			noise_clock.gary = apu_counter3::terminal(noise_clock.prescaler);
+			if (noise_clock.gary)
+				noise_clock.prescaler = apu_counter3::complemented_load(NOISE_DIVISOR_CODE);
+			else
+				noise_live_phases = 0x88;
+		}
+		else
+		{
+			// A held GARY has already loaded HUCE, including on
+			// intervening NR43 writes. CARY precedes the KYKU edge.
+			if (noise_clock.gary)
+			{
+				noise_clock.ripple = clock_ripple_counter<14>::next(noise_clock.ripple);
+				apu_drive_noise_tap(audio_registers->nr4[3], false);
+			}
+			const bool clock = apu_phase == 3;
+			if (noise_clock.prescaler_clock && !clock && !noise_clock.gary)
+			{
+				noise_clock.prescaler = apu_counter3::next(noise_clock.prescaler);
+				noise_live_phases = apu_counter3::terminal(noise_clock.prescaler) ? 0xaa : 0x88;
+			}
+			noise_clock.prescaler_clock = clock;
+		}
+		return;
+	}
+
+	apu_tick_noise_slow(old_restart);
 }
 
 float lpf_calculate_alpha(float cutoff_freq, float sample_rate)
