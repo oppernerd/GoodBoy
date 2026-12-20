@@ -217,6 +217,36 @@ uint8_t background_palette[4] = { 0, 1, 2, 3 };
 uint16_t ppu_scanline_dot = 0;
 uint8_t ppu_pixel_buffer[8] = { 0,0,0,0,0,0,0,0 };
 bool ppu_first_frame_after_lcd_enable = false;
+// Conservative X-match prefilter for the ten latched OAM entries.
+// Keep a set bit even after an OBJ retires: duplicates, cancelled
+// fetches and OAM-index priority are resolved by the original scan.
+// The mask cannot introduce a match or hide an unretired candidate.
+struct ppu_obj_x_mask
+{
+    uint64_t words[4] = {};
+
+    void clear()
+    {
+        words[0] = words[1] = words[2] = words[3] = 0;
+    }
+
+    void add(uint8_t x)
+    {
+        words[x >> 6] |= uint64_t(1) << (x & 63);
+    }
+
+    bool contains(uint8_t x) const
+    {
+        return (words[x >> 6] >> (x & 63)) & 1;
+    }
+
+    bool may_match(uint8_t h, bool late) const
+    {
+        return contains(h) || (late && h != 0 && contains(uint8_t(h - 1)));
+    }
+};
+
+static ppu_obj_x_mask ppu_obj_x_candidates;
 uint8_t ppu_oam_buffer_count = 0;
 uint8_t ppu_oam_search_index = 0;
 oam_buffer_data ppu_oam_buffer[10] = {
@@ -842,6 +872,7 @@ void ppu_reset()
 	extract_palette(0xFF49, sprite_palette_1);
 
 	ppu_oam_buffer_count = 0;
+	ppu_obj_x_candidates.clear();
 	ppu_oam_search_index = 0;
 
 	ppu_fetcher_window_line_counter = 0xFF;
@@ -1520,6 +1551,7 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 		{
 			ppu_oam_search_index = 0;
 			ppu_oam_buffer_count = 0;
+			ppu_obj_x_candidates.clear();
 		}
 		else if (new_mode == LCDS_MODE_3_DRAWING)
 		{
@@ -2013,6 +2045,7 @@ void ppu_oam_search_tick()
 		// SAVE_SPRITE_X/Y retain the selected X and the four-bit
 		// line offset; later DMA writes to OAM cannot change them.
 		ppu_oam_buffer[ppu_oam_buffer_count].x = sprite->pos_x;
+		ppu_obj_x_candidates.add(ppu_oam_buffer[ppu_oam_buffer_count].x);
 		ppu_oam_buffer[ppu_oam_buffer_count].row = uint8_t(ly - pos_y) & 0x0F;
 		ppu_oam_buffer[ppu_oam_buffer_count].drawn = false;
 		ppu_oam_buffer_count++;
@@ -2641,7 +2674,8 @@ void ppu_shifter_tick(bool write_aperture)
 	}
 
 	// Sprite fetching.
-	if (ppu_obj_enable_pin.level() && ppu_oam_buffer_count > 0)
+	if (ppu_obj_enable_pin.level() && ppu_oam_buffer_count > 0 &&
+        ppu_obj_x_candidates.may_match(ppu_horizontal.count, late_obj_match))
 	{
 		for (uint8_t i = 0; i < ppu_oam_buffer_count; i++)
 		{
@@ -2776,7 +2810,7 @@ static void ppu_retire_shifter_edge(bool write_aperture)
         ppu_horizontal.terminal_decode() && !dmg_modes.stop_mode3)
     {
         bool obj_match = false;
-        if (LCDC_SPRITE_ENABLE)
+        if (LCDC_SPRITE_ENABLE && ppu_obj_x_candidates.contains(ppu_horizontal.count))
             for (unsigned i = 0; i < ppu_oam_buffer_count; ++i)
                 obj_match |= !ppu_oam_buffer[i].drawn &&
                     ppu_oam_buffer[i].x == ppu_horizontal.count;
