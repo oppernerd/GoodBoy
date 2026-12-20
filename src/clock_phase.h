@@ -452,6 +452,8 @@ public:
     void cancel(Event event) { schedule(event, 0); }
     uint8_t remaining(Event event) const { return delays[index(event)]; }
     bool pending(Event event) const { return remaining(event) != 0; }
+    // True if any scheduled edge still needs to be consumed.
+    bool any_pending() const { return armed != 0; }
 
     // Consume exactly one supplied local clock edge. An event scheduled
     // after this call cannot expire until a subsequent edge.

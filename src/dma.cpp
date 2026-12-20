@@ -62,6 +62,12 @@ void dma_start(uint8_t value)
 
 void dma_advance_clocks()
 {
+	// With no running byte counter and no pending pin transition,
+	// this edge cannot change DMA state. Startup and bus-release
+	// events still use the same local edge and priority below.
+	if (!dma_active && !dma_events.any_pending())
+		return;
+
 	// BELU gates the CPU data clock feeding UVYT (DMA_PHI).
 	// HALT stops the counter, but leaves DMA_PHI high after its
 	// closing edge. A terminal-counter write already sampled

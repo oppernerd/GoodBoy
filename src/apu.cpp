@@ -1379,15 +1379,23 @@ static void apu_tick_period_latches()
 		}
 	}
 
-	apu_envelope_period_tick(env1_latch, sq1_env_counter, sq1_env_volume,
-		SQ1_ENV_PERIOD, SQ1_ENV_ADD, apu_restart_high & 1,
-		envelope_ripple, horu_rising, bure_rising);
-	apu_envelope_period_tick(env2_latch, sq2_env_counter, sq2_env_volume,
-		SQ2_ENV_PERIOD, SQ2_ENV_ADD, apu_restart_high & 2,
-		envelope_ripple, horu_rising, bure_rising);
-	apu_envelope_period_tick(env4_latch, noise_env_counter, noise_env_volume,
-		NOISE_ENV_PERIOD, NOISE_ENV_ADD, apu_restart_high & 8,
-		envelope_ripple, horu_rising, bure_rising);
+	// With no restart load, held tick or qualifying frame edge, the
+	// envelope period and volume latches cannot change. Keep the
+	// transparent reload path live even between frame edges (NRx2
+	// writes can change the input or clear a held tick on any T-clock).
+	if (envelope_ripple || horu_rising || (apu_restart_high & 0x0B) ||
+		env1_latch.tick || env2_latch.tick || env4_latch.tick)
+	{
+		apu_envelope_period_tick(env1_latch, sq1_env_counter, sq1_env_volume,
+			SQ1_ENV_PERIOD, SQ1_ENV_ADD, apu_restart_high & 1,
+			envelope_ripple, horu_rising, bure_rising);
+		apu_envelope_period_tick(env2_latch, sq2_env_counter, sq2_env_volume,
+			SQ2_ENV_PERIOD, SQ2_ENV_ADD, apu_restart_high & 2,
+			envelope_ripple, horu_rising, bure_rising);
+		apu_envelope_period_tick(env4_latch, noise_env_counter, noise_env_volume,
+			NOISE_ENV_PERIOD, NOISE_ENV_ADD, apu_restart_high & 8,
+			envelope_ripple, horu_rising, bure_rising);
+	}
 
 	apu_tick_sweep_shifter(sweep_ripple);
 }
