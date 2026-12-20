@@ -56,57 +56,6 @@ void cpu_flush_pending_clocks()
 		core_advance_cpu_clocks(clocks);
 }
 
-// Execute events on a single shared clock timeline. Before/after-clock
-// actions preserve bulk advances (and the original RTC/host boundaries).
-// An interior observation splits exactly one peripheral tick, never adds one.
-template<typename Next, typename Fire>
-static inline void cpu_execute_phases(uint8_t clocks, Next next, Fire fire)
-{
-    uint8_t elapsed = 0;
-    while (true)
-    {
-        const clock_position pos = next();
-        if (pos.clock == 0xFF)
-            break;
-
-        assert(pos.clock <= clocks);
-        assert(pos.phase <= clock_phase::after_tick);
-        const bool after = pos.phase == clock_phase::after_tick;
-        assert(after || pos.clock != 0);
-        const uint8_t boundary = after ? pos.clock : uint8_t(pos.clock - 1);
-        assert(boundary >= elapsed);
-        if (boundary > elapsed)
-            core_advance_cpu_clocks(boundary - elapsed);
-        elapsed = boundary;
-
-        if (after || pos.phase == clock_phase::before_tick)
-        {
-            fire(pos);
-            continue;
-        }
-
-        // All interior events on this T-clock are dispatched together.
-        struct tick_context
-        {
-            Next& next;
-            Fire& fire;
-            uint8_t clock;
-        } ctx = { next, fire, pos.clock };
-
-        core_advance_cpu_clock_phased([](void* opaque, clock_phase phase)
-        {
-            auto& c = *static_cast<tick_context*>(opaque);
-            const clock_position p = { c.clock, phase };
-            while (c.next().key() == p.key())
-                c.fire(p);
-        }, &ctx);
-        ++elapsed;
-    }
-
-    if (elapsed < clocks)
-        core_advance_cpu_clocks(clocks - elapsed);
-}
-
 // PC advances at the bus sample, never at the start of the M-cycle.
 // Keep this CPU-side side effect separate from the bus timing policy.
 template<cpu_bus_read_kind kind>
@@ -154,70 +103,47 @@ static inline uint8_t cpu_execute_read_mcycle(
 	const auto plan = memory_bus_plan_cpu_read(
 		addr, kind, cpu_early_ppu_write_phase);
 	const uint8_t tail = 4 - plan.sample.clock;
-	clock_position pos = plan.sample;
-	pos.clock += prefix_clocks;
+    const clock_position sample = plan.sample.offset(prefix_clocks);
 
-	uint8_t value = 0;
-    if (plan.drive_aperture)
+    uint8_t value = 0;
+    if (plan.drive_aperture || plan.discharge_mask)
     {
-        clock_position event = plan.aperture;
-        event.clock += prefix_clocks;
-        cpu_execute_phases(pos.clock, [&]() { return event; },
-            [&](clock_position p) {
-                if (p.key() == pos.key())
-                {
-                    value = cpu_sample_read<kind>(addr);
-                    memory_bus_close_cpu_read(addr);
-                    event.clock = 0xFF;
-                }
-                else
-                {
-                    memory_bus_open_cpu_read(addr);
-                    event = pos;
-                }
-            });
-    }
-    else if (plan.discharge_mask)
-    {
-        // Precharge, observe the driven bus during the read aperture,
-        // then commit the final sample. Only the final sample advances PC.
-        // No extra T-clocks or changes to IRQ/PPU scheduling.
+        // The bus policy chooses a driven strobe or repeated precharge
+        // observations. Both share the same final sample and timeline.
         uint8_t discharged = 0;
-        clock_position event = plan.aperture;
-        event.clock += prefix_clocks;
-        cpu_execute_phases(pos.clock, [&]() { return event; },
+        clock_position event = plan.aperture.offset(prefix_clocks);
+        clock_execute_events(sample.clock, [&]() { return event; },
             [&](clock_position p) {
-                if (p.key() == pos.key())
+                if (p == sample)
                 {
                     value = cpu_sample_read<kind>(addr);
                     value &= uint8_t(~discharged);
-                    event.clock = 0xFF;
+                    if (plan.drive_aperture)
+                        memory_bus_close_cpu_read(addr);
+                    event = clock_position::end();
+                }
+                else if (plan.drive_aperture)
+                {
+                    memory_bus_open_cpu_read(addr);
+                    event = sample;
                 }
                 else
                 {
+                    // Retain lows observed during the read aperture.
                     discharged |= uint8_t(~memory_bus_read(addr)) &
                         plan.discharge_mask;
-                    // Observe each T-boundary while the read driver
-                    // is active. The end sample retains any prior lows.
                     ++event.clock;
-                    if (event.key() >= pos.key())
-                        event = pos;
+                    if (event.key() >= sample.key())
+                        event = sample;
                 }
             });
     }
-    else if (pos.phase == clock_phase::after_tick)
+    else
     {
-        core_advance_cpu_clocks(pos.clock);
-		value = cpu_sample_read<kind>(addr);
-	}
-	else
-	{
-		cpu_execute_phases(pos.clock, [&]() { return pos; },
-			[&](clock_position) {
-				value = cpu_sample_read<kind>(addr);
-				pos.clock = 0xFF;
-			});
-	}
+        clock_execute_at(sample.clock, sample, [&]() {
+            value = cpu_sample_read<kind>(addr);
+        });
+    }
 
 	if (plan.retain_tail)
 		cpu_pending_fetch_clocks = tail;
@@ -272,21 +198,21 @@ static void cpu_execute_cycle_plan(const uint16_t addr,
     const auto bus_position = [&]() -> clock_position {
         return bus < plan.count
             ? clock_position{ plan.events[bus].clock, plan.events[bus].phase }
-            : clock_position{ 0xFF };
+            : clock_position::end();
     };
     const auto cpu_position = [&]() -> clock_position {
         return internal < count
-            ? clock_position{ uint8_t(tail + events[internal].clock), events[internal].phase }
-            : clock_position{ 0xFF };
+            ? clock_position{ events[internal].clock, events[internal].phase }.offset(tail)
+            : clock_position::end();
     };
-    cpu_execute_phases(4 + tail, [&]() {
+    clock_execute_events(4 + tail, [&]() {
         auto b = bus_position(), c = cpu_position();
         return b.key() <= c.key() ? b : c;
     }, [&](clock_position pos) {
         // Bus commit precedes CPU-internal sampling at a shared boundary.
-        if (bus_position().key() == pos.key())
+        if (bus_position() == pos)
             memory_bus_write(addr, plan.events[bus++].value);
-        if (cpu_position().key() == pos.key())
+        if (cpu_position() == pos)
             events[internal++].action(context);
     });
 }
@@ -391,11 +317,33 @@ static uint8_t cpu_sample_halt_wake(uint8_t remaining)
         return cpu_pending_interrupt_pins();
     pos.clock -= elapsed;
     uint8_t request = 0;
-    cpu_execute_phases(remaining, [&]() { return pos; }, [&](clock_position) {
-        request = cpu_pending_interrupt_pins();
-        pos.clock = 0xFF;
-    });
+    clock_execute_at(remaining, pos, [&]() { request = cpu_pending_interrupt_pins(); });
     return request;
+}
+
+// Opcode reads with live bus data complete at T4. Capture the policy
+// before advancing; a DMA transition during the cycle must not replan it.
+static bool cpu_opcode_read_is_late(uint16_t addr, bool strobe)
+{
+    return strobe || (addr >= 0xFF00 && addr < 0xFF80) ||
+        (dma_active && dma_cpu_fetch_needs_end_sample(addr));
+}
+
+// Finish an opcode read's clock window, without sampling or changing PC.
+// Unlike operand reads, opcode reads close the strobe before sampling.
+static void cpu_finish_opcode_read_window(uint16_t addr, bool strobe,
+    uint8_t elapsed)
+{
+    if (strobe)
+    {
+        if (elapsed < 2)
+            core_advance_cpu_clocks(2 - elapsed);
+        memory_bus_open_cpu_read(addr);
+        core_advance_cpu_clocks(2);
+        memory_bus_close_cpu_read(addr);
+    }
+    else
+        core_advance_cpu_clocks(4 - elapsed);
 }
 
 static void cpu_finish_instruction()
@@ -438,11 +386,8 @@ void cpu_tick()
             core_advance_cpu_clocks(2);
             early_request = interrupt_close_request_latch();
             const uint16_t addr = cpu_registers.pc;
-            if (memory_bus_cpu_read_has_strobe(addr))
-                memory_bus_open_cpu_read(addr);
-            core_advance_cpu_clocks(2);
-            if (memory_bus_cpu_read_has_strobe(addr))
-                memory_bus_close_cpu_read(addr);
+            cpu_finish_opcode_read_window(addr,
+                memory_bus_cpu_read_has_strobe(addr), 2);
             // YOII samples the request already held by the data-phase
             // latch on the M-clock edge. If IF rises after that aperture,
             // YNKW still enters HALT and the following M-clock wakes it.
@@ -526,18 +471,9 @@ static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced)
 		// The second opcode byte is subject to the same bus timing,
         // including live I/O read data.
         const bool strobe = memory_bus_cpu_read_has_strobe(cpu_registers.pc);
-        if (strobe)
+        if (cpu_opcode_read_is_late(cpu_registers.pc, strobe))
         {
-            core_advance_cpu_clocks(2);
-            memory_bus_open_cpu_read(cpu_registers.pc);
-            core_advance_cpu_clocks(2);
-            memory_bus_close_cpu_read(cpu_registers.pc);
-            fetch_clocks_advanced = 4;
-        }
-        else if ((cpu_registers.pc >= 0xFF00 && cpu_registers.pc < 0xFF80) ||
-            (dma_active && dma_cpu_fetch_needs_end_sample(cpu_registers.pc)))
-        {
-            core_advance_cpu_clocks(4);
+            cpu_finish_opcode_read_window(cpu_registers.pc, strobe, 0);
             fetch_clocks_advanced = 4;
         }
 
@@ -602,9 +538,7 @@ bool cpu_fetch()
     // are driven on the read aperture, so their opcode value may change
     // during M1. Like a DMA-owned bus, sample at T4, not at M1 entry.
     const bool strobe = memory_bus_cpu_read_has_strobe(fetch_pc);
-    const bool late_sample = strobe || (fetch_pc >= 0xFF00 && fetch_pc < 0xFF80) ||
-        (dma_active &&
-        dma_cpu_fetch_needs_end_sample(fetch_pc));
+    const bool late_sample = cpu_opcode_read_is_late(fetch_pc, strobe);
 	if (!late_sample)
 		cpu_current_op_code = memory_bus_read(fetch_pc);
 
@@ -638,16 +572,7 @@ bool cpu_fetch()
 
     if (late_sample)
     {
-        if (strobe)
-        {
-            if (fetch_clocks_advanced < 2)
-                core_advance_cpu_clocks(2 - fetch_clocks_advanced);
-            memory_bus_open_cpu_read(fetch_pc);
-            core_advance_cpu_clocks(2);
-            memory_bus_close_cpu_read(fetch_pc);
-        }
-        else
-            core_advance_cpu_clocks(4 - fetch_clocks_advanced);
+        cpu_finish_opcode_read_window(fetch_pc, strobe, fetch_clocks_advanced);
         fetch_clocks_advanced = 4;
         cpu_current_op_code = memory_bus_read(fetch_pc);
     }

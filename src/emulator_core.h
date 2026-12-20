@@ -1,5 +1,6 @@
 #pragma once
 #include "gfx.h"
+#include "clock_phase.h"
 #include <stdint.h>
 
 #define CORE_RENDER_PPU_DEBUG 0
@@ -13,5 +14,3 @@ int core_init();
 void core_run();
 void core_shutdown();
 void core_on_frame();
-
-void core_advance_cpu_clocks(uint8_t clocks);
