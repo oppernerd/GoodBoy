@@ -2478,297 +2478,294 @@ struct ppu_tile_row
     }
 };
 
-// Advance the selected fetcher once. The shared clock is held at
-// six while a completed BG tile waits for an empty FIFO.
-static void ppu_fetcher_step(const bool sprite_fetch)
+// Four adjacent BG pixels from an eight-bit group of packed colors.
+// The FIFO stores native pixel_fifo_data objects (including source flags),
+// so the copy has no dependency on byte order or struct packing.
+struct ppu_bg_pixel_groups
 {
-	// A completed BG tile holds its address and data until FIFO
-	// space opens. The OBJ alignment countdown is handled by the
-	// caller, even while this local fetch clock is held.
-	if (!sprite_fetch && ppu_fetcher_internal_clock >= 6 &&
-		ppu_pixel_fifo_occupancy != 0)
-		return;
-
-	const bool advance = ppu_fetcher_internal_clock < 6;
-
-	if (advance)
-	{
-		++ppu_fetcher_internal_clock;
-		// Phase three drives no modeled latch. OBJ's odd phases
-		// also have no data capture; BG's phases one and five do.
-		if (ppu_fetcher_internal_clock == 3 ||
-			(sprite_fetch && (ppu_fetcher_internal_clock & 1)))
-			return;
-	}
-
-	// The window/BG map select can change until the map address/data
-    // capture (phase two). Do not complete another window tile using
-    // a selection that was deasserted before that capture.
-	if (!sprite_fetch && advance &&
-		ppu_fetcher_internal_clock <= 2 &&
-		ppu_fetcher_window_pixels &&
-		!LCDC_WINDOW_ENABLE)
-	{
-		ppu_fetcher_window_pixels = false;
-
-		ppu_fetcher_internal_x_pos =
-			(ppu_shifter_pixel_x + 8 +
-				(ppu_lcd_registers->scx & 7)) / 8;
-	}
-
-    // Address setup and tile-data capture are distinct phases of the
-    // existing two-dot map cycle. Observe H before this dot's shift;
-    // SCX/SCY and LCDC remain live at the effective VRAM read phase.
-    // The DMG drives the adder directly onto MA during TM_CY and
-    // captures MD in the LABU-clocked tile-number flops. This is a
-    // dot-domain representation of the address/data timing, not a
-    // claim that the chip contains a separate H address register.
-    if (!sprite_fetch && advance && ppu_fetcher_internal_clock == 1)
-        ppu_horizontal.begin_map_read();
-
-	// Effective address sampling: SCX/SCY adders and LCDC select
-	// are live on the selected VRAM bus, not per-tile register latches.
-	if (!sprite_fetch && advance && ppu_fetcher_internal_clock == 2)
-	{
-		ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_lcd_registers->scy);
-		ppu_fetcher_tile_map_row_address = ppu_fetcher_window_pixels
-			? (LCDC_WINDOW_TILE_MAP_SELECT ? 0x9C00 : 0x9800) +
-				32 * (ppu_fetcher_window_line_counter / 8)
-			: (LCDC_BG_TILE_MAP_SELECT ? 0x9C00 : 0x9800) +
-				32 * (ppu_fetcher_bg_y / 8);
-	}
-	if (!sprite_fetch && advance)
+    pixel_fifo_data pixels[256][4];
+    constexpr ppu_bg_pixel_groups() : pixels{}
     {
-        // Preserve the address already driven before OBJ takes the VRAM bus.
-        // On resumption the high data capture uses that in-flight address.
-        if (ppu_fetcher_internal_clock == 1)
-            ppu_bg_high_address_held.clear();
-
-        const bool held = ppu_fetcher_internal_clock == 6 && ppu_bg_high_address_held.take();
-        if (ppu_fetcher_internal_clock == 4 || ppu_fetcher_internal_clock == 5 ||
-            (ppu_fetcher_internal_clock == 6 && !held))
-        {
-            ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_lcd_registers->scy);
-            ppu_fetcher_bg_tileset = LCDC_TILE_DATA_SELECT;
-        }
+        for (unsigned v = 0; v < 256; ++v)
+            for (unsigned i = 0; i < 4; ++i)
+                pixels[v][i] = {uint8_t((v >> (2 * i)) & 3), false};
     }
+};
+static constexpr ppu_bg_pixel_groups ppu_bg_groups = {};
 
-	if (advance && ppu_fetcher_internal_clock == 2)
+static inline void ppu_fetcher_copy_bg_group(unsigned cursor, uint8_t packed)
+{
+    const auto& group = ppu_bg_groups.pixels[packed];
+    if (cursor <= 12)
+        memcpy(ppu_pixel_fifo + cursor, group, sizeof(group));
+    else
+    {
+        const unsigned tail = 16 - cursor;
+        memcpy(ppu_pixel_fifo + cursor, group, tail * sizeof(pixel_fifo_data));
+        memcpy(ppu_pixel_fifo, group + tail, (4 - tail) * sizeof(pixel_fifo_data));
+    }
+}
+
+// BG/window address selection remains live until the second map dot.
+static inline void ppu_fetcher_sample_window_select()
+{
+    if (ppu_fetcher_window_pixels && !LCDC_WINDOW_ENABLE)
+    {
+        ppu_fetcher_window_pixels = false;
+        ppu_fetcher_internal_x_pos =
+            (ppu_shifter_pixel_x + 8 + (ppu_lcd_registers->scx & 7)) / 8;
+    }
+}
+
+static inline void ppu_fetcher_begin_bg_map()
+{
+    ppu_fetcher_sample_window_select();
+    // Address setup precedes LABU tile-number capture; SCX/SCY and
+    // LCDC remain live at the effective VRAM read phase. This is a
+    // dot-domain representation of the MA/MD timing, not a separate
+    // hardware H address register.
+    ppu_horizontal.begin_map_read();
+    ppu_bg_high_address_held.clear();
+}
+
+static inline void ppu_fetcher_read_bg_map()
+{
+    ppu_fetcher_sample_window_select();
+    ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_lcd_registers->scy);
+    ppu_fetcher_tile_map_row_address = ppu_fetcher_window_pixels
+        ? (LCDC_WINDOW_TILE_MAP_SELECT ? 0x9C00 : 0x9800) +
+            32 * (ppu_fetcher_window_line_counter / 8)
+        : (LCDC_BG_TILE_MAP_SELECT ? 0x9C00 : 0x9800) +
+            32 * (ppu_fetcher_bg_y / 8);
+    const uint8_t tile_x_offset = ppu_fetcher_window_pixels
+        ? (ppu_fetcher_internal_x_pos & 31)
+        : ppu_horizontal.bg_column(ppu_lcd_registers->scx);
+    ppu_fetcher_tile_no =
+        dma_ppu_vram_read(ppu_fetcher_tile_map_row_address + tile_x_offset);
+}
+
+static inline void ppu_fetcher_sample_bg_plane_address()
+{
+    ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_lcd_registers->scy);
+    ppu_fetcher_bg_tileset = LCDC_TILE_DATA_SELECT;
+}
+
+static inline void ppu_fetcher_read_bg_plane(bool high_byte)
+{
+    const int32_t base = ppu_fetcher_bg_tileset ? 0x8000 : 0x9000;
+    const int32_t tile_index = ppu_fetcher_bg_tileset
+        ? ppu_fetcher_tile_no : (int8_t)ppu_fetcher_tile_no;
+    const unsigned row = ppu_fetcher_window_pixels
+        ? ppu_fetcher_window_line_counter & 7 : ppu_fetcher_bg_y & 7;
+    ppu_fetcher_tile_data[high_byte] = dma_ppu_vram_read(
+        uint16_t(base + tile_index * 16 + 2 * row + high_byte));
+}
+
+static inline void ppu_fetcher_read_obj_attributes()
+{
+    const auto& selected = ppu_oam_buffer[ppu_oam_sprite_fetcher_index];
+    const object_attribute_data* sprite =
+        (object_attribute_data*)(memory + OBJECT_ATTRIBUTE_ADDRESS + selected.oam_id);
+    ppu_fetcher_tile_no = sprite->tile_id;
+    ppu_fetcher_sprite_flags = sprite->flags;
+    ppu_clocks.bus.render_pair = selected.oam_id + 2;
+}
+
+static inline void ppu_fetcher_read_obj_plane(bool high_byte)
+{
+    const bool sprite_size_16 = ppu_obj_size_pin.level();
+    const uint8_t tile_index = sprite_size_16
+        ? (ppu_fetcher_tile_no & 0xFE) : ppu_fetcher_tile_no;
+    const uint8_t row_mask = sprite_size_16 ? 0x0F : 0x07;
+    uint8_t row = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].row & row_mask;
+    if (CHECK_BIT(ppu_fetcher_sprite_flags, 6))
+        row ^= row_mask;
+    ppu_fetcher_tile_data[high_byte] = dma_ppu_vram_read(
+        uint16_t(0x8000 + tile_index * 16 + row * 2 + high_byte));
+}
+
+static void ppu_fetcher_push_obj()
+{
+	const bool sprite_uses_palette_1 =
+		CHECK_BIT(ppu_fetcher_sprite_flags, 4);
+
+	const bool sprite_flip_x =
+		CHECK_BIT(ppu_fetcher_sprite_flags, 5);
+
+	const bool sprite_bg_priority =
+		CHECK_BIT(ppu_fetcher_sprite_flags, 7);
+
+	ppu_tile_row row(ppu_fetcher_tile_data[0], ppu_fetcher_tile_data[1]);
+	const uint8_t sprite_x = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x;
+	const uint8_t oam_id = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id;
+	const int base_offset = int(sprite_x) - 8 - ppu_shifter_pixel_x;
+	for (uint8_t column = 0; column < 8; column++)
 	{
-		if (sprite_fetch)
+		const uint8_t pixel_value_sprite = row.take();
+		const int16_t offset = base_offset + (sprite_flip_x ? 7 - column : column);
+
+		if (pixel_value_sprite == 0 ||
+			offset < 0 || offset >= 8)
 		{
-			const uint8_t* oam_sprite_data =
-				memory + OBJECT_ATTRIBUTE_ADDRESS;
-
-			const object_attribute_data* sprite =
-				(object_attribute_data*)
-				(oam_sprite_data +
-					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id);
-
-			ppu_fetcher_tile_no = sprite->tile_id;
-            ppu_fetcher_sprite_flags = sprite->flags;
-            ppu_clocks.bus.render_pair =
-                ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id + 2;
+			continue;
 		}
-		else
-		{
-			const uint8_t tile_x_offset =
-				ppu_fetcher_window_pixels
-                    ? (ppu_fetcher_internal_x_pos & 31)
-                    : ppu_horizontal.bg_column(ppu_lcd_registers->scx);
 
-			ppu_fetcher_tile_no =
-				dma_ppu_vram_read(ppu_fetcher_tile_map_row_address + tile_x_offset);
+		const uint8_t index =
+			(ppu_pixel_fifo_cursor + offset) % 16;
+
+		sprite_fifo_data& pixel = ppu_sprite_fifo[index];
+
+		// DMG OBJ priority: smaller X, then smaller OAM index.
+		if (pixel.color == 0 ||
+			sprite_x < pixel.sprite_x ||
+			(sprite_x == pixel.sprite_x &&
+				oam_id < pixel.oam_id))
+		{
+			pixel.color = pixel_value_sprite;
+			pixel.palette = sprite_uses_palette_1;
+			pixel.bg_priority = sprite_bg_priority;
+			pixel.sprite_x = sprite_x;
+			pixel.oam_id = oam_id;
 		}
 	}
-	else if (advance &&
-		(ppu_fetcher_internal_clock == 4 ||
-			ppu_fetcher_internal_clock == 6))
+
+	ppu_oam_buffer[ppu_oam_sprite_fetcher_index].drawn = true;
+
+	ppu_fetcher_restore_bg_state();
+
+	ppu_fetcher_sprite_active = false;
+
+	ppu_trace("OBJ_END", "OAM=%u OAMX=%u",
+		static_cast<unsigned>(
+			ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id / 4),
+		static_cast<unsigned>(ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x));
+}
+
+static void ppu_fetcher_push_bg()
+{
+	// A disabled window can insert a blank pixel
+	// when its X comparison coincides with an empty FIFO.
+	if (ppu_window_y_triggered &&
+		!LCDC_WINDOW_ENABLE &&
+		!ppu_window_blank_suppressed &&
+		ppu_shifter_pixel_x ==
+		(int16_t)ppu_lcd_registers->wx - 7)
 	{
-		const bool high_byte = ppu_fetcher_internal_clock == 6;
-
-		if (sprite_fetch)
-		{
-			const uint8_t* tile_data = memory + 0x8000;
-
-			const bool sprite_size_16 = ppu_obj_size_pin.level();
-
-			const uint8_t tile_index =
-				sprite_size_16
-				? (ppu_fetcher_tile_no & 0xFE)
-				: ppu_fetcher_tile_no;
-
-			const uint16_t tile_data_offset = tile_index * 16;
-
-			const uint8_t row_mask =
-				sprite_size_16 ? 0x0F : 0x07;
-
-			uint8_t row =
-				ppu_oam_buffer[ppu_oam_sprite_fetcher_index].row & row_mask;
-
-			if (CHECK_BIT(ppu_fetcher_sprite_flags, 6))
-			{
-				row ^= row_mask;
-			}
-
-			const uint16_t pixel_data_address =
-				tile_data_offset + row * 2 + (high_byte ? 1 : 0);
-
-			ppu_fetcher_tile_data[high_byte] =
-				dma_ppu_vram_read(uint16_t(tile_data - memory + pixel_data_address));
-		}
-		else
-		{
-			const uint8_t* tile_data =
-				memory + (ppu_fetcher_bg_tileset ? 0x8000 : 0x9000);
-
-			const int32_t tile_index =
-				ppu_fetcher_bg_tileset
-				? ppu_fetcher_tile_no
-				: (int8_t)ppu_fetcher_tile_no;
-
-			const int32_t tile_data_offset = tile_index * 16;
-
-			if (!ppu_fetcher_window_pixels)
-			{
-				const uint16_t offset =
-					2 * (ppu_fetcher_bg_y % 8);
-
-				const int32_t pixel_data_address =
-					tile_data_offset + offset + (high_byte ? 1 : 0);
-
-				ppu_fetcher_tile_data[high_byte] =
-					dma_ppu_vram_read(uint16_t(tile_data - memory + pixel_data_address));
-			}
-			else
-			{
-				const uint16_t offset =
-					2 * (ppu_fetcher_window_line_counter % 8);
-
-				const int32_t pixel_data_address =
-					tile_data_offset + offset + (high_byte ? 1 : 0);
-
-				ppu_fetcher_tile_data[high_byte] =
-					dma_ppu_vram_read(uint16_t(tile_data - memory + pixel_data_address));
-			}
-		}
-	}
-
-	if (ppu_fetcher_internal_clock >= 6)
-	{
-		if (sprite_fetch)
-		{
-			const bool sprite_uses_palette_1 =
-				CHECK_BIT(ppu_fetcher_sprite_flags, 4);
-
-			const bool sprite_flip_x =
-				CHECK_BIT(ppu_fetcher_sprite_flags, 5);
-
-			const bool sprite_bg_priority =
-				CHECK_BIT(ppu_fetcher_sprite_flags, 7);
-
-			ppu_tile_row row(ppu_fetcher_tile_data[0], ppu_fetcher_tile_data[1]);
-			const uint8_t sprite_x = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x;
-			const uint8_t oam_id = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id;
-			const int base_offset = int(sprite_x) - 8 - ppu_shifter_pixel_x;
-			for (uint8_t column = 0; column < 8; column++)
-			{
-				const uint8_t pixel_value_sprite = row.take();
-				const int16_t offset = base_offset + (sprite_flip_x ? 7 - column : column);
-
-				if (pixel_value_sprite == 0 ||
-					offset < 0 || offset >= 8)
-				{
-					continue;
-				}
-
-				const uint8_t index =
-					(ppu_pixel_fifo_cursor + offset) % 16;
-
-				sprite_fifo_data& pixel = ppu_sprite_fifo[index];
-
-				// DMG OBJ priority: smaller X, then smaller OAM index.
-				if (pixel.color == 0 ||
-					sprite_x < pixel.sprite_x ||
-					(sprite_x == pixel.sprite_x &&
-						oam_id < pixel.oam_id))
-				{
-					pixel.color = pixel_value_sprite;
-					pixel.palette = sprite_uses_palette_1;
-					pixel.bg_priority = sprite_bg_priority;
-					pixel.sprite_x = sprite_x;
-					pixel.oam_id = oam_id;
-				}
-			}
-
-			ppu_oam_buffer[ppu_oam_sprite_fetcher_index].drawn = true;
-
-			ppu_fetcher_restore_bg_state();
-
-			ppu_fetcher_sprite_active = false;
-
-			ppu_trace("OBJ_END", "OAM=%u OAMX=%u",
-				static_cast<unsigned>(
-					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id / 4),
-				static_cast<unsigned>(ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x));
-		}
-		else if (ppu_pixel_fifo_occupancy == 0)
-		{
-			// A disabled window can insert a blank pixel
-			// when its X comparison coincides with an empty FIFO.
-			if (ppu_window_y_triggered &&
-				!LCDC_WINDOW_ENABLE &&
-				!ppu_window_blank_suppressed &&
-				ppu_shifter_pixel_x ==
-				(int16_t)ppu_lcd_registers->wx - 7)
-			{
-				ppu_pixel_fifo[ppu_pixel_fifo_cursor].color = 0;
-				ppu_pixel_fifo[ppu_pixel_fifo_cursor].from_sprite = false;
+		ppu_pixel_fifo[ppu_pixel_fifo_cursor].color = 0;
+		ppu_pixel_fifo[ppu_pixel_fifo_cursor].from_sprite = false;
 #if CORE_RENDER_PPU_DEBUG
-				ppu_debug_fifo_sources[ppu_pixel_fifo_cursor] = ppu_debug_source::blank;
+		ppu_debug_fifo_sources[ppu_pixel_fifo_cursor] = ppu_debug_source::blank;
 #endif
 
-				ppu_pixel_fifo_occupancy = 1;
+		ppu_pixel_fifo_occupancy = 1;
 
-				// Retain the completed tile until the inserted
-				// pixel has been consumed by the shifter.
-				return;
-			}
-
-			ppu_tile_row row(ppu_fetcher_tile_data[0], ppu_fetcher_tile_data[1]);
-			// The FIFO is empty and no clock or consumer runs during
-			// insertion. Publish its new occupancy after all eight slots.
-			const uint8_t cursor = ppu_pixel_fifo_cursor;
-			for (uint8_t column = 0; column < 8; column++)
-			{
-				const uint8_t index = (cursor + column) % 16;
-				ppu_pixel_fifo[index].color = row.take();
-
-				ppu_pixel_fifo[index].from_sprite = false;
-#if CORE_RENDER_PPU_DEBUG
-				ppu_debug_fifo_sources[index] = ppu_fetcher_window_pixels
-					? ppu_debug_source::window : ppu_debug_source::bg;
-#endif
-
-			}
-			ppu_pixel_fifo_occupancy = 8;
-
-			if (ppu_fetcher_internal_x_pos <= 1)
-			{
-				ppu_trace("BG_PUSH", "TILE=%02X FIRST=%u",
-					static_cast<unsigned>(ppu_fetcher_tile_no),
-					static_cast<unsigned>(
-						ppu_fetcher_first_scanline_steps));
-			}
-
-			ppu_fetcher_internal_clock = 0;
-
-			if (!ppu_fetcher_first_scanline_steps)
-				ppu_fetcher_internal_x_pos++;
-			else
-				ppu_fetcher_first_scanline_steps = false;
-		}
+		// Retain the completed tile until the inserted
+		// pixel has been consumed by the shifter.
+		return;
 	}
+
+	const ppu_tile_row row(ppu_fetcher_tile_data[0], ppu_fetcher_tile_data[1]);
+	// Copy complete groups into the empty ring; neither the
+	// shifter nor a clock callback runs during insertion.
+	const uint8_t cursor = ppu_pixel_fifo_cursor;
+	ppu_fetcher_copy_bg_group(cursor, uint8_t(row.pixels));
+	ppu_fetcher_copy_bg_group((cursor + 4) & 15, uint8_t(row.pixels >> 8));
+#if CORE_RENDER_PPU_DEBUG
+	const auto source = ppu_fetcher_window_pixels
+		? ppu_debug_source::window : ppu_debug_source::bg;
+	for (unsigned i = 0; i < 8; ++i)
+		ppu_debug_fifo_sources[(cursor + i) & 15] = source;
+#endif
+	ppu_pixel_fifo_occupancy = 8;
+
+	if (ppu_fetcher_internal_x_pos <= 1)
+	{
+		ppu_trace("BG_PUSH", "TILE=%02X FIRST=%u",
+			static_cast<unsigned>(ppu_fetcher_tile_no),
+			static_cast<unsigned>(
+				ppu_fetcher_first_scanline_steps));
+	}
+
+	ppu_fetcher_internal_clock = 0;
+
+	if (!ppu_fetcher_first_scanline_steps)
+		ppu_fetcher_internal_x_pos++;
+	else
+		ppu_fetcher_first_scanline_steps = false;
+}
+
+// Only data captures and completed FIFO rows need the full data path.
+// Leave the idle/held phases at the caller's clock aperture.
+static void ppu_fetcher_bg_data(unsigned phase)
+{
+    if (phase == 2)
+        ppu_fetcher_read_bg_map();
+    else if (phase == 4)
+    {
+        ppu_fetcher_sample_bg_plane_address();
+        ppu_fetcher_read_bg_plane(false);
+    }
+    else
+    {
+        // OBJ may have interrupted an already driven BG high address.
+        if (!ppu_bg_high_address_held.take())
+            ppu_fetcher_sample_bg_plane_address();
+        ppu_fetcher_read_bg_plane(true);
+        if (ppu_pixel_fifo_occupancy == 0)
+            ppu_fetcher_push_bg();
+    }
+}
+
+static inline void ppu_fetcher_step_bg()
+{
+    const unsigned phase = ppu_fetcher_internal_clock;
+    if (phase >= 6)
+    {
+        if (ppu_pixel_fifo_occupancy == 0)
+            ppu_fetcher_push_bg();
+        return;
+    }
+    ppu_fetcher_internal_clock = phase + 1;
+    // Phase numbers before the current dot clocks.
+    if (phase == 2)
+        return;
+    if (phase == 0)
+        ppu_fetcher_begin_bg_map();
+    else if (phase == 4)
+        ppu_fetcher_sample_bg_plane_address();
+    else
+        ppu_fetcher_bg_data(phase + 1);
+}
+
+static inline void ppu_fetcher_step_obj()
+{
+    const unsigned phase = ppu_fetcher_internal_clock;
+    if (phase < 6)
+    {
+        ppu_fetcher_internal_clock = phase + 1;
+        if (!(phase & 1))
+            return;
+        if (phase == 1)
+        {
+            ppu_fetcher_read_obj_attributes();
+            return;
+        }
+        if (phase == 3)
+        {
+            ppu_fetcher_read_obj_plane(false);
+            return;
+        }
+        ppu_fetcher_read_obj_plane(true);
+    }
+    ppu_fetcher_push_obj();
+}
+
+static inline void ppu_fetcher_step(const bool sprite_fetch)
+{
+    if (sprite_fetch)
+        ppu_fetcher_step_obj();
+    else
+        ppu_fetcher_step_bg();
 }
 
 void ppu_fetcher_tick()
