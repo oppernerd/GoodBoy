@@ -390,7 +390,7 @@ void cpu_tick()
                     cpu_current_op_code = memory_bus_read(cpu_registers.pc);
                     if (cpu_decode_fetched_opcode(cpu_mcycle_window{ cpu_machine_cycle_clocks }))
                         cpu_finish_instruction();
-                    if (!cpu_crashed && cpu_halt_count != 1)
+                    if (!cpu_crashed && cpu_halt_count != 1 && interrupt_master_enable)
                         interrupt_service_routine();
                 }
             }
@@ -418,7 +418,7 @@ void cpu_tick()
 		debug_log_close_file();
 	}
 
-	if (!cpu_crashed && cpu_halt_count != 1)
+	if (!cpu_crashed && cpu_halt_count != 1 && interrupt_master_enable)
 	{
 		interrupt_service_routine();
 	}

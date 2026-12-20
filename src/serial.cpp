@@ -14,6 +14,7 @@ static bool serial_transfer_active = false;
 static constexpr uint8_t serial_byte_bits = 8;
 static uint8_t serial_bits_remaining = serial_byte_bits;
 // DMG serial clock: toggle on every falling edge of internal DIV bit 7.
+using serial_divider = clock_ripple_counter<8>;
 static clock_level_latch serial_clock(true);
 
 static serial_exchange_bit_callback serial_exchange = nullptr;
@@ -130,24 +131,32 @@ uint16_t serial_clocks_until_internal_edge()
 {
     if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
         return 0;
-    using serial_divider = clock_ripple_counter<8>;
     const uint16_t until_toggle = serial_divider::clocks_until_wrap(timer_internal_sysclk);
     return until_toggle + (serial_clock.level() ? 0 : serial_divider::mask + 1);
+}
+
+static void serial_toggle_clock()
+{
+    if (serial_clock.sample_falling(!serial_clock.level()))
+        serial_internal_falling_edge();
 }
 
 static void serial_on_div_change(uint16_t previous, uint16_t current)
 {
     // DIV writes (including STOP) can also produce this falling edge.
-    if (clock_falling_edge(previous & 0x80, current & 0x80) &&
-        serial_clock.sample_falling(!serial_clock.level()))
-        serial_internal_falling_edge();
+    if (clock_falling_edge(previous & 0x80, current & 0x80))
+        serial_toggle_clock();
 }
 
 void serial_advance_clocks()
 {
-    // Called after the timer's normal T-clock increment, as before.
-    const uint16_t current = timer_internal_sysclk;
-    serial_on_div_change(static_cast<uint16_t>(current - 1), current);
+    // On an ordinary divider increment the bit-7 falling edge is
+    // exactly the low-byte wrap. Preserve the free-running serial
+    // latch even with no active transfer or with external clock selected.
+    if (timer_internal_sysclk & serial_divider::mask)
+        return;
+
+    serial_toggle_clock();
 }
 
 void serial_on_div_reset(uint16_t previous)

@@ -33,6 +33,9 @@ static inline uint8_t interrupt_request_pins()
 static inline void interrupt_refresh_request_latch()
 {
     // IF/IE change the input pins, not the clock opening the latch.
+    // The closed latch retains its data, so it need not decode the pins.
+    if (!cpu_irq_request.is_open())
+        return;
     cpu_irq_request.drive(interrupt_request_pins());
 }
 
@@ -80,10 +83,12 @@ void interrupt_raise_flag(uint8_t flag)
 
 void interrupt_drive_stat(bool level)
 {
-    const bool rising = clock_rising_edge(interrupt_stat_signal, level);
-    // The pin remains high even if IF is cleared or ACK is asserted.
+    // A held pin produces no new IF clock. This is independent of
+    // the IF value and of an asserted CPU acknowledge.
+    if (level == interrupt_stat_signal)
+        return;
     interrupt_stat_signal = level;
-    if (rising)
+    if (level)
         interrupt_raise_flag(INTERRUPT_FLAG_STAT);
 }
 
@@ -211,7 +216,9 @@ void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
 
 void interrupt_service_routine()
 {
-    if (cpu_halt_count == 2)
+    // With IME clear, only an actually halted CPU can be affected by
+    // pending requests here. Keep HALT's independent wake path live.
+    if (cpu_halt_count == 2 || (!interrupt_master_enable && cpu_halt_count != 1))
         return;
 
     const uint8_t pending = interrupt_request_pins();

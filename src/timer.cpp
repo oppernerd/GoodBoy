@@ -10,7 +10,11 @@ static clock_level_latch timer_previous_msb;
 
 extern uint8_t cpu_halt_count;
 
-const uint16_t timer_tac_edge_bits[4] = { 9, 3, 5, 7 };
+// Every selected divider tap is at or above bit 3. On consecutive
+// oscillator ticks, the fastest possible falling edge is its wrap.
+static constexpr unsigned timer_fastest_tap = 3;
+using timer_fastest_divider = clock_ripple_counter<timer_fastest_tap + 1>;
+const uint16_t timer_tac_edge_bits[4] = { 9, timer_fastest_tap, 5, 7 };
 gb_timer_registers* timer_registers = (gb_timer_registers*)(memory + 0xFF04);
 uint16_t timer_internal_sysclk = 0;
 
@@ -47,6 +51,11 @@ void timer_tick_tima()
 static inline void timer_sample_reload()
 {
 	const bool high = (timer_registers->timer_tima & 0x80) != 0;
+	// NYDU holds its sampled level if the input is unchanged and
+	// MOBA is not driving a reload. Do not gate this on TAC enable:
+	// a pending overflow has to finish even after the timer is stopped.
+	if (!timer_reload_cycle.level() && timer_previous_msb.level() == high)
+		return;
 	const bool reload = clock_falling_edge(timer_previous_msb.level(), high);
 	timer_previous_msb.sample(high && !timer_reload_cycle.level());
 	timer_reload_cycle.sample(reload);
@@ -85,6 +94,12 @@ static inline void timer_tick()
 	const uint16_t prev_sysclk = timer_internal_sysclk;
 
 	timer_internal_sysclk = clock_ripple_counter<16>::next(timer_internal_sysclk);
+
+	// Neither DIV's upper byte nor any TAC falling edge can change
+	// away from this boundary on an ordinary increment. DIV and TAC
+	// register writes still drive the general input-edge path directly.
+	if (timer_internal_sysclk & timer_fastest_divider::mask)
+		return;
 
 	timer_check_clock_edges(prev_sysclk);
 }
