@@ -176,7 +176,15 @@ static void cpu_execute_cycle_plan(const uint16_t addr,
     clock_event_cursor<cpu_cycle_event> internal(events, count, tail);
     // Bus commit precedes CPU-internal sampling at a shared boundary.
     clock_execute_joined_events(cpu_machine_cycle_clocks + tail,
-        bus, [&](const cpu_bus_write_event& e) { memory_bus_write(addr, e.value); },
+        bus, [&](const cpu_bus_write_event& e) {
+            if (e.value.observe)
+            {
+                if (!dma_cpu_bus_blocked(addr))
+                    e.value.observe(e.value.value);
+            }
+            else
+                memory_bus_write(addr, e.value.value);
+        },
         internal, [&](const cpu_cycle_event& e) { e.action(context); });
 }
 

@@ -127,9 +127,18 @@ uint8_t memory_bus_execute_read_aperture(uint16_t addr,
 }
 
 // CPU write timing is described by bus events, not by CPU instructions.
-// Each event is a bus value committed at an explicit clock/phase boundary.
+// Each event commits a bus value or observes it at a destination pin,
+// at an explicit clock/phase boundary. Observations do not repeat I/O writes.
 // A plan can begin at the retained fetch tail or at the normal M-cycle start.
-using cpu_bus_write_event = clock_value_event<uint8_t>;
+struct cpu_bus_write_data
+{
+    uint8_t value;
+    void (*observe)(uint8_t);
+    constexpr cpu_bus_write_data(uint8_t value = 0,
+        void (*observe)(uint8_t) = nullptr)
+        : value(value), observe(observe) {}
+};
+using cpu_bus_write_event = clock_value_event<cpu_bus_write_data>;
 
 struct cpu_bus_write_plan
 {

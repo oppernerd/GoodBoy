@@ -177,6 +177,8 @@ bool ppu_fetcher_sprite_active = false;
 uint8_t ppu_oam_sprite_fetcher_index = 0;
 uint8_t ppu_fetcher_tile_no = 0;
 static uint8_t ppu_fetcher_sprite_flags = 0;
+// The high-plane address survives a BG fetch suspended at phase five.
+static clock_pulse_latch ppu_bg_high_address_held;
 bool ppu_fetcher_window_pixels = false;
 uint8_t ppu_fetcher_internal_x_pos = 0;
 uint8_t ppu_fetcher_window_line_counter = 0xFF;
@@ -446,7 +448,7 @@ void ppu_set_lcd_mode(uint8_t new_mode);
 void ppu_fetcher_reset();
 void extract_palette(uint16_t address, uint8_t* palette);
 void ppu_check_stat_signal();
-static void ppu_fetcher_try_cancel_obj();
+static void ppu_fetcher_try_cancel_obj(bool write_aperture = true);
 
 // Temporary pixel-timing instrumentation. Set to 0 to compile it out.
 #ifndef CORE_PPU_PIXEL_TRACE
@@ -538,70 +540,92 @@ void ppu_trace_cpu_event(const char* event)
 
 // The chip's palette banks feed combinational decode/mux gates
 // (nelo, waly, mufa -> pero -> remy -> LD0, and LD1).
-// Model the independent LCD sampling phase, not an OR of old/new
-// palette register contents. This is a dot-domain approximation.
+// Keep the LCD sampling phase separate from the CPU-visible register.
+// A bounded, empirical palette-write transient is modeled below. The
+// exact electrical LH5077 input aperture has not been reverse engineered.
 struct lcd_palette_sample_data
 {
-    uint16_t screen_index;
-    uint16_t addr;
-    uint8_t color;
+    ppu_output_latch_data pixel;
+    bool bg_enable, obj_enable;
+#if CORE_RENDER_PPU_DEBUG
+    ppu_debug_source source;
+#endif
 };
 static clock_data_latch<lcd_palette_sample_data> lcd_palette_sample;
+struct palette_transition { uint16_t addr; uint8_t bits; };
+static clock_data_latch<palette_transition> lcd_palette_transition;
+static palette_transition active_palette_transition = {};
+// Per-bank write history is scoped to the current LCD line transfer.
+// This models a history-dependent receiver aperture empirically, not a
+// confirmed transistor-level property of the LH5077 column driver.
+static clock_pulse_bank lcd_palette_line_writes;
+
+// XYMO's LCDC.2 output feeds FUFO/GEJY and GOVU on the OBJ
+// row/address path directly. Its receiving aperture can observe the
+// transparent write before the other LCDC consumers on this dot.
+static clock_retained_latch<bool> ppu_obj_size_pin;
+
+// AROR (OBJ enable) gates the transfer and shifter separately from the
+// CPU-visible LCDC register and the LCD output's pixel priority mux.
+static clock_retained_latch<bool> ppu_obj_enable_pin;
+static void ppu_sample_obj_pins(uint8_t value)
+{
+    ppu_obj_enable_pin.sample((value & 0x02) != 0);
+    ppu_obj_size_pin.sample((value & 0x04) != 0);
+}
+
 
 static inline void ppu_sample_palette_output()
 {
     lcd_palette_sample_data sample;
     if (!lcd_palette_sample.take(sample))
         return;
-
-    const uint8_t shade = sample.addr
-        ? (memory[sample.addr] >> (sample.color * 2)) & 3
-        : 0;
-    frame_pixels[sample.screen_index] = shade;
+    const auto& pixel = sample.pixel;
+    // The LCD samples its first pixel on falling ST, whereas ordinary
+    // pixels use falling CP. Keep the FIFO pixel until that aperture;
+    // the first sample observes the live BG/OBJ mux pins.
+    const bool first_pixel = pixel.screen_index % LCD_PIXELS_WIDTH == 0;
+    const bool bg_enable = first_pixel ? LCDC_BG_WINDOW_ENABLE : sample.bg_enable;
+    const bool obj_enable = first_pixel ? LCDC_SPRITE_ENABLE : sample.obj_enable;
+    const uint8_t bg_color = bg_enable ? pixel.bg_color : 0;
+    const auto& obj = pixel.obj;
+    const bool use_sprite = obj_enable && obj.color != 0 &&
+        (!obj.bg_priority || bg_color == 0);
+    const uint16_t addr = use_sprite ? (obj.palette ? 0xFF49 : 0xFF48) :
+        (bg_enable ? 0xFF47 : 0);
+    const uint8_t color = use_sprite ? obj.color : bg_color;
+    const uint8_t palette = addr == 0 ? 0 :
+        (active_palette_transition.addr == addr ?
+            active_palette_transition.bits : memory[addr]);
+    const uint8_t shade = addr ? (palette >> (color * 2)) & 3 : 0;
+    frame_pixels[pixel.screen_index] = shade;
 #if CORE_RENDER_PPU_DEBUG
-    ppu_debug_frame[sample.screen_index].shade = shade;
+    ppu_debug_frame[pixel.screen_index].shade = shade;
+    ppu_debug_frame[pixel.screen_index].source = use_sprite ? ppu_debug_source::obj :
+        (bg_enable ? sample.source : ppu_debug_source::blank);
 #endif
 #if CORE_PPU_PIXEL_TRACE
-    const unsigned out_x = sample.screen_index % LCD_PIXELS_WIDTH;
-    const unsigned out_y = sample.screen_index / LCD_PIXELS_WIDTH;
+    const unsigned out_x = pixel.screen_index % LCD_PIXELS_WIDTH;
+    const unsigned out_y = pixel.screen_index / LCD_PIXELS_WIDTH;
     if (out_x == 0 || out_x == LCD_PIXELS_WIDTH - 1 ||
         shade != ppu_trace_previous_shade)
         ppu_trace("PIXEL", "OUT_X=%u OUT_Y=%u SH=%u PAL=%04X COL=%u",
             out_x, out_y, static_cast<unsigned>(shade),
-            static_cast<unsigned>(sample.addr), static_cast<unsigned>(sample.color));
+            static_cast<unsigned>(addr), static_cast<unsigned>(color));
     ppu_trace_previous_shade = shade;
 #endif
 }
 
-// Resolve the LCDC/OBJ priority at the FIFO-output phase. The live
-// palette value is sampled independently when the LCD clock consumes it.
 static void ppu_output_latch_tick()
 {
-	ppu_output_latch_data pixel;
-	if (!ppu_output_latch.take(pixel))
-		return;
-
-	const uint8_t bg_color = LCDC_BG_WINDOW_ENABLE
-		? pixel.bg_color : 0;
-
-	const sprite_fifo_data& obj = pixel.obj;
-
-	const bool use_sprite =
-		LCDC_SPRITE_ENABLE &&
-		obj.color != 0 &&
-		(!obj.bg_priority || bg_color == 0);
-
-    lcd_palette_sample.capture({ pixel.screen_index,
-        uint16_t(use_sprite ? (obj.palette ? 0xFF49 : 0xFF48) :
-            (LCDC_BG_WINDOW_ENABLE ? 0xFF47 : 0)),
-        uint8_t(use_sprite ? obj.color : bg_color) });
-
+    ppu_output_latch_data pixel;
+    if (!ppu_output_latch.take(pixel))
+        return;
+    lcd_palette_sample.capture({ pixel, bool(LCDC_BG_WINDOW_ENABLE), bool(LCDC_SPRITE_ENABLE)
 #if CORE_RENDER_PPU_DEBUG
-    // Capture source now; the LCD sample phase supplies the shade.
-    ppu_debug_frame[pixel.screen_index].source =
-        use_sprite ? ppu_debug_source::obj :
-        (LCDC_BG_WINDOW_ENABLE ? ppu_debug_latch_source : ppu_debug_source::blank);
+        , ppu_debug_latch_source
 #endif
+    });
 }
 
 static void ppu_init_boot_vram()
@@ -667,8 +691,12 @@ static void ppu_init_boot_vram()
 
 void ppu_init()
 {
+    ppu_bg_high_address_held.clear();
 	ppu_output_latch = {};
 	lcd_palette_sample = {};
+    lcd_palette_transition = {};
+    active_palette_transition = {};
+    lcd_palette_line_writes = {};
 	memset(frame_pixels, 0,
 		LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT);
 
@@ -686,6 +714,9 @@ void ppu_reset()
 #endif
 	ppu_output_latch = {};
 	lcd_palette_sample = {};
+    lcd_palette_transition = {};
+    active_palette_transition = {};
+    lcd_palette_line_writes = {};
 
 #if CORE_PPU_PIXEL_TRACE
 	ppu_trace_frame = 0;
@@ -699,6 +730,7 @@ void ppu_reset()
 	ppu_post_boot_vblank_tail = true;
 
 	ppu_lcd_registers->control = 0x91;
+    ppu_sample_obj_pins(ppu_lcd_registers->control);
 	ppu_lcd_registers->status = 0x85;
 	ppu_lcd_registers->ly = 0;
 	ppu_lcd_registers->lyc = 0;
@@ -948,6 +980,9 @@ static void ppu_advance_mode_signals()
             uint8_t(ppu_lcd_registers->ly + 1);
         dmg_modes.vbl = (next_vertical & 0x90) == 0x90;
         dmg_modes.vclk = true;
+        // CPL is driven by VCLK through KASA/KAHE/KYMO. Begin a new
+        // palette observation interval at the existing line-latch phase.
+        lcd_palette_line_writes = {};
         dmg_modes.events.schedule(ppu_mode_event::hreset_fall, 1);
         dmg_modes.events.schedule(ppu_mode_event::nype_rise, 2);
         dmg_modes.events.schedule(ppu_mode_event::vclk_end, 4);
@@ -988,6 +1023,8 @@ void ppu_advance_clocks()
 
 
 	++ppu_total_clocks;
+    active_palette_transition = {};
+    lcd_palette_transition.take(active_palette_transition);
 
 	ppu_sample_palette_output();
 
@@ -1360,6 +1397,19 @@ static bool ppu_lcdc_obj_disable_early()
 	return ppu_obj_fetch_interruptible() || ppu_lcdc_first_pixel();
 }
 
+// Observe the decoded LCDC OBJ pins without replaying the register write.
+static void ppu_observe_obj_gate(uint8_t value)
+{
+    ppu_sample_obj_pins(value);
+    if (!ppu_obj_enable_pin.level() && ppu_fetcher_sprite_active)
+    {
+        // This gate observation precedes the renderer step. Releasing
+        // it does not put the horizontal counter in the *late* write
+        // aperture; WODU must retain its normal terminal phase.
+        ppu_fetcher_try_cancel_obj(false);
+    }
+}
+
 // LCD register sampling policy. The CPU executes the returned events;
 // it does not need to know why the PPU observes these phases.
 bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
@@ -1389,6 +1439,29 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 		!(addr >= 0xFF47 && addr <= 0xFF49) &&
 		addr != 0xFF4A && addr != 0xFF4B)
 		return false;
+    const uint8_t lcdc_change = ppu_lcd_registers->control ^ value;
+    // XOFO enables the sampled PYCO/NUNU match before NOPA's next
+    // evaluation. Falling enable still follows the fetch cancellation path.
+    if (lcdc_data && (lcdc_change & 0xA0) == 0x20 && (value & 0x20))
+    {
+        plan = cpu_bus_write_plan::commit({ 3, clock_phase::after_timer }, value);
+        return true;
+    }
+
+    const bool obj_alignment_disable = LCDC_ENABLE_LCD && LCDC_SPRITE_ENABLE &&
+        !(value & 0x02) && ppu_obj_fetch_interruptible() &&
+        ppu_fetcher_sprite_alignment_clocks != 0;
+    if (lcdc_data && ((lcdc_change & 0x84) == 0x04 || obj_alignment_disable))
+    {
+        // Quantize the direct OBJ pins to an observation inside T3;
+        // retire the complete CPU-visible LCDC write at its old edge.
+        // Do not write a synthetic partial LCDC or replay its side effects.
+        plan = cpu_bus_write_plan::transition(
+            cpu_bus_write_event::at({ 3, clock_phase::after_timer },
+                { value, ppu_observe_obj_gate }),
+            cpu_bus_write_event::at({ 3 }, value));
+        return true;
+    }
 	plan = cpu_bus_write_plan::commit({ 3 }, value);
 	return true;
 }
@@ -1421,9 +1494,9 @@ void ppu_on_lcd_control_write(const uint8_t value)
         ppu_window_terminal_latch = false;
         ppu_window_reselected_before_hreset = false;
     }
-    // A rising enable can select a still-sampled WXY match before
-    // NUNU is replaced. Do not compare the already advanced X again.
-    else if (ppu_window_nunu_match && !LCDC_WINDOW_ENABLE &&
+    // A rising enable observes the retained PYCO comparison before
+    // the next NUNU evaluation. Do not compare the advanced X again.
+    else if (ppu_window_previous_match && !LCDC_WINDOW_ENABLE &&
         !ppu_wx_changed && !ppu_fetcher_window_pixels &&
         LCDS_PPU_MODE == LCDS_MODE_3_DRAWING &&
         ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6)
@@ -1455,6 +1528,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
         }
     }
     ppu_lcd_registers->control = value;
+    ppu_sample_obj_pins(value);
     if (!prev_obj_enabled && LCDC_SPRITE_ENABLE && prev_lcd_enabled &&
         LCDC_ENABLE_LCD && LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
         ppu_clocks.obj_enable_rise.sample();
@@ -1491,6 +1565,9 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	// or pending STAT source / frame-start handoff.
 	ppu_output_latch = {};
 	lcd_palette_sample = {};
+    lcd_palette_transition = {};
+    active_palette_transition = {};
+    lcd_palette_line_writes = {};
 	ppu_final_vblank_line = false;
 	ppu_post_boot_vblank_tail = false;
 
@@ -1588,7 +1665,18 @@ void ppu_on_palette_write(const uint16_t addr, const uint8_t value)
 
 	memory[addr] = value;
 
-	// Update the normal palette lookup table.
+    if (LCDC_ENABLE_LCD && addr >= 0xFF47 && addr <= 0xFF49)
+    {
+        const uint8_t bank = uint8_t(1u << (addr - 0xFF47));
+        // First write: observe the new register value. Later changes in
+        // this line can leave the old and new decode active for one sample.
+        if (LCDS_PPU_MODE == LCDS_MODE_3_DRAWING && previous_value != value &&
+            (lcd_palette_line_writes.pending() & bank))
+            lcd_palette_transition.capture({addr, uint8_t(previous_value | value)});
+        lcd_palette_line_writes.set(bank);
+    }
+
+    // Update the normal palette lookup table.
 	ppu_on_palette_write(addr);
 
 }
@@ -1704,7 +1792,7 @@ void ppu_oam_search_tick()
 		memory + OBJECT_ATTRIBUTE_ADDRESS;
 
 	const uint8_t sprite_height =
-		LCDC_SPRITE_SIZE ? 16 : 8;
+		ppu_obj_size_pin.level() ? 16 : 8;
 
 	const uint8_t attribute_data_index =
 		ppu_oam_search_index * 4;
@@ -1755,6 +1843,7 @@ static uint8_t ppu_get_sprite_alignment_penalty(
 
 void ppu_fetcher_reset()
 {
+    ppu_bg_high_address_held.clear();
     ppu_horizontal.reset();
     ppu_clocks.obj_enable_rise.clear();
 	ppu_fetcher_sprite_active = false;
@@ -1795,6 +1884,7 @@ static void ppu_fetcher_save_bg_state()
 
 static void ppu_fetcher_restore_bg_state()
 {
+    ppu_bg_high_address_held.sample(ppu_fetcher_saved_bg_clock == 5);
 	ppu_fetcher_internal_clock =
 		ppu_fetcher_saved_bg_clock;
 
@@ -1813,7 +1903,7 @@ static void ppu_fetcher_restore_bg_state()
 // the sampled OBJ transfer request. Release the held shifter edge
 // at the write aperture, even when the final transfer is committed.
 // During alignment the live fetcher state still belongs to BG.
-static void ppu_fetcher_try_cancel_obj()
+static void ppu_fetcher_try_cancel_obj(bool write_aperture)
 {
 	if (!ppu_fetcher_sprite_active)
 		return;
@@ -1856,7 +1946,7 @@ static void ppu_fetcher_try_cancel_obj()
 
 	// Already elapsed alignment/transfer clocks remain elapsed.
 	// Release only the deferred pixel edge, not another oscillator tick.
-	ppu_shifter_tick(true);
+	ppu_shifter_tick(write_aperture);
 }
 
 // Advance the selected fetcher once. The shared clock is held at
@@ -1868,10 +1958,11 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 	if (advance)
 		ppu_fetcher_internal_clock++;
 
-	// Return to BG fetching at the beginning of a new
-	// tile fetch when the window has been disabled.
+	// The window/BG map select can change until the map address/data
+    // capture (phase two). Do not complete another window tile using
+    // a selection that was deasserted before that capture.
 	if (!sprite_fetch && advance &&
-		ppu_fetcher_internal_clock == 1 &&
+		ppu_fetcher_internal_clock <= 2 &&
 		ppu_fetcher_window_pixels &&
 		!LCDC_WINDOW_ENABLE)
 	{
@@ -1903,13 +1994,21 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 			: (LCDC_BG_TILE_MAP_SELECT ? 0x9C00 : 0x9800) +
 				32 * (ppu_fetcher_bg_y / 8);
 	}
-	if (!sprite_fetch && advance &&
-		(ppu_fetcher_internal_clock == 4 ||
-		 ppu_fetcher_internal_clock == 6))
-	{
-		ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_lcd_registers->scy);
-		ppu_fetcher_bg_tileset = LCDC_TILE_DATA_SELECT;
-	}
+	if (!sprite_fetch && advance)
+    {
+        // Preserve the address already driven before OBJ takes the VRAM bus.
+        // On resumption the high data capture uses that in-flight address.
+        if (ppu_fetcher_internal_clock == 1)
+            ppu_bg_high_address_held.clear();
+
+        const bool held = ppu_fetcher_internal_clock == 6 && ppu_bg_high_address_held.take();
+        if (ppu_fetcher_internal_clock == 4 || ppu_fetcher_internal_clock == 5 ||
+            (ppu_fetcher_internal_clock == 6 && !held))
+        {
+            ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_lcd_registers->scy);
+            ppu_fetcher_bg_tileset = LCDC_TILE_DATA_SELECT;
+        }
+    }
 
 	if (advance && ppu_fetcher_internal_clock == 2)
 	{
@@ -1949,7 +2048,7 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 		{
 			const uint8_t* tile_data = memory + 0x8000;
 
-			const bool sprite_size_16 = LCDC_SPRITE_SIZE;
+			const bool sprite_size_16 = ppu_obj_size_pin.level();
 
 			const uint8_t tile_index =
 				sprite_size_16
@@ -2079,7 +2178,7 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 			ppu_trace("OBJ_END", "OAM=%u OAMX=%u",
 				static_cast<unsigned>(
 					ppu_oam_buffer[ppu_oam_sprite_fetcher_index].oam_id / 4),
-				static_cast<unsigned>(sprite->pos_x));
+				static_cast<unsigned>(ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x));
 		}
 		else if (ppu_pixel_fifo_occupancy == 0)
 		{
@@ -2223,7 +2322,7 @@ void ppu_shifter_tick(bool write_aperture)
 
     // AROR removes the OBJ match from the VYBO/TYFA pixel gate
     // even if the transfer request is still in its final phase.
-	if (ppu_fetcher_sprite_active && LCDC_SPRITE_ENABLE)
+	if (ppu_fetcher_sprite_active && ppu_obj_enable_pin.level())
 		return;
 
 	if (ppu_pixel_fifo_occupancy == 0)
@@ -2324,7 +2423,7 @@ void ppu_shifter_tick(bool write_aperture)
 	}
 
 	// Sprite fetching.
-	if (LCDC_SPRITE_ENABLE && ppu_oam_buffer_count > 0)
+	if (ppu_obj_enable_pin.level() && ppu_oam_buffer_count > 0)
 	{
 		for (uint8_t i = 0; i < ppu_oam_buffer_count; i++)
 		{
