@@ -274,12 +274,28 @@ struct sprite_fifo_data
 // Experimental one-dot LCD output stage. Disable for a timing-neutral A/B test.
 static constexpr bool ppu_delay_pixel_output = true;
 
+#if CORE_RENDER_PPU_DEBUG
+enum class ppu_debug_source : uint8_t;
+#endif
+
+// Arbitration metadata (sprite X and OAM index) belongs to the OBJ FIFO,
+// not the LCD output stages. Both stages carry the same compact signals;
+// the enable pins and debug source are sampled only at the second stage.
 struct ppu_output_latch_data
 {
 	uint16_t screen_index;
-	uint8_t bg_color;
-	sprite_fifo_data obj;
+	uint8_t bg_color : 2;
+	uint8_t obj_color : 2;
+	uint8_t obj_palette : 1;
+	uint8_t obj_bg_priority : 1;
+	uint8_t bg_enable : 1;
+	uint8_t obj_enable : 1;
+#if CORE_RENDER_PPU_DEBUG
+	ppu_debug_source source;
+#endif
 };
+static_assert(sizeof(ppu_output_latch_data) == 4, "LCD signal payload must fit in four bytes");
+
 
 static clock_data_latch<ppu_output_latch_data> ppu_output_latch;
 // A horizontal edge coincident with an unselected WXY match remains
@@ -604,15 +620,7 @@ void ppu_trace_cpu_event(const char* event)
 // Keep the LCD sampling phase separate from the CPU-visible register.
 // A bounded, empirical palette-write transient is modeled below. The
 // exact electrical LH5077 input aperture has not been reverse engineered.
-struct lcd_palette_sample_data
-{
-    ppu_output_latch_data pixel;
-    bool bg_enable, obj_enable;
-#if CORE_RENDER_PPU_DEBUG
-    ppu_debug_source source;
-#endif
-};
-static clock_data_latch<lcd_palette_sample_data> lcd_palette_sample;
+static clock_data_latch<ppu_output_latch_data> lcd_palette_sample;
 struct palette_transition { uint16_t addr; uint8_t bits; };
 static clock_data_latch<palette_transition> lcd_palette_transition;
 static palette_transition active_palette_transition = {};
@@ -638,10 +646,9 @@ static void ppu_sample_obj_pins(uint8_t value)
 
 static inline void ppu_sample_palette_output()
 {
-    lcd_palette_sample_data sample;
-    if (!lcd_palette_sample.take(sample))
+    ppu_output_latch_data pixel;
+    if (!lcd_palette_sample.take(pixel))
         return;
-    const auto& pixel = sample.pixel;
     // The LCD samples its first pixel on falling ST, whereas ordinary
     // pixels use falling CP. Keep the FIFO pixel until that aperture;
     // the first sample observes the live BG/OBJ mux pins.
@@ -652,15 +659,14 @@ static inline void ppu_sample_palette_output()
     // This is a dot-domain approximation of the observed aperture,
     // not a measured propagation-delay model of the LCD receiver.
     const bool bg_enable = first_pixel ? LCDC_BG_WINDOW_ENABLE :
-        (LCDC_BG_WINDOW_ENABLE || sample.bg_enable);
-    const bool obj_enable = first_pixel ? LCDC_SPRITE_ENABLE : sample.obj_enable;
+        (LCDC_BG_WINDOW_ENABLE || pixel.bg_enable);
+    const bool obj_enable = first_pixel ? LCDC_SPRITE_ENABLE : pixel.obj_enable;
     const uint8_t bg_color = bg_enable ? pixel.bg_color : 0;
-    const auto& obj = pixel.obj;
-    const bool use_sprite = obj_enable && obj.color != 0 &&
-        (!obj.bg_priority || bg_color == 0);
-    const uint16_t addr = use_sprite ? (obj.palette ? 0xFF49 : 0xFF48) :
+    const bool use_sprite = obj_enable && pixel.obj_color != 0 &&
+        (!pixel.obj_bg_priority || bg_color == 0);
+    const uint16_t addr = use_sprite ? (pixel.obj_palette ? 0xFF49 : 0xFF48) :
         (bg_enable ? 0xFF47 : 0);
-    const uint8_t color = use_sprite ? obj.color : bg_color;
+    const uint8_t color = use_sprite ? pixel.obj_color : bg_color;
     const uint8_t palette = addr == 0 ? 0 :
         (active_palette_transition.addr == addr ?
             active_palette_transition.bits : memory[addr]);
@@ -669,7 +675,7 @@ static inline void ppu_sample_palette_output()
 #if CORE_RENDER_PPU_DEBUG
     ppu_debug_frame[pixel.screen_index].shade = shade;
     ppu_debug_frame[pixel.screen_index].source = use_sprite ? ppu_debug_source::obj :
-        (bg_enable ? sample.source : ppu_debug_source::blank);
+        (bg_enable ? pixel.source : ppu_debug_source::blank);
 #endif
 #if CORE_PPU_PIXEL_TRACE
     const unsigned out_x = pixel.screen_index % LCD_PIXELS_WIDTH;
@@ -688,11 +694,12 @@ static void ppu_output_latch_tick()
     ppu_output_latch_data pixel;
     if (!ppu_output_latch.take(pixel))
         return;
-    lcd_palette_sample.capture({ pixel, bool(LCDC_BG_WINDOW_ENABLE), bool(LCDC_SPRITE_ENABLE)
+    pixel.bg_enable = LCDC_BG_WINDOW_ENABLE;
+    pixel.obj_enable = LCDC_SPRITE_ENABLE;
 #if CORE_RENDER_PPU_DEBUG
-        , ppu_debug_latch_source
+    pixel.source = ppu_debug_latch_source;
 #endif
-    });
+    lcd_palette_sample.capture(pixel);
 }
 
 static void ppu_init_boot_vram()
@@ -2708,10 +2715,15 @@ void ppu_shifter_tick(bool write_aperture)
 #if CORE_RENDER_PPU_DEBUG
 		ppu_debug_latch_source = ppu_debug_fifo_sources[ppu_pixel_fifo_cursor];
 #endif
+		const auto& obj = ppu_sprite_fifo[ppu_pixel_fifo_cursor];
 		ppu_output_latch.capture({
 			uint16_t(ppu_lcd_registers->ly * LCD_PIXELS_WIDTH + ppu_shifter_pixel_x),
 			ppu_pixel_fifo[ppu_pixel_fifo_cursor].color,
-			ppu_sprite_fifo[ppu_pixel_fifo_cursor] });
+			obj.color, obj.palette, obj.bg_priority, 0, 0
+#if CORE_RENDER_PPU_DEBUG
+			, ppu_debug_source::unseen
+#endif
+		});
 
 		if (!ppu_delay_pixel_output)
 			ppu_output_latch_tick();
