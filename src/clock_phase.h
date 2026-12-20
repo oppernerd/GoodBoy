@@ -125,6 +125,80 @@ inline void clock_execute_at(uint8_t clocks, clock_position pos, Fire fire)
     });
 }
 
+// A partially elapsed fixed-length clock window. Moving its cursor never
+// replays completed clocks. Samples at an already reached boundary do
+// not issue an empty core advance. Only the owner chooses when to retain
+// the remaining clocks or finish the window.
+template<uint8_t Clocks>
+class clock_window
+{
+    static_assert(Clocks > 0 && Clocks < 0xff, "Invalid clock window length");
+    uint8_t elapsed;
+public:
+    static constexpr uint8_t length = Clocks;
+    explicit clock_window(uint8_t completed = 0) : elapsed(completed)
+    {
+        assert(completed <= Clocks);
+    }
+    uint8_t remaining() const { return Clocks - elapsed; }
+    void advance_to(uint8_t completed)
+    {
+        assert(completed >= elapsed && completed <= Clocks);
+        if (completed != elapsed)
+            core_advance_cpu_clocks(completed - elapsed);
+        elapsed = completed;
+    }
+    void finish() { advance_to(Clocks); }
+    template<typename Fire>
+    void sample_at(uint8_t completed, Fire fire)
+    {
+        advance_to(completed);
+        fire();
+    }
+};
+
+// Read-only event stream, optionally positioned after an elapsed prefix.
+// The event payload is still owned by the caller.
+template<typename Event>
+class clock_event_cursor
+{
+    const Event* events;
+    uint8_t count, index = 0, prefix;
+public:
+    clock_event_cursor(const Event* events, uint8_t count, uint8_t prefix = 0)
+        : events(events), count(count), prefix(prefix) {}
+    clock_position position() const
+    {
+        return index < count
+            ? clock_position{ events[index].clock, events[index].phase }.offset(prefix)
+            : clock_position::end();
+    }
+    const Event& take()
+    {
+        assert(index < count);
+        return events[index++];
+    }
+};
+
+// Merge two sorted event streams on one timeline. At a shared position,
+// consume one event from the first stream before one from the second.
+// Further coincident events repeat in that order. This also preserves
+// the core's bulk-advance boundaries between events.
+template<typename First, typename FirstFire, typename Second, typename SecondFire>
+inline void clock_execute_joined_events(uint8_t clocks, First& first, FirstFire first_fire,
+    Second& second, SecondFire second_fire)
+{
+    clock_execute_events(clocks, [&]() {
+        const auto a = first.position(), b = second.position();
+        return a.key() <= b.key() ? a : b;
+    }, [&](clock_position pos) {
+        if (first.position() == pos)
+            first_fire(first.take());
+        if (second.position() == pos)
+            second_fire(second.take());
+    });
+}
+
 // Local-domain phase storage. The owning peripheral explicitly supplies
 // the relevant clock edge; none of these helpers advances the CPU or
 // assumes that a fetcher, shifter and free-running oscillator share a gate.

@@ -10,6 +10,7 @@
 // Its final two clocks may be pending until the next CPU operation.
 // Complete those clocks before advancing ordinary execution cycles.
 // A count of zero still drains the pending fetch tail before a bus sample.
+static constexpr uint8_t cpu_machine_cycle_clocks = 4;
 void cpu_flush_pending_clocks();
 uint8_t cpu_read_pc_mcycle(const uint8_t mcycles = 1);
 void cpu_idu_mcycle(const uint16_t addr);
@@ -19,7 +20,7 @@ static inline void cpu_advance_mcycles(const uint8_t mcycles = 1)
     cpu_flush_pending_clocks();
 
     if (mcycles != 0)
-        core_advance_cpu_clocks(mcycles * 4);
+        core_advance_cpu_clocks(mcycles * cpu_machine_cycle_clocks);
 }
 
 // CPU-side read scheduling is shared with PC operand reads.

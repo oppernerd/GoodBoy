@@ -22,20 +22,38 @@ bool cpu_halt_bug = false;
 bool cpu_crashed = false;
 bool cpu_debug_instructions = false;
 
-// Experimental DMG LCD register write phase. Retain the final two
-// clocks of the already-sampled opcode fetch until the next operation.
-// False restores the original fully-advanced fetch and bus write phases.
+// DMG bus pipeline: retain the final two clocks of the already-sampled
+// opcode fetch until the next operation. The bus can overlap those clocks
+// with a phased write. A completed instruction cannot leave a tail pending.
 static constexpr bool cpu_early_ppu_write_phase = true;
-static uint8_t cpu_pending_fetch_clocks = 0;
-static bool cpu_halt_decode_pending = false;
+using cpu_mcycle_window = clock_window<cpu_machine_cycle_clocks>;
+// A zero count already means no deferred clocks. A retained count is
+// sufficient; there is no separate validity bit to maintain on every fetch.
+static clock_retained_latch<uint8_t> cpu_pending_fetch_clocks;
+static clock_pulse_latch cpu_halt_decode_pending;
+
+static uint8_t cpu_take_fetch_tail()
+{
+    const uint8_t clocks = cpu_pending_fetch_clocks.level();
+    cpu_pending_fetch_clocks.sample(0);
+    return clocks;
+}
+
+static void cpu_complete_read_window(cpu_mcycle_window window, bool retain_tail)
+{
+    if (retain_tail)
+        cpu_pending_fetch_clocks.sample(window.remaining());
+    else
+        window.finish();
+}
 
 // BELU gates the CPU data clock using the SM83 HALT output.
 // HALT decode is pending until the next bus M-cycle closes (ynkw).
 bool cpu_data_clock_running()
 {
-    return cpu_halt_count == 0 || cpu_halt_decode_pending;
+    return cpu_halt_count == 0 || cpu_halt_decode_pending.pending();
 }
-static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced);
+static bool cpu_decode_fetched_opcode(cpu_mcycle_window window);
 
 void cpu_idu_mcycle(const uint16_t addr)
 {
@@ -44,13 +62,12 @@ void cpu_idu_mcycle(const uint16_t addr)
 	if ((addr & 0xFF00) == 0xFE00)
 		ppu_oam_bus_conflict(addr, ppu_oam_access::write);
 
-	core_advance_cpu_clocks(4);
+	core_advance_cpu_clocks(cpu_machine_cycle_clocks);
 }
 
 void cpu_flush_pending_clocks()
 {
-	const uint8_t clocks = cpu_pending_fetch_clocks;
-	cpu_pending_fetch_clocks = 0;
+	const uint8_t clocks = cpu_take_fetch_tail();
 
 	if (clocks)
 		core_advance_cpu_clocks(clocks);
@@ -83,7 +100,7 @@ static inline uint8_t cpu_execute_read_mcycle(
 	// The OAM conflict belongs to the start of that final cycle.
 	if (mcycles > 1)
 	{
-		prefix_clocks = (mcycles - 1) * 4;
+		prefix_clocks = (mcycles - 1) * cpu_machine_cycle_clocks;
 		if (kind == cpu_bus_read_kind::data || oam)
 		{
 			core_advance_cpu_clocks(prefix_clocks);
@@ -102,7 +119,6 @@ static inline uint8_t cpu_execute_read_mcycle(
 
 	const auto plan = memory_bus_plan_cpu_read(
 		addr, kind, cpu_early_ppu_write_phase);
-	const uint8_t tail = 4 - plan.sample.clock;
     const clock_position sample = plan.sample.offset(prefix_clocks);
 
     uint8_t value = 0;
@@ -145,10 +161,7 @@ static inline uint8_t cpu_execute_read_mcycle(
         });
     }
 
-	if (plan.retain_tail)
-		cpu_pending_fetch_clocks = tail;
-	else if (tail)
-		core_advance_cpu_clocks(tail);
+	cpu_complete_read_window(cpu_mcycle_window{ plan.sample.clock }, plan.retain_tail);
 
 	return value;
 }
@@ -185,36 +198,18 @@ static void cpu_execute_cycle_plan(const uint16_t addr,
 {
     uint8_t tail = 0;
     if (plan.overlap_fetch_tail)
-    {
-        tail = cpu_pending_fetch_clocks;
-        cpu_pending_fetch_clocks = 0;
-    }
+        tail = cpu_take_fetch_tail();
     else
     {
         cpu_flush_pending_clocks();
     }
 
-    uint8_t bus = 0, internal = 0;
-    const auto bus_position = [&]() -> clock_position {
-        return bus < plan.count
-            ? clock_position{ plan.events[bus].clock, plan.events[bus].phase }
-            : clock_position::end();
-    };
-    const auto cpu_position = [&]() -> clock_position {
-        return internal < count
-            ? clock_position{ events[internal].clock, events[internal].phase }.offset(tail)
-            : clock_position::end();
-    };
-    clock_execute_events(4 + tail, [&]() {
-        auto b = bus_position(), c = cpu_position();
-        return b.key() <= c.key() ? b : c;
-    }, [&](clock_position pos) {
-        // Bus commit precedes CPU-internal sampling at a shared boundary.
-        if (bus_position() == pos)
-            memory_bus_write(addr, plan.events[bus++].value);
-        if (cpu_position() == pos)
-            events[internal++].action(context);
-    });
+    clock_event_cursor<cpu_bus_write_event> bus(plan.events, plan.count);
+    clock_event_cursor<cpu_cycle_event> internal(events, count, tail);
+    // Bus commit precedes CPU-internal sampling at a shared boundary.
+    clock_execute_joined_events(cpu_machine_cycle_clocks + tail,
+        bus, [&](const cpu_bus_write_event& e) { memory_bus_write(addr, e.value); },
+        internal, [&](const cpu_cycle_event& e) { e.action(context); });
 }
 
 // An internal M-cycle uses the same scheduler, but has no bus writes.
@@ -236,17 +231,22 @@ static void cpu_write_phased_mcycle(const uint16_t addr, const uint8_t value)
     cpu_execute_cycle_plan(addr, plan, nullptr, 0, nullptr);
 }
 
-void cpu_write_mcycle_with_events(uint16_t addr, uint8_t value,
-    const cpu_cycle_event* events, uint8_t count, void* context)
+static inline void cpu_prepare_write_mcycle(uint16_t addr)
 {
     if ((addr & 0xFF00) == 0xFE00)
     {
         cpu_flush_pending_clocks();
         ppu_oam_bus_conflict(addr, ppu_oam_access::write);
     }
+}
+
+void cpu_write_mcycle_with_events(uint16_t addr, uint8_t value,
+    const cpu_cycle_event* events, uint8_t count, void* context)
+{
+    cpu_prepare_write_mcycle(addr);
     cpu_bus_write_plan plan;
     if (!memory_bus_plan_io_write(addr, value, plan))
-        plan = { false, 1, { { 4, value }, { 0, 0 } } };
+        plan = { false, 1, { { cpu_machine_cycle_clocks, value }, { 0, 0 } } };
     cpu_execute_cycle_plan(addr, plan, events, count, context);
 }
 
@@ -254,11 +254,7 @@ void cpu_write_mcycle_with_events(uint16_t addr, uint8_t value,
 // supplied by the bus/peripheral timing policy. No clocks are discarded.
 void cpu_write_mcycle(const uint16_t addr, const uint8_t value)
 {
-	if ((addr & 0xFF00) == 0xFE00)
-	{
-		cpu_flush_pending_clocks();
-		ppu_oam_bus_conflict(addr, ppu_oam_access::write);
-	}
+	cpu_prepare_write_mcycle(addr);
 
 	if (memory_bus_cpu_write_may_be_phased(addr))
 		cpu_write_phased_mcycle(addr, value);
@@ -283,13 +279,13 @@ void cpu_reset()
 	cpu_registers.sp = 0xFFFE;
 	cpu_registers.pc = 0x0100;
 
-	cpu_pending_fetch_clocks = 0;
+	cpu_pending_fetch_clocks.sample(0);
 	cpu_current_op_code = 0;
 	cpu_current_instruction_execute = nullptr;
 	cpu_instruction_counter = 0;
 
 	cpu_halt_count = 0;
-    cpu_halt_decode_pending = false;
+    cpu_halt_decode_pending.clear();
 	cpu_halt_bug = false;
 	cpu_crashed = false;
 
@@ -301,9 +297,15 @@ void cpu_reset()
 
 
 
+// These are independent bus/CPU boundaries that happen to share a
+// coordinate. Retaining fetch clocks does not change a read strobe or
+// the request aperture.
+static constexpr uint8_t cpu_fetch_split_clock = 2;
+static constexpr uint8_t cpu_opcode_strobe_open_clock = 2;
+static constexpr uint8_t cpu_fetch_request_clock = 2;
 // The M-clock flip-flop (yoii) samples the pending request for the
 // HALT SR latch (ynkw). It is independent of IME and vector selection.
-static constexpr clock_position cpu_halt_sample_phase = { 4, clock_phase::after_tick };
+static constexpr uint8_t cpu_halt_sample_clock = cpu_machine_cycle_clocks;
 static inline uint8_t cpu_pending_interrupt_pins()
 {
     return interrupt_enabled_requests(memory[ADDR_IO_IE], memory[ADDR_IO_IF]);
@@ -311,14 +313,19 @@ static inline uint8_t cpu_pending_interrupt_pins()
 
 static uint8_t cpu_sample_halt_wake(uint8_t remaining)
 {
-    clock_position pos = cpu_halt_sample_phase;
-    const uint8_t elapsed = 4 - remaining;
-    if (pos.clock <= elapsed)
-        return cpu_pending_interrupt_pins();
-    pos.clock -= elapsed;
+    cpu_mcycle_window window(cpu_machine_cycle_clocks - remaining);
     uint8_t request = 0;
-    clock_execute_at(remaining, pos, [&]() { request = cpu_pending_interrupt_pins(); });
+    window.sample_at(cpu_halt_sample_clock, [&]() { request = cpu_pending_interrupt_pins(); });
     return request;
+}
+
+// The regular opcode fetch and HALT prefetch both use the same request
+// aperture. Its result is held before the rest of the bus window runs.
+static uint8_t cpu_sample_fetch_request(cpu_mcycle_window& window)
+{
+    interrupt_open_request_latch();
+    window.advance_to(cpu_fetch_request_clock);
+    return interrupt_close_request_latch();
 }
 
 // Opcode reads with live bus data complete at T4. Capture the policy
@@ -332,18 +339,15 @@ static bool cpu_opcode_read_is_late(uint16_t addr, bool strobe)
 // Finish an opcode read's clock window, without sampling or changing PC.
 // Unlike operand reads, opcode reads close the strobe before sampling.
 static void cpu_finish_opcode_read_window(uint16_t addr, bool strobe,
-    uint8_t elapsed)
+    cpu_mcycle_window& window)
 {
     if (strobe)
     {
-        if (elapsed < 2)
-            core_advance_cpu_clocks(2 - elapsed);
-        memory_bus_open_cpu_read(addr);
-        core_advance_cpu_clocks(2);
-        memory_bus_close_cpu_read(addr);
+        window.sample_at(cpu_opcode_strobe_open_clock, [&]() { memory_bus_open_cpu_read(addr); });
+        window.sample_at(cpu_machine_cycle_clocks, [&]() { memory_bus_close_cpu_read(addr); });
     }
     else
-        core_advance_cpu_clocks(4 - elapsed);
+        window.finish();
 }
 
 static void cpu_finish_instruction()
@@ -363,7 +367,7 @@ void cpu_tick()
 {
     if (cpu_halt_count == 1 && !cpu_crashed)
     {
-        const bool first = cpu_halt_decode_pending;
+        const bool first = cpu_halt_decode_pending.pending();
         // The first M-cycle after HALT decode is the next opcode bus
         // cycle (SM83 ynkw sets only at its closing M-clock edge).
         const bool prefetch = first;
@@ -375,12 +379,11 @@ void cpu_tick()
         {
             // The first bus M-cycle has a request observation at its
             // data-phase handoff and a separate M-clock wake sample.
-            interrupt_open_request_latch();
-            core_advance_cpu_clocks(2);
-            early_request = interrupt_close_request_latch();
+            cpu_mcycle_window window;
+            early_request = cpu_sample_fetch_request(window);
             const uint16_t addr = cpu_registers.pc;
             cpu_finish_opcode_read_window(addr,
-                memory_bus_cpu_read_has_strobe(addr), 2);
+                memory_bus_cpu_read_has_strobe(addr), window);
             // YOII samples the request already held by the data-phase
             // latch on the M-clock edge. If IF rises after that aperture,
             // YNKW still enters HALT and the following M-clock wakes it.
@@ -388,8 +391,8 @@ void cpu_tick()
             wake = early_request;
         }
         else
-            wake = cpu_sample_halt_wake(4);
-        cpu_halt_decode_pending = false;
+            wake = cpu_sample_halt_wake(cpu_machine_cycle_clocks);
+        cpu_halt_decode_pending.clear();
         if (wake)
         {
             cpu_halt_count = 0;
@@ -402,14 +405,14 @@ void cpu_tick()
                     // retain the HALT instruction's address on the stack,
                     // regardless of the IME state when HALT was decoded.
                     cpu_registers.pc--;
-                    interrupt_jump_to(4);
+                    interrupt_jump_to(cpu_machine_cycle_clocks);
                 }
                 else
                 {
                     // The fetch cycle already occurred; execute the
                     // sampled opcode without a PC increment.
                     cpu_current_op_code = memory_bus_read(cpu_registers.pc);
-                    if (cpu_decode_fetched_opcode(4))
+                    if (cpu_decode_fetched_opcode(cpu_mcycle_window{ cpu_machine_cycle_clocks }))
                         cpu_finish_instruction();
                     if (!cpu_crashed && cpu_halt_count != 1)
                         interrupt_service_routine();
@@ -429,7 +432,7 @@ void cpu_tick()
 	}
 	else
 	{
-		core_advance_cpu_clocks(4);
+		core_advance_cpu_clocks(cpu_machine_cycle_clocks);
 	}
 
 	if (cpu_instruction_counter > 100000 &&
@@ -445,14 +448,13 @@ void cpu_tick()
 	}
 }
 
-static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced)
+static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
 {
 	if (cpu_current_op_code == 0xCB)
 	{
 		// Complete M1, then begin the extended opcode fetch.
-		if (fetch_clocks_advanced < 4)
-			core_advance_cpu_clocks(4 - fetch_clocks_advanced);
-		fetch_clocks_advanced = 0;
+		window.finish();
+		window = cpu_mcycle_window{};
 
 		if ((cpu_registers.pc & 0xFF00) == 0xFE00)
 		{
@@ -465,10 +467,7 @@ static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced)
         // including live I/O read data.
         const bool strobe = memory_bus_cpu_read_has_strobe(cpu_registers.pc);
         if (cpu_opcode_read_is_late(cpu_registers.pc, strobe))
-        {
-            cpu_finish_opcode_read_window(cpu_registers.pc, strobe, 0);
-            fetch_clocks_advanced = 4;
-        }
+            cpu_finish_opcode_read_window(cpu_registers.pc, strobe, window);
 
         const uint8_t cpu_current_op_code_cb =
             memory_bus_read(cpu_registers.pc++);
@@ -491,19 +490,12 @@ static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced)
 
 	// Keep the normal retained tail for most fetches. A late sample
 	// has already completed its M-cycle, so no clocks remain to retain.
-	if (fetch_clocks_advanced < 4)
+	if (window.remaining())
 	{
-		if (cpu_early_ppu_write_phase &&
-			cpu_current_instruction_execute)
-		{
-			if (!fetch_clocks_advanced)
-				core_advance_cpu_clocks(2);
-			cpu_pending_fetch_clocks = 2;
-		}
-		else
-		{
-			core_advance_cpu_clocks(4 - fetch_clocks_advanced);
-		}
+		const bool retain = cpu_early_ppu_write_phase && cpu_current_instruction_execute;
+		if (retain)
+			window.advance_to(cpu_fetch_split_clock);
+		cpu_complete_read_window(window, retain);
 	}
 
 	return true;
@@ -546,31 +538,26 @@ bool cpu_fetch()
 
 	// Interrupt acceptance stays at T2, even if the opcode sample
 	// is deferred by DMA. A discarded fetch does not execute.
-	uint8_t fetch_clocks_advanced = 0;
+	cpu_mcycle_window window;
 	if (interrupt_master_enable &&
 		(memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK) &&
 		!halt_bug_fetch)
 	{
-		interrupt_open_request_latch();
-		core_advance_cpu_clocks(2);
-		fetch_clocks_advanced = 2;
-
-		if (interrupt_close_request_latch())
+		if (cpu_sample_fetch_request(window))
 		{
 			cpu_registers.pc = fetch_pc;
-			interrupt_jump_to(2);
+			interrupt_jump_to(cpu_fetch_request_clock);
 			return false;
 		}
 	}
 
     if (late_sample)
     {
-        cpu_finish_opcode_read_window(fetch_pc, strobe, fetch_clocks_advanced);
-        fetch_clocks_advanced = 4;
+        cpu_finish_opcode_read_window(fetch_pc, strobe, window);
         cpu_current_op_code = memory_bus_read(fetch_pc);
     }
 
-    return cpu_decode_fetched_opcode(fetch_clocks_advanced);
+    return cpu_decode_fetched_opcode(window);
 }
 
 
@@ -1324,8 +1311,7 @@ void cpu_halt()
 {
 	// Sample the same wake flip-flop during HALT decode, before the
     // retained opcode tail is released.
-    const uint8_t tail = cpu_pending_fetch_clocks;
-    cpu_pending_fetch_clocks = 0;
+    const uint8_t tail = cpu_take_fetch_tail();
     const uint8_t pending = cpu_sample_halt_wake(tail);
 
 	if (pending != 0)
@@ -1341,7 +1327,7 @@ void cpu_halt()
 	{
 		cpu_halt_bug = false;
 		cpu_halt_count = 1;
-        cpu_halt_decode_pending = true;
+        cpu_halt_decode_pending.sample();
 	}
 }
 
