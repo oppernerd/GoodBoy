@@ -28,6 +28,10 @@ struct ppu_horizontal_address_phases
     uint8_t address_h = 0;
     bool fine_compare_leads_shifter = false;
     bool terminal_decode_edge = false;
+    // A held ROCO edge can be released at the CPU register-write
+    // aperture rather than at the normal renderer step. Retain the
+    // quantized H/renderer phase relationship until HRESET.
+    bool write_aperture_edge = false;
 
     // XANO is not a full equality comparator. It observes H0/H1/H2/H5/H7.
     bool terminal_decode() const { return (count & 0xA7) == 0xA7; }
@@ -37,6 +41,7 @@ struct ppu_horizontal_address_phases
     {
         count = address_h = 0;
         terminal_decode_edge = false;
+        write_aperture_edge = false;
         fine_compare_leads_shifter = false;
     }
     void start_mode3(bool render_already_active)
@@ -46,8 +51,9 @@ struct ppu_horizontal_address_phases
         // Preserve that phase relationship for RONE/PUXA sampling.
         fine_compare_leads_shifter = render_already_active;
     }
-    void shift()
+    void shift(bool write_aperture)
     {
+        write_aperture_edge |= write_aperture;
         const bool previous = terminal_decode();
         ++count;
         terminal_decode_edge = !previous && terminal_decode();
@@ -440,7 +446,7 @@ void ppu_debug_capture_scroll_write(uint16_t addr)
 #endif
 void ppu_oam_search_tick();
 void ppu_fetcher_tick();
-void ppu_shifter_tick();
+void ppu_shifter_tick(bool write_aperture = false);
 void ppu_check_ly_compare();
 void ppu_set_lcd_mode(uint8_t new_mode);
 void ppu_fetcher_reset();
@@ -1373,7 +1379,10 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 	// The PPU sees this pulse for one real T-cycle before the data latches.
 	if (addr == 0xFF41)
 	{
-		plan = { false, 2, { { 2, 0xFF }, { 3, value } } };
+		// The real enable data is already transparent at the local
+        // H/STAT evaluation edge of T3. Keep the transient all-high
+        // aperture at T2, then commit the data before this PPU step.
+        plan = { false, 2, { { 2, 0xFF }, { 3, value, clock_phase::after_timer } } };
 		return true;
 	}
 
@@ -1462,7 +1471,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
         ppu_window_start_delay = false;
         // Resume the deferred edge at the write boundary, preserving
         // normal OBJ arbitration. No additional oscillator tick elapses.
-        ppu_shifter_tick();
+        ppu_shifter_tick(true);
     }
 
 	const bool new_lcd_enabled = LCDC_ENABLE_LCD;
@@ -1823,7 +1832,7 @@ static void ppu_fetcher_try_cancel_obj()
 		ppu_trace("OBJ_FINALIZE", "FETCH=%u",
 			static_cast<unsigned>(ppu_fetcher_internal_clock));
         // The committed transfer can complete while the pixel gate is open.
-        ppu_shifter_tick();
+        ppu_shifter_tick(true);
 		return;
 	}
 
@@ -1852,7 +1861,7 @@ static void ppu_fetcher_try_cancel_obj()
 
 	// Already elapsed alignment/transfer clocks remain elapsed.
 	// Release only the deferred pixel edge, not another oscillator tick.
-	ppu_shifter_tick();
+	ppu_shifter_tick(true);
 }
 
 // Advance the selected fetcher once. The shared clock is held at
@@ -2215,7 +2224,7 @@ void ppu_fetcher_tick()
 }
 
 
-void ppu_shifter_tick()
+void ppu_shifter_tick(bool write_aperture)
 {
     const bool late_obj_match = ppu_clocks.obj_enable_rise;
     ppu_clocks.obj_enable_rise = false;
@@ -2433,7 +2442,30 @@ void ppu_shifter_tick()
     ppu_window_previous_match = ppu_wy_before_hclk &&
         ppu_shifter_pixel_x + 7 == ppu_lcd_registers->wx;
     ppu_shifter_pixel_x++;
-    ppu_horizontal.shift();
+    ppu_horizontal.shift(write_aperture);
+
+    // XANO is decoded from H, not from the last visible pixel.
+    // When the gate has released a deferred edge at a register write,
+    // the local H edge leads the coarse renderer's final-pixel step.
+    // WODU can assert here, but a matching OBJ still inhibits XENA.
+    if (ppu_horizontal.write_aperture_edge &&
+        ppu_horizontal.terminal_decode() && !dmg_modes.stop_mode3)
+    {
+        bool obj_match = false;
+        if (LCDC_SPRITE_ENABLE)
+            for (unsigned i = 0; i < ppu_oam_buffer_count; ++i)
+                obj_match |= !ppu_oam_buffer[i].drawn &&
+                    ppu_oam_buffer[i].x == ppu_horizontal.count;
+
+        if (!obj_match)
+        {
+            dmg_modes.stop_mode3 = true;
+            ppu_check_stat_signal();
+            // The common VOGA sample will release XYMU and the OAM
+            // data latch on the next local oscillator step.
+            dmg_modes.mode3_release.schedule(1);
+        }
+    }
 
 	ppu_pixel_fifo_occupancy--;
 
@@ -2478,10 +2510,10 @@ void ppu_shifter_tick()
         dmg_modes.stop_mode3 = true;
         // VOGA samples the WODU edge on the local oscillator and resets
         // XYMU. Quantize the ~0.45T separation onto the following tick.
-        if (!(ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0))
-            dmg_modes.mode3_release.schedule(1);
-        else
+        if (ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0)
             dmg_modes.mode3 = false;
+        else if (dmg_modes.mode3 && !dmg_modes.mode3_release.pending())
+            dmg_modes.mode3_release.schedule(1);
         ppu_set_lcd_mode(LCDS_MODE_0_H_BLANK);
 	}
 }

@@ -35,7 +35,6 @@ bool cpu_data_clock_running()
 {
     return cpu_halt_count == 0 || cpu_halt_decode_pending;
 }
-static bool cpu_halt_decode_ime = false;
 static bool cpu_decode_fetched_opcode(uint8_t fetch_clocks_advanced);
 
 void cpu_idu_mcycle(const uint16_t addr)
@@ -365,7 +364,6 @@ void cpu_reset()
 
 	cpu_halt_count = 0;
     cpu_halt_decode_pending = false;
-    cpu_halt_decode_ime = false;
 	cpu_halt_bug = false;
 	cpu_crashed = false;
 
@@ -445,7 +443,11 @@ void cpu_tick()
             core_advance_cpu_clocks(2);
             if (memory_bus_cpu_read_has_strobe(addr))
                 memory_bus_close_cpu_read(addr);
-            wake = cpu_pending_interrupt_pins();
+            // YOII samples the request already held by the data-phase
+            // latch on the M-clock edge. If IF rises after that aperture,
+            // YNKW still enters HALT and the following M-clock wakes it.
+            // Do not bypass the halted M-cycle with a fresh IF/IE read.
+            wake = early_request;
         }
         else
             wake = cpu_sample_halt_wake(4);
@@ -457,10 +459,11 @@ void cpu_tick()
             {
                 if (interrupt_master_enable)
                 {
-                    // EI; HALT with a request at decode suppresses PC
-                    // increment before the interrupt entry starts.
-                    if (!cpu_halt_decode_ime)
-                        cpu_registers.pc--;
+                    // YOII prevents YNKW from entering HALT. The
+                    // overlapping fetch is discarded by interrupt entry;
+                    // retain the HALT instruction's address on the stack,
+                    // regardless of the IME state when HALT was decoded.
+                    cpu_registers.pc--;
                     interrupt_jump_to(4);
                 }
                 else
@@ -1405,7 +1408,11 @@ void cpu_halt()
 
 	if (pending != 0)
 	{
-		cpu_halt_bug = !interrupt_master_enable;
+        // The pending request inhibits the overlapping PC advance
+        // independently of IME. If IME is clear, the next opcode is
+        // fetched twice; if IME is set, interrupt entry consumes the
+        // same PC hold and stacks the HALT address instead.
+        cpu_halt_bug = true;
 		cpu_halt_count = 0;
 	}
 	else
@@ -1413,7 +1420,6 @@ void cpu_halt()
 		cpu_halt_bug = false;
 		cpu_halt_count = 1;
         cpu_halt_decode_pending = true;
-        cpu_halt_decode_ime = interrupt_master_enable;
 	}
 }
 
