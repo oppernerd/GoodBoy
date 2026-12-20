@@ -27,7 +27,7 @@ struct ppu_horizontal_address_phases
     uint8_t count = 0;
     uint8_t address_h = 0;
     bool fine_compare_leads_shifter = false;
-    bool terminal_decode_edge = false;
+    clock_pulse_latch terminal_decode_edge;
     // A held ROCO edge can be released at the CPU register-write
     // aperture rather than at the normal renderer step. Retain the
     // quantized H/renderer phase relationship until HRESET.
@@ -40,7 +40,7 @@ struct ppu_horizontal_address_phases
     void reset()
     {
         count = address_h = 0;
-        terminal_decode_edge = false;
+        terminal_decode_edge.clear();
         write_aperture_edge = false;
         fine_compare_leads_shifter = false;
     }
@@ -56,13 +56,11 @@ struct ppu_horizontal_address_phases
         write_aperture_edge |= write_aperture;
         const bool previous = terminal_decode();
         ++count;
-        terminal_decode_edge = !previous && terminal_decode();
+        terminal_decode_edge.sample(!previous && terminal_decode());
     }
     bool take_terminal_decode_edge()
     {
-        const bool pending = terminal_decode_edge;
-        terminal_decode_edge = false;
-        return pending;
+        return terminal_decode_edge.take();
     }
     void begin_map_read() { address_h = count; }
 
@@ -83,14 +81,14 @@ static bool ppu_post_boot_vblank_tail = false;
 
 static bool ppu_fetcher_bg_tileset = false;
 
-// Dot-domain events are clocked by the same pipeline as the renderer.
-struct ppu_phase_event
+// These delays share the free-running LCD oscillator, not CLKPIPE.
+enum class ppu_mode_event : uint8_t
 {
-	uint8_t clocks = 0;
-	void schedule(uint8_t delay) { clocks = delay; }
-	void cancel() { clocks = 0; }
-	bool advance() { return clocks && --clocks == 0; }
-	bool pending() const { return clocks != 0; }
+    vclk_end,
+    hreset_fall,
+    nype_rise,
+    mode3_release,
+    count
 };
 
 // DMG PPU interrupt-source circuitry (active-high representation).
@@ -106,10 +104,7 @@ struct ppu_dmg_mode_signals
     bool stop_mode3 = true;
     bool oam_parsing = false;  // BESU
     bool mode3 = false;        // XYMU
-    ppu_phase_event mode3_release;
-    ppu_phase_event vclk_end;
-    ppu_phase_event hreset_fall;
-    ppu_phase_event nype_rise;
+    clock_delayed_events<ppu_mode_event> events;
 
     bool mode2_pin() const { return oam_parsing && !dma_ppu_owns_oam_bus(); } // ACYL/BOGE
     uint8_t read_mode() const
@@ -158,7 +153,7 @@ struct ppu_clock_latches
 	bool comparator_valid = false;
     // AROR opens the OBJ X-comparator path asynchronously. Retain the
     // preceding horizontal aperture until the next shifter evaluation.
-    bool obj_enable_rise = false;
+    clock_pulse_latch obj_enable_rise;
 };
 
 static ppu_clock_latches ppu_clocks;
@@ -188,7 +183,7 @@ uint8_t ppu_fetcher_window_line_counter = 0xFF;
 static bool ppu_window_start_pending = false;
 // The sampled match is separate from the window-start fetch reset.
 // PYCO -> NUNU -> PYNU/NOPA produces a pulse, not a combinational FIFO clear.
-static bool ppu_window_select_request = false;
+static clock_pulse_latch ppu_window_select_request;
 // A delayed observation must use the previous comparison, not live WY.
 static bool ppu_window_previous_match = false;
 // NUNU is the second sampled WXY stage, distinct from the PYNU select.
@@ -201,7 +196,7 @@ static bool ppu_window_terminal_match = false;
 // through the WAZY falling-select clock at horizontal reset.
 static bool ppu_window_reselected_before_hreset = false;
 static bool ppu_window_blank_suppressed = false;
-static bool ppu_window_start_delay = false;
+static clock_pulse_latch ppu_window_start_delay;
 static uint8_t ppu_previous_wx = 0;
 static bool ppu_wx_changed = false;
 uint8_t ppu_fetcher_tile_data[2] = { 0,0 };
@@ -228,13 +223,12 @@ static constexpr bool ppu_delay_pixel_output = true;
 
 struct ppu_output_latch_data
 {
-	bool pending;
 	uint16_t screen_index;
 	uint8_t bg_color;
 	sprite_fifo_data obj;
 };
 
-static ppu_output_latch_data ppu_output_latch = {};
+static clock_data_latch<ppu_output_latch_data> ppu_output_latch;
 static sprite_fifo_data ppu_sprite_fifo[16] = {};
 
 uint8_t ppu_pixel_fifo_occupancy = 0;
@@ -546,22 +540,20 @@ void ppu_trace_cpu_event(const char* event)
 // (nelo, waly, mufa -> pero -> remy -> LD0, and LD1).
 // Model the independent LCD sampling phase, not an OR of old/new
 // palette register contents. This is a dot-domain approximation.
-struct lcd_palette_sample_latch
+struct lcd_palette_sample_data
 {
-    uint16_t screen_index = 0;
-    uint16_t addr = 0;
-    uint8_t color = 0;
-    bool pending = false;
+    uint16_t screen_index;
+    uint16_t addr;
+    uint8_t color;
 };
-static lcd_palette_sample_latch lcd_palette_sample;
+static clock_data_latch<lcd_palette_sample_data> lcd_palette_sample;
 
 static inline void ppu_sample_palette_output()
 {
-    if (!lcd_palette_sample.pending)
+    lcd_palette_sample_data sample;
+    if (!lcd_palette_sample.take(sample))
         return;
 
-    const auto sample = lcd_palette_sample;
-    lcd_palette_sample.pending = false;
     const uint8_t shade = sample.addr
         ? (memory[sample.addr] >> (sample.color * 2)) & 3
         : 0;
@@ -585,12 +577,9 @@ static inline void ppu_sample_palette_output()
 // palette value is sampled independently when the LCD clock consumes it.
 static void ppu_output_latch_tick()
 {
-	if (!ppu_output_latch.pending)
+	ppu_output_latch_data pixel;
+	if (!ppu_output_latch.take(pixel))
 		return;
-
-	const ppu_output_latch_data pixel = ppu_output_latch;
-
-	ppu_output_latch.pending = false;
 
 	const uint8_t bg_color = LCDC_BG_WINDOW_ENABLE
 		? pixel.bg_color : 0;
@@ -602,10 +591,10 @@ static void ppu_output_latch_tick()
 		obj.color != 0 &&
 		(!obj.bg_priority || bg_color == 0);
 
-    lcd_palette_sample = { pixel.screen_index,
+    lcd_palette_sample.capture({ pixel.screen_index,
         uint16_t(use_sprite ? (obj.palette ? 0xFF49 : 0xFF48) :
             (LCDC_BG_WINDOW_ENABLE ? 0xFF47 : 0)),
-        uint8_t(use_sprite ? obj.color : bg_color), true };
+        uint8_t(use_sprite ? obj.color : bg_color) });
 
 #if CORE_RENDER_PPU_DEBUG
     // Capture source now; the LCD sample phase supplies the shade.
@@ -690,7 +679,7 @@ void ppu_reset()
 {
     dmg_modes = {}; // post-boot physical VBlank, mode1 set
     ppu_clocks.bus = {};
-    ppu_clocks.obj_enable_rise = false;
+    ppu_clocks.obj_enable_rise.clear();
 
 #if CORE_RENDER_PPU_DEBUG
 	ppu_debug_clear_capture();
@@ -748,7 +737,7 @@ void ppu_reset()
 	ppu_oam_search_index = 0;
 
 	ppu_fetcher_window_line_counter = 0xFF;
-    ppu_window_select_request = false;
+    ppu_window_select_request.clear();
     ppu_window_previous_match = false;
     ppu_window_nunu_match = false;
 	ppu_window_terminal_latch = false;
@@ -893,15 +882,16 @@ uint8_t ppu_read_cpu_oam(uint16_t addr)
 // Quantize onto existing T boundaries (-2, -1, 0, +2), no extra ticks.
 static void ppu_advance_mode_signals()
 {
+    const auto due = dmg_modes.events.advance();
     bool changed = false;
-    if (dmg_modes.vclk_end.advance())
+    if (due[ppu_mode_event::vclk_end])
     {
         dmg_modes.vclk = false;
         changed = true;
     }
     // HRESET is suppressed during the raw VBlank region. WODU
     // remains high on the VBlank entry line until POPU masks TARU.
-    if (dmg_modes.hreset_fall.advance() && !dmg_modes.vbl)
+    if (due[ppu_mode_event::hreset_fall] && !dmg_modes.vbl)
     {
         dmg_modes.stop_mode3 = false;
         dmg_modes.oam_parsing = true;
@@ -914,7 +904,7 @@ static void ppu_advance_mode_signals()
         changed = true;
     }
     bool vblank_rise = false;
-    if (dmg_modes.nype_rise.advance())
+    if (due[ppu_mode_event::nype_rise])
     {
         vblank_rise = !dmg_modes.mode1 && dmg_modes.vbl;
         dmg_modes.mode1 = dmg_modes.vbl;
@@ -925,7 +915,7 @@ static void ppu_advance_mode_signals()
         ppu_lcd_registers->ly == 0 && !ppu_final_vblank_line;
     const unsigned line_end = short_line ? 452 : 456;
     const unsigned dot = unsigned(ppu_scanline_dot) + 1;
-    if (dmg_modes.mode3_release.advance())
+    if (due[ppu_mode_event::mode3_release])
     {
         // Native BOTA/ASYT/BODE closes the OAM data latch just
         // before XYMU releases the render address bus. AMAB then
@@ -958,9 +948,9 @@ static void ppu_advance_mode_signals()
             uint8_t(ppu_lcd_registers->ly + 1);
         dmg_modes.vbl = (next_vertical & 0x90) == 0x90;
         dmg_modes.vclk = true;
-        dmg_modes.hreset_fall.schedule(1);
-        dmg_modes.nype_rise.schedule(2);
-        dmg_modes.vclk_end.schedule(4);
+        dmg_modes.events.schedule(ppu_mode_event::hreset_fall, 1);
+        dmg_modes.events.schedule(ppu_mode_event::nype_rise, 2);
+        dmg_modes.events.schedule(ppu_mode_event::vclk_end, 4);
         changed = true;
     }
     // Final-line raw vertical counter clears via MYTA before POPU is
@@ -1304,12 +1294,12 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 		}
 		else if (new_mode == LCDS_MODE_3_DRAWING)
 		{
-            ppu_clocks.obj_enable_rise = false;
+            ppu_clocks.obj_enable_rise.clear();
 			// Reset per-scanline window state.
 			ppu_window_start_pending = false;
-            ppu_window_select_request = false;
+            ppu_window_select_request.clear();
             ppu_window_nunu_match = false;
-			ppu_window_start_delay = false;
+			ppu_window_start_delay.clear();
 			ppu_window_blank_suppressed = false;
 
 			memset(ppu_pixel_fifo, 0, sizeof(ppu_pixel_fifo));
@@ -1356,9 +1346,9 @@ static bool ppu_lcdc_first_pixel()
 		LCDS_PPU_MODE != LCDS_MODE_3_DRAWING)
 		return false;
 
-	return (ppu_output_latch.pending &&
-		ppu_output_latch.screen_index % LCD_PIXELS_WIDTH == 0) ||
-		(!ppu_output_latch.pending && ppu_shifter_pixel_x == 0);
+	return (ppu_output_latch.pending() &&
+		ppu_output_latch.peek().screen_index % LCD_PIXELS_WIDTH == 0) ||
+		(!ppu_output_latch.pending() && ppu_shifter_pixel_x == 0);
 }
 
 static bool ppu_lcdc_obj_disable_early()
@@ -1407,7 +1397,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	const bool prev_obj_enabled = LCDC_SPRITE_ENABLE;
     // The WXY request held this dot's pixel edge before the fetch reset.
     // A falling window enable at the CPU write aperture releases that edge.
-    const bool release_window_gate = ppu_window_select_request &&
+    const bool release_window_gate = ppu_window_select_request.pending() &&
         LCDC_WINDOW_ENABLE && !(value & 0x20) &&
         (value & 0x80) && prev_lcd_enabled;
 
@@ -1419,7 +1409,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	// been shifted suppresses blank pixel insertion.
 	if ((ppu_lcd_registers->control & 0x20) &&
 		!(value & 0x20) &&
-		(ppu_window_start_pending || ppu_window_select_request))
+		(ppu_window_start_pending || ppu_window_select_request.pending()))
 	{
 		ppu_window_blank_suppressed = true;
 	}
@@ -1436,8 +1426,8 @@ void ppu_on_lcd_control_write(const uint8_t value)
         LCDS_PPU_MODE == LCDS_MODE_3_DRAWING &&
         ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6)
     {
-        ppu_window_select_request = true;
-        ppu_window_start_delay = false;
+        ppu_window_select_request.sample();
+        ppu_window_start_delay.clear();
     }
     else if (ppu_window_terminal_match && !ppu_window_terminal_latch)
     {
@@ -1465,13 +1455,13 @@ void ppu_on_lcd_control_write(const uint8_t value)
     ppu_lcd_registers->control = value;
     if (!prev_obj_enabled && LCDC_SPRITE_ENABLE && prev_lcd_enabled &&
         LCDC_ENABLE_LCD && LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
-        ppu_clocks.obj_enable_rise = true;
+        ppu_clocks.obj_enable_rise.sample();
     else if (!LCDC_SPRITE_ENABLE)
-        ppu_clocks.obj_enable_rise = false;
+        ppu_clocks.obj_enable_rise.clear();
     if (release_window_gate)
     {
-        ppu_window_select_request = false;
-        ppu_window_start_delay = false;
+        ppu_window_select_request.clear();
+        ppu_window_start_delay.clear();
         // Resume the deferred edge at the write boundary, preserving
         // normal OBJ arbitration. No additional oscillator tick elapses.
         ppu_shifter_tick(true);
@@ -1524,10 +1514,10 @@ void ppu_on_lcd_control_write(const uint8_t value)
 
 	dmg_modes = {};
 	ppu_clocks.bus = {};
-    ppu_clocks.obj_enable_rise = false;
+    ppu_clocks.obj_enable_rise.clear();
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
-    ppu_window_select_request = false;
+    ppu_window_select_request.clear();
     ppu_window_previous_match = false;
     ppu_window_nunu_match = false;
     ppu_window_terminal_latch = false;
@@ -1764,14 +1754,14 @@ static uint8_t ppu_get_sprite_alignment_penalty(
 void ppu_fetcher_reset()
 {
     ppu_horizontal.reset();
-    ppu_clocks.obj_enable_rise = false;
+    ppu_clocks.obj_enable_rise.clear();
 	ppu_fetcher_sprite_active = false;
 	ppu_fetcher_sprite_alignment_clocks = 0;
 	ppu_shifter_pixel_x = -8;
 	ppu_fetcher_internal_clock = 0;
 	ppu_fetcher_internal_x_pos = 0;
 	ppu_fetcher_window_pixels = false;
-    ppu_window_select_request = false;
+    ppu_window_select_request.clear();
     ppu_window_previous_match = false;
     ppu_window_nunu_match = false;
 	ppu_fetcher_tile_no = 0;
@@ -2161,9 +2151,8 @@ static void ppu_fetcher_step(const bool sprite_fetch)
 
 void ppu_fetcher_tick()
 {
-    if (ppu_window_select_request)
+    if (ppu_window_select_request.take())
     {
-        ppu_window_select_request = false;
         // The next fetch phase observes the selection pulse. XOFO
         // can reset PYNU before this aperture: leave the old BG FIFO
         // and fetch address intact rather than clearing them early.
@@ -2183,14 +2172,13 @@ void ppu_fetcher_tick()
             ppu_window_start_pending = true;
         }
         else
-            ppu_window_start_delay = false;
+            ppu_window_start_delay.clear();
     }
 
 	// WX=0 with fractional SCX introduces an additional
 	// dot of window startup latency.
-	if (ppu_window_start_delay)
+	if (ppu_window_start_delay.take())
 	{
-		ppu_window_start_delay = false;
 		return;
 	}
 
@@ -2229,8 +2217,7 @@ void ppu_fetcher_tick()
 
 void ppu_shifter_tick(bool write_aperture)
 {
-    const bool late_obj_match = ppu_clocks.obj_enable_rise;
-    ppu_clocks.obj_enable_rise = false;
+    const bool late_obj_match = ppu_clocks.obj_enable_rise.take();
 
     // AROR removes the OBJ match from the VYBO/TYFA pixel gate
     // even if the transfer request is still in its final phase.
@@ -2296,11 +2283,11 @@ void ppu_shifter_tick(bool write_aperture)
 				ppu_shifter_pixel_x ==
 				(int16_t)ppu_lcd_registers->wx - 6)))
 	{
-        ppu_window_select_request = true;
+        ppu_window_select_request.sample();
         // Retain the previous startup delay calculation at match time.
-        ppu_window_start_delay =
+        ppu_window_start_delay.sample(
             ppu_lcd_registers->wx == 0 &&
-            (ppu_lcd_registers->scx & 7) != 0;
+            (ppu_lcd_registers->scx & 7) != 0);
 		return;
 	}
 
@@ -2410,20 +2397,13 @@ void ppu_shifter_tick(bool write_aperture)
 		ppu_shifter_pixel_x < LCD_PIXELS_WIDTH &&
 		ppu_lcd_registers->ly < LCD_PIXELS_HEIGHT)
 	{
-		ppu_output_latch.screen_index =
-			(ppu_lcd_registers->ly * LCD_PIXELS_WIDTH) +
-			ppu_shifter_pixel_x;
-
-		ppu_output_latch.bg_color =
-			ppu_pixel_fifo[ppu_pixel_fifo_cursor].color;
-
-		ppu_output_latch.obj =
-			ppu_sprite_fifo[ppu_pixel_fifo_cursor];
-
 #if CORE_RENDER_PPU_DEBUG
 		ppu_debug_latch_source = ppu_debug_fifo_sources[ppu_pixel_fifo_cursor];
 #endif
-		ppu_output_latch.pending = true;
+		ppu_output_latch.capture({
+			uint16_t(ppu_lcd_registers->ly * LCD_PIXELS_WIDTH + ppu_shifter_pixel_x),
+			ppu_pixel_fifo[ppu_pixel_fifo_cursor].color,
+			ppu_sprite_fifo[ppu_pixel_fifo_cursor] });
 
 		if (!ppu_delay_pixel_output)
 			ppu_output_latch_tick();
@@ -2466,7 +2446,7 @@ void ppu_shifter_tick(bool write_aperture)
             ppu_check_stat_signal();
             // The common VOGA sample will release XYMU and the OAM
             // data latch on the next local oscillator step.
-            dmg_modes.mode3_release.schedule(1);
+            dmg_modes.events.schedule(ppu_mode_event::mode3_release, 1);
         }
     }
 
@@ -2486,7 +2466,7 @@ void ppu_shifter_tick(bool write_aperture)
         // On the shortened startup line the raw bus/mode release can
         // precede the renderer's final-pixel retirement. Use the same
         // XYMU/OAM release event as on ordinary lines.
-        dmg_modes.mode3_release.schedule(1);
+        dmg_modes.events.schedule(ppu_mode_event::mode3_release, 1);
         ppu_check_stat_signal();
     }
 
@@ -2520,8 +2500,8 @@ void ppu_shifter_tick(bool write_aperture)
         // XYMU. Quantize the ~0.45T separation onto the following tick.
         if (ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0)
             dmg_modes.mode3 = false;
-        else if (dmg_modes.mode3 && !dmg_modes.mode3_release.pending())
-            dmg_modes.mode3_release.schedule(1);
+        else if (dmg_modes.mode3 && !dmg_modes.events.pending(ppu_mode_event::mode3_release))
+            dmg_modes.events.schedule(ppu_mode_event::mode3_release, 1);
         ppu_set_lcd_mode(LCDS_MODE_0_H_BLANK);
 	}
 }

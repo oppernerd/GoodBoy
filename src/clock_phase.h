@@ -125,6 +125,106 @@ inline void clock_execute_at(uint8_t clocks, clock_position pos, Fire fire)
     });
 }
 
+// Local-domain phase storage. The owning peripheral explicitly supplies
+// the relevant clock edge; none of these helpers advances the CPU or
+// assumes that a fetcher, shifter and free-running oscillator share a gate.
+
+// A bank of independent one-shot delays, indexed by a circuit's signals.
+// A zero delay cancels a slot. Rescheduling replaces its remaining delay;
+// simultaneous expirations are observed together, in caller-defined order.
+template<typename Event>
+class clock_delayed_events
+{
+    static constexpr unsigned count = unsigned(Event::count);
+    static_assert(count > 0 && count <= 32, "Invalid local event count");
+    uint8_t delays[count] = {};
+    // Idle domains need not scan empty slots on every oscillator edge.
+    uint32_t armed = 0;
+
+    static unsigned index(Event event)
+    {
+        const unsigned i = unsigned(event);
+        assert(i < count);
+        return i;
+    }
+
+public:
+    struct due_events
+    {
+        uint32_t mask;
+        bool operator[](Event event) const
+        {
+            return (mask & (uint32_t(1) << index(event))) != 0;
+        }
+    };
+
+    void schedule(Event event, uint8_t delay)
+    {
+        const unsigned i = index(event);
+        const uint32_t bit = uint32_t(1) << i;
+        delays[i] = delay;
+        if (delay) armed |= bit;
+        else armed &= ~bit;
+    }
+    void cancel(Event event) { schedule(event, 0); }
+    uint8_t remaining(Event event) const { return delays[index(event)]; }
+    bool pending(Event event) const { return remaining(event) != 0; }
+
+    // Consume exactly one supplied local clock edge. An event scheduled
+    // after this call cannot expire until a subsequent edge.
+    due_events advance()
+    {
+        due_events due = {};
+        if (!armed) return due;
+        for (unsigned i = 0; i < count; ++i)
+            if (delays[i] && --delays[i] == 0)
+                due.mask |= uint32_t(1) << i;
+        armed &= ~due.mask;
+        return due;
+    }
+};
+
+// A sampled pulse can be overwritten, cancelled or consumed exactly once.
+// A persistent electrical level is not a pulse; keep those signals separate.
+class clock_pulse_latch
+{
+    bool held = false;
+public:
+    void sample(bool value = true) { held = value; }
+    void clear() { sample(false); }
+    bool pending() const { return held; }
+    bool take()
+    {
+        const bool value = held;
+        clear();
+        return value;
+    }
+};
+
+// One-entry data latch, not a FIFO. A new capture replaces a pending
+// payload. The receiving clock consumes it without changing the saved data.
+template<typename T>
+class clock_data_latch
+{
+    T data = {};
+    bool held = false;
+public:
+    void capture(const T& value)
+    {
+        data = value;
+        held = true;
+    }
+    bool pending() const { return held; }
+    const T& peek() const { assert(held); return data; }
+    bool take(T& value)
+    {
+        if (!held) return false;
+        value = data;
+        held = false;
+        return true;
+    }
+};
+
 // Single shared peripheral tick, usable by the emulator and the test runners.
 // The timer updates DIV first; the APU samples its own divider and
 // clocks the length, envelope and sweep latches during its later step.
