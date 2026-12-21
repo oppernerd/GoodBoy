@@ -181,6 +181,7 @@
     <ClInclude Include="src\gfx.h" />
     <ClInclude Include="src\host_audio_pacing.h" />
     <ClInclude Include="src\host_pacing.h" />
+    <ClInclude Include="src\host_wait.h" />
     <ClInclude Include="src\interrupts.h" />
     <ClInclude Include="src\joypad.h" />
     <ClInclude Include="src\link_bgb.h" />

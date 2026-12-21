@@ -143,5 +143,8 @@
     <ClInclude Include="src\apu_clock.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\host_wait.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>
