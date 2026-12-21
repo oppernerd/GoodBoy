@@ -3,6 +3,11 @@
 #include <chrono>
 
 void rtc_init();
+// Borrow the core's existing frame clock counter for demand-driven updates.
+// The counter must remain valid until rtc_init() or a new binding.
+void rtc_bind_frame_clock(uint32_t& counter);
+// Settle clocks immediately before the core subtracts a frame period.
+void rtc_frame_boundary(uint32_t frame_clocks);
 void rtc_advance_clocks(uint32_t clocks);
 // Core batches defer host sampling until a frame, link wait or run exit.
 void rtc_advance_clocks(uint32_t clocks, bool defer_stamp);

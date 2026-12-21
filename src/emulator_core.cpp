@@ -29,6 +29,9 @@ bool core_quit_requested = false;
 static host_frame_pacer core_frame_pacer;
 // Cartridge hardware is fixed for the duration of a run.
 static bool core_cartridge_has_rtc = false;
+// Already counts the cartridge oscillator's T-clocks, independent of CPU
+// HALT/STOP. The RTC samples it on demand, not on each scheduling window.
+static uint32_t frame_clock_counter = 0;
 // Link state at the previous host frame.
 static bool core_previous_linked = false;
 
@@ -95,6 +98,7 @@ void core_run()
 	{
 		rtc_init();
 		rtc_load();
+		rtc_bind_frame_clock(frame_clock_counter);
 	}
 	core_frame_pacer.reset(host_frame_pacer::clock::now());
 	while (!core_quit_requested)
@@ -219,15 +223,12 @@ static void core_account_clocks(const uint8_t clocks, bool active)
 #endif
 	}
 
-	// The cartridge oscillator continues while the CPU is in HALT or STOP.
-	if (core_cartridge_has_rtc) rtc_advance_clocks(clocks, true);
-
-	static uint32_t frame_clock_counter = 0;
-
 	frame_clock_counter += clocks;
 
 	if (frame_clock_counter >= host_frame_pacer::clocks_per_frame)
 	{
+		if (core_cartridge_has_rtc)
+			rtc_frame_boundary(host_frame_pacer::clocks_per_frame);
 		frame_clock_counter -= host_frame_pacer::clocks_per_frame;
 		core_on_frame();
 	}

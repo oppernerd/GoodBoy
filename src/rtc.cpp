@@ -12,6 +12,11 @@ uint8_t previous_latch = 0xFF;
 using rtc_clock = std::chrono::steady_clock;
 // Elapsed divider time, independent of the host-clock sampling anchor.
 static uint32_t fractional_clocks = 0;
+// The core already counts every T-clock, including HALT/STOP. Borrow its
+// frame counter and retain the last observed position instead of polling
+// the cartridge oscillator on every scheduler interval.
+static const uint32_t* rtc_frame_clock = nullptr;
+static uint32_t rtc_frame_cursor = 0;
 constexpr uint32_t clocks_per_second = 4194304;
 
 // Disk fractions are unsigned Q0.32 seconds; one emulated T-clock is
@@ -167,11 +172,38 @@ void rtc_init()
 	last_walltime = wall_time_now();
 	rtc_stamp_pending = false;
 	fractional_clocks = 0;
+	rtc_frame_clock = nullptr;
+	rtc_frame_cursor = 0;
+}
+
+void rtc_bind_frame_clock(uint32_t& counter)
+{
+	rtc_frame_clock = &counter;
+	rtc_frame_cursor = counter;
+}
+
+static void rtc_synchronize()
+{
+	if (!rtc_frame_clock) return;
+	const uint32_t now = *rtc_frame_clock;
+	const uint32_t elapsed = now - rtc_frame_cursor;
+	rtc_frame_cursor = now; // Consume clocks even while the RTC is halted.
+	if (elapsed) rtc_advance_clocks(elapsed, true);
+}
+
+void rtc_frame_boundary(uint32_t frame_clocks)
+{
+	if (!rtc_frame_clock) return;
+	rtc_synchronize();
+	// The core subtracts the same period immediately after this call.
+	// Retain the overshoot, which has already been accounted for.
+	rtc_frame_cursor -= frame_clocks;
 }
 
 // Commit the timestamp at a CPU/host boundary, before any unclocked wait.
 void rtc_checkpoint()
 {
+	rtc_synchronize();
 	if (rtc_stamp_pending)
 	{
 		last_walltime = wall_time_now();
@@ -220,6 +252,8 @@ uint8_t rtc_read(uint8_t reg)
 void rtc_write(uint8_t reg, uint8_t value)
 { 
 	if (reg < 0x08 || reg > 0x0C) return;
+	// Old halt state and divider phase apply to all elapsed clocks.
+	rtc_synchronize();
 	constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
 	live[reg - 0x08] = value & masks[reg - 0x08];
 
@@ -237,6 +271,7 @@ void rtc_latch(uint8_t value)
 {
 	if (previous_latch == 0 && value == 1)
 	{
+		rtc_synchronize();
 		std::memcpy(latched, live, sizeof(live));
 	}
 	previous_latch = value;
@@ -355,5 +390,6 @@ bool rtc_load()
 	fractional_clocks = phase_to_clocks(remainder);
 	last_walltime = now;
 	rtc_stamp_pending = false;
+	if (rtc_frame_clock) rtc_frame_cursor = *rtc_frame_clock;
 	return true;
 }
