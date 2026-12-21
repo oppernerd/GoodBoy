@@ -344,7 +344,7 @@ void core_sleep_until(host_frame_pacer::clock::time_point targetTime)
 	{
 		// A linked peer can exchange packets during the ordinary host wait.
 		if (link_bgb_connected) link_bgb_service_until(targetTime - buffer);
-		std::this_thread::sleep_until(targetTime - buffer);
+		else std::this_thread::sleep_until(targetTime - buffer);
 	}
 
 	while (host_frame_pacer::clock::now() < targetTime)
