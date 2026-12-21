@@ -43,6 +43,8 @@ static void close_socket(socket_handle s) { close(s); }
 static bool nonblocking(socket_handle s) { int flags = fcntl(s, F_GETFL, 0); return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0; }
 #endif
 
+#include "host_wait.h"
+
 namespace {
 using clock_type = std::chrono::steady_clock;
 using milliseconds = std::chrono::milliseconds;
@@ -1277,7 +1279,7 @@ static void host_wait_slice(clock_type::time_point deadline)
 {
     auto next = clock_type::now() + milliseconds(1);
     if (deadline < next) next = deadline;
-    std::this_thread::sleep_until(next);
+    host_wait::sleep_until(next);
 }
 
 void link_bgb_service_until(clock_type::time_point deadline)

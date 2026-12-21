@@ -2,6 +2,7 @@
 #include "emulator_core.h"
 #include "peripheral_clock.h"
 #include "host_pacing.h"
+#include "host_wait.h"
 #include "rtc.h"
 #include "cart.h"
 #include "cpu.h"
@@ -337,18 +338,9 @@ void core_on_key_press(SDL_Scancode sym, bool down)
 
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime)
 {
-	auto now = host_frame_pacer::clock::now();
-	auto buffer = std::chrono::milliseconds(1);
-
-	if (targetTime - now > buffer)
-	{
-		// A linked peer can exchange packets during the ordinary host wait.
-		if (link_bgb_connected) link_bgb_service_until(targetTime - buffer);
-		else std::this_thread::sleep_until(targetTime - buffer);
-	}
-
-	while (host_frame_pacer::clock::now() < targetTime)
-	{
-		std::this_thread::yield();
-	}
+	static host_wait::adaptive_margin margin;
+	host_wait::wait_until(targetTime, margin, [](host_wait::time_point wake) {
+		// Keep servicing the peer during the blocking portion of a host wait.
+		if (link_bgb_connected) link_bgb_service_until(wake);
+	});
 }
