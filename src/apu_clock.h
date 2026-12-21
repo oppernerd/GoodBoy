@@ -12,6 +12,28 @@ extern uint16_t wave_freq_counter;
 namespace apu_clock_detail
 {
 	using apu_counter3 = clock_ripple_counter<3>;
+
+	// In this certified nonterminal interval, only JESO's falling edge
+	// clocks a TFF. KYKU's level is derived from the retained APU phase.
+	static constexpr uint8_t NOISE_COUNT_PHASES = 0x80;
+
+	// CH4: JYCO/JYRE/JYFU feed GARY, which reloads the prescaler and
+	// clocks a separate 14-stage ripple divider. GONE resets the LFSR,
+	// not that divider. JERY gates the prescaler through KYKU.
+	struct noise_clock_pipeline
+	{
+		uint16_t ripple = 0;
+		uint8_t prescaler = 0;
+		bool gary = false;
+		bool gora = false;
+		bool gaty = false;
+		bool frequency_enabled = false;
+		bool prescaler_clock = true; // KYKU/KANU: JERY OR JESO
+		bool lfsr_clock = false;
+		bool feedback = false; // JOTO, clocked on the falling selected tap
+	};
+	extern noise_clock_pipeline noise_clock;
+
 	extern uint8_t apu_sample_clock;
 	extern uint8_t apu_phase;
 	extern clock_quiet_input<uint16_t> apu_control_quiet;
@@ -27,10 +49,23 @@ namespace apu_clock_detail
 
 	inline void apu_tick_noise(bool old_restart)
 	{
-		if (!(noise_live_phases & (1u << apu_phase)))
+		const uint8_t live = noise_live_phases;
+		if (!(live & (1u << apu_phase)))
 			return;
 
-		apu_tick_noise_live(old_restart);
+		if (live == NOISE_COUNT_PHASES)
+		{
+			// The phase-7 edge follows the implicit high KYKU level.
+			// GARY is low, so only the prescaler count changes.
+			noise_clock.prescaler = apu_counter3::next(noise_clock.prescaler);
+			if (apu_counter3::terminal(noise_clock.prescaler))
+			{
+				noise_clock.prescaler_clock = false;
+				noise_live_phases = 0xaa;
+			}
+		}
+		else
+			apu_tick_noise_live(old_restart);
 	}
 
 	inline void apu_tick_channels(bool old_noise_restart)

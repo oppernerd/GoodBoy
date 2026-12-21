@@ -168,6 +168,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\apu.h" />
+    <ClInclude Include="src\apu_clock.h" />
     <ClInclude Include="src\cart.h" />
     <ClInclude Include="src\cart_type.h" />
     <ClInclude Include="src\clock_phase.h" />
@@ -184,6 +185,7 @@
     <ClInclude Include="src\joypad.h" />
     <ClInclude Include="src\link_bgb.h" />
     <ClInclude Include="src\memory_bus.h" />
+    <ClInclude Include="src\peripheral_clock.h" />
     <ClInclude Include="src\ppu.h" />
     <ClInclude Include="src\rtc.h" />
     <ClInclude Include="src\serial.h" />

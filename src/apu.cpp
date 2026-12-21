@@ -406,22 +406,7 @@ uint8_t wave_table[16] = {
 	0x60, 0x59, 0x59, 0xB0, 0x34, 0xB8, 0x2E, 0xDA
 };
 
-// CH4: JYCO/JYRE/JYFU feed GARY, which reloads the prescaler and
-// clocks a separate 14-stage ripple divider. GONE resets the LFSR,
-// not that divider. JERY gates the prescaler through KYKU.
-struct noise_clock_pipeline
-{
-	uint16_t ripple = 0;
-	uint8_t prescaler = 0;
-	bool gary = false;
-	bool gora = false;
-	bool gaty = false;
-	bool frequency_enabled = false;
-	bool prescaler_clock = true; // KYKU/KANU: JERY OR JESO
-	bool lfsr_clock = false;
-	bool feedback = false; // JOTO, clocked on the falling selected tap
-};
-static noise_clock_pipeline noise_clock;
+noise_clock_pipeline apu_clock_detail::noise_clock;
 uint8_t noise_length_counter = 0;
 uint16_t noise_prng = 0; // non-inverted DMG storage (HEZU is bit 0)
 uint8_t noise_env_volume = 0;
@@ -652,9 +637,37 @@ static void apu_drive_noise_register(uint8_t value)
 	apu_drive_noise_tap(value, restart);
 }
 
+static inline bool apu_noise_jeso_level()
+{
+	return apu_phase >= 3 && apu_phase < 7;
+}
+
+// KYKU = !JERY | JESO. While JERY is enabled and no reload or
+// restart is pending, the rising edge changes only a combinational
+// level. Keep the low-to-high transition implicit in the local phase.
+static inline uint8_t apu_noise_nonterminal_phases()
+{
+	// If acquiring the certificate during a control transition with
+	// a not-yet-settled clock, retain the original two-edge schedule.
+	return noise_clock.prescaler_clock == apu_noise_jeso_level()
+		? NOISE_COUNT_PHASES : 0x88;
+}
+
+static inline void apu_materialize_noise_clock()
+{
+	if (noise_live_phases == NOISE_COUNT_PHASES)
+	{
+		// A power reset can have discarded the old clock and stopped
+		// JERY. Do not reconstruct a prior enabled oscillator then.
+		if (noise_clock.frequency_enabled)
+			noise_clock.prescaler_clock = apu_noise_jeso_level();
+		noise_live_phases = 0x88;
+	}
+}
+
 static void apu_drive_noise_prescaler(bool restart)
 {
-	const bool jeso = apu_phase >= 3 && apu_phase < 7;
+	const bool jeso = apu_noise_jeso_level();
 	const bool clock = !noise_clock.frequency_enabled || jeso;
 	if (noise_clock.prescaler_clock && !clock && !restart && !noise_clock.gary)
 		noise_clock.prescaler = apu_counter3::next(noise_clock.prescaler);
@@ -663,6 +676,8 @@ static void apu_drive_noise_prescaler(bool restart)
 
 static void apu_drive_noise_dac(bool powered)
 {
+	// Resolve the old KYKU level before changing its JERY input.
+	apu_materialize_noise_clock();
 	// JERY is a latch, rather than a trigger-only oscillator enable.
 	if (!powered)
 		noise_clock.frequency_enabled = false;
@@ -738,7 +753,7 @@ static APU_NOINLINE void apu_tick_noise_slow(bool old_restart)
 		// On even phases a held HUCE load is already reflected
 		// in the prescaler and cannot alter its retained value.
 		noise_live_phases = (noise_clock.gary ||
-			apu_counter3::terminal(noise_clock.prescaler)) ? 0xaa : 0x88;
+			apu_counter3::terminal(noise_clock.prescaler)) ? 0xaa : apu_noise_nonterminal_phases();
 }
 
 APU_NOINLINE void apu_clock_detail::apu_tick_noise_live(bool old_restart)
@@ -753,7 +768,7 @@ APU_NOINLINE void apu_clock_detail::apu_tick_noise_live(bool old_restart)
 			if (noise_clock.gary)
 				noise_clock.prescaler = apu_counter3::complemented_load(NOISE_DIVISOR_CODE);
 			else
-				noise_live_phases = 0x88;
+				noise_live_phases = apu_noise_nonterminal_phases();
 		}
 		else
 		{
@@ -768,7 +783,7 @@ APU_NOINLINE void apu_clock_detail::apu_tick_noise_live(bool old_restart)
 			if (noise_clock.prescaler_clock && !clock && !noise_clock.gary)
 			{
 				noise_clock.prescaler = apu_counter3::next(noise_clock.prescaler);
-				noise_live_phases = apu_counter3::terminal(noise_clock.prescaler) ? 0xaa : 0x88;
+				noise_live_phases = apu_counter3::terminal(noise_clock.prescaler) ? 0xaa : NOISE_COUNT_PHASES;
 			}
 			noise_clock.prescaler_clock = clock;
 		}
@@ -1036,6 +1051,8 @@ APU_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t divider
 	const bool old_noise_restart = (apu_restart_high & 8) != 0;
 	apu_flush_square_clocks(apu_sample_clock);
 	apu_control_quiet.invalidate();
+	// Materialize against the old phase before the control path advances it.
+	apu_materialize_noise_clock();
 	noise_live_phases = 0xff;
 	wave_counter_quiet = false;
 	apu_tick_trigger_latches();
