@@ -21,9 +21,10 @@ inline void clock_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterT
     {
         if (timer_try_advance_quiet_clocks(clocks))
         {
-            // The quiet LCD interval changes only its local dot/timebase.
+            // Settled LCD control pins need no per-dot work. Mode 2
+            // still samples its OAM entries at the original local edges.
             // No LY edge, DMA read, register write or CPU observation can
-            // occur inside this window. APU still runs in original order.
+            // occur inside this window; APU has no parser dependency.
             if (ppu_try_advance_quiet_clocks(clocks))
             {
                 const unsigned prefix = apu_try_advance_quiet_clocks(clocks);

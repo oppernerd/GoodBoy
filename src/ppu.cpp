@@ -1078,6 +1078,9 @@ static constexpr unsigned ppu_normal_line_dots = 456;
 static constexpr unsigned ppu_startup_mode3_dot = 78;
 static constexpr unsigned ppu_normal_mode3_dot = 80;
 static constexpr unsigned ppu_final_vblank_clear_dot = 5;
+// Stop before the earliest raw parsing-to-render ownership decode.
+// In particular, do not bypass the last parser word-line handoff.
+static constexpr unsigned ppu_quiet_scan_end = ppu_startup_mode3_dot - 1;
 
 // Decode only the horizontal positions with a possible mode or
 // vertical-input transition. This is a conservative combinational
@@ -1404,7 +1407,21 @@ bool ppu_try_advance_quiet_clocks(uint8_t clocks)
         ppu_lcd_registers->wy == ppu_quiet_wy)
     {
         ppu_total_clocks += clocks;
-        ppu_scanline_dot += clocks;
+        // The scheduler has excluded DMA, serial and CPU observations
+        // inside this window. Sample each odd-dot OAM entry in order,
+        // using the original parser/data-latch path. Once ten entries
+        // have been selected the original parser is already gated off.
+        if (ppu_scanline_dot < ppu_quiet_scan_end && ppu_oam_buffer_count < 10)
+        {
+            const unsigned end = ppu_scanline_dot + clocks;
+            for (ppu_scanline_dot |= 1;
+                 ppu_scanline_dot < end && ppu_oam_buffer_count < 10;
+                 ppu_scanline_dot += 2)
+                ppu_oam_search_tick();
+            ppu_scanline_dot = end;
+        }
+        else
+            ppu_scanline_dot += clocks;
 #if CORE_TIMING_DEBUG
         timing_debug.ppu_clocks += clocks;
         timing_debug.ppu_active_clocks += clocks;
@@ -1426,6 +1443,10 @@ void ppu_advance_clocks()
         ppu_lcd_registers->wy == ppu_quiet_wy)
     {
         ++ppu_total_clocks;
+        // On individual T-clocks DMA may be live. Keep the original
+        // parser's current DMA ownership sample and odd-dot gate.
+        if (ppu_scanline_dot < ppu_quiet_scan_end)
+            ppu_oam_search_tick();
         ++ppu_scanline_dot;
 #if CORE_TIMING_DEBUG
         ++timing_debug.ppu_clocks;
@@ -1703,15 +1724,23 @@ void ppu_advance_clocks()
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
     // Certify only after the actual HCLK sampling edge. A quiet
     // interval cannot begin until all pixel, bus and mode stages settle.
-    // Use a conservative fixed interior of a blanking line, including
-    // VBlank; never cover startup, LY153 clear or line-end decodes.
-    if ((ppu_mode == LCDS_MODE_0_H_BLANK || ppu_mode == LCDS_MODE_1_V_BLANK) &&
+    // The parser has its own data-clock aperture. Its raw ownership
+    // history must be settled, just like the idle blanking bus history.
+    // Exclude the early raw mode events and both possible M3 decodes.
+    const bool quiet_scan = ppu_mode == LCDS_MODE_2_OAM_SEARCH &&
+        ppu_scanline_dot >= ppu_final_vblank_clear_dot - 1 &&
+        ppu_scanline_dot + 1 < ppu_quiet_scan_end &&
+        !dmg_modes.mode1 && dmg_modes.oam_parsing;
+    const bool quiet_blank = (ppu_mode == LCDS_MODE_0_H_BLANK || ppu_mode == LCDS_MODE_1_V_BLANK) &&
         ppu_scanline_dot >= 88 && ppu_scanline_dot < 448 &&
+        !dmg_modes.oam_parsing;
+    if ((quiet_scan || quiet_blank) &&
         ppu_hclk_phase() == ppu_clocks.hclk_reset_phase &&
         !dmg_modes.events.any_pending() && !dmg_modes.mode3 &&
-        !dmg_modes.oam_parsing &&
-        !ppu_clocks.bus.render_before_dot && !ppu_clocks.bus.scan_before_dot &&
-        !ppu_clocks.bus.scan_two_dots_ago && !ppu_clocks.bus.release_read_latched &&
+        !ppu_clocks.bus.render_before_dot &&
+        ppu_clocks.bus.scan_before_dot == quiet_scan &&
+        ppu_clocks.bus.scan_two_dots_ago == quiet_scan &&
+        !ppu_clocks.bus.release_read_latched &&
         !ppu_fetcher_sprite_active && !ppu_pending_window_shift.pending() && !ppu_output_latch.pending() &&
         !lcd_palette_sample.pending() && !lcd_palette_transition.pending() &&
         active_palette_transition.addr == 0 &&
@@ -1723,7 +1752,7 @@ void ppu_advance_clocks()
         bool(ppu_clocks.source_pins & ppu_lcd_registers->status) == interrupt_stat_signal)
     {
         ppu_quiet_wy = ppu_lcd_registers->wy;
-        ppu_quiet_span.arm(449);
+        ppu_quiet_span.arm(quiet_scan ? ppu_quiet_scan_end : 449);
     }
 #endif
     ppu_scanline_dot++;
