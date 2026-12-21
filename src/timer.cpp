@@ -20,6 +20,11 @@ gb_timer_registers* timer_registers = (gb_timer_registers*)(memory + 0xFF04);
 uint16_t timer_internal_sysclk = 0;
 
 static clock_level_latch timer_reload_cycle;
+// NYDU/MOBA only need an M-clock sample when the sampled TIMA MSB
+// differs from its input or the reload pulse is still active. Retain
+// that condition until an input changes, rather than polling TIMA
+// and both latches in each scheduler window.
+static bool timer_reload_sample_pending = false;
 
 static inline bool timer_get_input_signal(const uint16_t sysclk, const uint8_t tac)
 {
@@ -41,24 +46,31 @@ void timer_init()
 	timer_registers->timer_tma = 0;
 
 	timer_reload_cycle.sample(false);
+	timer_reload_sample_pending = false;
 }
 
 void timer_tick_tima()
 {
 	if (!timer_reload_cycle.level())
-		timer_registers->timer_tima = clock_ripple_counter<8>::next(timer_registers->timer_tima);
+	{
+		const uint8_t next = clock_ripple_counter<8>::next(timer_registers->timer_tima);
+		timer_registers->timer_tima = next;
+		// With MOBA low, flipping TIMA's MSB flips the mismatch.
+		// All other increments leave the retained condition unchanged.
+		if ((next & 0x7F) == 0)
+			timer_reload_sample_pending = !timer_reload_sample_pending;
+	}
 }
 
 // nydu samples the previous high bit; moba detects high-to-low
 // and drives the reload gate and the timer interrupt together.
 static inline void timer_sample_reload()
 {
-	const bool high = (timer_registers->timer_tima & 0x80) != 0;
-	// NYDU holds its sampled level if the input is unchanged and
-	// MOBA is not driving a reload. Do not gate this on TAC enable:
-	// a pending overflow has to finish even after the timer is stopped.
-	if (!timer_reload_cycle.level() && timer_previous_msb.level() == high)
+	// Do not gate this on TAC enable: a pending overflow has to
+	// finish even after the timer is stopped.
+	if (!timer_reload_sample_pending)
 		return;
+	const bool high = (timer_registers->timer_tima & 0x80) != 0;
 	const bool reload = clock_falling_edge(timer_previous_msb.level(), high);
 	timer_previous_msb.sample(high && !timer_reload_cycle.level());
 	timer_reload_cycle.sample(reload);
@@ -68,6 +80,10 @@ static inline void timer_sample_reload()
 		timer_previous_msb.sample(false);
 		interrupt_raise_flag(INTERRUPT_FLAG_TIMER);
 	}
+	// Re-evaluate only after sampling: a reload may replace TIMA and
+	// clearing MOBA may leave a new high input for NYDU to capture.
+	timer_reload_sample_pending = timer_reload_cycle.level() ||
+		timer_previous_msb.level() != bool(timer_registers->timer_tima & 0x80);
 }
 
 // DIV advances/resets and TAC writes drive the same gated clock input.
@@ -96,7 +112,7 @@ static inline void timer_tick()
 {
 	// Sample the timer latches before the divider ripple at this
 	// M-clock edge. Overflow on that edge is visible on the next one.
-	if ((timer_internal_sysclk & 3) == 3)
+	if (timer_reload_sample_pending && (timer_internal_sysclk & 3) == 3)
 		timer_sample_reload();
 
 	const uint16_t prev_sysclk = timer_internal_sysclk;
@@ -129,8 +145,7 @@ bool timer_try_advance_quiet_clocks(uint8_t clocks)
         }
     }
     // NYDU/MOBA must be settled if any M-clock sampling edge is crossed.
-    if (unsigned(timer_internal_sysclk & 3) + clocks > 3 &&
-        (timer_reload_cycle.level() || timer_previous_msb.level() != bool(timer_registers->timer_tima & 0x80)))
+    if (timer_reload_sample_pending && unsigned(timer_internal_sysclk & 3) + clocks > 3)
         return false;
     timer_internal_sysclk = uint16_t(timer_internal_sysclk + clocks);
     return true;
@@ -165,6 +180,7 @@ void timer_on_tima_write(const uint8_t value)
 	// cancelling an overflow that has not reached the reload pulse.
 	timer_previous_msb.sample(false);
 	timer_registers->timer_tima = value;
+	timer_reload_sample_pending = (value & 0x80) != 0;
 }
 
 void timer_on_tma_write(const uint8_t value)
@@ -172,6 +188,7 @@ void timer_on_tma_write(const uint8_t value)
 	timer_registers->timer_tma = value;
 
 	// During reload, TIMA also receives the newly written TMA value.
+	// MOBA already guarantees a pending sample, regardless of TMA.
 	if (timer_reload_cycle.level())
 		timer_registers->timer_tima = value;
 }
