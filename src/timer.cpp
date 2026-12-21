@@ -132,18 +132,13 @@ bool timer_try_advance_quiet_clocks(uint8_t clocks)
 {
     // Exclude DIV byte changes and the selected TAC falling edge. No
     // overflow, IF edge, serial toggle or APU DIV12 change can occur.
-    if (unsigned(timer_internal_sysclk & 255) + clocks >= 256)
+    // The earliest relevant falling edge is the shorter of the DIV
+    // byte period and the selected, enabled TAC period. A disabled TAC
+    // leaves only the DIV byte boundary. All periods are powers of two.
+    static constexpr uint8_t masks[8] = { 255, 255, 255, 255, 255, 15, 63, 255 };
+    const unsigned mask = masks[timer_registers->timer_tac & 7];
+    if (unsigned(timer_internal_sysclk & mask) + clocks > mask)
         return false;
-    if (unsigned(timer_internal_sysclk & timer_fastest_divider::mask) + clocks > timer_fastest_divider::mask)
-    {
-        const uint8_t tac = timer_registers->timer_tac;
-        if (tac & 4)
-        {
-            const unsigned mask = (1u << (timer_tac_edge_bits[tac & 3] + 1)) - 1;
-            if (unsigned(timer_internal_sysclk & mask) + clocks > mask)
-                return false;
-        }
-    }
     // NYDU/MOBA must be settled if any M-clock sampling edge is crossed.
     if (timer_reload_sample_pending && unsigned(timer_internal_sysclk & 3) + clocks > 3)
         return false;
