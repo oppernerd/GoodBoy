@@ -237,6 +237,11 @@ static clock_quiet_interval<uint16_t> ppu_quiet_span;
 // Quiet rendering refers only to the common control signals. The
 // active fetcher, shifter and both pixel latches still clock each dot.
 static bool ppu_quiet_drawing = false;
+// A nested certificate in the actual CLKPIPE H coordinate. Its lifetime
+// cannot outlive the outer settled-control interval (writes revoke that
+// interval). The probe coordinate avoids retrying on held H clocks.
+static clock_quiet_interval<uint16_t> ppu_bg_quiet_span;
+static uint16_t ppu_bg_next_probe = 0;
 uint8_t ppu_pixel_buffer[8] = { 0,0,0,0,0,0,0,0 };
 bool ppu_first_frame_after_lcd_enable = false;
 // Conservative X-match prefilter for the ten latched OAM entries.
@@ -573,6 +578,9 @@ void ppu_debug_capture_scroll_write(uint16_t addr)
 void ppu_oam_search_tick();
 void ppu_fetcher_tick();
 void ppu_shifter_tick(bool write_aperture = false);
+template<bool background_only> static void ppu_fetcher_tick_impl();
+template<bool background_only> static void ppu_shifter_tick_impl(bool write_aperture);
+static void ppu_try_arm_bg_quiet();
 static inline void ppu_retire_shifter_edge(bool write_aperture);
 static void ppu_close_window_shift()
 {
@@ -1494,8 +1502,19 @@ void ppu_advance_clocks()
             ppu_sample_palette_output();
             ppu_output_latch_tick();
             ppu_window_nunu_match = ppu_window_previous_match;
-            ppu_fetcher_tick();
-            ppu_shifter_tick();
+            if (ppu_bg_quiet_span.quiet(ppu_horizontal.count))
+            {
+                ppu_fetcher_tick_impl<true>();
+                ppu_shifter_tick_impl<true>(false);
+            }
+            else
+            {
+                ppu_fetcher_tick();
+                ppu_shifter_tick();
+                if (ppu_horizontal.count >= ppu_bg_next_probe &&
+                    ppu_quiet_span.quiet(ppu_scanline_dot))
+                    ppu_try_arm_bg_quiet();
+            }
         }
         else if (ppu_scanline_dot < ppu_quiet_scan_end)
             ppu_oam_search_tick();
@@ -1811,6 +1830,13 @@ void ppu_advance_clocks()
     {
         ppu_quiet_drawing = quiet_draw;
         ppu_quiet_span.arm(quiet_scan ? ppu_quiet_scan_end : 449);
+        // H resets, bus changes and register writes are handled by the
+        // existing outer certificate. Never retain an inner certificate
+        // across a new outer interval.
+        ppu_bg_quiet_span.invalidate();
+        ppu_bg_next_probe = 0;
+        if (quiet_draw)
+            ppu_try_arm_bg_quiet();
     }
 #endif
     ppu_scanline_dot++;
@@ -2874,9 +2900,66 @@ static inline void ppu_fetcher_step(const bool sprite_fetch)
         ppu_fetcher_step_bg();
 }
 
-void ppu_fetcher_tick()
+// Certify the transport only while BG owns the fetcher and all OBJ
+// payloads have retired. H advances by one per retired pixel, never by
+// elapsed oscillator dots. A live WXY comparison is an event boundary
+// even when the window is disabled (the held comparison is observable).
+static void ppu_try_arm_bg_quiet()
 {
-    if (ppu_window_select_request.take())
+    ppu_bg_quiet_span.invalidate();
+    const unsigned h = ppu_horizontal.count;
+    ppu_bg_next_probe = uint16_t(h + 1);
+    if (ppu_fetcher_window_pixels)
+    {
+        // A window can stop only at a register write / reset, which
+        // revokes the outer interval, or at the end of drawing.
+        ppu_bg_next_probe = 256;
+        return;
+    }
+    if (ppu_fetcher_sprite_active || ppu_scx_discard_pending ||
+        ppu_clocks.obj_enable_rise.pending() ||
+        ppu_pending_window_shift.pending() ||
+        ppu_window_select_request.pending() ||
+        ppu_window_start_delay.pending() ||
+        ppu_window_previous_match || ppu_window_start_pending)
+        return;
+
+    unsigned end = 256;
+    // The parser's retained X values are independent of later OAM bus
+    // writes. Include retired slots conservatively and do not cross
+    // an X comparator equality, even for an off-screen/transparent OBJ.
+    for (unsigned i = 0; i < ppu_oam_buffer_count; ++i)
+    {
+        const unsigned x = ppu_oam_buffer[i].x;
+        if (x >= h && x < end)
+            end = x;
+    }
+    if (ppu_wy_before_hclk)
+    {
+        const int distance = int(ppu_lcd_registers->wx) - 7 - ppu_shifter_pixel_x;
+        if (distance >= 0 && h + unsigned(distance) < end)
+            end = h + unsigned(distance);
+    }
+    // A very short run does not justify a separate dispatch.
+    if (end - h < 4)
+        return;
+    for (const auto& pixel : ppu_sprite_fifo)
+        if (pixel.color != 0)
+        {
+            // At most eight cursor retirements can drain a new OBJ
+            // payload. Recheck rather than assuming it drained.
+            ppu_bg_next_probe = uint16_t(h + 8);
+            return;
+        }
+
+    ppu_bg_quiet_span.arm(uint16_t(end));
+    ppu_bg_next_probe = uint16_t(end);
+}
+
+template<bool background_only>
+static void ppu_fetcher_tick_impl()
+{
+    if (!background_only && ppu_window_select_request.take())
     {
         // The next fetch phase observes the selection pulse. XOFO
         // can reset PYNU before this aperture: leave the old BG FIFO
@@ -2902,12 +2985,12 @@ void ppu_fetcher_tick()
 
 	// WX=0 with fractional SCX introduces an additional
 	// dot of window startup latency.
-	if (ppu_window_start_delay.take())
+	if (!background_only && ppu_window_start_delay.take())
 	{
 		return;
 	}
 
-	if (!ppu_fetcher_sprite_active)
+	if (background_only || !ppu_fetcher_sprite_active)
 	{
 		ppu_fetcher_step(false);
 		return;
@@ -2940,14 +3023,21 @@ void ppu_fetcher_tick()
 }
 
 
-void ppu_shifter_tick(bool write_aperture)
+void ppu_fetcher_tick()
 {
-    ppu_close_window_shift();
-    const bool late_obj_match = ppu_clocks.obj_enable_rise.take();
+    ppu_fetcher_tick_impl<false>();
+}
+
+template<bool background_only>
+static void ppu_shifter_tick_impl(bool write_aperture)
+{
+    if (!background_only)
+        ppu_close_window_shift();
+    const bool late_obj_match = !background_only && ppu_clocks.obj_enable_rise.take();
 
     // AROR removes the OBJ match from the VYBO/TYFA pixel gate
     // even if the transfer request is still in its final phase.
-	if (ppu_fetcher_sprite_active && ppu_obj_enable_pin.level())
+	if (!background_only && ppu_fetcher_sprite_active && ppu_obj_enable_pin.level())
 		return;
 
 	if (ppu_pixel_fifo_occupancy == 0)
@@ -2957,7 +3047,7 @@ void ppu_shifter_tick(bool write_aperture)
     // shifting can resume, the retained terminal comparison is replaced.
     ppu_window_terminal_match = false;
 
-    if (ppu_scx_discard_pending &&
+    if (!background_only && ppu_scx_discard_pending &&
         (!ppu_fetcher_window_pixels || ppu_window_terminal_latch))
     {
         if (ppu_fine_count == (ppu_lcd_registers->scx & 7))
@@ -2999,7 +3089,7 @@ void ppu_shifter_tick(bool write_aperture)
     // previously sampled WXY match for it. A new WY latch value cannot
     // manufacture a match at a horizontal position already retired.
     // WX writes still inhibit this late aperture.
-	if (LCDC_WINDOW_ENABLE &&
+	if (!background_only && LCDC_WINDOW_ENABLE &&
 		ppu_wy_before_hclk &&
 		!ppu_fetcher_window_pixels &&
         ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6 &&
@@ -3019,7 +3109,7 @@ void ppu_shifter_tick(bool write_aperture)
 
 	// A second WX comparison during an active window
 	// can insert a blank pixel before the queued tile.
-	if (ppu_fetcher_window_pixels &&
+	if (!background_only && ppu_fetcher_window_pixels &&
 		!ppu_window_start_pending &&
 		ppu_fetcher_internal_clock == 0 &&
 		ppu_pixel_fifo_occupancy == 8 &&
@@ -3048,7 +3138,7 @@ void ppu_shifter_tick(bool write_aperture)
 	}
 
 	// Sprite fetching.
-	if (ppu_obj_enable_pin.level() && ppu_oam_buffer_count > 0 &&
+	if (!background_only && ppu_obj_enable_pin.level() && ppu_oam_buffer_count > 0 &&
         ppu_obj_x_candidates.may_match(ppu_horizontal.count, late_obj_match))
 	{
 		for (uint8_t i = 0; i < ppu_oam_buffer_count; i++)
@@ -3130,8 +3220,9 @@ void ppu_shifter_tick(bool write_aperture)
 		const auto& obj = ppu_sprite_fifo[ppu_pixel_fifo_cursor];
 		ppu_output_latch.capture({
 			ppu_output_screen_index(ppu_lcd_registers->ly, ppu_shifter_pixel_x),
-            ppu_pack_pixel_signals(ppu_pixel_fifo[ppu_pixel_fifo_cursor].color,
-                obj.color, obj.palette, obj.bg_priority)
+            background_only ? uint8_t(ppu_pixel_fifo[ppu_pixel_fifo_cursor].color & 3) :
+                ppu_pack_pixel_signals(ppu_pixel_fifo[ppu_pixel_fifo_cursor].color,
+                    obj.color, obj.palette, obj.bg_priority)
 #if CORE_RENDER_PPU_DEBUG
 			, ppu_debug_source::unseen
 #endif
@@ -3141,12 +3232,12 @@ void ppu_shifter_tick(bool write_aperture)
 			ppu_output_latch_tick();
 	}
 
-    ppu_window_previous_match = ppu_wy_before_hclk &&
+    ppu_window_previous_match = !background_only && ppu_wy_before_hclk &&
         ppu_shifter_pixel_x + 7 == ppu_lcd_registers->wx;
     // Keep an unselected comparison's visible shift open until the
     // window-select gate settles. Do not defer the terminal pixel
     // or the independent WODU release edge of the shortened line.
-    if (!LCDC_WINDOW_ENABLE && !ppu_fetcher_window_pixels &&
+    if (!background_only && !LCDC_WINDOW_ENABLE && !ppu_fetcher_window_pixels &&
         ppu_window_previous_match && ppu_output_latch.pending() &&
         ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6 &&
         !(ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0 &&
@@ -3156,6 +3247,11 @@ void ppu_shifter_tick(bool write_aperture)
         return;
     }
     ppu_retire_shifter_edge(write_aperture);
+}
+
+void ppu_shifter_tick(bool write_aperture)
+{
+    ppu_shifter_tick_impl<false>(write_aperture);
 }
 
 static inline void ppu_begin_pixel_retirement()
