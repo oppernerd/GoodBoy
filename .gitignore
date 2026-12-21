@@ -3,7 +3,11 @@
 ##
 ## Get latest from https://github.com/github/gitignore/blob/main/VisualStudio.gitignore
 
-# User-specific files
+
+Runtime_x64/
+Runtime_x86/
+
+*.user
 *.rsuser
 *.suo
 *.user
