@@ -296,7 +296,10 @@ void core_init_gfx_contexts()
 	gfx_render_ctx = gfx_init(
 		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE,
 		LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE,
-		"GoodBoy"
+		"GoodBoy",
+		LCD_PIXELS_WIDTH,
+		LCD_PIXELS_HEIGHT,
+		true
 	);
 
 	gfx_clear(gfx_render_ctx, COLOR_BLACK);
