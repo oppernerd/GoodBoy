@@ -9,6 +9,10 @@
 extern audio_register_set* audio_registers;
 extern uint16_t wave_freq_counter;
 
+// DIV12 changes the input to BARA, not its sampling clock. The timer
+// revokes the quiet certificate; the next APU phase resolves the input.
+void apu_on_div12_transition();
+
 namespace apu_clock_detail
 {
 	using apu_counter3 = clock_ripple_counter<3>;
@@ -97,15 +101,16 @@ inline void apu_clock_tick()
 		// The trigger, envelope and sweep blocks retain their sampled
 		// state while their common inputs remain quiet. Keep the local
 		// oscillator advancing, including in HALT.
-		const uint16_t divider_key = uint16_t((timer_internal_sysclk & 0x1000) | 1);
-		if (apu_control_quiet.quiet(divider_key))
+		// The timer invalidates on either DIV12 transition, including
+		// DIV reset. Only the cold control path needs the actual level.
+		if (apu_control_quiet.armed())
 		{
 			apu_phase = apu_counter3::next(apu_phase);
 			// All restart FFs are low while the certificate holds.
 			apu_tick_channels(false);
 		}
 		else
-			apu_tick_control_transition(divider_key);
+			apu_tick_control_transition(uint16_t((timer_internal_sysclk & 0x1000) | 1));
 	}
 
 	if (++apu_sample_clock == 4)
@@ -126,8 +131,7 @@ inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 
 	if (APU_POWER_STATUS)
 	{
-		const uint16_t key = uint16_t((timer_internal_sysclk & 0x1000) | 1);
-		if (!apu_control_quiet.quiet(key)) return 0;
+		if (!apu_control_quiet.armed()) return 0;
 		// Duplicate the eight-bit mask to include a wrapped phase.
 		const unsigned live = (unsigned(noise_live_phases) |
 			(unsigned(noise_live_phases) << 8)) >> (apu_phase + 1);

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include "cpu.h"
 #include "serial.h"
+#include "apu_clock.h"
 
 static clock_level_latch timer_previous_msb;
 
@@ -31,6 +32,8 @@ void timer_init()
 	// 1 MHz divider clock. Start with the shared two-clock alignment
 	// previously applied only to serial.
 	timer_internal_sysclk = 0xABC8 | 2;
+	// Initialization can replace the divider at an arbitrary phase.
+	apu_on_div12_transition();
 	timer_registers->timer_div = timer_internal_sysclk >> 8;
 	timer_previous_msb.sample(false);
 	timer_registers->timer_tac = 0;
@@ -78,6 +81,11 @@ void timer_check_clock_edges(const uint16_t prev_sysclk)
 {
 	// Expose the upper eight bits of the internal divider.
 	timer_registers->timer_div = timer_internal_sysclk >> 8;
+
+	// Both polarities of DIV12 feed BARA; its own APU phase
+	// determines when the new level is actually sampled.
+	if ((prev_sysclk ^ timer_internal_sysclk) & 0x1000)
+		apu_on_div12_transition();
 
 	const uint8_t tac = timer_registers->timer_tac;
 	timer_drive_input(timer_get_input_signal(prev_sysclk, tac),

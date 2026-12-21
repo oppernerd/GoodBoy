@@ -427,6 +427,9 @@ class clock_quiet_input
     Key retained = 0;
 public:
     bool quiet(Key key) const { return retained == key && key != 0; }
+    // Use this only when every change of the captured input explicitly
+    // invalidates the certificate, in addition to the other wake sources.
+    bool armed() const { return retained != 0; }
     void arm(Key key) { retained = key; }
     void invalidate() { retained = 0; }
 };

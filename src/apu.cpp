@@ -1045,6 +1045,14 @@ APU_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
 	}
 }
 
+void apu_on_div12_transition()
+{
+	// Do not clock BARA or the frame ripple here. In particular,
+	// an odd APU phase must retain the old divider sample until
+	// the following even phase.
+	apu_control_quiet.invalidate();
+}
+
 // Materialize pending channel state before sampling new control inputs.
 APU_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t divider_key)
 {
