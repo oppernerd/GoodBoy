@@ -295,13 +295,14 @@ static uint8_t cpu_sample_halt_wake(uint8_t remaining)
     return request;
 }
 
-// The regular opcode fetch and HALT prefetch both use the same request
-// aperture. Its result is held before the rest of the bus window runs.
+// The ordinary and HALT-prefetch request aperture has no feedback
+// or reader while transparent. Materialize its output at the closing
+// T2 edge, after all peripherals have advanced, and hold the result
+// in the caller. Interrupt-entry vector/ACK latches remain separate.
 static uint8_t cpu_sample_fetch_request(cpu_mcycle_window& window)
 {
-    interrupt_open_request_latch();
     window.advance_to(cpu_fetch_request_clock);
-    return interrupt_close_request_latch();
+    return cpu_pending_interrupt_pins();
 }
 
 // Opcode reads with live bus data complete at T4. Capture the policy
@@ -324,6 +325,16 @@ static void cpu_finish_opcode_read_window(uint16_t addr, bool strobe,
     }
     else
         window.finish();
+}
+
+// No interrupt entry is possible without an enabled request. Keep
+// this test at the original instruction boundary, after the EI delay.
+// HALT wake sampling stays independent of IME.
+static inline void cpu_service_instruction_interrupt()
+{
+    if (!cpu_crashed && cpu_halt_count == 0 && interrupt_master_enable &&
+        cpu_pending_interrupt_pins())
+        interrupt_service_routine();
 }
 
 static void cpu_finish_instruction()
@@ -390,8 +401,7 @@ void cpu_tick()
                     cpu_current_op_code = memory_bus_read(cpu_registers.pc);
                     if (cpu_decode_fetched_opcode(cpu_mcycle_window{ cpu_machine_cycle_clocks }))
                         cpu_finish_instruction();
-                    if (!cpu_crashed && cpu_halt_count != 1 && interrupt_master_enable)
-                        interrupt_service_routine();
+                    cpu_service_instruction_interrupt();
                 }
             }
         }
@@ -418,10 +428,7 @@ void cpu_tick()
 		debug_log_close_file();
 	}
 
-	if (!cpu_crashed && cpu_halt_count != 1 && interrupt_master_enable)
-	{
-		interrupt_service_routine();
-	}
+	cpu_service_instruction_interrupt();
 }
 
 static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
