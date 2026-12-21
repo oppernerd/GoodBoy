@@ -235,6 +235,9 @@ uint16_t ppu_scanline_dot = 0;
 // before any potentially relevant horizontal decode on either line kind.
 static clock_quiet_interval<uint16_t> ppu_quiet_span;
 static uint8_t ppu_quiet_wy = 0;
+// Quiet rendering refers only to the common control signals. The
+// active fetcher, shifter and both pixel latches still clock each dot.
+static bool ppu_quiet_drawing = false;
 uint8_t ppu_pixel_buffer[8] = { 0,0,0,0,0,0,0,0 };
 bool ppu_first_frame_after_lcd_enable = false;
 // Conservative X-match prefilter for the ten latched OAM entries.
@@ -1402,7 +1405,7 @@ static void ppu_advance_mode_signals()
 bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
-    if (ppu_quiet_span.covers(ppu_scanline_dot, clocks) &&
+    if (ppu_quiet_span.covers(ppu_scanline_dot, clocks) && !ppu_quiet_drawing &&
         ppu_lcd_registers->wx == ppu_previous_wx &&
         ppu_lcd_registers->wy == ppu_quiet_wy)
     {
@@ -1435,17 +1438,29 @@ bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 void ppu_advance_clocks()
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
-    // Only the LCD timebase advances on these certified settled dots.
+    // Skip only settled control work; keep each live raster data path.
     // WX and WY are direct CPU writes, so observe their values here;
     // all other relevant PPU register paths invalidate the interval.
     if (ppu_quiet_span.quiet(ppu_scanline_dot) &&
         ppu_lcd_registers->wx == ppu_previous_wx &&
-        ppu_lcd_registers->wy == ppu_quiet_wy)
+        ppu_lcd_registers->wy == ppu_quiet_wy &&
+        (!ppu_quiet_drawing || !ppu_pending_window_shift.pending()))
     {
         ++ppu_total_clocks;
         // On individual T-clocks DMA may be live. Keep the original
         // parser's current DMA ownership sample and odd-dot gate.
-        if (ppu_scanline_dot < ppu_quiet_scan_end)
+        if (ppu_quiet_drawing)
+        {
+            // Retained bus/STAT/WY pins are already settled. Do not
+            // bypass the LCD's two independent pixel observations or
+            // the prior-PYCO sample, even during a fetcher stall.
+            ppu_sample_palette_output();
+            ppu_output_latch_tick();
+            ppu_window_nunu_match = ppu_window_previous_match;
+            ppu_fetcher_tick();
+            ppu_shifter_tick();
+        }
+        else if (ppu_scanline_dot < ppu_quiet_scan_end)
             ppu_oam_search_tick();
         ++ppu_scanline_dot;
 #if CORE_TIMING_DEBUG
@@ -1722,11 +1737,12 @@ void ppu_advance_clocks()
 	}
 
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
-    // Certify only after the actual HCLK sampling edge. A quiet
-    // interval cannot begin until all pixel, bus and mode stages settle.
-    // The parser has its own data-clock aperture. Its raw ownership
-    // history must be settled, just like the idle blanking bus history.
-    // Exclude the early raw mode events and both possible M3 decodes.
+    // Certify only after the actual HCLK sampling edge. Raw bus and
+    // mode control stages must be settled. Mode 2 retains its own data
+    // aperture; Mode 3 retains all pixel pipeline edges, including
+    // fetch stalls. Exclude early raw mode events and line-end decodes.
+    // A pending window shift or register/mode transition must take the
+    // ordinary path before the next raster step.
     const bool quiet_scan = ppu_mode == LCDS_MODE_2_OAM_SEARCH &&
         ppu_scanline_dot >= ppu_final_vblank_clear_dot - 1 &&
         ppu_scanline_dot + 1 < ppu_quiet_scan_end &&
@@ -1734,17 +1750,22 @@ void ppu_advance_clocks()
     const bool quiet_blank = (ppu_mode == LCDS_MODE_0_H_BLANK || ppu_mode == LCDS_MODE_1_V_BLANK) &&
         ppu_scanline_dot >= 88 && ppu_scanline_dot < 448 &&
         !dmg_modes.oam_parsing;
-    if ((quiet_scan || quiet_blank) &&
+    const bool quiet_draw = ppu_mode == LCDS_MODE_3_DRAWING &&
+        LCDS_PPU_MODE == LCDS_MODE_3_DRAWING &&
+        ppu_scanline_dot >= 88 && ppu_scanline_dot < 448 &&
+        !dmg_modes.mode1 && !dmg_modes.oam_parsing;
+    if ((quiet_scan || quiet_blank || quiet_draw) &&
         ppu_hclk_phase() == ppu_clocks.hclk_reset_phase &&
-        !dmg_modes.events.any_pending() && !dmg_modes.mode3 &&
-        !ppu_clocks.bus.render_before_dot &&
+        !dmg_modes.events.any_pending() && dmg_modes.mode3 == quiet_draw &&
+        ppu_clocks.bus.render_before_dot == quiet_draw &&
         ppu_clocks.bus.scan_before_dot == quiet_scan &&
         ppu_clocks.bus.scan_two_dots_ago == quiet_scan &&
         !ppu_clocks.bus.release_read_latched &&
-        !ppu_fetcher_sprite_active && !ppu_pending_window_shift.pending() && !ppu_output_latch.pending() &&
-        !lcd_palette_sample.pending() && !lcd_palette_transition.pending() &&
-        active_palette_transition.addr == 0 &&
-        !ppu_wx_changed && ppu_window_nunu_match == ppu_window_previous_match &&
+        !ppu_pending_window_shift.pending() &&
+        (quiet_draw || (!ppu_fetcher_sprite_active && !ppu_output_latch.pending() &&
+            !lcd_palette_sample.pending() && ppu_window_nunu_match == ppu_window_previous_match)) &&
+        !lcd_palette_transition.pending() && active_palette_transition.addr == 0 &&
+        !ppu_wx_changed &&
         ppu_wy_before_hclk == ppu_window_y_triggered &&
         ppu_clocks.comparator_valid &&
         ppu_clocks.lyc_source == ppu_clocks.lyc_comparator &&
@@ -1752,6 +1773,7 @@ void ppu_advance_clocks()
         bool(ppu_clocks.source_pins & ppu_lcd_registers->status) == interrupt_stat_signal)
     {
         ppu_quiet_wy = ppu_lcd_registers->wy;
+        ppu_quiet_drawing = quiet_draw;
         ppu_quiet_span.arm(quiet_scan ? ppu_quiet_scan_end : 449);
     }
 #endif
