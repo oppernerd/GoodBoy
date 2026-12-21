@@ -338,7 +338,7 @@ void core_on_key_press(SDL_Scancode sym, bool down)
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime)
 {
 	auto now = host_frame_pacer::clock::now();
-	auto buffer = std::chrono::milliseconds(2);
+	auto buffer = std::chrono::milliseconds(1);
 
 	if (targetTime - now > buffer)
 	{
