@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "clock_phase.h"
 
 extern bool dma_active;
 
@@ -16,4 +17,9 @@ bool dma_cpu_conflict_write(uint16_t& addr, uint8_t value);
 
 bool dma_vram_bus_owned();
 uint8_t dma_ppu_vram_read(uint16_t addr);
-bool dma_ppu_owns_oam_bus();
+// MATU is driven only by the DMA phase pipeline, not by CPU bus ownership.
+extern clock_level_latch dma_ppu_run;
+inline bool dma_ppu_owns_oam_bus()
+{
+    return dma_ppu_run.level();
+}

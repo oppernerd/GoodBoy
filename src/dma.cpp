@@ -16,7 +16,7 @@ static uint8_t dma_clock_counter = 0;
 static uint8_t dma_data_latch = 0xFF;
 
 // MATU: the physical run pin is distinct from CPU access sampling.
-static clock_level_latch dma_ppu_run;
+clock_level_latch dma_ppu_run;
 enum class dma_event : uint8_t
 {
 	startup,
@@ -161,11 +161,6 @@ static bool dma_source_bus_blocks(uint16_t source, uint16_t addr)
 // MATU is clocked between the CPU's projected read/write
 // observations. The first and final DMA cycles retain their
 // existing CPU bus access policy; the PPU sees the run pin.
-bool dma_ppu_owns_oam_bus()
-{
-	return dma_ppu_run.level();
-}
-
 bool dma_vram_bus_owned()
 {
     return dma_ppu_owns_oam_bus() && dma_source_bus(dma_source_addr) == dma_bus::vram;

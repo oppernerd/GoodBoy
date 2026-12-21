@@ -234,7 +234,6 @@ uint16_t ppu_scanline_dot = 0;
 // Zero means no certified steady-state interval. Bound the interval
 // before any potentially relevant horizontal decode on either line kind.
 static clock_quiet_interval<uint16_t> ppu_quiet_span;
-static uint8_t ppu_quiet_wy = 0;
 // Quiet rendering refers only to the common control signals. The
 // active fetcher, shifter and both pixel latches still clock each dot.
 static bool ppu_quiet_drawing = false;
@@ -1405,9 +1404,7 @@ static void ppu_advance_mode_signals()
 bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
-    if (ppu_quiet_span.covers(ppu_scanline_dot, clocks) && !ppu_quiet_drawing &&
-        ppu_lcd_registers->wx == ppu_previous_wx &&
-        ppu_lcd_registers->wy == ppu_quiet_wy)
+    if (ppu_quiet_span.covers(ppu_scanline_dot, clocks) && !ppu_quiet_drawing)
     {
         ppu_total_clocks += clocks;
         // The scheduler has excluded DMA, serial and CPU observations
@@ -1439,11 +1436,9 @@ void ppu_advance_clocks()
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
     // Skip only settled control work; keep each live raster data path.
-    // WX and WY are direct CPU writes, so observe their values here;
-    // all other relevant PPU register paths invalidate the interval.
+    // WX/WY writes, like the other relevant control inputs, revoke
+    // this certificate at the CPU write aperture. Sampling is unchanged.
     if (ppu_quiet_span.quiet(ppu_scanline_dot) &&
-        ppu_lcd_registers->wx == ppu_previous_wx &&
-        ppu_lcd_registers->wy == ppu_quiet_wy &&
         (!ppu_quiet_drawing || !ppu_pending_window_shift.pending()))
     {
         ++ppu_total_clocks;
@@ -1772,7 +1767,6 @@ void ppu_advance_clocks()
         bool(ppu_clocks.source_pins & 0x40) == ppu_clocks.lyc_source &&
         bool(ppu_clocks.source_pins & ppu_lcd_registers->status) == interrupt_stat_signal)
     {
-        ppu_quiet_wy = ppu_lcd_registers->wy;
         ppu_quiet_drawing = quiet_draw;
         ppu_quiet_span.arm(quiet_scan ? ppu_quiet_scan_end : 449);
     }
@@ -2192,6 +2186,17 @@ void ppu_on_lcd_status_write(const uint8_t value)
 	ppu_lcd_registers->status = new_value;
 	ppu_check_stat_signal();
 }
+// Do not advance WX's sampled-change pulse or WY's HCLK latch here.
+// Only revoke the settled control interval when the register changes.
+void ppu_on_window_position_write(uint16_t addr, uint8_t value)
+{
+    if (memory[addr] != value)
+    {
+        ppu_quiet_span.invalidate();
+        memory[addr] = value;
+    }
+}
+
 void ppu_on_palette_write(const uint16_t addr)
 {
     ppu_quiet_span.invalidate();
@@ -2579,6 +2584,16 @@ static inline void ppu_fetcher_begin_bg_map()
     ppu_bg_high_address_held.clear();
 }
 
+// MATU low leaves the renderer's own VRAM address selected.
+// A live DMA pin can select either source bus; keep the decoder and
+// byte-index arbitration in DMA, including during an FF46 restart.
+static inline uint8_t ppu_read_vram(uint16_t addr)
+{
+    if (!dma_ppu_owns_oam_bus())
+        return memory[addr];
+    return dma_ppu_vram_read(addr);
+}
+
 static inline void ppu_fetcher_read_bg_map()
 {
     ppu_fetcher_sample_window_select();
@@ -2592,7 +2607,7 @@ static inline void ppu_fetcher_read_bg_map()
         ? (ppu_fetcher_internal_x_pos & 31)
         : ppu_horizontal.bg_column(ppu_lcd_registers->scx);
     ppu_fetcher_tile_no =
-        dma_ppu_vram_read(ppu_fetcher_tile_map_row_address + tile_x_offset);
+        ppu_read_vram(ppu_fetcher_tile_map_row_address + tile_x_offset);
 }
 
 static inline void ppu_fetcher_sample_bg_plane_address()
@@ -2608,7 +2623,7 @@ static inline void ppu_fetcher_read_bg_plane(bool high_byte)
         ? ppu_fetcher_tile_no : (int8_t)ppu_fetcher_tile_no;
     const unsigned row = ppu_fetcher_window_pixels
         ? ppu_fetcher_window_line_counter & 7 : ppu_fetcher_bg_y & 7;
-    ppu_fetcher_tile_data[high_byte] = dma_ppu_vram_read(
+    ppu_fetcher_tile_data[high_byte] = ppu_read_vram(
         uint16_t(base + tile_index * 16 + 2 * row + high_byte));
 }
 
@@ -2631,7 +2646,7 @@ static inline void ppu_fetcher_read_obj_plane(bool high_byte)
     uint8_t row = ppu_oam_buffer[ppu_oam_sprite_fetcher_index].row & row_mask;
     if (CHECK_BIT(ppu_fetcher_sprite_flags, 6))
         row ^= row_mask;
-    ppu_fetcher_tile_data[high_byte] = dma_ppu_vram_read(
+    ppu_fetcher_tile_data[high_byte] = ppu_read_vram(
         uint16_t(0x8000 + tile_index * 16 + row * 2 + high_byte));
 }
 
