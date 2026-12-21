@@ -91,6 +91,7 @@ struct cpu_bus_write_plan;
 bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 	cpu_bus_write_plan& plan);
 
+void ppu_on_window_position_write(uint16_t addr, uint8_t value);
 void ppu_on_lyc_write(const uint8_t value);
 void ppu_on_lcd_control_write(const uint8_t value);
 void ppu_on_lcd_status_write(const uint8_t value);

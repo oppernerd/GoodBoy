@@ -466,6 +466,10 @@ void memory_bus_write(uint16_t addr,
 		case 0xFF49:
 			ppu_on_palette_write(addr, value);
 			return;
+		case 0xFF4A:
+		case 0xFF4B:
+			ppu_on_window_position_write(addr, value);
+			return;
 		default:
 			memory[addr] = value;
 #if CORE_RENDER_PPU_DEBUG
