@@ -2286,21 +2286,23 @@ void render_frame()
 	SDL_Renderer* renderer = gfx_render_ctx->renderer;
 	SDL_Texture* texture = gfx_render_ctx->texture;
 
-	SDL_SetRenderDrawColor(
-		renderer,
-		ppu_lcd_color_lit.r,
-		ppu_lcd_color_lit.g,
-		ppu_lcd_color_lit.b,
-		ppu_lcd_color_lit.a
-	);
-
-	if (!SDL_RenderClear(renderer))
+	const bool blank = !LCDC_ENABLE_LCD || ppu_first_frame_after_lcd_enable;
+	if (blank || !gfx_covers_output(gfx_render_ctx,
+		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE, LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE))
 	{
-		return;
+		SDL_SetRenderDrawColor(
+			renderer,
+			ppu_lcd_color_lit.r,
+			ppu_lcd_color_lit.g,
+			ppu_lcd_color_lit.b,
+			ppu_lcd_color_lit.a
+		);
+
+		if (!SDL_RenderClear(renderer)) return;
 	}
 
 	// Present a blank LCD without locking the texture.
-	if (!LCDC_ENABLE_LCD || ppu_first_frame_after_lcd_enable)
+	if (blank)
 	{
 		SDL_RenderPresent(renderer);
 		return;
@@ -2312,18 +2314,14 @@ void render_frame()
 	if (!SDL_LockTexture(texture, nullptr, &pixels, &pitch)) return;
 
 
-	// Convert the DMG palette to packed RGBA8888 values.
+	// Map the four opaque colors to the actual packed texture format.
+	const SDL_PixelFormatDetails* format = SDL_GetPixelFormatDetails(texture->format);
 	uint32_t palette[4];
 
 	for (uint8_t i = 0; i < 4; i++)
 	{
 		const SDL_Color& color = ppu_gb_colors[i];
-
-		palette[i] =
-			(static_cast<uint32_t>(color.r) << 24) |
-			(static_cast<uint32_t>(color.g) << 16) |
-			(static_cast<uint32_t>(color.b) << 8) |
-			static_cast<uint32_t>(color.a);
+		palette[i] = SDL_MapRGBA(format, nullptr, color.r, color.g, color.b, color.a);
 	}
 
 	const uint8_t* src = frame_pixels;
