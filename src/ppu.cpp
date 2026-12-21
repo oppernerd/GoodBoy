@@ -336,17 +336,25 @@ enum class ppu_debug_source : uint8_t;
 struct ppu_output_latch_data
 {
 	uint16_t screen_index;
-	uint8_t bg_color : 2;
-	uint8_t obj_color : 2;
-	uint8_t obj_palette : 1;
-	uint8_t obj_bg_priority : 1;
-	uint8_t bg_enable : 1;
-	uint8_t obj_enable : 1;
+    // Explicit signal encoding, independent of host bitfield layout.
+    // BG0/1, OBJ0/1, palette, priority, sampled BG/OBJ enables.
+    uint8_t signals;
 #if CORE_RENDER_PPU_DEBUG
 	ppu_debug_source source;
 #endif
 };
 static_assert(sizeof(ppu_output_latch_data) == 4, "LCD signal payload must fit in four bytes");
+
+// A frame coordinate needs only 15 bits. Retain the ST/CP selection
+// alongside it from the actual shifter coordinate, through both stages.
+static constexpr uint16_t ppu_first_pixel_bit = 0x8000;
+static_assert(LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT <= ppu_first_pixel_bit,
+    "LCD frame coordinate must fit below the ST flag");
+static inline uint16_t ppu_output_screen_index(unsigned y, unsigned x)
+{
+    return uint16_t(y * LCD_PIXELS_WIDTH + x) |
+        (x == 0 ? ppu_first_pixel_bit : 0);
+}
 
 
 static clock_data_latch<ppu_output_latch_data> ppu_output_latch;
@@ -696,6 +704,37 @@ static void ppu_sample_obj_pins(uint8_t value)
 }
 
 
+// Combinational LCD colour/priority mux. Inputs are the eight retained
+// pixel signals, the two live LCDC enable pins, and the ST/CP aperture.
+// Each output encodes the bank (0=blank, 1=BG, 2/3=OBJ0/1) and colour.
+// The palette bytes themselves remain live at the existing aperture.
+struct ppu_priority_decode_table
+{
+    uint8_t entries[2048] = {};
+    constexpr ppu_priority_decode_table()
+    {
+        for (unsigned key = 0; key < 2048; ++key)
+        {
+            const bool first = (key & 1024) != 0;
+            const bool bg_enable = (key & 256) || (!first && (key & 64));
+            const bool obj_enable = (key & (first ? 512 : 128)) != 0;
+            const unsigned bg = bg_enable ? key & 3 : 0;
+            const unsigned obj = (key >> 2) & 3;
+            const bool use_obj = obj_enable && obj && (!(key & 32) || !bg);
+            const unsigned bank = use_obj ? 2 + ((key >> 4) & 1) : unsigned(bg_enable);
+            entries[key] = uint8_t((bank << 2) | (use_obj ? obj : bg));
+        }
+    }
+};
+static constexpr ppu_priority_decode_table ppu_priority_decode;
+
+static inline uint8_t ppu_pack_pixel_signals(uint8_t bg, uint8_t obj,
+    bool palette, bool priority)
+{
+    return uint8_t((bg & 3) | ((obj & 3) << 2) | (unsigned(palette) << 4) |
+        (unsigned(priority) << 5));
+}
+
 static inline void ppu_sample_palette_output()
 {
     ppu_output_latch_data pixel;
@@ -704,34 +743,37 @@ static inline void ppu_sample_palette_output()
     // The LCD samples its first pixel on falling ST, whereas ordinary
     // pixels use falling CP. Keep the FIFO pixel until that aperture;
     // the first sample observes the live BG/OBJ mux pins.
-    const bool first_pixel = pixel.screen_index % LCD_PIXELS_WIDTH == 0;
+    const bool first_pixel = (pixel.screen_index & ppu_first_pixel_bit) != 0;
+    const uint16_t screen_index = pixel.screen_index & (ppu_first_pixel_bit - 1);
     // RAJY/TADE gate the two BG colour bits with LCDC.0 before
     // palette decoding. For the DMG-B CP aperture, retain the sampled
     // enable through a falling write, but accept a live rising write.
     // This is a dot-domain approximation of the observed aperture,
     // not a measured propagation-delay model of the LCD receiver.
-    const bool bg_enable = first_pixel ? LCDC_BG_WINDOW_ENABLE :
-        (LCDC_BG_WINDOW_ENABLE || pixel.bg_enable);
-    const bool obj_enable = first_pixel ? LCDC_SPRITE_ENABLE : pixel.obj_enable;
-    const uint8_t bg_color = bg_enable ? pixel.bg_color : 0;
-    const bool use_sprite = obj_enable && pixel.obj_color != 0 &&
-        (!pixel.obj_bg_priority || bg_color == 0);
-    const uint16_t addr = use_sprite ? (pixel.obj_palette ? 0xFF49 : 0xFF48) :
-        (bg_enable ? 0xFF47 : 0);
-    const uint8_t color = use_sprite ? pixel.obj_color : bg_color;
+    const unsigned key = pixel.signals |
+        (unsigned(ppu_lcd_registers->control & 3) << 8) |
+        (unsigned(first_pixel) << 10);
+    const uint8_t decoded = ppu_priority_decode.entries[key];
+    const unsigned bank = decoded >> 2;
+    const uint16_t addr = bank ? uint16_t(0xFF46 + bank) : 0;
+    const uint8_t color = decoded & 3;
+#if CORE_RENDER_PPU_DEBUG
+    const bool use_sprite = bank >= 2;
+    const bool bg_enable = bank == 1;
+#endif
     const uint8_t palette = addr == 0 ? 0 :
         (active_palette_transition.addr == addr ?
             active_palette_transition.bits : memory[addr]);
     const uint8_t shade = addr ? (palette >> (color * 2)) & 3 : 0;
-    frame_pixels[pixel.screen_index] = shade;
+    frame_pixels[screen_index] = shade;
 #if CORE_RENDER_PPU_DEBUG
-    ppu_debug_frame[pixel.screen_index].shade = shade;
-    ppu_debug_frame[pixel.screen_index].source = use_sprite ? ppu_debug_source::obj :
+    ppu_debug_frame[screen_index].shade = shade;
+    ppu_debug_frame[screen_index].source = use_sprite ? ppu_debug_source::obj :
         (bg_enable ? pixel.source : ppu_debug_source::blank);
 #endif
 #if CORE_PPU_PIXEL_TRACE
-    const unsigned out_x = pixel.screen_index % LCD_PIXELS_WIDTH;
-    const unsigned out_y = pixel.screen_index / LCD_PIXELS_WIDTH;
+    const unsigned out_x = screen_index % LCD_PIXELS_WIDTH;
+    const unsigned out_y = screen_index / LCD_PIXELS_WIDTH;
     if (out_x == 0 || out_x == LCD_PIXELS_WIDTH - 1 ||
         shade != ppu_trace_previous_shade)
         ppu_trace("PIXEL", "OUT_X=%u OUT_Y=%u SH=%u PAL=%04X COL=%u",
@@ -746,8 +788,8 @@ static void ppu_output_latch_tick()
     ppu_output_latch_data pixel;
     if (!ppu_output_latch.take(pixel))
         return;
-    pixel.bg_enable = LCDC_BG_WINDOW_ENABLE;
-    pixel.obj_enable = LCDC_SPRITE_ENABLE;
+    pixel.signals = uint8_t((pixel.signals & 0x3F) |
+        ((ppu_lcd_registers->control & 3) << 6));
 #if CORE_RENDER_PPU_DEBUG
     pixel.source = ppu_debug_latch_source;
 #endif
@@ -1919,7 +1961,7 @@ static bool ppu_lcdc_first_pixel()
 		return false;
 
 	return (ppu_output_latch.pending() &&
-		ppu_output_latch.peek().screen_index % LCD_PIXELS_WIDTH == 0) ||
+		(ppu_output_latch.peek().screen_index & ppu_first_pixel_bit) != 0) ||
 		(!ppu_output_latch.pending() && ppu_shifter_pixel_x == 0);
 }
 
@@ -3089,9 +3131,9 @@ void ppu_shifter_tick(bool write_aperture)
 #endif
 		const auto& obj = ppu_sprite_fifo[ppu_pixel_fifo_cursor];
 		ppu_output_latch.capture({
-			uint16_t(ppu_lcd_registers->ly * LCD_PIXELS_WIDTH + ppu_shifter_pixel_x),
-			ppu_pixel_fifo[ppu_pixel_fifo_cursor].color,
-			obj.color, obj.palette, obj.bg_priority, 0, 0
+			ppu_output_screen_index(ppu_lcd_registers->ly, ppu_shifter_pixel_x),
+            ppu_pack_pixel_signals(ppu_pixel_fifo[ppu_pixel_fifo_cursor].color,
+                obj.color, obj.palette, obj.bg_priority)
 #if CORE_RENDER_PPU_DEBUG
 			, ppu_debug_source::unseen
 #endif
