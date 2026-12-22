@@ -21,6 +21,10 @@
 #include <atomic>
 #include <mutex>
 #include <vector>
+#include <array>
+#include <cstdio>
+#include <sstream>
+#include <string>
 #include <windows.h>
 
 uint16_t host_sync_dots;
@@ -32,14 +36,365 @@ extern uint8_t cpu_halt_count;
 // them at the same frame boundary as the old event loop.
 static std::atomic<bool> core_quit_requested{false};
 static std::atomic<bool> core_redraw_requested{false};
-struct core_key_event
+enum class core_input_kind { key, pad_button, pad_axis, pad_connected, pad_removed };
+struct core_input_event
 {
-	SDL_Scancode scancode;
-	bool down;
+    core_input_kind kind;
+    unsigned control;
+    int value;
+    SDL_JoystickID device = 0;
+};
+struct core_pad_device_event
+{
+    Uint32 type;
+    SDL_JoystickID device;
 };
 static std::mutex core_input_mutex;
-static std::vector<core_key_event> core_pending_keys;
-static std::vector<core_key_event> core_frame_keys;
+static std::vector<core_input_event> core_pending_input;
+static std::vector<core_input_event> core_frame_input;
+// Device handles belong exclusively to the presentation thread.
+static std::vector<core_pad_device_event> core_pending_devices;
+static std::vector<core_pad_device_event> core_frame_devices;
+
+// Host configuration only. Read before the emulation worker starts, then
+// keep the bindings immutable. No changes to the joypad or its clocking.
+struct core_key_binding
+{
+    const char* name;
+    SDL_Scancode scancode;
+    void (*set_pressed)(bool);
+};
+
+static constexpr std::array<core_key_binding, 8> core_default_keys = {{
+    {"A",      SDL_SCANCODE_A,      on_joypad_button_a},
+    {"B",      SDL_SCANCODE_S,      on_joypad_button_b},
+    {"Select", SDL_SCANCODE_SPACE,  on_joypad_button_select},
+    {"Start",  SDL_SCANCODE_RETURN, on_joypad_button_start},
+    {"Right",  SDL_SCANCODE_RIGHT,  on_joypad_dpad_right},
+    {"Left",   SDL_SCANCODE_LEFT,   on_joypad_dpad_left},
+    {"Up",     SDL_SCANCODE_UP,     on_joypad_dpad_up},
+    {"Down",   SDL_SCANCODE_DOWN,   on_joypad_dpad_down}
+}};
+// A scancode is either unbound (zero) or points at one joypad button
+// (index + 1). The worker tracks physical keys separately from the OR of
+// all keys assigned to a button; repeated key-down events do not count twice.
+static std::array<uint8_t, SDL_SCANCODE_COUNT> core_key_bindings = [] {
+    std::array<uint8_t, SDL_SCANCODE_COUNT> keys{};
+    for (size_t i = 0; i < core_default_keys.size(); ++i)
+        keys[core_default_keys[i].scancode] = static_cast<uint8_t>(i + 1);
+    return keys;
+}();
+static std::array<bool, SDL_SCANCODE_COUNT> core_held_keys{};
+static std::array<unsigned, core_default_keys.size()> core_held_count{};
+
+static std::string core_trim_key_name(const std::string& value)
+{
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+// Buttons and the two directions of each analog axis share one physical
+// control index space. Each device owns its held bits, just like the keyboard.
+static constexpr unsigned core_pad_button_count = SDL_GAMEPAD_BUTTON_COUNT;
+static constexpr unsigned core_pad_control_count =
+    core_pad_button_count + 2 * SDL_GAMEPAD_AXIS_COUNT;
+static constexpr unsigned core_pad_axis_control(unsigned axis, bool positive)
+{
+    return core_pad_button_count + axis * 2 + positive;
+}
+static const auto core_default_pad_bindings = [] {
+    std::array<uint8_t, core_pad_control_count> bindings{};
+    bindings[SDL_GAMEPAD_BUTTON_SOUTH] = 1;
+    bindings[SDL_GAMEPAD_BUTTON_EAST] = 2;
+    bindings[SDL_GAMEPAD_BUTTON_BACK] = 3;
+    bindings[SDL_GAMEPAD_BUTTON_START] = 4;
+    bindings[SDL_GAMEPAD_BUTTON_DPAD_RIGHT] = 5;
+    bindings[SDL_GAMEPAD_BUTTON_DPAD_LEFT] = 6;
+    bindings[SDL_GAMEPAD_BUTTON_DPAD_UP] = 7;
+    bindings[SDL_GAMEPAD_BUTTON_DPAD_DOWN] = 8;
+    bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTX, true)] = 5;
+    bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTX, false)] = 6;
+    bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTY, false)] = 7;
+    bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTY, true)] = 8;
+    return bindings;
+}();
+static auto core_pad_bindings = core_default_pad_bindings;
+static unsigned core_rumble_percent = 50;
+
+static int core_resolve_key(const std::string& name)
+{
+    const auto key = SDL_GetScancodeFromName(name.c_str());
+    return key > SDL_SCANCODE_UNKNOWN && key < SDL_SCANCODE_COUNT ? key : -1;
+}
+
+static int core_resolve_pad(const std::string& name)
+{
+    if (name.empty()) return -1;
+    if (name.back() == '+' || name.back() == '-')
+    {
+        const auto axis = SDL_GetGamepadAxisFromString(name.substr(0, name.size() - 1).c_str());
+        if (axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT) return -1;
+        // Triggers have a nonnegative range.
+        if (name.back() == '-' &&
+            (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
+            return -1;
+        return core_pad_axis_control(axis, name.back() == '+');
+    }
+    // SDL mapping names a/b/x/y refer to positions, regardless of labels.
+    if (!SDL_strcasecmp(name.c_str(), "south")) return SDL_GAMEPAD_BUTTON_SOUTH;
+    if (!SDL_strcasecmp(name.c_str(), "east")) return SDL_GAMEPAD_BUTTON_EAST;
+    if (!SDL_strcasecmp(name.c_str(), "west")) return SDL_GAMEPAD_BUTTON_WEST;
+    if (!SDL_strcasecmp(name.c_str(), "north")) return SDL_GAMEPAD_BUTTON_NORTH;
+    const auto button = SDL_GetGamepadButtonFromString(name.c_str());
+    return button >= 0 && button < SDL_GAMEPAD_BUTTON_COUNT ? button : -1;
+}
+
+// Same alias/partial-override format for both input devices. Parse into
+// temporary storage, including optional rumble strength, before committing.
+template<size_t N, typename Resolver>
+static void core_load_bindings(const char* filename, const char* kind,
+    std::array<uint8_t, N>& bindings, Resolver resolve, unsigned* rumble = nullptr)
+{
+    const char* base = SDL_GetBasePath();
+    if (!base) return;
+    const std::string path = std::string(base) + filename;
+    SDL_PathInfo info;
+    if (!SDL_GetPathInfo(path.c_str(), &info)) return;
+    size_t size = 0;
+    void* file = SDL_LoadFile(path.c_str(), &size);
+    if (!file)
+    {
+        std::fprintf(stderr, "[Input] Cannot read %s; using default %s.\n", path.c_str(), kind);
+        return;
+    }
+    std::string config(static_cast<const char*>(file), size);
+    SDL_free(file);
+    if (config.compare(0, 3, "\xEF\xBB\xBF") == 0) config.erase(0, 3);
+
+    std::array<uint8_t, N> explicit_bindings{};
+    unsigned seen = 0, line_number = 0;
+    unsigned strength = rumble ? *rumble : 0;
+    std::istringstream input(config);
+    std::string line;
+    auto invalid = [&](const char* reason) {
+        std::fprintf(stderr, "[Input] %s:%u: %s; using default %s.\n",
+            path.c_str(), line_number, reason, kind);
+    };
+    while (std::getline(input, line))
+    {
+        ++line_number;
+        line = core_trim_key_name(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        const auto equal = line.find('=');
+        if (equal == std::string::npos || line.find('\0') != std::string::npos)
+        {
+            invalid("expected Action = input name");
+            return;
+        }
+        const auto action = core_trim_key_name(line.substr(0, equal));
+        const auto name = core_trim_key_name(line.substr(equal + 1));
+        if (rumble && !SDL_strcasecmp(action.c_str(), "Rumble"))
+        {
+            if (name.empty() || name.size() > 3 || name.find_first_not_of("0123456789") != std::string::npos)
+            {
+                invalid("rumble must be an integer from 0 to 100"); return;
+            }
+            strength = static_cast<unsigned>(std::atoi(name.c_str()));
+            if (strength > 100) { invalid("rumble must be from 0 to 100"); return; }
+            continue;
+        }
+        size_t i = 0;
+        while (i < core_default_keys.size() &&
+            SDL_strcasecmp(core_default_keys[i].name, action.c_str()) != 0) ++i;
+        if (i == core_default_keys.size()) { invalid("unknown joypad button"); return; }
+        const int control = resolve(name);
+        if (control < 0 || static_cast<size_t>(control) >= N)
+        {
+            invalid("unknown input name"); return;
+        }
+        if (explicit_bindings[control]) { invalid("input already assigned"); return; }
+        explicit_bindings[control] = static_cast<uint8_t>(i + 1);
+        seen |= 1u << i;
+    }
+    for (size_t control = 0; control < N; ++control)
+    {
+        const unsigned action = bindings[control];
+        if (!action || (seen & (1u << (action - 1)))) continue;
+        if (explicit_bindings[control]) { invalid("input conflicts with a default"); return; }
+        explicit_bindings[control] = static_cast<uint8_t>(action);
+    }
+    bindings = explicit_bindings;
+    if (rumble) *rumble = strength;
+    std::printf("[Input] Loaded %s\n", path.c_str());
+}
+
+// Shared keyboard/gamepad OR aggregation. Only the first press and the
+// last release reach the emulated joypad.
+static void core_set_input_source(unsigned action, bool& held, bool down)
+{
+    if (!action || held == down) return;
+    held = down;
+    auto& count = core_held_count[action - 1];
+    if (down)
+    {
+        if (count++ == 0) core_default_keys[action - 1].set_pressed(true);
+    }
+    else
+    {
+        if (--count == 0) core_default_keys[action - 1].set_pressed(false);
+    }
+}
+struct core_pad_input
+{
+    SDL_JoystickID id;
+    std::array<bool, core_pad_control_count> held{};
+};
+static std::vector<core_pad_input> core_input_pads;
+
+static void core_apply_pad_input(const core_input_event& event)
+{
+    auto it = core_input_pads.begin();
+    while (it != core_input_pads.end() && it->id != event.device) ++it;
+    if (event.kind == core_input_kind::pad_connected)
+    {
+        if (it == core_input_pads.end()) core_input_pads.push_back({event.device});
+        return;
+    }
+    if (it == core_input_pads.end()) return;
+    auto& held = it->held;
+    auto set = [&](unsigned control, bool down) {
+        core_set_input_source(core_pad_bindings[control], held[control], down);
+    };
+    if (event.kind == core_input_kind::pad_removed)
+    {
+        for (unsigned i = 0; i < core_pad_control_count; ++i) set(i, false);
+        core_input_pads.erase(it);
+    }
+    else if (event.kind == core_input_kind::pad_button)
+    {
+        if (event.control < core_pad_button_count) set(event.control, event.value != 0);
+    }
+    else if (event.kind == core_input_kind::pad_axis && event.control < SDL_GAMEPAD_AXIS_COUNT)
+    {
+        // Hysteresis prevents noise near the digital threshold from
+        // repeatedly pressing/releasing a direction. Int avoids -32768 overflow.
+        const unsigned negative = core_pad_axis_control(event.control, false);
+        const unsigned positive = negative + 1;
+        const bool neg = -event.value >= (held[negative] ? 11000 : 16000);
+        const bool pos = event.value >= (held[positive] ? 11000 : 16000);
+        if (core_pad_bindings[negative] == core_pad_bindings[positive])
+        {
+            // Alias handoff must not release the logical button.
+            if (neg) set(negative, true);
+            if (pos) set(positive, true);
+        }
+        if (!neg) set(negative, false);
+        if (!pos) set(positive, false);
+        if (neg) set(negative, true);
+        if (pos) set(positive, true);
+    }
+}
+
+struct core_host_pad
+{
+    SDL_JoystickID id;
+    SDL_Gamepad* handle;
+    bool can_rumble;
+    bool rumbling = false;
+    Uint64 next_refresh = 0;
+};
+static std::vector<core_host_pad> core_host_pads;
+static bool core_gamepads_available = false;
+
+// Take a coherent host snapshot during attach/remap/focus regain. Locking
+// SDL's joystick list also prevents new gamepad events overtaking it.
+static void core_snapshot_pad(const core_host_pad& pad)
+{
+    std::array<core_input_event, 1 + SDL_GAMEPAD_BUTTON_COUNT + SDL_GAMEPAD_AXIS_COUNT> snapshot{};
+    unsigned index = 0;
+    snapshot[index++] = {core_input_kind::pad_connected, 0, 0, pad.id};
+    for (unsigned b = 0; b < core_pad_button_count; ++b)
+        snapshot[index++] = {core_input_kind::pad_button, b,
+            SDL_GetGamepadButton(pad.handle, static_cast<SDL_GamepadButton>(b)), pad.id};
+    for (unsigned a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
+        snapshot[index++] = {core_input_kind::pad_axis, a,
+            SDL_GetGamepadAxis(pad.handle, static_cast<SDL_GamepadAxis>(a)), pad.id};
+    std::lock_guard<std::mutex> lock(core_input_mutex);
+    core_pending_input.insert(core_pending_input.end(), snapshot.begin(), snapshot.end());
+}
+
+static void core_close_pad(core_host_pad& pad)
+{
+    if (pad.rumbling) SDL_RumbleGamepad(pad.handle, 0, 0, 0);
+    SDL_CloseGamepad(pad.handle);
+}
+
+// SDL handles and rumble calls are presentation-thread-only. No host call
+// is made under core_input_mutex, or in the emulated cartridge bus path.
+static void core_service_gamepads()
+{
+    if (!core_gamepads_available) return;
+    {
+        std::lock_guard<std::mutex> lock(core_input_mutex);
+        core_frame_devices.swap(core_pending_devices);
+    }
+    for (const auto& event : core_frame_devices)
+    {
+        SDL_LockJoysticks();
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+        {
+            for (const auto& pad : core_host_pads)
+                if (SDL_GamepadConnected(pad.handle)) core_snapshot_pad(pad);
+        }
+        else
+        {
+            auto it = core_host_pads.begin();
+            while (it != core_host_pads.end() && it->id != event.device) ++it;
+            if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
+            {
+                if (it != core_host_pads.end())
+                {
+                    core_close_pad(*it);
+                    core_host_pads.erase(it);
+                }
+            }
+            else
+            {
+                if (it == core_host_pads.end())
+                {
+                    if (auto* handle = SDL_OpenGamepad(event.device))
+                    {
+                        const bool capable = SDL_GetBooleanProperty(SDL_GetGamepadProperties(handle),
+                            SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+                        core_host_pads.push_back({event.device, handle, capable});
+                        it = core_host_pads.end() - 1;
+                    }
+                }
+                if (it != core_host_pads.end() && SDL_GamepadConnected(it->handle)) core_snapshot_pad(*it);
+            }
+        }
+        SDL_UnlockJoysticks();
+    }
+    core_frame_devices.clear();
+    if (core_host_pads.empty()) return;
+
+    // Refresh finite rumble requests so an emulator stall cannot leave a
+    // motor running indefinitely. Only guest MBC5 bit 3 controls the level.
+    const bool active = core_rumble_percent && memory_bus_rumble_active();
+    const Uint16 strength = static_cast<Uint16>(65535u * core_rumble_percent / 100u);
+    const Uint64 now = SDL_GetTicks();
+    for (auto& pad : core_host_pads)
+    {
+        if (!pad.can_rumble || (pad.rumbling == active && (!active || now < pad.next_refresh))) continue;
+        const bool ok = SDL_RumbleGamepad(pad.handle,
+            active ? strength : 0, active ? strength : 0, active ? 250 : 0);
+        pad.rumbling = active && ok;
+        pad.next_refresh = now + 100;
+        // A failed command need not be retried on every presentation.
+        if (!ok) pad.can_rumble = false;
+    }
+}
 
 // Frame boundary and all guest state are owned by the worker.
 static bool core_frame_completed = false;
@@ -60,6 +415,13 @@ int core_init()
 {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
         return -1;
+
+    core_load_bindings("goodboy.keys", "keys", core_key_bindings, core_resolve_key);
+    core_load_bindings("goodboy.pad", "controller bindings", core_pad_bindings,
+        core_resolve_pad, &core_rumble_percent);
+    core_gamepads_available = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+    if (!core_gamepads_available)
+        std::fprintf(stderr, "[Input] Gamepad initialization failed; keyboard remains available.\n");
 
     if (!cart_open_file())
     {
@@ -92,6 +454,7 @@ void core_present()
     static bool presenting = false;
     if (presenting || core_quitting()) return;
     presenting = true;
+    core_service_gamepads();
     const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed);
     ppu_present_frame(redraw);
 #if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
@@ -103,6 +466,8 @@ void core_present()
 // After the worker has joined, or after partial host initialization.
 void core_release_host()
 {
+    for (auto& pad : core_host_pads) core_close_pad(pad);
+    core_host_pads.clear();
     gfx_destroy(gfx_render_ctx);
     gfx_render_ctx = nullptr;
 #if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
@@ -120,9 +485,40 @@ void core_handle_event(const SDL_Event& event)
 	case SDL_EVENT_KEY_UP:
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
-		core_pending_keys.push_back({event.key.scancode, event.type == SDL_EVENT_KEY_DOWN});
+		core_pending_input.push_back({core_input_kind::key, static_cast<unsigned>(event.key.scancode), event.type == SDL_EVENT_KEY_DOWN});
 		break;
 	}
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+    {
+        std::lock_guard<std::mutex> lock(core_input_mutex);
+        core_pending_input.push_back({core_input_kind::pad_button, event.gbutton.button,
+            event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, event.gbutton.which});
+        break;
+    }
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+    {
+        std::lock_guard<std::mutex> lock(core_input_mutex);
+        core_pending_input.push_back({core_input_kind::pad_axis, event.gaxis.axis,
+            event.gaxis.value, event.gaxis.which});
+        break;
+    }
+    case SDL_EVENT_GAMEPAD_ADDED:
+    case SDL_EVENT_GAMEPAD_REMOVED:
+    case SDL_EVENT_GAMEPAD_REMAPPED:
+    {
+        std::lock_guard<std::mutex> lock(core_input_mutex);
+        core_pending_devices.push_back({event.type, event.gdevice.which});
+        if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
+            core_pending_input.push_back({core_input_kind::pad_removed, 0, 0, event.gdevice.which});
+        break;
+    }
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    {
+        std::lock_guard<std::mutex> lock(core_input_mutex);
+        core_pending_devices.push_back({event.type, 0});
+        break;
+    }
     case SDL_EVENT_WINDOW_EXPOSED:
         core_redraw_requested.store(true, std::memory_order_relaxed);
         break;
@@ -139,11 +535,16 @@ static void core_apply_input()
 {
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
-		core_frame_keys.swap(core_pending_keys);
+		core_frame_input.swap(core_pending_input);
 	}
-	for (const auto& event : core_frame_keys)
-		core_on_key_press(event.scancode, event.down);
-	core_frame_keys.clear();
+	for (const auto& event : core_frame_input)
+    {
+        if (event.kind == core_input_kind::key)
+            core_on_key_press(static_cast<SDL_Scancode>(event.control), event.value != 0);
+        else
+            core_apply_pad_input(event);
+    }
+    core_frame_input.clear();
 }
 
 static bool core_link_wait_events(void*)
@@ -370,35 +771,8 @@ bool core_init_gfx_contexts()
 
 void core_on_key_press(SDL_Scancode sym, bool down)
 {
-	switch (sym)
-	{
-	case SDL_SCANCODE_A:
-		on_joypad_button_a(down);
-		break;
-	case SDL_SCANCODE_S:
-		on_joypad_button_b(down);
-		break;
-	case SDL_SCANCODE_RETURN:
-		on_joypad_button_start(down);
-		break;
-	case SDL_SCANCODE_SPACE:
-		on_joypad_button_select(down);
-		break;
-	case SDL_SCANCODE_RIGHT:
-		on_joypad_dpad_right(down);
-		break;
-	case SDL_SCANCODE_LEFT:
-		on_joypad_dpad_left(down);
-		break;
-	case SDL_SCANCODE_DOWN:
-		on_joypad_dpad_down(down);
-		break;
-	case SDL_SCANCODE_UP:
-		on_joypad_dpad_up(down);
-		break;
-	default:
-		break;
-	}
+    if (sym <= SDL_SCANCODE_UNKNOWN || sym >= SDL_SCANCODE_COUNT) return;
+    core_set_input_source(core_key_bindings[sym], core_held_keys[sym], down);
 }
 
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime)

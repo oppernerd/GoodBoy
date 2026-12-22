@@ -361,6 +361,7 @@ bool cart_load(const char* filename)
 	}
 
 	// Clear previous cartridge data.
+	memory_bus_reset_rumble();
 	cartridge_mbc1_multicart = false;
 	memset(cartridge_data, 0, MAX_CART_SIZE);
 
@@ -476,6 +477,7 @@ bool cart_load(const char* filename)
 
 void cart_close()
 {
+	memory_bus_reset_rumble();
 	strcpy_s(current_rom, "");
 	cartridge_mbc1_multicart = false;
 	memory_bus_refresh_cartridge_mapping();

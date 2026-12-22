@@ -20,6 +20,10 @@ extern uint8_t memory[MEMORY_SIZE];
 // Call on cold power-up, not a CPU-only reset or state load.
 void memory_bus_init_wram();
 
+// Host-facing MBC5 motor output; safe to sample from the presentation thread.
+bool memory_bus_rumble_active();
+void memory_bus_reset_rumble();
+
 // Refresh both derived cartridge address decoders after load/close or
 // direct restoration of cartridge/MBC state. Not a clocked event.
 void memory_bus_refresh_cartridge_mapping();

@@ -10,7 +10,20 @@
 #include "dma.h"
 #include "serial.h"
 #include <stdio.h>
+#include <atomic>
 #include "emulator_core.h"
+
+// Worker publishes cartridge motor level; the presentation thread
+// observes it independently of the emulated bus and clock pipeline.
+static std::atomic<bool> rumble_active{false};
+bool memory_bus_rumble_active()
+{
+    return rumble_active.load(std::memory_order_relaxed);
+}
+void memory_bus_reset_rumble()
+{
+    rumble_active.store(false, std::memory_order_relaxed);
+}
 
 uint16_t rom_bank_number = 1;
 uint8_t mbc1_bank_high = 0;
@@ -64,6 +77,7 @@ static void memory_bus_refresh_rom_mapping()
 
 void memory_bus_init_wram()
 {
+    memory_bus_reset_rumble();
 	// Deterministic DMG cold-power WRAM profile. Real SRAM power-on
 	// bits vary by chip; this represents the observed A8 polarity
 	// bias rather than assuming RAM was cleared by the boot ROM.
@@ -388,8 +402,9 @@ void memory_bus_write(uint16_t addr,
 				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, (rom_bank_number & 0xFF) | ((value & 1) << 8));
 			else if (addr <= 0x5FFF)
 			{
-				// Rumble motor output is not implemented.
-				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_bank_number, value & (memory_bus_has_rumble() ? 0x07 : 0x0F));
+				const bool rumble = memory_bus_has_rumble();
+				if (rumble) rumble_active.store((value & 0x08) != 0, std::memory_order_relaxed);
+				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_bank_number, value & (rumble ? 0x07 : 0x0F));
 			}
 			// 6000-7FFF: ignored. ROM bank zero is valid.
 		}
