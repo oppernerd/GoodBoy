@@ -172,7 +172,6 @@ void core_start()
 	cpu_reset();
 	ppu_reset();
 	apu_reset();
-	link_bgb_set_host_frame_pacing(true);
 	link_bgb_open_from_environment();
 	link_bgb_set_wait_callback(core_link_wait_events);
 	// Load the RTC at the emulation boundary, after host initialization.
@@ -217,7 +216,6 @@ void core_shutdown()
 	// Finish the same RTC/serial boundary work formerly done by core_run.
 	if (core_cartridge_has_rtc) rtc_checkpoint();
 	link_bgb_set_wait_callback(nullptr);
-	link_bgb_set_host_frame_pacing(false);
 	link_bgb_close();
 	apu_shutdown();
 
@@ -246,16 +244,12 @@ void core_on_frame()
     auto target = core_frame_pacer.target(now);
     if (target < now)
     {
-        // Two frames of debt justify fast recovery. A connected, clocked
-        // peer still limits the frame budget. PCM removal does not change
-        // emulated clocks or the serial byte-reply deadline.
+        // Two frames of debt justify fast recovery. Peer lead no longer
+        // limits host-only PCM recovery. Mandatory serial reply waits
+        // remain accounted for by the wall-clock deadline.
         constexpr auto recovery_threshold = std::chrono::nanoseconds(
             2 * host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
-        const unsigned peer_budget = link_bgb_connected ?
-            link_bgb_host_catchup_budget_ms() : UINT32_MAX;
-        unsigned budget = apu_host_catchup_budget_ms(
-            now - target >= recovery_threshold, peer_budget != 0);
-        if (peer_budget < budget) budget = peer_budget;
+        const unsigned budget = apu_host_catchup_budget_ms(now - target >= recovery_threshold);
         target = core_frame_pacer.limit_recovery(now,
             std::chrono::milliseconds(budget));
     }
@@ -266,11 +260,8 @@ void core_on_frame()
         core_sleep_until(target);
         if (core_cartridge_has_rtc) rtc_pacing_complete(target);
     }
-    // Peer pacing remains its own constraint on executing guest clocks.
-    // Account for any actual hold through the monotonic wall clock on
-    // the next frame, without altering the host's ideal deadline.
     if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
-        link_bgb_pace_peer(apu_host_playback_wait_budget_ms());
+        link_bgb_service_frame();
 }
 
 static void core_account_clocks(const uint8_t clocks, bool active)

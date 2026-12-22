@@ -32,19 +32,12 @@ void link_bgb_close();
 // Call again from the host loop without advancing hardware clocks.
 bool link_bgb_poll_reply(unsigned wait_ms = 0);
 
-// Consume an actual socket/peer wait since the previous observation.
+// Consume an actual serial-reply socket wait since the previous observation.
 // Diagnostic/standalone notification only; wall-clock debt is independent.
 bool link_bgb_take_host_wait();
 
-// Opt in to host-frame peer pacing instead of waiting inside T-clock
-// ticks. Call pace_peer AFTER the normal host frame deadline, so the
-// peer hold is not absorbed by the ordinary frame sleep.
-void link_bgb_set_host_frame_pacing(bool enabled);
-// Bound optional throttling to the host latency budget; zero still polls.
-void link_bgb_pace_peer(unsigned max_wait_ms = UINT32_MAX);
-// Extra host catch-up time available before the peer lead window is full.
-// This is permission to deliver frames faster, never a wall-clock reanchor.
-unsigned link_bgb_host_catchup_budget_ms();
+// Nonblocking packet service after the ordinary frame sleep.
+void link_bgb_service_frame();
 // Poll the peer during time already reserved for the normal host sleep.
 void link_bgb_service_until(std::chrono::steady_clock::time_point deadline);
 
@@ -59,6 +52,6 @@ void link_bgb_set_wait_callback(link_bgb_wait_callback callback, void* context =
 extern bool link_bgb_connected;
 void link_bgb_tick();
 // Ordinary active-clock windows with no serial edge or DMA observation.
-// Advance only if no network poll, heartbeat, peer pacing or external
+// Advance only if no network poll, heartbeat or external
 // serial pulse falls inside the window. Failure leaves all state untouched.
 bool link_bgb_try_advance_quiet_clocks(uint8_t count);
