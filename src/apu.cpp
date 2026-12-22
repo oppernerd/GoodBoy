@@ -1829,8 +1829,12 @@ APU_NOINLINE void apu_clock_detail::apu_tick_wave_ram()
 
 	// A data/access-tail pulse or live CPU port keeps the entire
 	// SRAM pipeline open. DAVO and FOZU must agree before it sleeps.
+    // If both are low, GUGU can still clock HEFO; a disconnected CPU
+    // port and precharged DOUT let that same counter-only path run.
 	wave_counter_quiet = wave_clock.frequency_enabled && !wave_clock.restart_pending &&
-		!wave_clock.gyta && !wave_clock.gyra && wave_clock.fozu && APU_STATUS_WAVE &&
+		!wave_clock.gyta && !wave_clock.gyra &&
+        wave_clock.fozu == bool(APU_STATUS_WAVE) &&
+        (wave_clock.fozu || wave_sram_dout.level() == 0xff) &&
 		!wave_fetch.wordline.pending() && !wave_fetch.data.pending() &&
 		!wave_fetch.data_latch && !wave_fetch.access_tail &&
 		wave_cpu.read_index.level() == 0xff && wave_cpu.write_index.level() == 0xff;
