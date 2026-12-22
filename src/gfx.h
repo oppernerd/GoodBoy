@@ -18,3 +18,4 @@ void gfx_clear(gfx_context* context, SDL_Color color);
 void gfx_putpixel(gfx_context* context, unsigned int x, unsigned int y, SDL_Color color);
 void gfx_update(gfx_context* context);
 void gfx_destroy(gfx_context* context);
+void gfx_present_debug(gfx_context* context, bool redraw);

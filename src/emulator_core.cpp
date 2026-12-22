@@ -28,9 +28,10 @@ gfx_context* gfx_debug_ctx = nullptr;
 gfx_context* gfx_render_ctx = nullptr;
 extern uint8_t cpu_halt_count;
 
-// Only callbacks publish host events. The main/emulation thread consumes
+// Only callbacks publish host events. The emulation thread consumes
 // them at the same frame boundary as the old event loop.
 static std::atomic<bool> core_quit_requested{false};
+static std::atomic<bool> core_redraw_requested{false};
 struct core_key_event
 {
 	SDL_Scancode scancode;
@@ -40,17 +41,8 @@ static std::mutex core_input_mutex;
 static std::vector<core_key_event> core_pending_keys;
 static std::vector<core_key_event> core_frame_keys;
 
-// SDL can invoke an iteration while servicing a platform modal loop.
-// Never enter a second CPU instruction on an already active call stack.
-static bool core_iterating = false;
+// Frame boundary and all guest state are owned by the worker.
 static bool core_frame_completed = false;
-static bool core_frame_late = false;
-// SDL normally calls iterate immediately after we return. A measurable
-// gap means that the host has already paced this iteration (e.g. a
-// native modal move/size timer). Only the unlinked host path uses it.
-static bool core_callback_paced = false;
-static host_frame_pacer::time_point core_callback_return{};
-
 static host_frame_pacer core_frame_pacer;
 // Cartridge hardware is fixed for the duration of a run.
 static bool core_cartridge_has_rtc = false;
@@ -60,39 +52,66 @@ static uint32_t frame_clock_counter = 0;
 // Link state at the previous host frame.
 static bool core_previous_linked = false;
 
-void core_init_gfx_contexts();
+bool core_init_gfx_contexts();
 void core_on_key_press(SDL_Scancode sym, bool down);
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime);
 
+// Main thread only: SDL video, native file picker and renderer creation.
+// Cartridge initial loading is transferred to the worker before it starts.
 int core_init()
 {
-	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
-	{
-		return -1;
-	}
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
+        return -1;
 
-	if (!cart_open_file()) // populates current_rom
-	{
-		return -1;
-	}
-	if (cart_has_battery())
-	{
-		cart_load_sram();
-	}
-	cart_print_info();
+    if (!cart_open_file())
+    {
+        SDL_Quit();
+        return -1;
+    }
+    if (!core_init_gfx_contexts())
+    {
+        cart_close();
+        core_release_host();
+        return -1;
+    }
+    return 0;
+}
 
-	core_init_gfx_contexts();
-	memset(memory, 0, MEMORY_SIZE);
-	memory_bus_init_wram();
-	memory[ADDR_IO_IF] = 0x01;
-	joypad_init();
-	serial_init();
-	dma_init();
-	ppu_init();
-	timer_init();
-	apu_init();
+void core_request_quit()
+{
+    core_quit_requested.store(true, std::memory_order_relaxed);
+}
 
-	return 0;
+bool core_quitting()
+{
+    return core_quit_requested.load(std::memory_order_relaxed);
+}
+
+// Main thread only. Expose may be nested inside a native render/message
+// call, so do not acquire a second consumer slot in a reentrant callback.
+void core_present()
+{
+    static bool presenting = false;
+    if (presenting || core_quitting()) return;
+    presenting = true;
+    const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed);
+    ppu_present_frame(redraw);
+#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
+    gfx_present_debug(gfx_debug_ctx, redraw);
+#endif
+    presenting = false;
+}
+
+// After the worker has joined, or after partial host initialization.
+void core_release_host()
+{
+    gfx_destroy(gfx_render_ctx);
+    gfx_render_ctx = nullptr;
+#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
+    gfx_destroy(gfx_debug_ctx);
+    gfx_debug_ctx = nullptr;
+#endif
+    SDL_Quit();
 }
 
 void core_handle_event(const SDL_Event& event)
@@ -106,9 +125,12 @@ void core_handle_event(const SDL_Event& event)
 		core_pending_keys.push_back({event.key.scancode, event.type == SDL_EVENT_KEY_DOWN});
 		break;
 	}
+    case SDL_EVENT_WINDOW_EXPOSED:
+        core_redraw_requested.store(true, std::memory_order_relaxed);
+        break;
 	case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 	case SDL_EVENT_QUIT:
-		core_quit_requested.store(true, std::memory_order_relaxed);
+		core_request_quit();
 		break;
 	default:
 		break;
@@ -134,8 +156,21 @@ static bool core_link_wait_events(void*)
 	return !core_quit_requested.load(std::memory_order_relaxed);
 }
 
+// Worker thread: all device initialization, guest clocks and persistence.
 void core_start()
 {
+    if (cart_has_battery()) cart_load_sram();
+    cart_print_info();
+    memset(memory, 0, MEMORY_SIZE);
+    memory_bus_init_wram();
+    memory[ADDR_IO_IF] = 0x01;
+    joypad_init();
+    serial_init();
+    dma_init();
+    ppu_init();
+    timer_init();
+    apu_init();
+
 	cpu_reset();
 	ppu_reset();
 	apu_reset();
@@ -154,62 +189,31 @@ void core_start()
 	}
 	const auto now = host_frame_pacer::clock::now();
 	core_frame_pacer.reset(now);
-	core_callback_return = now;
 }
 
-static void core_run_slice()
-{
-	// Normally one paced frame. If a modal callback arrived slightly
-	// late, permit one additional frame, using the existing pacer's
-	// deadline; never repay a full-frame stall or a real link wait.
-	for (unsigned frame = 0; frame < 2; ++frame)
-	{
-		core_frame_completed = false;
-		core_frame_late = false;
-		while (!core_frame_completed && !core_quit_requested.load(std::memory_order_relaxed))
-		{
-			if (link_bgb_connected && link_bgb_poll_reply())
-			{
-				if (core_cartridge_has_rtc) rtc_checkpoint();
-				if (!core_link_wait_events(nullptr))
-				{
-					link_bgb_close();
-					return;
-				}
-
-				// The guest is stopped at an instruction boundary.
-				// Service one bounded socket slice, then let SDL run.
-				if (link_bgb_poll_reply(1))
-					return;
-				continue; // A ready reply must not wait for another callback.
-			}
-			cpu_tick();
-		}
-		if (!core_frame_late || core_quit_requested.load(std::memory_order_relaxed))
-			return;
-	}
-}
-
+// One frame or one bounded serial-reply service slice. The worker is
+// independent of SDL's iteration cadence. Keep the existing precise
+// instruction boundary and mandatory BGB waits.
 bool core_iterate()
 {
-	if (core_iterating)
-		return true;
-	core_iterating = true;
-	const auto now = host_frame_pacer::clock::now();
-	core_callback_paced = !link_bgb_connected &&
-		now - core_callback_return >= std::chrono::milliseconds(2);
-
-	// Complete only the preceding frame's outstanding deadline.
-	// Waiting before generation instead of afterwards lets SDL service
-	// native timers during the remaining frame time. Never skip an
-	// early callback: the next timer delivery might be late.
-	const auto deadline = core_frame_pacer.deadline();
-	if (deadline > now)
-		core_sleep_until(deadline);
-	core_run_slice();
-	core_callback_return = host_frame_pacer::clock::now();
-	core_iterating = false;
-	return !core_quit_requested.load(std::memory_order_relaxed);
+    core_frame_completed = false;
+    while (!core_frame_completed && !core_quitting())
+    {
+        if (link_bgb_connected && link_bgb_poll_reply())
+        {
+            if (core_cartridge_has_rtc) rtc_checkpoint();
+            if (!core_link_wait_events(nullptr))
+            {
+                link_bgb_close();
+                break;
+            }
+            if (link_bgb_poll_reply(1))
+                break;
+            continue;
+        }
+        cpu_tick();
+    }
+    return !core_quitting();
 }
 
 void core_shutdown()
@@ -221,10 +225,6 @@ void core_shutdown()
 	link_bgb_close();
 	apu_shutdown();
 
-	gfx_destroy(gfx_render_ctx);
-#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-	gfx_destroy(gfx_debug_ctx);
-#endif
 	if (cart_has_battery())
 	{
 		cart_save_sram();
@@ -235,7 +235,6 @@ void core_shutdown()
 	}
 	cart_close(); // zeroes current_rom
 	core_cartridge_has_rtc = false;
-	SDL_Quit();
 }
 
 void core_on_frame()
@@ -252,32 +251,19 @@ void core_on_frame()
 		(core_previous_linked != link_bgb_connected);
 	const bool linked_before_wait = link_bgb_connected;
 	const auto now = host_frame_pacer::clock::now();
-	// A modal callback can arrive slightly more than one frame late.
-	// Retain at most two frames of lateness in that case; ordinary
-	// pacing, real link waits and full stalls keep their old semantics.
-	const bool callback_paced = core_callback_paced &&
-		!legacy && !link_bgb_connected;
-	const unsigned late_frames = callback_paced ? 2 : 1;
-	const auto target = core_frame_pacer.target(now, legacy, late_frames);
-	const bool defer_wait = target > now && callback_paced &&
-		!core_quit_requested.load(std::memory_order_relaxed);
-	if (target > now)
-	{
-		if (!defer_wait)
-			core_sleep_until(target);
-		if (core_cartridge_has_rtc) rtc_pacing_complete(target);
-	}
+    const auto target = core_frame_pacer.target(now, legacy);
+    if (target > now)
+    {
+        core_sleep_until(target);
+        if (core_cartridge_has_rtc) rtc_pacing_complete(target);
+    }
 	// Compare peer time after the ordinary host wait. Peer throttling
 	// must not merely replace time the host would have slept anyway.
 	if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
 	link_bgb_pace_peer(apu_host_playback_wait_budget_ms());
 	const bool peer_waited = link_bgb_take_host_wait();
 	const bool reanchor = legacy || peer_waited || linked_before_wait != link_bgb_connected;
-	core_frame_pacer.complete(defer_wait ? target :
-		host_frame_pacer::clock::now(), reanchor, late_frames);
-	// target() returns now on a full-frame stall. Only catch up a short
-	// lateness, not a reset deadline or peer-induced suspension.
-	core_frame_late = !reanchor && target < now;
+    core_frame_pacer.complete(host_frame_pacer::clock::now(), reanchor);
 	core_previous_linked = link_bgb_connected;
 }
 
@@ -344,7 +330,7 @@ void core_advance_cpu_clock_phased(clock_phase_action action, void* context)
     });
 }
 
-void core_init_gfx_contexts()
+bool core_init_gfx_contexts()
 {
 	const SDL_Color COLOR_BLACK = { 0, 0, 0, 0 };
 
@@ -364,6 +350,7 @@ void core_init_gfx_contexts()
 	);
 #endif
 
+    if (!gfx_debug_ctx) return false;
 	gfx_clear(gfx_debug_ctx, COLOR_BLACK);
 	gfx_update(gfx_debug_ctx);
 
@@ -378,8 +365,10 @@ void core_init_gfx_contexts()
 		true
 	);
 
+    if (!gfx_render_ctx) return false;
 	gfx_clear(gfx_render_ctx, COLOR_BLACK);
 	gfx_update(gfx_render_ctx);
+    return true;
 }	
 
 void core_on_key_press(SDL_Scancode sym, bool down)

@@ -1,0 +1,111 @@
+#pragma once
+#include "ppu.h"
+#include <SDL3/SDL.h>
+#include <array>
+#include <vector>
+#include <mutex>
+#include <cstdio>
+#include <algorithm>
+#include <utility>
+
+// One producer (emulation thread), one consumer (SDL main thread).
+// Each owns a private slot. Only the pending index changes under the
+// mutex. Never hold that mutex during pixel drawing, copying or SDL calls.
+// Publishing replaces an unconsumed frame rather than blocking emulation.
+template<typename Frame>
+class presentation_mailbox
+{
+public:
+    Frame& write() { return slots_[write_]; }
+
+    void publish()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::swap(write_, pending_);
+        pending_valid_ = true;
+    }
+
+    // Only the presentation thread may retain the returned reference,
+    // until its next consume. An expose can redraw the last snapshot.
+    const Frame* consume(bool redraw = false)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pending_valid_)
+        {
+            std::swap(read_, pending_);
+            pending_valid_ = false;
+            read_valid_ = true;
+            return &slots_[read_];
+        }
+        return redraw && read_valid_ ? &slots_[read_] : nullptr;
+    }
+
+private:
+    std::mutex mutex_;
+    Frame slots_[3]{};
+    unsigned write_ = 0, pending_ = 1, read_ = 2;
+    bool pending_valid_ = false, read_valid_ = false;
+};
+
+struct lcd_presentation_frame
+{
+    bool blank = true;
+    std::array<uint8_t, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT> pixels{};
+};
+
+inline presentation_mailbox<lcd_presentation_frame>& lcd_presentation()
+{
+    static presentation_mailbox<lcd_presentation_frame> frames;
+    return frames;
+}
+
+struct debug_presentation_frame
+{
+    struct label
+    {
+        float x, y;
+        SDL_Color color;
+        char text[256];
+    };
+
+    // Preserve the original RGBA8888 byte order. The worker draws into
+    // ordinary CPU memory; SDL owns all texture uploads and text drawing.
+    unsigned width = 0, height = 0;
+    SDL_Color background{};
+    SDL_Color color{};
+    std::vector<uint8_t> pixels;
+    std::vector<label> labels;
+
+    void begin(unsigned w, unsigned h, SDL_Color bg)
+    {
+        width = w;
+        height = h;
+        background = bg;
+        color = {255, 255, 255, 255};
+        pixels.resize(w * h * 4);
+        std::fill(pixels.begin(), pixels.end(), uint8_t(0));
+        labels.clear();
+    }
+
+    void set_color(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    {
+        color = {r, g, b, a};
+    }
+
+    template<typename... Args>
+    void text(float x, float y, const char* format, Args... args)
+    {
+        label value{};
+        value.x = x;
+        value.y = y;
+        value.color = color;
+        std::snprintf(value.text, sizeof(value.text), format, args...);
+        labels.push_back(value);
+    }
+};
+
+inline presentation_mailbox<debug_presentation_frame>& debug_presentation()
+{
+    static presentation_mailbox<debug_presentation_frame> frames;
+    return frames;
+}

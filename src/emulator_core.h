@@ -10,7 +10,13 @@
 extern gfx_context* gfx_debug_ctx;
 extern gfx_context* gfx_render_ctx;
 
+// Main thread: initialize and release host resources.
 int core_init();
+void core_release_host();
+void core_present();
+void core_request_quit();
+bool core_quitting();
+// Worker thread: hardware lifetime and execution.
 void core_start();
 bool core_iterate();
 void core_handle_event(const SDL_Event& event);

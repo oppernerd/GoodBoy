@@ -114,3 +114,6 @@ void ppu_debug_capture_scroll_write(uint16_t addr);
 
 
 
+
+// Presentation thread only.
+void ppu_present_frame(bool redraw);

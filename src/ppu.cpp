@@ -3,6 +3,7 @@
 #include "ppu.h"
 #include "cart.h"
 #include "emulator_core.h"
+#include "presentation.h"
 #include "interrupts.h"
 #include "memory_bus.h"
 #include "debug_log.h"
@@ -2345,12 +2346,30 @@ void ppu_on_palette_write(const uint16_t addr, const uint8_t value)
 
 }
 
+// Hardware thread: publish exactly at the original LCD frame boundary.
 void render_frame()
 {
+    auto& mailbox = lcd_presentation();
+    auto& frame = mailbox.write();
+    frame.blank = !LCDC_ENABLE_LCD || ppu_first_frame_after_lcd_enable;
+    if (!frame.blank)
+    {
+        memcpy(frame.pixels.data(), frame_pixels, frame.pixels.size());
+        // The working LCD buffer must not depend on host rendering success.
+        memset(frame_pixels, 0, sizeof(frame_pixels));
+    }
+    mailbox.publish();
+}
+
+// SDL thread: draw a completed snapshot, never read live PPU registers.
+void ppu_present_frame(bool redraw)
+{
+    const auto* frame = lcd_presentation().consume(redraw);
+    if (!frame || !gfx_render_ctx) return;
 	SDL_Renderer* renderer = gfx_render_ctx->renderer;
 	SDL_Texture* texture = gfx_render_ctx->texture;
 
-	const bool blank = !LCDC_ENABLE_LCD || ppu_first_frame_after_lcd_enable;
+	const bool blank = frame->blank;
 	if (blank || !gfx_covers_output(gfx_render_ctx,
 		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE, LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE))
 	{
@@ -2388,7 +2407,7 @@ void render_frame()
 		palette[i] = SDL_MapRGBA(format, nullptr, color.r, color.g, color.b, color.a);
 	}
 
-	const uint8_t* src = frame_pixels;
+	const uint8_t* src = frame->pixels.data();
 	uint8_t* dst = static_cast<uint8_t*>(pixels);
 
 	// Copy the native-resolution framebuffer.
@@ -2426,7 +2445,6 @@ void render_frame()
 	if (!SDL_RenderTexture(renderer, texture, &src_rect, &dst_rect)) return;
 	SDL_RenderPresent(renderer);
 
-	memset(frame_pixels, 0, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT);
 }
 
 void extract_palette(uint16_t address, uint8_t* palette)
@@ -3566,7 +3584,7 @@ static void render_debug_scroll(void* pixels, int pitch)
 }
 
 static void render_debug_scroll_recent(
-	SDL_Renderer* renderer,
+	debug_presentation_frame& frame,
 	uint8_t channel,
 	int y)
 {
@@ -3605,9 +3623,7 @@ static void render_debug_scroll_recent(
 		);
 	}
 
-	SDL_RenderDebugTextFormat(
-		renderer, 0, (float)y, "%s", text
-	);
+	frame.text(0, (float)y, "%s", text);
 }
 
 static void render_debug_output(void* pixels, int pitch)
@@ -3687,33 +3703,11 @@ static void render_debug_timing(void* pixels, int pitch)
 
 void render_debug()
 {
-	if (!gfx_debug_ctx ||
-		!gfx_debug_ctx->texture ||
-		!gfx_debug_ctx->renderer)
-		return;
-
-	void* pixels = nullptr;
-	int pitch = 0;
-
-	if (!SDL_LockTexture(
-		gfx_debug_ctx->texture, nullptr, &pixels, &pitch))
-		return;
-
-	if (!pixels || pitch < (int)(VRAM_DEBUG_WIDTH * 4))
-	{
-		SDL_UnlockTexture(gfx_debug_ctx->texture);
-		return;
-	}
-
-	// SDL streaming textures do not preserve old pixels after locking.
-	for (uint16_t y = 0; y < PPU_DEBUG_HEIGHT; ++y)
-	{
-		memset(
-			static_cast<uint8_t*>(pixels) + y * pitch,
-			0,
-			VRAM_DEBUG_WIDTH * 4
-		);
-	}
+    auto& mailbox = debug_presentation();
+    auto& frame = mailbox.write();
+    frame.begin(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, {16, 16, 16, 255});
+    void* pixels = frame.pixels.data();
+    const int pitch = VRAM_DEBUG_WIDTH * 4;
 
 	render_debug_background(pixels, pitch);
 	render_debug_viewport(pixels, pitch);
@@ -3722,52 +3716,34 @@ void render_debug()
 	render_debug_timing(pixels, pitch);
 	render_debug_scroll(pixels, pitch);
 
-	SDL_UnlockTexture(gfx_debug_ctx->texture);
+	frame.set_color(255, 255, 255, 255);
 
-	SDL_Renderer* renderer = gfx_debug_ctx->renderer;
+	frame.text(
+		0, 258, "BG map snapshot (yellow: scroll)");
 
-	SDL_SetRenderDrawColor(renderer, 16, 16, 16, 255);
+	frame.text(
+		256, 258, "VRAM tiles snapshot (top right)");
 
-	if (!SDL_RenderClear(renderer)) return;
-
-	const SDL_FRect rect = {
-		0, 0,
-		(float)VRAM_DEBUG_WIDTH,
-		(float)PPU_DEBUG_HEIGHT
-	};
-
-	if (!SDL_RenderTexture(
-		renderer, gfx_debug_ctx->texture, &rect, &rect))
-		return;
-
-	SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-
-	SDL_RenderDebugTextFormat(
-		renderer, 0, 258, "BG map snapshot (yellow: scroll)");
-
-	SDL_RenderDebugTextFormat(
-		renderer, 256, 258, "VRAM tiles snapshot (top right)");
-
-	SDL_RenderDebugTextFormat(
-		renderer, 256, 98,
+	frame.text(
+		256, 98,
 		ppu_first_frame_after_lcd_enable
 		? "FIFO output (LCD blank)"
 		: "FIFO output / final source");
 
-	SDL_RenderDebugTextFormat(
-		renderer, 0, 430,
+	frame.text(
+		0, 430,
 		"Internal PPU mode per dot (456 x 154)");
 
-	SDL_RenderDebugTextFormat(
-		renderer, 0, 616,
+	frame.text(
+		0, 616,
 		"Actual STAT IRQ line per dot (aligned to mode graph)");
 
-	SDL_RenderDebugTextFormat(
-		renderer, 0, 804,
+	frame.text(
+		0, 804,
 		"Scroll register history (dim: values, bright: writes)");
 
-	SDL_RenderDebugTextFormat(
-		renderer, 0, 862,
+	frame.text(
+		0, 862,
 		"LCDC:%02X STAT:%02X LY:%02X LYC:%02X SCX:%02X SCY:%02X",
 		(unsigned)ppu_lcd_registers->control,
 		(unsigned)ppu_lcd_registers->status,
@@ -3776,8 +3752,8 @@ void render_debug()
 		(unsigned)ppu_lcd_registers->scx,
 		(unsigned)ppu_lcd_registers->scy);
 
-	SDL_RenderDebugTextFormat(
-		renderer, 0, 874,
+	frame.text(
+		0, 874,
 		"WX:%02X WY:%02X BGP:%02X OBP0:%02X OBP1:%02X",
 		(unsigned)ppu_lcd_registers->wx,
 		(unsigned)ppu_lcd_registers->wy,
@@ -3786,65 +3762,65 @@ void render_debug()
 		(unsigned)ppu_lcd_registers->obp1);
 
 	// Pixel source legend.
-	SDL_SetRenderDrawColor(renderer, 200, 200, 200, 255);
-	SDL_RenderDebugTextFormat(renderer, 424, 120, "BG");
+	frame.set_color(200, 200, 200, 255);
+	frame.text(424, 120, "BG");
 
-	SDL_SetRenderDrawColor(renderer, 90, 140, 255, 255);
-	SDL_RenderDebugTextFormat(renderer, 424, 134, "Window");
+	frame.set_color(90, 140, 255, 255);
+	frame.text(424, 134, "Window");
 
-	SDL_SetRenderDrawColor(renderer, 255, 90, 90, 255);
-	SDL_RenderDebugTextFormat(renderer, 424, 148, "OBJ");
+	frame.set_color(255, 90, 90, 255);
+	frame.text(424, 148, "OBJ");
 
-	SDL_SetRenderDrawColor(renderer, 225, 180, 90, 255);
-	SDL_RenderDebugTextFormat(renderer, 424, 162, "Blank");
+	frame.set_color(225, 180, 90, 255);
+	frame.text(424, 162, "Blank");
 
 	// PPU mode legend.
-	SDL_SetRenderDrawColor(renderer, 128, 128, 128, 255);
-	SDL_RenderDebugTextFormat(renderer, 0, 444, "0 HBlank");
+	frame.set_color(128, 128, 128, 255);
+	frame.text(0, 444, "0 HBlank");
 
-	SDL_SetRenderDrawColor(renderer, 0, 255, 255, 255);
-	SDL_RenderDebugTextFormat(renderer, 104, 444, "1 VBlank");
+	frame.set_color(0, 255, 255, 255);
+	frame.text(104, 444, "1 VBlank");
 
-	SDL_SetRenderDrawColor(renderer, 255, 255, 0, 255);
-	SDL_RenderDebugTextFormat(renderer, 208, 444, "2 OAM");
+	frame.set_color(255, 255, 0, 255);
+	frame.text(208, 444, "2 OAM");
 
-	SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255);
-	SDL_RenderDebugTextFormat(renderer, 296, 444, "3 Drawing");
+	frame.set_color(0, 255, 0, 255);
+	frame.text(296, 444, "3 Drawing");
 
 	// STAT signal legend.
-	SDL_SetRenderDrawColor(renderer, 120, 120, 130, 255);
-	SDL_RenderDebugTextFormat(renderer, 0, 630, "Low");
+	frame.set_color(120, 120, 130, 255);
+	frame.text(0, 630, "Low");
 
-	SDL_SetRenderDrawColor(renderer, 208, 64, 208, 255);
-	SDL_RenderDebugTextFormat(renderer, 56, 630, "High");
+	frame.set_color(208, 64, 208, 255);
+	frame.text(56, 630, "High");
 
-	SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-	SDL_RenderDebugTextFormat(renderer, 112, 630, "Rise (IRQ)");
+	frame.set_color(255, 255, 255, 255);
+	frame.text(112, 630, "Rise (IRQ)");
 
-	SDL_SetRenderDrawColor(renderer, 255, 176, 64, 255);
-	SDL_RenderDebugTextFormat(renderer, 216, 630, "Fall");
+	frame.set_color(255, 176, 64, 255);
+	frame.text(216, 630, "Fall");
 
-	SDL_SetRenderDrawColor(renderer, 255, 64, 64, 255);
-	SDL_RenderDebugTextFormat(renderer, 280, 630, "Both edges");
+	frame.set_color(255, 64, 64, 255);
+	frame.text(280, 630, "Both edges");
 
 	// Scroll register legend.
-	SDL_SetRenderDrawColor(renderer, 0, 255, 255, 255);
-	SDL_RenderDebugTextFormat(renderer, 0, 816, "SCX write");
+	frame.set_color(0, 255, 255, 255);
+	frame.text(0, 816, "SCX write");
 
-	SDL_SetRenderDrawColor(renderer, 255, 160, 40, 255);
-	SDL_RenderDebugTextFormat(renderer, 104, 816, "SCY write");
+	frame.set_color(255, 160, 40, 255);
+	frame.text(104, 816, "SCY write");
 
-	SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-	SDL_RenderDebugTextFormat(renderer, 208, 816, "Both");
-	SDL_RenderDebugTextFormat(renderer, 280, 816, "Hex@line:dot");
+	frame.set_color(255, 255, 255, 255);
+	frame.text(208, 816, "Both");
+	frame.text(280, 816, "Hex@line:dot");
 
 	// Recent scroll register writes.
-	SDL_SetRenderDrawColor(renderer, 0, 255, 255, 255);
-	render_debug_scroll_recent(renderer, 0, 830);
+	frame.set_color(0, 255, 255, 255);
+	render_debug_scroll_recent(frame, 0, 830);
 
-	SDL_SetRenderDrawColor(renderer, 255, 160, 40, 255);
-	render_debug_scroll_recent(renderer, 1, 842);
+	frame.set_color(255, 160, 40, 255);
+	render_debug_scroll_recent(frame, 1, 842);
 
-	SDL_RenderPresent(renderer);
+	mailbox.publish();
 }
 #endif

@@ -146,5 +146,8 @@
     <ClInclude Include="src\host_wait.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\presentation.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>
