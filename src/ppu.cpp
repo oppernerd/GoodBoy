@@ -9,6 +9,9 @@
 #include "cpu.h"
 #include "dma.h"
 #include <stdarg.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 extern uint16_t timer_internal_sysclk;
 uint64_t ppu_total_clocks = 0;
@@ -267,6 +270,44 @@ struct ppu_obj_x_mask
         return (words[x >> 6] >> (x & 63)) & 1;
     }
 
+    // Find the next retained X equality from the parser's existing mask.
+    // The mask is frozen during drawing, including retired OBJ entries.
+    // No new scanline cache or per-dot maintenance is required.
+    unsigned next_at_or_after(uint8_t x) const
+    {
+        unsigned word = x >> 6;
+        uint64_t bits = words[word] & (~uint64_t(0) << (x & 63));
+        while (!bits)
+        {
+            if (++word == 4)
+                return 256;
+            bits = words[word];
+        }
+#if defined(_MSC_VER)
+        unsigned long bit;
+#if defined(_M_X64) || defined(_M_ARM64)
+        _BitScanForward64(&bit, bits);
+#else
+        if (!_BitScanForward(&bit, uint32_t(bits)))
+        {
+            _BitScanForward(&bit, uint32_t(bits >> 32));
+            bit += 32;
+        }
+#endif
+        return word * 64 + bit;
+#elif defined(__GNUC__) || defined(__clang__)
+        return word * 64 + unsigned(__builtin_ctzll(bits));
+#else
+        unsigned bit = 0;
+        while (!(bits & 1))
+        {
+            bits >>= 1;
+            ++bit;
+        }
+        return word * 64 + bit;
+#endif
+    }
+
     bool may_match(uint8_t h, bool late) const
     {
         return contains(h) || (late && h != 0 && contains(uint8_t(h - 1)));
@@ -275,7 +316,6 @@ struct ppu_obj_x_mask
 
 static ppu_obj_x_mask ppu_obj_x_candidates;
 uint8_t ppu_oam_buffer_count = 0;
-uint8_t ppu_oam_search_index = 0;
 oam_buffer_data ppu_oam_buffer[10] = {
 	{ 0, false }, { 0, false }, { 0, false }, { 0, false }, { 0, false },
 	{ 0, false }, { 0, false }, { 0, false }, { 0, false }, { 0, false }
@@ -947,7 +987,6 @@ void ppu_reset()
 
 	ppu_oam_buffer_count = 0;
 	ppu_obj_x_candidates.clear();
-	ppu_oam_search_index = 0;
 
 	ppu_fetcher_window_line_counter = 0xFF;
     ppu_window_select_request.clear();
@@ -1928,7 +1967,6 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 		}
 		else if (new_mode == LCDS_MODE_2_OAM_SEARCH)
 		{
-			ppu_oam_search_index = 0;
 			ppu_oam_buffer_count = 0;
 			ppu_obj_x_candidates.clear();
 		}
@@ -2401,25 +2439,26 @@ void extract_palette(uint16_t address, uint8_t* palette)
 }
 void ppu_oam_search_tick()
 {
-	if (ppu_scanline_dot % 2 == 0 ||
+	const uint16_t dot = ppu_scanline_dot;
+	if (dot % 2 == 0 ||
 		ppu_oam_buffer_count == 10)
 		return;
 
 	// ACYL/BOGE disables the OAM parsing data latch when DMA owns
-	// OAM. The scan address counter itself continues to advance.
+	// OAM, but scan addresses continue to follow the odd-dot slots.
 	if (dma_ppu_owns_oam_bus())
-	{
-		++ppu_oam_search_index;
 		return;
-	}
 	const uint8_t* oam_sprite_data =
 		memory + OBJECT_ATTRIBUTE_ADDRESS;
 
 	const uint8_t sprite_height =
 		ppu_obj_size_pin.level() ? 16 : 8;
 
+	// Mode 2 starts at dot zero and has one address slot on each odd
+	// dot, even when DMA gates the data latch. The ten-entry limit
+	// prevents further reads, so no independent address state is needed.
 	const uint8_t attribute_data_index =
-		ppu_oam_search_index * 4;
+		(dot >> 1) * 4;
 
 	const object_attribute_data* sprite =
 		(object_attribute_data*)
@@ -2443,8 +2482,6 @@ void ppu_oam_search_tick()
 		ppu_oam_buffer[ppu_oam_buffer_count].drawn = false;
 		ppu_oam_buffer_count++;
 	}
-
-	ppu_oam_search_index++;
 }
 
 static uint8_t ppu_get_sprite_alignment_penalty(
@@ -2900,23 +2937,25 @@ static inline void ppu_fetcher_step(const bool sprite_fetch)
         ppu_fetcher_step_bg();
 }
 
-// Certify the transport only while BG owns the fetcher and all OBJ
-// payloads have retired. H advances by one per retired pixel, never by
-// elapsed oscillator dots. A live WXY comparison is an event boundary
-// even when the window is disabled (the held comparison is observable).
+// Certify the tile transport while BG or a settled window owns the
+// fetcher and all OBJ payloads have retired. H advances by one per
+// retired pixel, never by elapsed oscillator dots. A live WX comparison
+// is an event boundary, including the second comparison during a window
+// and the retained comparison when the window is disabled.
 static void ppu_try_arm_bg_quiet()
 {
     ppu_bg_quiet_span.invalidate();
     const unsigned h = ppu_horizontal.count;
     ppu_bg_next_probe = uint16_t(h + 1);
-    if (ppu_fetcher_window_pixels)
-    {
-        // A window can stop only at a register write / reset, which
-        // revokes the outer interval, or at the end of drawing.
-        ppu_bg_next_probe = 256;
+    const bool window = ppu_fetcher_window_pixels;
+    // A disabled window may still own the address mux until the next
+    // map read. Do not certify across that pending deselection.
+    if (window && !LCDC_WINDOW_ENABLE)
         return;
-    }
-    if (ppu_fetcher_sprite_active || ppu_scx_discard_pending ||
+    // The existing shifter holds the fine-scroll comparator inactive
+    // during an ordinary window, but not during the terminal selection.
+    if (ppu_fetcher_sprite_active ||
+        (ppu_scx_discard_pending && (!window || ppu_window_terminal_latch)) ||
         ppu_clocks.obj_enable_rise.pending() ||
         ppu_pending_window_shift.pending() ||
         ppu_window_select_request.pending() ||
@@ -2924,25 +2963,25 @@ static void ppu_try_arm_bg_quiet()
         ppu_window_previous_match || ppu_window_start_pending)
         return;
 
-    unsigned end = 256;
-    // The parser's retained X values are independent of later OAM bus
-    // writes. Include retired slots conservatively and do not cross
-    // an X comparator equality, even for an off-screen/transparent OBJ.
-    for (unsigned i = 0; i < ppu_oam_buffer_count; ++i)
-    {
-        const unsigned x = ppu_oam_buffer[i].x;
-        if (x >= h && x < end)
-            end = x;
-    }
-    if (ppu_wy_before_hclk)
+    // The mask retains the same X values as the original OAM scan.
+    unsigned end = ppu_obj_x_candidates.next_at_or_after(uint8_t(h));
+    // Blank insertion on a second WX equality is independent of WY.
+    // Even when the fetch/FIFO phase would suppress that insertion,
+    // take the general path at the equality.
+    if (window || ppu_wy_before_hclk)
     {
         const int distance = int(ppu_lcd_registers->wx) - 7 - ppu_shifter_pixel_x;
         if (distance >= 0 && h + unsigned(distance) < end)
             end = h + unsigned(distance);
     }
-    // A very short run does not justify a separate dispatch.
+    // A very short run does not justify a separate dispatch. The
+    // general path handles the whole gap and the next equality; don't
+    // repeat the certificate scan for each intervening H position.
     if (end - h < 4)
+    {
+        ppu_bg_next_probe = uint16_t(end + 1);
         return;
+    }
     for (const auto& pixel : ppu_sprite_fifo)
         if (pixel.color != 0)
         {
