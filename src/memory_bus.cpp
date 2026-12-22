@@ -13,16 +13,55 @@
 #include <atomic>
 #include "emulator_core.h"
 
-// Worker publishes cartridge motor level; the presentation thread
-// observes it independently of the emulated bus and clock pipeline.
-static std::atomic<bool> rumble_active{false};
-bool memory_bus_rumble_active()
+// The emulation worker owns the motor latch and integration cursor.
+// Borrow the existing frame-clock counter, just as the RTC does. Only
+// actual motor transitions and frame boundaries consume elapsed clocks.
+static const uint32_t* rumble_frame_clock = nullptr;
+static bool rumble_active = false;
+static uint32_t rumble_cursor = 0;
+static uint32_t rumble_on_clocks = 0;
+static uint32_t rumble_frames = 0;
+
+// Publish both cumulative counters in one atomic operation. The host can
+// subtract two snapshots even when it misses intermediate publications.
+static std::atomic<uint64_t> rumble_published{0};
+
+memory_bus_rumble_sample memory_bus_rumble_snapshot()
 {
-    return rumble_active.load(std::memory_order_relaxed);
+    const uint64_t sample = rumble_published.load(std::memory_order_relaxed);
+    return {static_cast<uint32_t>(sample >> 32), static_cast<uint32_t>(sample)};
 }
+
 void memory_bus_reset_rumble()
 {
-    rumble_active.store(false, std::memory_order_relaxed);
+    rumble_frame_clock = nullptr;
+    rumble_active = false;
+    rumble_cursor = 0;
+    rumble_on_clocks = 0;
+    rumble_frames = 0;
+    rumble_published.store(0, std::memory_order_relaxed);
+}
+
+static void memory_bus_rumble_set(bool active)
+{
+    if (!rumble_frame_clock || rumble_active == active) return;
+    const uint32_t now = *rumble_frame_clock;
+    if (rumble_active) rumble_on_clocks += now - rumble_cursor;
+    rumble_cursor = now;
+    rumble_active = active;
+}
+
+// Called at the existing frame boundary. Only settle the completed
+// frame; any scheduler overshoot belongs to the next frame and is
+// accounted for by its first transition or boundary.
+void memory_bus_rumble_frame_boundary(uint32_t frame_clocks)
+{
+    if (!rumble_frame_clock) return;
+    if (rumble_active) rumble_on_clocks += frame_clocks - rumble_cursor;
+    rumble_cursor = 0;
+    ++rumble_frames;
+    rumble_published.store((uint64_t(rumble_frames) << 32) | rumble_on_clocks,
+        std::memory_order_relaxed);
 }
 
 uint16_t rom_bank_number = 1;
@@ -105,6 +144,15 @@ static inline bool memory_bus_has_rumble()
 	const uint8_t type = cartridge_header->cartridge_type;
 	return type >= 0x1C && type <= 0x1E;
 }
+
+bool memory_bus_bind_rumble_clock(const uint32_t& counter)
+{
+    if (!memory_bus_has_rumble()) return false;
+    rumble_frame_clock = &counter;
+    rumble_cursor = counter;
+    return true;
+}
+
 
 // Derived cartridge RAM/RTC decoder outputs. An empty span is undriven.
 // MBC2 drives only four data bits; force_high describes its open high bits.
@@ -403,7 +451,7 @@ void memory_bus_write(uint16_t addr,
 			else if (addr <= 0x5FFF)
 			{
 				const bool rumble = memory_bus_has_rumble();
-				if (rumble) rumble_active.store((value & 0x08) != 0, std::memory_order_relaxed);
+				if (rumble) memory_bus_rumble_set((value & 0x08) != 0);
 				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_bank_number, value & (rumble ? 0x07 : 0x0F));
 			}
 			// 6000-7FFF: ignored. ROM bank zero is valid.

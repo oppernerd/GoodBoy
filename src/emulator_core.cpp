@@ -301,7 +301,7 @@ struct core_host_pad
     SDL_JoystickID id;
     SDL_Gamepad* handle;
     bool can_rumble;
-    bool rumbling = false;
+    Uint16 rumble_strength = 0;
     Uint64 next_refresh = 0;
 };
 static std::vector<core_host_pad> core_host_pads;
@@ -326,8 +326,56 @@ static void core_snapshot_pad(const core_host_pad& pad)
 
 static void core_close_pad(core_host_pad& pad)
 {
-    if (pad.rumbling) SDL_RumbleGamepad(pad.handle, 0, 0, 0);
+    if (pad.rumble_strength) SDL_RumbleGamepad(pad.handle, 0, 0, 0);
     SDL_CloseGamepad(pad.handle);
+}
+
+// Presentation-side integration. A frame's motor duty is represented by
+// one amplitude, not a series of host motor commands. Cumulative snapshots
+// retain all the on-time when the UI skips one or more guest frames.
+static memory_bus_rumble_sample core_rumble_previous{};
+static Uint16 core_rumble_strength = 0;
+static Uint64 core_rumble_last_frame = 0;
+static bool core_rumble_observing = false;
+
+static Uint16 core_sample_rumble(Uint64 now)
+{
+    const auto sample = memory_bus_rumble_snapshot();
+    if (!core_rumble_observing)
+    {
+        // Do not play historical pulses on a newly attached controller.
+        core_rumble_previous = sample;
+        core_rumble_observing = true;
+        core_rumble_strength = 0;
+        core_rumble_last_frame = now;
+        return 0;
+    }
+
+    const uint32_t frames = sample.frames - core_rumble_previous.frames;
+    if (frames)
+    {
+        const uint64_t clocks = uint64_t(frames) * host_frame_pacer::clocks_per_frame;
+        const uint32_t on_clocks = sample.on_clocks - core_rumble_previous.on_clocks;
+        core_rumble_previous = sample;
+        core_rumble_last_frame = now;
+        // The on-time counter wraps modulo 2^32. A gap of >= 2^32 T-clocks
+        // or a cartridge reset cannot represent a current duty interval.
+        if (clocks > UINT32_MAX || on_clocks > clocks)
+            core_rumble_strength = 0;
+        else
+        {
+            const unsigned maximum = 65535u * core_rumble_percent / 100u;
+            const uint64_t scaled = uint64_t(on_clocks) * maximum;
+            core_rumble_strength = static_cast<Uint16>((scaled + clocks / 2) / clocks);
+        }
+    }
+    else if (now - core_rumble_last_frame >= 100)
+    {
+        // No new emulated time: stop stale output rather than refreshing
+        // the last amplitude forever during a host/peer stall.
+        core_rumble_strength = 0;
+    }
+    return core_rumble_strength;
 }
 
 // SDL handles and rumble calls are presentation-thread-only. No host call
@@ -377,19 +425,33 @@ static void core_service_gamepads()
         SDL_UnlockJoysticks();
     }
     core_frame_devices.clear();
-    if (core_host_pads.empty()) return;
+    bool capable = false;
+    if (core_rumble_percent)
+        for (const auto& pad : core_host_pads)
+            if (pad.can_rumble) { capable = true; break; }
+    if (!capable)
+    {
+        core_rumble_observing = false;
+        return;
+    }
 
-    // Refresh finite rumble requests so an emulator stall cannot leave a
-    // motor running indefinitely. Only guest MBC5 bit 3 controls the level.
-    const bool active = core_rumble_percent && memory_bus_rumble_active();
-    const Uint16 strength = static_cast<Uint16>(65535u * core_rumble_percent / 100u);
+    // Only meaningful amplitude changes or finite-request refreshes go
+    // to SDL. The guest duty is exact; a tiny frame-alignment variation
+    // (up to 16 of 65535 amplitude units and at most 1/256 of the smaller
+    // nonzero amplitude) need not churn USB/Bluetooth motor commands.
+    // Zero crossings and the periodic refresh always use the new level.
     const Uint64 now = SDL_GetTicks();
+    const Uint16 strength = core_sample_rumble(now);
     for (auto& pad : core_host_pads)
     {
-        if (!pad.can_rumble || (pad.rumbling == active && (!active || now < pad.next_refresh))) continue;
-        const bool ok = SDL_RumbleGamepad(pad.handle,
-            active ? strength : 0, active ? strength : 0, active ? 250 : 0);
-        pad.rumbling = active && ok;
+        if (!pad.can_rumble) continue;
+        const unsigned smaller = strength < pad.rumble_strength ? strength : pad.rumble_strength;
+        const unsigned difference = strength < pad.rumble_strength ?
+            pad.rumble_strength - strength : strength - pad.rumble_strength;
+        const bool unchanged = difference <= 16 && difference <= (smaller >> 8);
+        if (unchanged && (!strength || now < pad.next_refresh)) continue;
+        const bool ok = SDL_RumbleGamepad(pad.handle, strength, strength, strength ? 250 : 0);
+        pad.rumble_strength = ok ? strength : 0;
         pad.next_refresh = now + 100;
         // A failed command need not be retried on every presentation.
         if (!ok) pad.can_rumble = false;
@@ -401,8 +463,9 @@ static bool core_frame_completed = false;
 static host_frame_pacer core_frame_pacer;
 // Cartridge hardware is fixed for the duration of a run.
 static bool core_cartridge_has_rtc = false;
+static bool core_cartridge_has_rumble = false;
 // Already counts the cartridge oscillator's T-clocks, independent of CPU
-// HALT/STOP. The RTC samples it on demand, not on each scheduling window.
+// HALT/STOP. RTC and rumble sample it on demand, not on each scheduling window.
 static uint32_t frame_clock_counter = 0;
 
 bool core_init_gfx_contexts();
@@ -562,6 +625,7 @@ void core_start()
     cart_print_info();
     memset(memory, 0, MEMORY_SIZE);
     memory_bus_init_wram();
+    core_cartridge_has_rumble = core_rumble_percent && memory_bus_bind_rumble_clock(frame_clock_counter);
     memory[ADDR_IO_IF] = 0x01;
     joypad_init();
     serial_init();
@@ -630,10 +694,13 @@ void core_shutdown()
 	}
 	cart_close(); // zeroes current_rom
 	core_cartridge_has_rtc = false;
+    core_cartridge_has_rumble = false;
 }
 
 void core_on_frame()
 {
+    if (core_cartridge_has_rumble)
+        memory_bus_rumble_frame_boundary(host_frame_pacer::clocks_per_frame);
 	if (core_cartridge_has_rtc) rtc_checkpoint();
 	core_apply_input();
 	core_frame_completed = true;

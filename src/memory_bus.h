@@ -20,8 +20,17 @@ extern uint8_t memory[MEMORY_SIZE];
 // Call on cold power-up, not a CPU-only reset or state load.
 void memory_bus_init_wram();
 
-// Host-facing MBC5 motor output; safe to sample from the presentation thread.
-bool memory_bus_rumble_active();
+// MBC5 motor duty cycle, using the core's existing frame clock.
+// The worker binds the counter and publishes once per completed frame.
+// The presentation thread reads a coherent pair of cumulative counters.
+struct memory_bus_rumble_sample
+{
+    uint32_t frames;
+    uint32_t on_clocks;
+};
+bool memory_bus_bind_rumble_clock(const uint32_t& counter);
+void memory_bus_rumble_frame_boundary(uint32_t frame_clocks);
+memory_bus_rumble_sample memory_bus_rumble_snapshot();
 void memory_bus_reset_rumble();
 
 // Refresh both derived cartridge address decoders after load/close or
