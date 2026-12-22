@@ -77,6 +77,10 @@ bool apu_clock_detail::wave_clock_pending = true;
 // Bit n denotes a live CH4 transition on local phase n. Reset and
 // control wakeups reopen every phase until GONE/GORA/GATY settle.
 uint8_t apu_clock_detail::noise_live_phases = 0xff;
+// Retained periodic CH4 checkpoint. No additional per-T clock is needed.
+static bool noise_silent_deferred = false;
+static uint32_t noise_silent_checkpoint = 0;
+static void apu_materialize_silent_noise();
 // With the CPU port disconnected and DAVO/GUGU settled, only the
 // HEFO counter runs until the next SRAM wordline pulse.
 bool apu_clock_detail::wave_counter_quiet = false;
@@ -101,6 +105,7 @@ static void apu_reset_trigger_latches()
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	sq1_clock_enabled = sq2_clock_enabled = false;
+	noise_silent_deferred = false;
 	sq1_pwm_latch = sq2_pwm_latch = 0;
 	apu_trigger_write = {};
 	apu_trigger_sr = {};
@@ -663,6 +668,108 @@ static inline uint8_t apu_noise_nonterminal_phases()
 		? NOISE_COUNT_PHASES : 0x88;
 }
 
+// The resampler has already counted the completed four-T raw intervals.
+// A full PCM block is a compulsory checkpoint before its index wraps.
+static inline uint32_t apu_noise_clock_position()
+{
+    static constexpr unsigned unit = 128;
+    static_assert(APU_INTERNAL_SAMPLE_RATE % unit == 0 &&
+        APU_SAMPLE_RATE % unit == 0, "integer raw-sample coordinate");
+    const unsigned raw = ((apu_out_sample_index / 2) *
+        (APU_INTERNAL_SAMPLE_RATE / unit) + apu_out_accumulator / unit) /
+        (APU_SAMPLE_RATE / unit);
+    return 4 * raw + apu_sample_clock;
+}
+
+// Shift the stable polynomial in groups of up to 14 (15-bit) or
+// 6 (7-bit). Until the first inserted bit reaches either feedback
+// input, all XNORs are independent bits of the original word.
+static inline void apu_noise_shift_pairs(unsigned pairs, bool narrow)
+{
+    while (pairs)
+    {
+        const unsigned limit = narrow ? 6 : 14;
+        const unsigned n = pairs < limit ? pairs : limit;
+        const unsigned mask = (1u << n) - 1;
+        const unsigned feedback = ~(noise_prng ^ (noise_prng >> 1)) & mask;
+        unsigned next = (noise_prng >> n) | (feedback << (15 - n));
+        if (narrow)
+            next = (next & ~(mask << (7 - n))) | (feedback << (7 - n));
+        noise_prng = uint16_t(next);
+        pairs -= n;
+    }
+    noise_clock.feedback = (noise_prng >> 14) & 1;
+}
+
+static void apu_advance_silent_noise_tap(unsigned edges)
+{
+    const unsigned shift = NOISE_CLOCK_SHIFT;
+    if (shift < 14)
+    {
+        const unsigned mask = (1u << shift) - 1;
+        unsigned toggles = ((noise_clock.ripple & mask) + edges) >> shift;
+        if (toggles)
+        {
+            const bool final_clock = noise_clock.lfsr_clock ^ bool(toggles & 1);
+            const bool narrow = (audio_registers->nr4[3] & 8) != 0;
+            // A leading rising edge consumes the retained JOTO value.
+            if (!noise_clock.lfsr_clock)
+            {
+                const unsigned feedback = noise_clock.feedback;
+                noise_prng = (noise_prng >> 1) | (feedback << 14);
+                if (narrow)
+                    noise_prng = (noise_prng & ~(1u << 6)) | (feedback << 6);
+                --toggles;
+            }
+            // The remaining stream alternates falling capture / rising shift.
+            if (toggles >= 2)
+                apu_noise_shift_pairs(toggles >> 1, narrow);
+            if (toggles & 1)
+                noise_clock.feedback = !((noise_prng ^ (noise_prng >> 1)) & 1);
+            noise_clock.lfsr_clock = final_clock;
+        }
+    }
+    noise_clock.ripple = (noise_clock.ripple + edges) & clock_ripple_counter<14>::mask;
+}
+
+static void apu_materialize_silent_noise()
+{
+    if (!noise_silent_deferred)
+        return;
+
+    const unsigned elapsed = apu_noise_clock_position() - noise_silent_checkpoint;
+    noise_silent_deferred = false;
+    noise_live_phases = 0xff;
+    const unsigned divisor = NOISE_DIVISOR_CODE;
+    const unsigned period = divisor ? 8 * divisor : 4;
+    const unsigned edges = elapsed / period;
+    const unsigned tail = elapsed % period;
+    if (edges)
+        apu_advance_silent_noise_tap(edges);
+
+    // Checkpoint is the settled phase-3 CARY rising edge after HUCE
+    // reload. GARY is held through phase 4 and again from phase 1
+    // of the next reload. Code zero holds the terminal load continuously.
+    const unsigned load = apu_counter3::complemented_load(divisor);
+    noise_clock.gary = !divisor || tail < 2 || tail >= period - 2;
+    noise_clock.prescaler = noise_clock.gary ? load : load + (tail + 4) / 8;
+    noise_clock.prescaler_clock = apu_noise_jeso_level();
+}
+
+static inline void apu_try_defer_silent_noise()
+{
+    // Called after the real phase-3 CARY edge. GARY has loaded HUCE,
+    // the restart FFs are settled, and the next output code is zero.
+    if (!apu_control_quiet.armed() || !noise_clock.frequency_enabled ||
+        noise_clock.gora || noise_clock.gaty || (apu_restart_high & 8) ||
+        noise_clock.prescaler != apu_counter3::complemented_load(NOISE_DIVISOR_CODE))
+        return;
+
+    noise_silent_checkpoint = apu_noise_clock_position() + 1;
+    noise_silent_deferred = true;
+    noise_live_phases = 0;
+}
+
 static inline void apu_materialize_noise_clock()
 {
 	if (noise_live_phases == NOISE_COUNT_PHASES)
@@ -796,6 +903,8 @@ APU_NOINLINE void apu_clock_detail::apu_tick_noise_live(bool old_restart)
 				noise_live_phases = apu_counter3::terminal(noise_clock.prescaler) ? 0xaa : NOISE_COUNT_PHASES;
 			}
 			noise_clock.prescaler_clock = clock;
+			if (clock && noise_clock.gary && (!APU_STATUS_NOISE || !noise_env_volume))
+				apu_try_defer_silent_noise();
 		}
 		return;
 	}
@@ -1049,6 +1158,7 @@ APU_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
 
 		if (apu_out_sample_index == APU_OUT_SAMPLES_PER_FRAME * 2)
 		{
+			apu_materialize_silent_noise();
 			apu_on_frame_end();
 			apu_out_sample_index = 0;
 		}
@@ -1066,6 +1176,7 @@ void apu_on_div12_transition()
 // Materialize pending channel state before sampling new control inputs.
 APU_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t divider_key)
 {
+	apu_materialize_silent_noise();
 	const bool old_noise_restart = (apu_restart_high & 8) != 0;
 	apu_flush_square_clocks(apu_sample_clock);
 	apu_control_quiet.invalidate();
@@ -1090,6 +1201,7 @@ void apu_tick()
 
 void apu_shutdown()
 {
+	apu_materialize_silent_noise();
 	SDL_DestroyAudioStream(apu_stream);
 	apu_stream = NULL;
 }
@@ -2067,6 +2179,7 @@ bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 
 void apu_write(uint16_t addr, uint8_t value)
 {
+	apu_materialize_silent_noise();
 	apu_flush_square_clocks(apu_sample_clock);
 	apu_control_quiet.invalidate();
 	// All CPU changes of mixer control pass through this aperture.
