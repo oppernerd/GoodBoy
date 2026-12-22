@@ -18,6 +18,7 @@ using timer_fastest_divider = clock_ripple_counter<timer_fastest_tap + 1>;
 const uint16_t timer_tac_edge_bits[4] = { 9, timer_fastest_tap, 5, 7 };
 gb_timer_registers* timer_registers = (gb_timer_registers*)(memory + 0xFF04);
 uint16_t timer_internal_sysclk = 0;
+uint16_t timer_quiet_through = 0;
 
 static clock_level_latch timer_reload_cycle;
 // NYDU/MOBA only need an M-clock sample when the sampled TIMA MSB
@@ -25,6 +26,19 @@ static clock_level_latch timer_reload_cycle;
 // that condition until an input changes, rather than polling TIMA
 // and both latches in each scheduler window.
 static bool timer_reload_sample_pending = false;
+
+// All wake sources share the divider's binary phase. A pending
+// NYDU/MOBA sample takes precedence (4T); otherwise the earliest
+// event is the selected enabled TAC falling edge or a DIV byte wrap.
+// Every shorter period divides the longer one. OR selects the last
+// coordinate before the next event without a second running counter.
+static inline void timer_rearm_deadline()
+{
+    static constexpr uint8_t masks[8] = { 255, 255, 255, 255, 255, 15, 63, 255 };
+    const uint16_t mask = timer_reload_sample_pending ? 3 :
+        masks[timer_registers->timer_tac & 7];
+    timer_quiet_through = timer_internal_sysclk | mask;
+}
 
 static inline bool timer_get_input_signal(const uint16_t sysclk, const uint8_t tac)
 {
@@ -47,6 +61,7 @@ void timer_init()
 
 	timer_reload_cycle.sample(false);
 	timer_reload_sample_pending = false;
+	timer_rearm_deadline();
 }
 
 void timer_tick_tima()
@@ -58,7 +73,10 @@ void timer_tick_tima()
 		// With MOBA low, flipping TIMA's MSB flips the mismatch.
 		// All other increments leave the retained condition unchanged.
 		if ((next & 0x7F) == 0)
+		{
 			timer_reload_sample_pending = !timer_reload_sample_pending;
+			timer_rearm_deadline();
+		}
 	}
 }
 
@@ -110,40 +128,24 @@ void timer_check_clock_edges(const uint16_t prev_sysclk)
 
 static inline void timer_tick()
 {
-	// Sample the timer latches before the divider ripple at this
-	// M-clock edge. Overflow on that edge is visible on the next one.
-	if (timer_reload_sample_pending && (timer_internal_sysclk & 3) == 3)
-		timer_sample_reload();
+    const uint16_t prev_sysclk = timer_internal_sysclk;
+    if (prev_sysclk != timer_quiet_through)
+    {
+        timer_internal_sysclk = clock_ripple_counter<16>::next(prev_sysclk);
+        return;
+    }
 
-	const uint16_t prev_sysclk = timer_internal_sysclk;
+    // Sample NYDU/MOBA before the divider ripple, including coincidences
+    // with a TAC edge. A new overflow is visible on the next M-clock.
+    if (timer_reload_sample_pending)
+        timer_sample_reload();
 
-	timer_internal_sysclk = clock_ripple_counter<16>::next(timer_internal_sysclk);
+    timer_internal_sysclk = clock_ripple_counter<16>::next(prev_sysclk);
 
-	// Neither DIV's upper byte nor any TAC falling edge can change
-	// away from this boundary on an ordinary increment. DIV and TAC
-	// register writes still drive the general input-edge path directly.
-	if (timer_internal_sysclk & timer_fastest_divider::mask)
-		return;
+    if (!(timer_internal_sysclk & timer_fastest_divider::mask))
+        timer_check_clock_edges(prev_sysclk);
 
-	timer_check_clock_edges(prev_sysclk);
-}
-
-bool timer_try_advance_quiet_clocks(uint8_t clocks)
-{
-    // Exclude DIV byte changes and the selected TAC falling edge. No
-    // overflow, IF edge, serial toggle or APU DIV12 change can occur.
-    // The earliest relevant falling edge is the shorter of the DIV
-    // byte period and the selected, enabled TAC period. A disabled TAC
-    // leaves only the DIV byte boundary. All periods are powers of two.
-    static constexpr uint8_t masks[8] = { 255, 255, 255, 255, 255, 15, 63, 255 };
-    const unsigned mask = masks[timer_registers->timer_tac & 7];
-    if (unsigned(timer_internal_sysclk & mask) + clocks > mask)
-        return false;
-    // NYDU/MOBA must be settled if any M-clock sampling edge is crossed.
-    if (timer_reload_sample_pending && unsigned(timer_internal_sysclk & 3) + clocks > 3)
-        return false;
-    timer_internal_sysclk = uint16_t(timer_internal_sysclk + clocks);
-    return true;
+    timer_rearm_deadline();
 }
 
 void timer_advance_clocks()
@@ -162,6 +164,7 @@ void timer_on_div_write(const uint8_t _value)
 	// Reset the physical divider stages, not the oscillator phase.
 	timer_internal_sysclk &= 3;
 	timer_check_clock_edges(prev_sysclk);
+	timer_rearm_deadline();
 	serial_on_div_reset(prev_sysclk);
 }
 
@@ -176,6 +179,7 @@ void timer_on_tima_write(const uint8_t value)
 	timer_previous_msb.sample(false);
 	timer_registers->timer_tima = value;
 	timer_reload_sample_pending = (value & 0x80) != 0;
+	timer_rearm_deadline();
 }
 
 void timer_on_tma_write(const uint8_t value)
@@ -203,4 +207,5 @@ void timer_on_tac_write(const uint8_t value)
 	);
 
 	timer_drive_input(prev_signal, curr_signal);
+	timer_rearm_deadline();
 }
