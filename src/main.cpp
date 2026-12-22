@@ -1,29 +1,43 @@
-#include <iostream>
-
-#define SDL_MAIN_HANDLED
+#define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
 #include "emulator_core.h"
 
-int SDLCALL goodboy_runapp_callback(int argc, char* argv[]);
+static bool core_started = false;
 
-int main(int argc, char* argv[])
+SDL_AppResult SDLCALL SDL_AppInit(void**, int, char**)
 {
-	return SDL_RunApp(argc, argv, goodboy_runapp_callback, NULL);
+	// GoodBoy already owns a fractional, adaptive host frame deadline.
+	// Do not introduce a second rate limiter in SDL's callback loop.
+	SDL_SetHintWithPriority(SDL_HINT_MAIN_CALLBACK_RATE, "0", SDL_HINT_OVERRIDE);
+	if (core_init() != 0)
+		return SDL_APP_FAILURE;
+
+	core_start();
+	core_started = true;
+	return SDL_APP_CONTINUE;
 }
 
-int SDLCALL goodboy_runapp_callback(int argc, char* argv[])
+SDL_AppResult SDLCALL SDL_AppIterate(void*)
 {
-	int error = core_init();
-	if (error != 0)
+	return core_iterate() ? SDL_APP_CONTINUE : SDL_APP_SUCCESS;
+}
+
+SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
+{
+	// SDL may deliver an event from another thread. Queue only host
+	// input/quit; never execute guest hardware from this callback.
+	core_handle_event(*event);
+	return SDL_APP_CONTINUE;
+}
+
+void SDLCALL SDL_AppQuit(void*, SDL_AppResult)
+{
+	// SDL also calls this callback when initialisation fails.
+	if (core_started)
 	{
-		return error;
+		core_shutdown();
+		core_started = false;
 	}
-
-	core_run();
-
-	core_shutdown();
-
-	return 0;
 }

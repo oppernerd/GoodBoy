@@ -11,6 +11,8 @@ extern gfx_context* gfx_debug_ctx;
 extern gfx_context* gfx_render_ctx;
 
 int core_init();
-void core_run();
+void core_start();
+bool core_iterate();
+void core_handle_event(const SDL_Event& event);
 void core_shutdown();
 void core_on_frame();

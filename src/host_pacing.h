@@ -19,7 +19,9 @@ public:
         remainder_ = 0;
     }
 
-    time_point target(time_point now, bool legacy)
+    time_point deadline() const { return deadline_; }
+
+    time_point target(time_point now, bool legacy, unsigned late_frames = 1)
     {
         if (legacy)
         {
@@ -35,18 +37,18 @@ public:
             remainder_ = numerator % clocks_per_second;
 
             // Recover small lateness by shortening later waits, but never
-            // attempt to replay a backlog after a stall of a full frame.
-            if (now - deadline_ >= frame_duration())
+            // replay a backlog beyond the bounded host callback budget.
+            if (now - deadline_ >= frame_duration() * late_frames)
                 reset(now);
         }
         return deadline_;
     }
 
-    void complete(time_point now, bool legacy)
+    void complete(time_point now, bool legacy, unsigned late_frames = 1)
     {
         frame_begin_ = now;
         // Also cover a long oversleep inside the host wait itself.
-        if (legacy || now - deadline_ >= frame_duration())
+        if (legacy || now - deadline_ >= frame_duration() * late_frames)
             reset(now);
     }
 

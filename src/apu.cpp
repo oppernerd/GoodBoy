@@ -29,7 +29,12 @@ using namespace apu_clock_detail;
 
 const uint32_t APU_SAMPLE_RATE = 48000;
 const uint32_t APU_SAMPLES_PER_FRAME = 17556;
+// Keep the full audio/debug frame and host controller interval at 60 Hz.
+// Only SDL submission granularity is smaller.
 const uint32_t APU_OUT_SAMPLES_PER_FRAME = (APU_SAMPLE_RATE / 60);
+static constexpr uint32_t APU_OUTPUT_BLOCK_SAMPLES = 400;
+static_assert(APU_OUT_SAMPLES_PER_FRAME % APU_OUTPUT_BLOCK_SAMPLES == 0,
+    "audio submission blocks must divide the audio frame");
 const uint32_t APU_INTERNAL_SAMPLE_RATE = 4194304 / 4;
 uint8_t apu_clock_detail::apu_sample_clock = 0;
 // The last materialized square-clock position in this four-T raw sample.
@@ -195,6 +200,7 @@ uint8_t noise_sample_latest = 0;
 uint32_t apu_out_sample_index = 0;
 float apu_out_samples[APU_OUT_SAMPLES_PER_FRAME * 2];
 uint32_t apu_out_accumulator = 0;
+static void apu_submit_output_block(bool frame_end);
 static double apu_mix_sumL = 0.0;
 static double apu_mix_sumR = 0.0;
 SDL_AudioStream* apu_stream = NULL;
@@ -218,6 +224,8 @@ static audio_host_clock::time_point audio_last_submission;
 static bool audio_have_submission_time = false;
 static bool audio_playback_started = false;
 static float audio_playback_ratio = 1.0f;
+static int audio_frame_min_queue = -1;
+static bool audio_frame_submitted = true;
 
 #if CORE_AUDIO_QUEUE_LOG
 static unsigned audio_queue_log_blocks = 0;
@@ -228,7 +236,7 @@ static double audio_queue_log_max = 0.0;
 #endif
 
 // Do not let an optional network hold consume the audio playback reserve.
-// Keep one full submitted block available for the next burst of emulation.
+// Keep one full 60 Hz audio frame available for the next burst of emulation.
 // Mandatory serial reply waits are independent of this host-only budget.
 unsigned apu_host_playback_wait_budget_ms()
 {
@@ -249,6 +257,8 @@ static void apu_reset_queue_control()
 	audio_have_submission_time = false;
 	audio_playback_started = false;
 	audio_playback_ratio = 1.0f;
+	audio_frame_min_queue = -1;
+	audio_frame_submitted = true;
 #if CORE_AUDIO_QUEUE_LOG
 	audio_queue_log_blocks = 0;
 	audio_queue_empty_observations = 0;
@@ -257,8 +267,8 @@ static void apu_reset_queue_control()
 #endif
 }
 
-// Called only at the SDL output boundary, after a successful submission.
-// Measure input queue depth in seconds at a consistent point in each block.
+// Called at the original 60 Hz audio frame boundary, after all submissions
+// succeeded. Smaller host blocks must not change the recovery timebase.
 static void apu_control_audio_queue(int queued_before, int queued_after,
 	uint32_t submitted_frames)
 {
@@ -1042,6 +1052,8 @@ APU_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
 			apu_on_frame_end();
 			apu_out_sample_index = 0;
 		}
+		else if (apu_out_sample_index % (APU_OUTPUT_BLOCK_SAMPLES * 2) == 0)
+			apu_submit_output_block(false);
 	}
 }
 
@@ -1084,9 +1096,12 @@ void apu_shutdown()
 	apu_stream = NULL;
 }
 
-void apu_on_frame_end()
+static void apu_submit_output_block(bool frame_end)
 {
-	for (uint32_t i = 0; i < apu_out_sample_index / 2; i++)
+	// Filter only the newly completed slice, retaining the exact sample
+	// order and LPF state. The buffer remains a full 60 Hz debug frame.
+	const uint32_t first = apu_out_sample_index - APU_OUTPUT_BLOCK_SAMPLES * 2;
+	for (uint32_t i = first / 2; i < apu_out_sample_index / 2; i++)
 	{
 		const float sampleL = apu_out_samples[i * 2];
 		const float sampleR = apu_out_samples[i * 2 + 1];
@@ -1106,15 +1121,16 @@ void apu_on_frame_end()
 	}
 
 #if CORE_RENDER_APU_DEBUG
-	// Display the same filtered stereo samples that are sent to SDL.
-	apu_render_debug();
-
-	raw_buffer_index = 0;
-
-	memset(sq1_sample_buffer, 0, sizeof(sq1_sample_buffer));
-	memset(sq2_sample_buffer, 0, sizeof(sq2_sample_buffer));
-	memset(wave_sample_buffer, 0, sizeof(wave_sample_buffer));
-	memset(noise_sample_buffer, 0, sizeof(noise_sample_buffer));
+	if (frame_end)
+	{
+		// Still display and clear one complete 60 Hz audio frame.
+		apu_render_debug();
+		raw_buffer_index = 0;
+		memset(sq1_sample_buffer, 0, sizeof(sq1_sample_buffer));
+		memset(sq2_sample_buffer, 0, sizeof(sq2_sample_buffer));
+		memset(wave_sample_buffer, 0, sizeof(wave_sample_buffer));
+		memset(noise_sample_buffer, 0, sizeof(noise_sample_buffer));
+	}
 #endif
 
 	if (apu_stream)
@@ -1122,16 +1138,27 @@ void apu_on_frame_end()
 		const int queued_before =
 			SDL_GetAudioStreamQueued(apu_stream);
 
+		// Observe the lowest pre-submission queue over the original
+		// controller interval, so a refill cannot hide an empty queue.
+		if (first == 0)
+		{
+			audio_frame_min_queue = queued_before;
+			audio_frame_submitted = true;
+		}
+		else
+			audio_frame_min_queue = std::min(audio_frame_min_queue, queued_before);
+
 		const bool submitted = SDL_PutAudioStreamData(
 			apu_stream,
-			apu_out_samples,
-			sizeof(float) * apu_out_sample_index
+			apu_out_samples + first,
+			sizeof(float) * APU_OUTPUT_BLOCK_SAMPLES * 2
 		);
+		audio_frame_submitted &= submitted;
 
 #if CORE_TIMING_DEBUG
 		if (submitted)
 		{
-			timing_debug.audio_submitted_samples += apu_out_sample_index / 2;
+			timing_debug.audio_submitted_samples += APU_OUTPUT_BLOCK_SAMPLES;
 			timing_debug.audio_submission_count++;
 		}
 		else
@@ -1143,27 +1170,38 @@ void apu_on_frame_end()
 
 #endif
 
-		// Host-facing feedback only; all sample generation is already complete.
-		const int queued_bytes = SDL_GetAudioStreamQueued(apu_stream);
-		if (submitted)
-			apu_control_audio_queue(queued_before, queued_bytes, apu_out_sample_index / 2);
+		// Keep PI feedback, priming, and recovery at the previous
+		// 800-sample interval, not at the rate of the smaller bursts.
+		// The after-submit queue metric remains at the same phase.
+		if (frame_end || CORE_TIMING_DEBUG)
+		{
+			const int queued_bytes = SDL_GetAudioStreamQueued(apu_stream);
+			if (frame_end && audio_frame_submitted)
+				apu_control_audio_queue(audio_frame_min_queue, queued_bytes,
+					APU_OUT_SAMPLES_PER_FRAME);
 
 #if CORE_TIMING_DEBUG
-		if (queued_bytes >= 0)
-		{
-			timing_debug.audio_queued_bytes = queued_bytes;
-
-			if (queued_bytes > timing_debug.audio_peak_queued_bytes)
+			if (queued_bytes >= 0)
 			{
-				timing_debug.audio_peak_queued_bytes = queued_bytes;
+				timing_debug.audio_queued_bytes = queued_bytes;
+
+				if (queued_bytes > timing_debug.audio_peak_queued_bytes)
+				{
+					timing_debug.audio_peak_queued_bytes = queued_bytes;
+				}
 			}
-		}
-		else
-		{
-			printf("APU QUEUE QUERY FAILED: %s\n", SDL_GetError());
-		}
+			else
+			{
+				printf("APU QUEUE QUERY FAILED: %s\n", SDL_GetError());
+			}
 #endif
+		}
 	}
+}
+
+void apu_on_frame_end()
+{
+	apu_submit_output_block(true);
 }
 
 void apu_clock_sq1_length()
