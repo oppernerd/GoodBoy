@@ -1236,6 +1236,19 @@ bool link_bgb_open_from_environment()
         : link_bgb_connect(ip, static_cast<uint16_t>(port));
 }
 
+bool link_bgb_try_advance_quiet_clocks(uint8_t count)
+{
+    const uint64_t end = clocks + count;
+    if (count >= 256 - (clocks & 255) ||
+        (slave_bits && end >= slave_edge) || end >= next_sync)
+        return false;
+
+    // Heartbeats are also poll boundaries (4096 is a multiple of 256).
+    // No serial callback or peer service can observe the interior here.
+    clocks = end;
+    return true;
+}
+
 void link_bgb_tick()
 {
     if (!link_bgb_connected) return;

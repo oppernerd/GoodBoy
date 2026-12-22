@@ -10,14 +10,15 @@
 // Only use between existing CPU observation points. Ppu is the ordinary
 // per-dot renderer (with optional test-frame capture); AfterTick may only
 // account elapsed clocks, not observe or mutate peripheral state.
-// A connected link or live DMA can observe other peripherals; keep the
-// original ordered T-clock pipeline in either case. The serial latch must
+// A link event or live DMA can observe other peripherals; keep the
+// original ordered T-clock pipeline at those boundaries. The serial latch must
 // run at every DIV bit-7 falling edge even without an active transfer.
 template<typename Ppu, typename AfterTick>
 inline void clock_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterTick after_tick)
 {
-    if (active && !link_bgb_connected &&
-        serial_clock_quiet(timer_internal_sysclk, clocks) && dma_clock_idle())
+    if (active &&
+        serial_clock_quiet(timer_internal_sysclk, clocks) && dma_clock_idle() &&
+        (!link_bgb_connected || link_bgb_try_advance_quiet_clocks(clocks)))
     {
         if (timer_try_advance_quiet_clocks(clocks))
         {

@@ -406,6 +406,15 @@ void core_on_key_press(SDL_Scancode sym, bool down)
 
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime)
 {
+	// The presentation thread no longer depends on this wait. Sleep
+	// directly to the deadline when a precise timer is available, but
+	// preserve the established packet servicing and pacing when linked.
+	if (!link_bgb_connected && host_wait::shared_backend().allows_short_margin())
+	{
+		host_wait::sleep_until(targetTime);
+		return;
+	}
+
 	static host_wait::adaptive_margin margin;
 	host_wait::wait_until(targetTime, margin, [](host_wait::time_point wake) {
 		// Keep servicing the peer during the blocking portion of a host wait.

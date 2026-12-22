@@ -56,3 +56,7 @@ void link_bgb_set_wait_callback(link_bgb_wait_callback callback, void* context =
 // Tick once per emulated T-clock, after serial_advance_clocks().
 extern bool link_bgb_connected;
 void link_bgb_tick();
+// Ordinary active-clock windows with no serial edge or DMA observation.
+// Advance only if no network poll, heartbeat, peer pacing or external
+// serial pulse falls inside the window. Failure leaves all state untouched.
+bool link_bgb_try_advance_quiet_clocks(uint8_t count);
