@@ -461,6 +461,10 @@ static void core_service_gamepads()
 // Frame boundary and all guest state are owned by the worker.
 static bool core_frame_completed = false;
 static host_frame_pacer core_frame_pacer;
+// afad772 link pacing treats real peer waits and connection transitions
+// as suspensions, rather than debt to be repaid by a burst of guest clocks.
+static host_frame_pacer::time_point core_frame_begin{};
+static bool core_previous_linked = false;
 // Cartridge hardware is fixed for the duration of a run.
 static bool core_cartridge_has_rtc = false;
 static bool core_cartridge_has_rumble = false;
@@ -637,8 +641,11 @@ void core_start()
 	cpu_reset();
 	ppu_reset();
 	apu_reset();
+	link_bgb_set_host_frame_pacing(true);
 	link_bgb_open_from_environment();
 	link_bgb_set_wait_callback(core_link_wait_events);
+    core_previous_linked = link_bgb_connected;
+    link_bgb_take_host_wait();
 	// Load the RTC at the emulation boundary, after host initialization.
 	core_cartridge_has_rtc = cart_has_rtc();
 	if (core_cartridge_has_rtc)
@@ -649,6 +656,7 @@ void core_start()
 	}
 	const auto now = host_frame_pacer::clock::now();
 	core_frame_pacer.reset(now);
+    core_frame_begin = now;
 }
 
 // One frame or one bounded serial-reply service slice. The worker is
@@ -681,6 +689,7 @@ void core_shutdown()
 	// Finish the same RTC/serial boundary work formerly done by core_run.
 	if (core_cartridge_has_rtc) rtc_checkpoint();
 	link_bgb_set_wait_callback(nullptr);
+	link_bgb_set_host_frame_pacing(false);
 	link_bgb_close();
 	apu_shutdown();
 
@@ -697,6 +706,52 @@ void core_shutdown()
     core_cartridge_has_rumble = false;
 }
 
+static constexpr auto core_pacing_frame_duration = std::chrono::nanoseconds(
+    host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
+
+static host_frame_pacer::time_point core_pacing_target(
+    host_frame_pacer::time_point now, bool legacy, bool link_pacing)
+{
+    // Keep the new absolute wall-clock pacer for offline play. While
+    // linked (or transitioning), use the same pacer with afad772's
+    // bounded recovery/reanchor policy. A socket suspension is not debt:
+    // repaying it immediately would undo the old peer synchronization.
+    if (legacy)
+        core_frame_pacer.reset(core_frame_begin);
+    auto target = core_frame_pacer.target(now, legacy);
+    if (link_pacing)
+    {
+        apu_host_finish_catchup();
+        if (!legacy && now - target >= core_pacing_frame_duration)
+        {
+            core_frame_pacer.reset(now);
+            target = now;
+        }
+    }
+    else if (target < now)
+    {
+        constexpr auto recovery_threshold = std::chrono::nanoseconds(
+            2 * host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
+        const unsigned budget = apu_host_catchup_budget_ms(now - target >= recovery_threshold);
+        target = core_frame_pacer.limit_recovery(now,
+            std::chrono::milliseconds(budget));
+    }
+    else
+        apu_host_finish_catchup();
+    return target;
+}
+
+static void core_pacing_complete(host_frame_pacer::time_point completed,
+    host_frame_pacer::time_point target, bool legacy, bool link_pacing,
+    bool linked_before_wait, bool linked_after_wait, bool peer_waited)
+{
+    if (legacy || peer_waited || linked_before_wait != linked_after_wait ||
+        (link_pacing && completed - target >= core_pacing_frame_duration))
+        core_frame_pacer.reset(completed);
+    core_frame_begin = completed;
+    core_previous_linked = linked_after_wait;
+}
+
 void core_on_frame()
 {
     if (core_cartridge_has_rumble)
@@ -706,30 +761,26 @@ void core_on_frame()
 	core_frame_completed = true;
 	if (!core_quit_requested.load(std::memory_order_relaxed))
 		link_bgb_poll_listener();
-    // The host wall-clock deadline advances by one guest frame even if
-    // audio or the peer has delayed us. Neither can erase clock debt.
+    const bool link_waited = link_bgb_take_host_wait();
+    const bool linked_before_wait = link_bgb_connected;
+    const bool legacy = link_waited || core_previous_linked != linked_before_wait;
+    const bool link_pacing = linked_before_wait || core_previous_linked || link_waited;
     const auto now = host_frame_pacer::clock::now();
-    auto target = core_frame_pacer.target(now);
-    if (target < now)
-    {
-        // Two frames of debt justify fast recovery. Peer lead no longer
-        // limits host-only PCM recovery. Mandatory serial reply waits
-        // remain accounted for by the wall-clock deadline.
-        constexpr auto recovery_threshold = std::chrono::nanoseconds(
-            2 * host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
-        const unsigned budget = apu_host_catchup_budget_ms(now - target >= recovery_threshold);
-        target = core_frame_pacer.limit_recovery(now,
-            std::chrono::milliseconds(budget));
-    }
-    else
-        apu_host_finish_catchup();
+    const auto target = core_pacing_target(now, legacy, link_pacing);
     if (target > now)
     {
         core_sleep_until(target);
         if (core_cartridge_has_rtc) rtc_pacing_complete(target);
     }
+
+    // Only the optional peer hold uses the playback headroom. It follows
+    // the ordinary frame sleep, exactly as in the known-good revision.
     if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
-        link_bgb_service_frame();
+        link_bgb_pace_peer(apu_host_playback_wait_budget_ms());
+    const bool peer_waited = link_bgb_take_host_wait();
+    const auto completed = host_frame_pacer::clock::now();
+    core_pacing_complete(completed, target, legacy, link_pacing,
+        linked_before_wait, link_bgb_connected, peer_waited);
 }
 
 static void core_account_clocks(const uint8_t clocks, bool active)

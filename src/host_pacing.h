@@ -21,12 +21,20 @@ public:
     }
 
     time_point deadline() const { return deadline_; }
-
-    time_point target(time_point now)
+   
+    time_point target(time_point now, bool legacy)
     {
         // Exactly one frame of guest time has elapsed. Carry fractional
         // nanoseconds indefinitely; neither host lateness nor peer waits
         // change the ideal wall-clock deadline or its fractional phase.
+        if (legacy)
+        {
+            // Explicit link waits/transitions and opt-out retain the original limiter.
+            deadline_ = frame_begin_ + frame_duration();
+            remainder_ = 0;
+            return deadline_;
+        }
+
         const uint64_t numerator = frame_numerator + remainder_;
         const auto interval = std::chrono::nanoseconds(numerator / clocks_per_second);
         deadline_ += interval;
@@ -56,6 +64,11 @@ public:
     }
 
 private:
+    static std::chrono::nanoseconds frame_duration()
+    {
+        return std::chrono::nanoseconds(frame_numerator / clocks_per_second);
+    }
+    time_point frame_begin_{};
     time_point deadline_{};
     time_point delivery_deadline_{};
     uint64_t remainder_ = 0;

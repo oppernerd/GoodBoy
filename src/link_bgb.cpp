@@ -53,8 +53,11 @@ constexpr uint8_t sync1 = 104, sync2 = 105, sync3 = 106, status = 108;
 constexpr unsigned default_io_timeout = 250;
 unsigned reply_timeout_ms = default_io_timeout;
 unsigned send_timeout_ms = default_io_timeout;
+unsigned pace_wait_ms = 10;
+constexpr uint64_t frame_clocks = 70224;
 constexpr uint32_t timestamp_mask = 0x7FFFFFFFu;
 constexpr int64_t stamp_frequency = 2097152;
+int64_t sync_lead_ticks = static_cast<int64_t>(frame_clocks);
 uint64_t clocks = 0;
 
 std::string read_environment(const char* name)
@@ -91,6 +94,11 @@ void configure_latency()
 {
     reply_timeout_ms = read_ms_option("GOODBOY_BGB_REPLY_TIMEOUT_MS", default_io_timeout, 1, 10000);
     send_timeout_ms = read_ms_option("GOODBOY_BGB_SEND_TIMEOUT_MS", default_io_timeout, 1, 10000);
+    pace_wait_ms = read_ms_option("GOODBOY_BGB_PACE_WAIT_MS", 10, 0, 100);
+    // Keep the exact existing two-frame allowance unless explicitly configured.
+    unsigned lead = read_ms_option("GOODBOY_BGB_LEAD_MS", 0xffffffffu, 0, 5000);
+    sync_lead_ticks = lead == 0xffffffffu ? static_cast<int64_t>(frame_clocks) :
+        static_cast<int64_t>(lead) * stamp_frequency / 1000;
 }
 
 struct socket_failure
@@ -135,8 +143,8 @@ struct diagnostics
     size_t cursor = 0, count = 0;
     uint64_t tx = 0, rx = 0, master_requests = 0, active_replies = 0,
         inactive_replies = 0, passive_requests = 0, passive_declines = 0,
-        unexpected_replies = 0, stale_stamps = 0, wraps = 0;
-    int64_t reply_total_us = 0, reply_max_us = 0, reply_last_us = 0;
+        unexpected_replies = 0, stale_stamps = 0, wraps = 0, pace_waits = 0;
+    int64_t pace_us = 0, reply_total_us = 0, reply_max_us = 0, reply_last_us = 0;
     bool have_tx_byte = false, have_rx_byte = false;
     trace_event last_tx_byte{}, last_rx_byte{};
     clock_type::time_point last_rx{}, last_stamp{}, request_start{};
@@ -209,9 +217,11 @@ void begin_diagnostics()
     diag = diagnostics{};
     session_start = last_report = clock_type::now();
     configure_latency();
-    if (trace_level || reply_timeout_ms != default_io_timeout || send_timeout_ms != default_io_timeout)
-        std::fprintf(stderr, "[BGB link] reply_timeout=%u ms send_timeout=%u ms\n",
-            reply_timeout_ms, send_timeout_ms);
+    if (trace_level || reply_timeout_ms != default_io_timeout || send_timeout_ms != default_io_timeout ||
+        pace_wait_ms != 10 || sync_lead_ticks != static_cast<int64_t>(frame_clocks))
+        std::fprintf(stderr, "[BGB link] reply_timeout=%u ms send_timeout=%u ms lead=%.3f ms pace_wait=%u ms%s\n",
+            reply_timeout_ms, send_timeout_ms, sync_lead_ticks * 1000.0 / stamp_frequency,
+            pace_wait_ms, pace_wait_ms == 0 ? " (pacing disabled)" : "");
 }
 void dump_history()
 {
@@ -592,12 +602,15 @@ handshake_phase handshake = handshake_phase::idle;
 clock_type::time_point connect_deadline{}, handshake_deadline{};
 unsigned handshake_timeout_ms = 10000;
 const packet version_packet = {{1, 1, 4, 0, 0, 0, 0, 0}};
+uint64_t next_sync = frame_clocks;
 bool master_active = false, master_waiting = false;
 bool master_deadline_valid = false;
 clock_type::time_point master_deadline{};
-// Sticky diagnostic notification until consumed by a caller. Mark
-// blocking serial reply waits, not a heartbeat or a connected socket.
+// Sticky until consumed by the host frame pacer. Mark potentially
+// blocking socket waits, not a heartbeat or a connected socket.
 bool host_wait_pending = false;
+// Standalone callers retain the original in-tick pacing by default.
+bool host_frame_pacing = false;
 link_bgb_wait_callback host_wait_callback = nullptr;
 void* host_wait_context = nullptr;
 // A conservative instruction-boundary scheduling hint, not a hardware
@@ -605,19 +618,11 @@ void* host_wait_context = nullptr;
 // retains its exact-edge fallback.
 constexpr uint16_t reply_guard_clocks = 64;
 constexpr unsigned max_reply_slice_ms = 2;
-uint8_t master_reply = 0xFF, master_bits = 0, master_outgoing = 0;
+uint8_t master_reply = 0xFF, master_bits = 0;
 uint8_t slave_byte = 0, slave_bits = 0;
 uint64_t slave_edge = 0;
-bool passive_pending = false;
-packet passive_request{};
-uint64_t passive_deadline = 0;
-bool have_previous_passive = false;
-int64_t previous_passive_remote = 0;
-uint64_t previous_passive_local = 0;
-int64_t passive_remote = 0;
 bool remote_running = false, remote_paused = false, have_remote_time = false;
 uint32_t previous_remote_stamp = 0;
-uint32_t last_advertised_stamp = 0;
 int64_t remote_elapsed = 0;
 uint64_t local_origin = 0;
 
@@ -671,10 +676,11 @@ void report_state(const char* label)
     if (diag.rx) std::fprintf(stderr, " rx_age=%.3f ms", elapsed_us(diag.last_rx, now) / 1000.0);
     std::fputc('\n', stderr);
     std::fprintf(stderr, "[BGB trace] packets tx=%llu rx=%llu requests=%llu replies=%llu inactive=%llu "
-        "passive=%llu declined=%llu unexpected=%llu wraps=%llu stale=%llu\n",
+        "passive=%llu declined=%llu unexpected=%llu wraps=%llu stale=%llu pace_waits=%llu pace_ms=%.3f\n",
         unum(diag.tx), unum(diag.rx), unum(diag.master_requests), unum(diag.active_replies),
         unum(diag.inactive_replies), unum(diag.passive_requests), unum(diag.passive_declines),
-        unum(diag.unexpected_replies), unum(diag.wraps), unum(diag.stale_stamps));
+        unum(diag.unexpected_replies), unum(diag.wraps), unum(diag.stale_stamps),
+        unum(diag.pace_waits), diag.pace_us / 1000.0);
     uint64_t replies = diag.active_replies + diag.inactive_replies;
     if (replies)
         std::fprintf(stderr, "[BGB trace] master reply latency last=%.3f ms mean=%.3f ms max=%.3f ms\n",
@@ -697,13 +703,11 @@ void record_reply(bool inactive)
 }
 void reset_state()
 {
-    clocks = 0;
+    clocks = 0; next_sync = frame_clocks;
     master_active = master_waiting = master_deadline_valid = false; master_bits = 0; master_reply = 0xFF;
     slave_bits = 0; slave_edge = 0;
-    passive_pending = false; passive_deadline = 0;
-    have_previous_passive = false; previous_passive_remote = 0; previous_passive_local = 0; passive_remote = 0;
     remote_running = remote_paused = have_remote_time = false;
-    previous_remote_stamp = 0; last_advertised_stamp = 0; remote_elapsed = 0; local_origin = 0;
+    previous_remote_stamp = 0; remote_elapsed = 0; local_origin = 0;
 }
 void detach(const char* reason, bool keep_listener = true)
 {
@@ -755,19 +759,9 @@ bool send(const packet& p)
         detach("send failed");
         return false;
     }
-    if (p[0] == sync1 || (p[0] == sync3 && p[1] == 0))
-        last_advertised_stamp = timestamp(p);
     return flush_outgoing() >= 0;
 }
-bool publish_progress()
-{
-    // Do not advance clocks or invent timestamp values. A peer should
-    // see all actual progress before we enter a host-only hold.
-    const uint32_t progress = stamp();
-    return progress == last_advertised_stamp ||
-        send(make_packet(sync3, 0, 0, progress));
-}
-bool observe_timestamp(uint32_t value)
+void observe_timestamp(uint32_t value)
 {
     if (!have_remote_time)
     {
@@ -779,7 +773,7 @@ bool observe_timestamp(uint32_t value)
             diag.last_stamp = clock_type::now();
             std::fprintf(stderr, "[BGB trace] timestamp origin local=%08X remote=%08X\n", unsigned(stamp()), unsigned(value));
         }
-        return true;
+        return;
     }
     uint32_t delta = (value - previous_remote_stamp) & timestamp_mask;
     // Ignore stale/out-of-order stamps (including timestamps far behind).
@@ -792,7 +786,6 @@ bool observe_timestamp(uint32_t value)
         }
         remote_elapsed += delta;
         previous_remote_stamp = value;
-        return true;
     }
     else if (trace_level)
     {
@@ -801,40 +794,6 @@ bool observe_timestamp(uint32_t value)
             std::fprintf(stderr, "[BGB trace] ignored stale timestamp prev=%08X new=%08X\n",
                 unsigned(previous_remote_stamp), unsigned(value));
     }
-    return false;
-}
-void deliver_passive(const packet& p, bool valid, int64_t sender_time)
-{
-    uint8_t outgoing = 0xFF;
-    // Only normal-speed DMG transfers. No overlapping byte requests.
-    if (p[2] != 0x81 || master_active || slave_bits ||
-        !serial_get_external_byte(&outgoing))
-    {
-        if (trace_level)
-        {
-            ++diag.passive_declines;
-            if (trace_level >= 2)
-                std::fprintf(stderr, "[BGB trace] passive declined T=%llu lead=%lld: %s\n", unum(clocks), num(normalized_lead()),
-                    p[2] != 0x81 ? "unsupported speed/control" : master_active ? "local master active" :
-                    slave_bits ? "previous passive transfer active" : "external port not armed");
-        }
-        send(make_packet(sync3, 1));
-        return;
-    }
-    if (!send(make_packet(sync2, outgoing, 0x80))) return;
-    // A byte event is the first externally visible shift; the other
-    // seven shifts are spaced by the normal DMG serial clock. Do not
-    // insert another full serial period before the first edge.
-    slave_byte = p[1];
-    if (serial_external_clock_pulse((slave_byte & 0x80) != 0))
-    {
-        slave_byte <<= 1;
-        slave_bits = 7;
-        slave_edge = clocks + 512;
-    }
-    have_previous_passive = valid;
-    previous_passive_remote = sender_time;
-    previous_passive_local = clocks;
 }
 void handle(const packet& p)
 {
@@ -849,46 +808,28 @@ void handle(const packet& p)
         break;
     case sync1:
     {
-        const bool valid_stamp = observe_timestamp(timestamp(p));
+        observe_timestamp(timestamp(p));
         if (trace_level) ++diag.passive_requests;
-        // A live master request is a timestamped event, not an instruction
-        // to change SC at TCP receipt time. If the event is in the local
-        // future, wait for that guest clock without blocking the host.
-        // An already-armed, idle slave can reply immediately, as before.
-        // Defer only a would-be decline for a future guest event.
-        if (passive_pending)
+        uint8_t outgoing = 0xFF;
+        // Only normal-speed DMG transfers. No overlapping byte requests.
+        if (p[2] != 0x81 || master_active || slave_bits ||
+            !serial_get_external_byte(&outgoing))
         {
-            detach("overlapping timestamped master requests");
+            if (trace_level)
+            {
+                ++diag.passive_declines;
+                if (trace_level >= 2)
+                    std::fprintf(stderr, "[BGB trace] passive declined: %s\n",
+                        p[2] != 0x81 ? "unsupported speed/control" : master_active ? "local master active" :
+                        slave_bits ? "previous passive transfer active" : "external port not armed");
+            }
+            send(make_packet(sync3, 1));
             break;
         }
-        if (valid_stamp && remote_running && !remote_paused &&
-            p[2] == 0x81 && !master_active &&
-            (slave_bits || !serial_get_external_byte(nullptr)))
-        {
-            uint64_t due = 2 * (local_origin + static_cast<uint64_t>(remote_elapsed));
-            // An earlier received byte might have started late. Its
-            // seven remaining external edges are spaced by 512 T.
-            // Retain the observed sender spacing when it covers those
-            // edges, even if a network-delayed previous byte began late.
-            if (have_previous_passive && remote_elapsed - previous_passive_remote >= 7 * 512 / 2)
-            {
-                const uint64_t relative_due = previous_passive_local +
-                    2 * static_cast<uint64_t>(remote_elapsed - previous_passive_remote);
-                if (relative_due > due) due = relative_due;
-            }
-            if (due > clocks)
-            {
-                passive_pending = true;
-                passive_request = p;
-                passive_remote = remote_elapsed;
-                passive_deadline = due;
-                if (trace_level >= 2)
-                    std::fprintf(stderr, "[BGB trace] defer passive T=%llu until=%llu\n",
-                        unum(clocks), unum(passive_deadline));
-                break;
-            }
-        }
-        deliver_passive(p, valid_stamp, remote_elapsed);
+        if (!send(make_packet(sync2, outgoing, 0x80))) break;
+        slave_byte = p[1];
+        slave_bits = 8;
+        slave_edge = clocks + 512;
         break;
     }
     case sync2:
@@ -933,11 +874,7 @@ bool pump(clock_type::time_point deadline, bool record_host_wait = true)
         const size_t before = stream.used;
         int r = stream.try_receive(p);
         if (r < 0) { detach("connection lost"); return false; }
-        if (r == 1)
-        {
-            handle(p);
-            return link_bgb_connected;
-        }
+        if (r == 1) { handle(p); return link_bgb_connected; }
         if (written || stream.used != before) return true;
         if (clock_type::now() >= deadline) return false;
 
@@ -956,12 +893,6 @@ bool pump(clock_type::time_point deadline, bool record_host_wait = true)
         }
     }
 }
-static void service_host_packets()
-{
-    for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
-        if (!pump(clock_type::now(), false)) break;
-}
-
 void on_control(uint8_t control, uint8_t outgoing, void*)
 {
     if (!link_bgb_connected) return;
@@ -973,16 +904,14 @@ void on_control(uint8_t control, uint8_t outgoing, void*)
     master_reply = 0xFF;
     if (master_active)
     {
-        // Both sides are driving the clock; don't leave an earlier
-        // pending master event unanswered while waiting for our reply.
-        if (passive_pending)
-        {
-            passive_pending = false;
-            deliver_passive(passive_request, true, passive_remote);
-            if (!link_bgb_connected) return;
-        }
-        master_outgoing = outgoing;
+        master_waiting = true;
         master_deadline_valid = false;
+        if (trace_level)
+        {
+            ++diag.master_requests;
+            diag.request_start = clock_type::now();
+        }
+        send(make_packet(sync1, outgoing, 0x81, stamp()));
     }
 }
 // Host-side wait only. A single absolute reply deadline is shared by
@@ -996,7 +925,6 @@ bool service_reply(unsigned wait_ms)
     {
         master_deadline = now + milliseconds(reply_timeout_ms);
         master_deadline_valid = true;
-        if (!publish_progress()) return false;
         if (trace_level >= 2)
             std::fprintf(stderr, "[BGB trace] reply wait started T=%llu guard=%u\n",
                 unum(clocks), unsigned(serial_clocks_until_internal_edge()));
@@ -1023,20 +951,6 @@ bool service_reply(unsigned wait_ms)
 bool exchange_bit(bool, void*)
 {
     if (!link_bgb_connected || !master_active) return true;
-
-    // The byte event is timestamped at the actual first serial edge,
-    // not at the earlier SC write. The divider still owns that edge.
-    if (!master_bits)
-    {
-        master_waiting = true;
-        master_deadline_valid = false;
-        if (trace_level)
-        {
-            ++diag.master_requests;
-            diag.request_start = clock_type::now();
-        }
-        if (!send(make_packet(sync1, master_outgoing, 0x81, stamp()))) return true;
-    }
 
     // A guest may arm SC and reach its first bit edge in the very same
     // CPU instruction. We cannot return "not ready" to the serial bit
@@ -1282,6 +1196,11 @@ bool link_bgb_take_host_wait()
     return waited;
 }
 
+void link_bgb_set_host_frame_pacing(bool enabled)
+{
+    host_frame_pacing = enabled;
+}
+
 void link_bgb_set_wait_callback(link_bgb_wait_callback callback, void* context)
 {
     host_wait_callback = callback;
@@ -1317,16 +1236,14 @@ bool link_bgb_open_from_environment()
         : link_bgb_connect(ip, static_cast<uint16_t>(port));
 }
 
+// Retain the newer bulk scheduler only between all old BGB observations.
+// next_sync is not aligned to the 256-T poll grid.
 bool link_bgb_try_advance_quiet_clocks(uint8_t count)
 {
     const uint64_t end = clocks + count;
     if (count >= 256 - (clocks & 255) ||
-        (slave_bits && end >= slave_edge) ||
-        (passive_pending && end >= passive_deadline))
+        (slave_bits && end >= slave_edge) || end >= next_sync)
         return false;
-
-    // Heartbeats are also poll boundaries (4096 is a multiple of 256).
-    // No serial callback or peer service can observe the interior here.
     clocks = end;
     return true;
 }
@@ -1345,12 +1262,6 @@ void link_bgb_tick()
         }
         else slave_bits = 0;
     }
-    if (passive_pending && clocks >= passive_deadline)
-    {
-        passive_pending = false;
-        deliver_passive(passive_request, true, passive_remote);
-        if (!link_bgb_connected) return;
-    }
     // Poll periodically, not at every T-clock.
     if ((clocks & 255) == 0)
         for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
@@ -1359,6 +1270,9 @@ void link_bgb_tick()
     // Keep the proven ~1 ms timestamp cadence independent of frame pacing.
     if ((clocks & 4095) == 0)
         if (!send(make_packet(sync3, 0, 0, stamp()))) return;
+    if (clocks < next_sync) return;
+    next_sync += frame_clocks;
+    if (!host_frame_pacing) link_bgb_pace_peer();
 }
 
 // Service packets while the host would already be sleeping. The guest
@@ -1367,6 +1281,12 @@ void link_bgb_tick()
 // Only the mandatory byte-reply path may use a positive socket wait.
 // Host pacing already owns a deadline; use the same host sleep primitive
 // as the frame pacer, with short slices for prompt packet service.
+static void service_host_packets()
+{
+    for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
+        if (!pump(clock_type::now(), false)) break;
+}
+
 static void host_wait_slice(clock_type::time_point deadline)
 {
     auto next = clock_type::now() + milliseconds(1);
@@ -1376,7 +1296,6 @@ static void host_wait_slice(clock_type::time_point deadline)
 
 void link_bgb_service_until(clock_type::time_point deadline)
 {
-    if (link_bgb_connected && !publish_progress()) return;
     while (link_bgb_connected && clock_type::now() < deadline)
     {
         service_host_packets();
@@ -1385,16 +1304,43 @@ void link_bgb_service_until(clock_type::time_point deadline)
     }
 }
 
-// Nonblocking frame-end service, after the ordinary host deadline.
-// Keep packet observation at the previous frame boundary without
-// performing any discretionary peer wait or comparing clock lead.
-void link_bgb_service_frame()
+void link_bgb_pace_peer(unsigned max_wait_ms)
 {
     if (!link_bgb_connected) return;
+
+    // The host may have just slept through a full frame's heartbeats.
+    // Drain queued timestamps without waiting before comparing clocks.
     service_host_packets();
+    if (!link_bgb_connected) return;
+
+    // Coarse, bounded pacing only. A configurable lead window and
+    // per-frame wait do not change the serial divider or hardware clocks.
+    // A zero wait is useful when the peer is a serial terminal rather
+    // than a second running emulator.
+    auto wait_start = clock_type::now();
+    const unsigned wait_ms = pace_wait_ms < max_wait_ms ? pace_wait_ms : max_wait_ms;
+    auto deadline = wait_start + milliseconds(wait_ms);
+    bool waited = false;
+    while (wait_ms && link_bgb_connected && have_remote_time && remote_running && !remote_paused &&
+        normalized_lead() > sync_lead_ticks &&
+        clock_type::now() < deadline)
+    {
+        // A host deadline is not a request/reply timeout. Never let a
+        // positive select timeout extend this discretionary wait.
+        service_host_packets();
+        if (!link_bgb_connected ||
+            normalized_lead() <= sync_lead_ticks ||
+            !remote_running || remote_paused || clock_type::now() >= deadline)
+            break;
+        if (!waited && trace_level) ++diag.pace_waits;
+        waited = true;
+        host_wait_pending = true;
+        host_wait_slice(deadline);
+    }
     if (link_bgb_connected && trace_level)
     {
-        const auto now = clock_type::now();
+        auto now = clock_type::now();
+        if (waited) diag.pace_us += elapsed_us(wait_start, now);
         if (now - last_report >= std::chrono::seconds(1))
         {
             report_state("periodic");
