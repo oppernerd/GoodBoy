@@ -49,12 +49,13 @@ struct host_audio_pacer
         else
         {
             quiet_time = clamp(quiet_time + dt, 0.0, 6.0);
-            // Return gradually to normal latency after a quiet period.
-            if (quiet_time >= 5.0)
-            {
-                target = clamp(target - 0.001 * dt, base_target, max_target);
-                if (measured_before >= 0.012) recovery_armed = true;
-            }
+            // Release temporary latency only after delivery has settled
+            // and there is a usable reserve. This does not rearm the
+            // separate underrun recovery latch any earlier.
+            if (quiet_time >= 0.750 && measured_before >= 0.012)
+                target = clamp(target - 0.012 * dt, base_target, max_target);
+            if (quiet_time >= 5.0 && measured_before >= 0.012)
+                recovery_armed = true;
         }
 
         if (measured_before == 0.0)
@@ -110,5 +111,73 @@ struct host_audio_pacer
         correction += clamp(requested - correction, -step, step);
         correction = clamp(correction, -max_correction, max_correction);
         return 1.0 + correction;
+    }
+};
+
+// Host PCM only: retain a playback endpoint across skipped output blocks.
+// The APU's filtered stereo buffer is never modified by this policy.
+struct host_pcm_recovery
+{
+    bool requested = false;
+    bool active = false;
+    bool splice_pending = false;
+    bool have_endpoint = false;
+    float last_left = 0.f;
+    float last_right = 0.f;
+
+    // A substantial deficit arms fast recovery until the clock is caught
+    // up. A peer can temporarily withhold permission without erasing debt.
+    void update(bool substantial, bool allowed)
+    {
+        requested = requested || substantial;
+        active = requested && allowed;
+    }
+
+    void caught_up()
+    {
+        requested = active = false;
+        // A pending splice must survive the end of catch-up.
+    }
+
+    bool should_discard(bool playing, double queued, double reserve) const
+    {
+        return active && playing && queued >= reserve;
+    }
+
+    void discarded()
+    {
+        if (have_endpoint) splice_pending = true;
+    }
+
+    // Blend from the last submitted stereo endpoint into the next
+    // retained block over two milliseconds. No extra samples or latency.
+    // This is an endpoint crossfade, not a time-stretch of guest PCM.
+    const float* prepare(const float* native, unsigned frames,
+                         float* scratch, unsigned fade_frames) const
+    {
+        if (!splice_pending || !have_endpoint || frames == 0)
+            return native;
+        if (fade_frames > frames) fade_frames = frames;
+        for (unsigned i = 0; i < frames * 2; ++i)
+            scratch[i] = native[i];
+        if (fade_frames > 1)
+        {
+            for (unsigned i = 0; i < fade_frames; ++i)
+            {
+                const float f = float(i) / float(fade_frames - 1);
+                scratch[i * 2] = last_left * (1.f - f) + native[i * 2] * f;
+                scratch[i * 2 + 1] = last_right * (1.f - f) + native[i * 2 + 1] * f;
+            }
+        }
+        return scratch;
+    }
+
+    void submitted(const float* data, unsigned frames)
+    {
+        if (frames == 0) return;
+        last_left = data[frames * 2 - 2];
+        last_right = data[frames * 2 - 1];
+        have_endpoint = true;
+        splice_pending = false;
     }
 };

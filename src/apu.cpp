@@ -214,6 +214,10 @@ static constexpr double audio_queue_bytes_per_second =
 	APU_SAMPLE_RATE * 2.0 * sizeof(float);
 
 static host_audio_pacer audio_queue_control;
+static host_pcm_recovery audio_pcm_recovery;
+// Only the host submission copy is changed at a splice.
+static float audio_splice_buffer[APU_OUT_SAMPLES_PER_FRAME * 2];
+static constexpr unsigned audio_splice_frames = APU_SAMPLE_RATE / 500; // 2 ms
 using audio_host_clock = std::chrono::steady_clock;
 static audio_host_clock::time_point audio_last_submission;
 static bool audio_have_submission_time = false;
@@ -244,22 +248,30 @@ unsigned apu_host_playback_wait_budget_ms()
 	return headroom_ms > 0.0 ? static_cast<unsigned>(headroom_ms) : 0;
 }
 
-// Do not introduce a new target or increase the audio controller's latency.
-// Only query this while an unlinked frame is late. The next frame may
-// still submit its normal PCM block; never discard or time-scale samples.
-unsigned apu_host_catchup_budget_ms()
+// A large wall-clock deficit can make normal playback the bottleneck.
+// When permitted by the link pacing budget, allow faster guest catch-up;
+// host PCM is selectively omitted at the submission boundary instead.
+unsigned apu_host_catchup_budget_ms(bool substantial, bool allow_removal)
 {
     if (!apu_stream) return UINT32_MAX;
     const int queued = SDL_GetAudioStreamQueued(apu_stream);
+    audio_pcm_recovery.update(substantial, allow_removal && queued >= 0);
     if (queued < 0) return 0;
+    if (audio_pcm_recovery.active) return UINT32_MAX;
     const double headroom_ms = (audio_queue_control.prime_seconds() -
         queued / audio_queue_bytes_per_second) * 1000.0;
     return headroom_ms > 0.0 ? static_cast<unsigned>(headroom_ms) : 0;
 }
 
+void apu_host_finish_catchup()
+{
+    audio_pcm_recovery.caught_up();
+}
+
 static void apu_reset_queue_control()
 {
 	audio_queue_control = {};
+	audio_pcm_recovery = {};
 	audio_have_submission_time = false;
 	audio_playback_started = false;
 	audio_playback_ratio = 1.0f;
@@ -1136,11 +1148,33 @@ void apu_on_frame_end()
 		const int queued_before =
 			SDL_GetAudioStreamQueued(apu_stream);
 
-		const bool submitted = SDL_PutAudioStreamData(
-			apu_stream,
-			apu_out_samples,
-			sizeof(float) * apu_out_sample_index
-		);
+        // A full block is still generated, filtered and visible in the
+        // debug view. Drop only the host copy when we already have the
+        // existing target reserve; never interrupt startup/re-priming.
+        if (queued_before >= 0 &&
+            audio_pcm_recovery.should_discard(audio_playback_started,
+                queued_before / audio_queue_bytes_per_second,
+                audio_queue_control.target))
+        {
+            audio_pcm_recovery.discarded();
+            // The deliberate omission is not a host scheduling gap.
+            audio_last_submission = audio_host_clock::now();
+            audio_have_submission_time = true;
+#if CORE_TIMING_DEBUG
+            timing_debug.audio_queued_bytes = queued_before;
+            if (queued_before > timing_debug.audio_peak_queued_bytes)
+                timing_debug.audio_peak_queued_bytes = queued_before;
+#endif
+            return;
+        }
+
+        const unsigned frames = apu_out_sample_index / 2;
+        const float* playback = audio_pcm_recovery.prepare(apu_out_samples,
+            frames, audio_splice_buffer, audio_splice_frames);
+        const bool submitted = SDL_PutAudioStreamData(
+            apu_stream, playback, sizeof(float) * apu_out_sample_index);
+        if (submitted)
+            audio_pcm_recovery.submitted(playback, frames);
 
 #if CORE_TIMING_DEBUG
 		if (submitted)

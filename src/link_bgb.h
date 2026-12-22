@@ -32,9 +32,8 @@ void link_bgb_close();
 // Call again from the host loop without advancing hardware clocks.
 bool link_bgb_poll_reply(unsigned wait_ms = 0);
 
-// Consume an actual socket wait since the last host frame. The host can
-// discard pacing debt on these frames without disabling dynamic pacing
-// for an entire connected session.
+// Consume an actual socket/peer wait since the previous observation.
+// Diagnostic/standalone notification only; wall-clock debt is independent.
 bool link_bgb_take_host_wait();
 
 // Opt in to host-frame peer pacing instead of waiting inside T-clock
@@ -43,6 +42,9 @@ bool link_bgb_take_host_wait();
 void link_bgb_set_host_frame_pacing(bool enabled);
 // Bound optional throttling to the host latency budget; zero still polls.
 void link_bgb_pace_peer(unsigned max_wait_ms = UINT32_MAX);
+// Extra host catch-up time available before the peer lead window is full.
+// This is permission to deliver frames faster, never a wall-clock reanchor.
+unsigned link_bgb_host_catchup_budget_ms();
 // Poll the peer during time already reserved for the normal host sleep.
 void link_bgb_service_until(std::chrono::steady_clock::time_point deadline);
 

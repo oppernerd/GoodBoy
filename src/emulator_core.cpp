@@ -49,8 +49,6 @@ static bool core_cartridge_has_rtc = false;
 // Already counts the cartridge oscillator's T-clocks, independent of CPU
 // HALT/STOP. The RTC samples it on demand, not on each scheduling window.
 static uint32_t frame_clock_counter = 0;
-// Link state at the previous host frame.
-static bool core_previous_linked = false;
 
 bool core_init_gfx_contexts();
 void core_on_key_press(SDL_Scancode sym, bool down);
@@ -177,8 +175,6 @@ void core_start()
 	link_bgb_set_host_frame_pacing(true);
 	link_bgb_open_from_environment();
 	link_bgb_set_wait_callback(core_link_wait_events);
-	core_previous_linked = link_bgb_connected;
-	link_bgb_take_host_wait();
 	// Load the RTC at the emulation boundary, after host initialization.
 	core_cartridge_has_rtc = cart_has_rtc();
 	if (core_cartridge_has_rtc)
@@ -244,33 +240,37 @@ void core_on_frame()
 	core_frame_completed = true;
 	if (!core_quit_requested.load(std::memory_order_relaxed))
 		link_bgb_poll_listener();
-	// The heartbeat governs relative peer time. Ordinary linked frames
-	// can still use the host deadline; do not repay actual network waits.
-	const bool link_waited = link_bgb_take_host_wait();
-	const bool legacy = link_waited ||
-		(core_previous_linked != link_bgb_connected);
-	const bool linked_before_wait = link_bgb_connected;
-	const auto now = host_frame_pacer::clock::now();
-    // Link timing keeps the existing one-frame policy. The local worker
-    // can retain up to 6 frames of recent lateness for bounded catch-up.
-    const unsigned late_frames = linked_before_wait ? 1 : 6;
-    auto target = core_frame_pacer.target(now, legacy, late_frames);
-    if (!legacy && !linked_before_wait && target < now)
+    // The host wall-clock deadline advances by one guest frame even if
+    // audio or the peer has delayed us. Neither can erase clock debt.
+    const auto now = host_frame_pacer::clock::now();
+    auto target = core_frame_pacer.target(now);
+    if (target < now)
+    {
+        // Two frames of debt justify fast recovery. A connected, clocked
+        // peer still limits the frame budget. PCM removal does not change
+        // emulated clocks or the serial byte-reply deadline.
+        constexpr auto recovery_threshold = std::chrono::nanoseconds(
+            2 * host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
+        const unsigned peer_budget = link_bgb_connected ?
+            link_bgb_host_catchup_budget_ms() : UINT32_MAX;
+        unsigned budget = apu_host_catchup_budget_ms(
+            now - target >= recovery_threshold, peer_budget != 0);
+        if (peer_budget < budget) budget = peer_budget;
         target = core_frame_pacer.limit_recovery(now,
-            std::chrono::milliseconds(apu_host_catchup_budget_ms()));
+            std::chrono::milliseconds(budget));
+    }
+    else
+        apu_host_finish_catchup();
     if (target > now)
     {
         core_sleep_until(target);
         if (core_cartridge_has_rtc) rtc_pacing_complete(target);
     }
-	// Compare peer time after the ordinary host wait. Peer throttling
-	// must not merely replace time the host would have slept anyway.
-	if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
-	link_bgb_pace_peer(apu_host_playback_wait_budget_ms());
-	const bool peer_waited = link_bgb_take_host_wait();
-	const bool reanchor = legacy || peer_waited || linked_before_wait != link_bgb_connected;
-    core_frame_pacer.complete(host_frame_pacer::clock::now(), reanchor, late_frames);
-	core_previous_linked = link_bgb_connected;
+    // Peer pacing remains its own constraint on executing guest clocks.
+    // Account for any actual hold through the monotonic wall clock on
+    // the next frame, without altering the host's ideal deadline.
+    if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
+        link_bgb_pace_peer(apu_host_playback_wait_budget_ms());
 }
 
 static void core_account_clocks(const uint8_t clocks, bool active)

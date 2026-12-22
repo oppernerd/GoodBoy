@@ -13,81 +13,50 @@ public:
     static constexpr uint64_t clocks_per_frame = 70224;
     static constexpr uint64_t frame_numerator = clocks_per_frame * 1000000000ULL;
 
+    // Establish a wall-clock epoch once, before the first guest frame.
     void reset(time_point now)
     {
-        frame_begin_ = deadline_ = now;
+        deadline_ = delivery_deadline_ = now;
         remainder_ = 0;
     }
 
     time_point deadline() const { return deadline_; }
 
-    time_point target(time_point now, bool legacy, unsigned late_frames = 1)
+    time_point target(time_point now)
     {
-        if (legacy)
-        {
-            // Explicit link waits/transitions and opt-out retain the original limiter.
-            deadline_ = frame_begin_ + frame_duration();
-            remainder_ = 0;
-        }
+        // Exactly one frame of guest time has elapsed. Carry fractional
+        // nanoseconds indefinitely; neither host lateness nor peer waits
+        // change the ideal wall-clock deadline or its fractional phase.
+        const uint64_t numerator = frame_numerator + remainder_;
+        const auto interval = std::chrono::nanoseconds(numerator / clocks_per_second);
+        deadline_ += interval;
+        remainder_ = numerator % clocks_per_second;
+
+        // Delivery is a separate constraint, not an emulated-time anchor.
+        if (deadline_ >= now)
+            delivery_deadline_ = deadline_;
         else
         {
-            // Carry fractional nanoseconds; do not round down every frame.
-            const uint64_t numerator = frame_numerator + remainder_;
-            deadline_ += std::chrono::nanoseconds(numerator / clocks_per_second);
-            remainder_ = numerator % clocks_per_second;
-
-            limit_lateness(now, late_frames);
+            delivery_deadline_ += interval;
+            if (delivery_deadline_ < deadline_) delivery_deadline_ = deadline_;
         }
         return deadline_;
     }
 
-    void complete(time_point now, bool legacy, unsigned late_frames = 1)
-    {
-        frame_begin_ = now;
-        // Also cover a long oversleep inside the host wait itself.
-        if (legacy)
-            reset(now);
-        else
-            limit_lateness(now, late_frames);
-    }
-
-    // Repay only what can fit in the host audio reserve. A zero budget
-    // restores ordinary pacing immediately, without touching guest clocks.
+    // Repay as much of the outstanding wall-clock debt as audio can
+    // accommodate. Even if delivery must wait, the ideal deadline stays
+    // unchanged. There is no frame-debt cap or recovery reanchor.
     time_point limit_recovery(time_point now, std::chrono::milliseconds budget)
     {
-        if (now - deadline_ > budget)
-        {
-            deadline_ = now - budget;
-            remainder_ = 0;
-        }
-        return deadline_;
+        const auto earliest = now - budget;
+        const auto next = delivery_deadline_ - budget;
+        delivery_deadline_ = next > earliest ? next : earliest;
+        if (delivery_deadline_ < deadline_) delivery_deadline_ = deadline_;
+        return delivery_deadline_;
     }
 
 private:
-    // The unlinked worker may repay a bounded recent deficit. Once that
-    // budget is full, discard only older debt; do not throw away the
-    // entire recovery opportunity on each subsequent late frame.
-    // The one-frame policy used by linked or legacy callers is unchanged.
-    void limit_lateness(time_point now, unsigned late_frames)
-    {
-        const auto limit = frame_duration() * late_frames;
-        if (now - deadline_ < limit)
-            return;
-        if (late_frames <= 1)
-            reset(now);
-        else
-        {
-            deadline_ = now - limit;
-            remainder_ = 0;
-        }
-    }
-
-    static std::chrono::nanoseconds frame_duration()
-    {
-        return std::chrono::nanoseconds(frame_numerator / clocks_per_second);
-    }
-
-    time_point frame_begin_{};
     time_point deadline_{};
+    time_point delivery_deadline_{};
     uint64_t remainder_ = 0;
 };
