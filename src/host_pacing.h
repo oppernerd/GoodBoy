@@ -36,10 +36,7 @@ public:
             deadline_ += std::chrono::nanoseconds(numerator / clocks_per_second);
             remainder_ = numerator % clocks_per_second;
 
-            // Recover small lateness by shortening later waits, but never
-            // replay a backlog beyond the bounded host callback budget.
-            if (now - deadline_ >= frame_duration() * late_frames)
-                reset(now);
+            limit_lateness(now, late_frames);
         }
         return deadline_;
     }
@@ -48,11 +45,43 @@ public:
     {
         frame_begin_ = now;
         // Also cover a long oversleep inside the host wait itself.
-        if (legacy || now - deadline_ >= frame_duration() * late_frames)
+        if (legacy)
             reset(now);
+        else
+            limit_lateness(now, late_frames);
+    }
+
+    // Repay only what can fit in the host audio reserve. A zero budget
+    // restores ordinary pacing immediately, without touching guest clocks.
+    time_point limit_recovery(time_point now, std::chrono::milliseconds budget)
+    {
+        if (now - deadline_ > budget)
+        {
+            deadline_ = now - budget;
+            remainder_ = 0;
+        }
+        return deadline_;
     }
 
 private:
+    // The unlinked worker may repay a bounded recent deficit. Once that
+    // budget is full, discard only older debt; do not throw away the
+    // entire recovery opportunity on each subsequent late frame.
+    // The one-frame policy used by linked or legacy callers is unchanged.
+    void limit_lateness(time_point now, unsigned late_frames)
+    {
+        const auto limit = frame_duration() * late_frames;
+        if (now - deadline_ < limit)
+            return;
+        if (late_frames <= 1)
+            reset(now);
+        else
+        {
+            deadline_ = now - limit;
+            remainder_ = 0;
+        }
+    }
+
     static std::chrono::nanoseconds frame_duration()
     {
         return std::chrono::nanoseconds(frame_numerator / clocks_per_second);

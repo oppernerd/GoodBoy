@@ -251,7 +251,13 @@ void core_on_frame()
 		(core_previous_linked != link_bgb_connected);
 	const bool linked_before_wait = link_bgb_connected;
 	const auto now = host_frame_pacer::clock::now();
-    const auto target = core_frame_pacer.target(now, legacy);
+    // Link timing keeps the existing one-frame policy. The local worker
+    // can retain up to 6 frames of recent lateness for bounded catch-up.
+    const unsigned late_frames = linked_before_wait ? 1 : 6;
+    auto target = core_frame_pacer.target(now, legacy, late_frames);
+    if (!legacy && !linked_before_wait && target < now)
+        target = core_frame_pacer.limit_recovery(now,
+            std::chrono::milliseconds(apu_host_catchup_budget_ms()));
     if (target > now)
     {
         core_sleep_until(target);
@@ -263,7 +269,7 @@ void core_on_frame()
 	link_bgb_pace_peer(apu_host_playback_wait_budget_ms());
 	const bool peer_waited = link_bgb_take_host_wait();
 	const bool reanchor = legacy || peer_waited || linked_before_wait != link_bgb_connected;
-    core_frame_pacer.complete(host_frame_pacer::clock::now(), reanchor);
+    core_frame_pacer.complete(host_frame_pacer::clock::now(), reanchor, late_frames);
 	core_previous_linked = link_bgb_connected;
 }
 

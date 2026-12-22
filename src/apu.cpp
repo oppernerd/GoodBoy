@@ -244,6 +244,19 @@ unsigned apu_host_playback_wait_budget_ms()
 	return headroom_ms > 0.0 ? static_cast<unsigned>(headroom_ms) : 0;
 }
 
+// Do not introduce a new target or increase the audio controller's latency.
+// Only query this while an unlinked frame is late. The next frame may
+// still submit its normal PCM block; never discard or time-scale samples.
+unsigned apu_host_catchup_budget_ms()
+{
+    if (!apu_stream) return UINT32_MAX;
+    const int queued = SDL_GetAudioStreamQueued(apu_stream);
+    if (queued < 0) return 0;
+    const double headroom_ms = (audio_queue_control.prime_seconds() -
+        queued / audio_queue_bytes_per_second) * 1000.0;
+    return headroom_ms > 0.0 ? static_cast<unsigned>(headroom_ms) : 0;
+}
+
 static void apu_reset_queue_control()
 {
 	audio_queue_control = {};
