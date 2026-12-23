@@ -616,7 +616,8 @@ static bool core_link_wait_events(void*)
 	// The exact-edge fallback must retain its CPU call stack. Do not
 	// pump SDL here: SDL owns event delivery and a modal pump could
 	// suspend the socket wait indefinitely. A delivered quit cancels it.
-	return !core_quit_requested.load(std::memory_order_relaxed);
+    if (core_quit_requested.load(std::memory_order_relaxed)) return false;
+    return true;
 }
 
 // Worker thread: all device initialization, guest clocks and persistence.
@@ -709,39 +710,61 @@ void core_on_frame()
 	if (core_cartridge_has_rtc) rtc_checkpoint();
 	core_apply_input();
 	core_frame_completed = true;
+    const bool linked_before_poll = link_bgb_connected;
 	if (!core_quit_requested.load(std::memory_order_relaxed))
 		link_bgb_poll_listener();
-    // Ordinary frames use the new pacer even while connected. Only
-    // actual link holds and connection transitions opt into legacy.
-    const bool link_waited = link_bgb_take_host_wait();
-    const bool linked_before_wait = link_bgb_connected;
-    const bool legacy = link_waited || core_previous_linked != linked_before_wait;
+    // A link transition starts a new host epoch at this completed guest
+    // frame. Subsequent frames use the exact same modern pacer as offline.
+    // Time spent with a peer must not become debt in a different session.
+    const bool linked = link_bgb_connected;
     const auto now = host_frame_pacer::clock::now();
-    auto target = core_frame_pacer.target(now, legacy);
-    if (!legacy && target < now)
+    if (linked_before_poll != core_previous_linked || linked != linked_before_poll)
     {
-        // Two frames of debt justify fast recovery. The existing audio
-        // budget and ideal/delivery-deadline policy are unchanged.
-        constexpr auto recovery_threshold = std::chrono::nanoseconds(
-            2 * host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
-        const unsigned budget = apu_host_catchup_budget_ms(now - target >= recovery_threshold);
-        target = core_frame_pacer.limit_recovery(now,
-            std::chrono::milliseconds(budget));
+        core_frame_pacer.reset(now);
+        apu_host_finish_catchup();
     }
     else
-        apu_host_finish_catchup();
-    if (target > now)
     {
-        core_sleep_until(target);
-        if (core_cartridge_has_rtc) rtc_pacing_complete(target);
+        auto target = core_frame_pacer.target(now);
+        if (target < now)
+        {
+            constexpr auto recovery_threshold = std::chrono::nanoseconds(
+                2 * host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
+            // Peer permission is a host-only bound on additional recovery,
+            // not a replacement frame deadline or an APU timing change.
+            const unsigned peer_budget = linked ? link_bgb_catchup_budget_ms() : UINT32_MAX;
+            unsigned budget = 0;
+            if (peer_budget)
+            {
+                budget = apu_host_catchup_budget_ms(now - target >= recovery_threshold);
+                if (budget > peer_budget) budget = peer_budget;
+            }
+            else
+                apu_host_finish_catchup();
+            target = core_frame_pacer.limit_recovery(now,
+                std::chrono::milliseconds(budget));
+        }
+        else
+            apu_host_finish_catchup();
+        if (target > now)
+        {
+            core_sleep_until(target);
+            if (core_cartridge_has_rtc) rtc_pacing_complete(target);
+        }
     }
-    // Service the old BGB peer hold after the ordinary deadline.
+    // Enforce the separate six-frame peer gate after the ordinary host
+    // deadline. The guest is frozen until peer progress permits release;
+    // the modern wall-clock target and recovery allowance remain intact.
+    // Audio observes local PCM production independently of this gate.
     if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
         link_bgb_pace_peer();
-    const bool peer_waited = link_bgb_take_host_wait();
-    const bool reanchor = legacy || peer_waited || linked_before_wait != link_bgb_connected;
-    core_frame_pacer.complete(host_frame_pacer::clock::now(), reanchor);
-    if (reanchor) apu_host_finish_catchup();
+    link_bgb_take_host_wait();
+    // A transport failure can also occur during packet service or a hold.
+    if (linked != link_bgb_connected)
+    {
+        core_frame_pacer.reset(host_frame_pacer::clock::now());
+        apu_host_finish_catchup();
+    }
     core_previous_linked = link_bgb_connected;
 }
 

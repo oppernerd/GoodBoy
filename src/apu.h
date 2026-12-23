@@ -103,11 +103,10 @@ void apu_init();
 void apu_reset();
 void apu_tick();
 void apu_shutdown();
-// Keep the peer hold within the playback reserve (never affects guest audio).
-unsigned apu_host_playback_wait_budget_ms();
 // Host-only catch-up budget; large deficits can use selective PCM removal.
 unsigned apu_host_catchup_budget_ms(bool substantial);
 void apu_host_finish_catchup();
+// Host playback only; guest APU clocks and generated PCM are unchanged.
 
 void apu_on_frame_end();
 
