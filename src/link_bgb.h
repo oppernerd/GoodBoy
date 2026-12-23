@@ -48,6 +48,11 @@ unsigned link_bgb_catchup_budget_ms();
 // stall threshold. An explicit finite budget retains a bounded poll.
 // A stalled peer with no clock progress gets a bounded escape.
 void link_bgb_pace_peer(unsigned max_wait_ms = UINT32_MAX);
+// Core-only frame gate: may release a bounded pending slave turnaround.
+void link_bgb_pace_peer_at_frame();
+// Before each CPU instruction: re-enter a suspended gate when the grant ends.
+// Returns true if a grant was ended (the host may have serviced events).
+bool link_bgb_resume_turnaround();
 // Poll the peer during time already reserved for the normal host sleep.
 void link_bgb_service_until(std::chrono::steady_clock::time_point deadline);
 
