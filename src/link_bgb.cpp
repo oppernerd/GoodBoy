@@ -1507,8 +1507,22 @@ bool service_reply(unsigned wait_ms)
     // subsequent reads are nonblocking; cap timestamp chatter per poll.
     for (unsigned i = 0; i < 32 && link_bgb_connected && master_waiting; ++i)
     {
-        if (clock_type::now() >= master_deadline) break;
-        if (!pump(i == 0 ? slice : clock_type::now())) break;
+        const auto service_now = clock_type::now();
+        if (service_now >= master_deadline) break;
+
+        // A mandatory serial wait freezes guest time, not the heartbeat
+        // stream. Keep advertising only already executed clocks, including
+        // duplicates, so a live peer does not mistake a slow reply for
+        // timestamp silence and abandon its relative-clock pacing gate.
+        const bool paced = paced_timestamps();
+        if (paced && !publish_due_timestamp(service_now)) return false;
+
+        // Wake for the next existing wire deadline, but never extend
+        // either the caller's wait slice or the absolute reply deadline.
+        auto read_until = i == 0 ? slice : service_now;
+        if (paced && !stream.tx_count)
+            read_until = (std::min)(read_until, delivery.next_due);
+        if (!pump(read_until)) break;
     }
     if (link_bgb_connected && master_waiting && clock_type::now() >= master_deadline)
     {
