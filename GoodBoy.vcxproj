@@ -180,6 +180,7 @@
     <ClInclude Include="src\emulator_core.h" />
     <ClInclude Include="src\gfx.h" />
     <ClInclude Include="src\host_audio_pacing.h" />
+    <ClInclude Include="src\host_audio_stretch.h" />
     <ClInclude Include="src\host_pacing.h" />
     <ClInclude Include="src\host_wait.h" />
     <ClInclude Include="src\interrupts.h" />
