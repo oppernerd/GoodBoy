@@ -33,22 +33,27 @@ void link_bgb_close();
 bool link_bgb_poll_reply(unsigned wait_ms = 0);
 
 // Consume an actual socket wait since the last host frame. The host can
-// discard pacing debt on these frames without disabling dynamic pacing
-// for an entire connected session.
+// observe network waits separately from ordinary frame delivery.
 bool link_bgb_take_host_wait();
 
 // Opt in to host-frame peer pacing instead of waiting inside T-clock
 // ticks. Call pace_peer AFTER the normal host frame deadline, so the
 // peer hold is not absorbed by the ordinary frame sleep.
 void link_bgb_set_host_frame_pacing(bool enabled);
-// Bound optional throttling to the host latency budget; zero still polls.
+// Additional host recovery credit from the last observed peer clock.
+// No timestamp, stopped/paused peer or exhausted credit returns zero;
+// explicitly disabled peer pacing returns unlimited credit.
+unsigned link_bgb_catchup_budget_ms();
+// Default frame-boundary gate holds until the running peer is below the
+// stall threshold. An explicit finite budget retains a bounded poll.
+// A stalled peer with no clock progress gets a bounded escape.
 void link_bgb_pace_peer(unsigned max_wait_ms = UINT32_MAX);
 // Poll the peer during time already reserved for the normal host sleep.
 void link_bgb_service_until(std::chrono::steady_clock::time_point deadline);
 
-// Optional host-only event/cancellation callback for the rare exact-edge
-// fallback inside an instruction. Return false to cancel the link wait.
-// Do not call CPU/peripheral ticks, core_on_frame(), or reenter the link.
+// Host-only cancellation/service callback for exact-edge reply waits and
+// the enforced frame gate. Return false to cancel the wait. Do not call
+// CPU/peripheral ticks, core_on_frame(), or reenter socket service.
 using link_bgb_wait_callback = bool (*)(void* context);
 void link_bgb_set_wait_callback(link_bgb_wait_callback callback, void* context = nullptr);
 

@@ -1,6 +1,7 @@
 #include "link_bgb.h"
 #include "serial.h"
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -54,10 +55,17 @@ constexpr unsigned default_io_timeout = 250;
 unsigned reply_timeout_ms = default_io_timeout;
 unsigned send_timeout_ms = default_io_timeout;
 unsigned pace_wait_ms = 10;
+unsigned stall_progress_timeout_ms = 250;
 constexpr uint64_t frame_clocks = 70224;
 constexpr uint32_t timestamp_mask = 0x7FFFFFFFu;
 constexpr int64_t stamp_frequency = 2097152;
-int64_t sync_lead_ticks = static_cast<int64_t>(frame_clocks);
+// BGB timestamps advance once per two T-clocks. Catch-up credit and
+// discretionary peer stalling are deliberately independent policies.
+constexpr int64_t frame_stamp_ticks = static_cast<int64_t>(frame_clocks / 2);
+constexpr int64_t default_catchup_lead_ticks = 2 * frame_stamp_ticks;
+constexpr int64_t default_stall_lead_ticks = 6 * frame_stamp_ticks;
+int64_t sync_lead_ticks = default_catchup_lead_ticks;
+int64_t stall_lead_ticks = default_stall_lead_ticks;
 uint64_t clocks = 0;
 
 std::string read_environment(const char* name)
@@ -95,10 +103,15 @@ void configure_latency()
     reply_timeout_ms = read_ms_option("GOODBOY_BGB_REPLY_TIMEOUT_MS", default_io_timeout, 1, 10000);
     send_timeout_ms = read_ms_option("GOODBOY_BGB_SEND_TIMEOUT_MS", default_io_timeout, 1, 10000);
     pace_wait_ms = read_ms_option("GOODBOY_BGB_PACE_WAIT_MS", 10, 0, 100);
-    // Keep the exact existing two-frame allowance unless explicitly configured.
+    stall_progress_timeout_ms = read_ms_option("GOODBOY_BGB_STALL_TIMEOUT_MS", 250, 1, 10000);
+    // Preserve the existing catch-up cap and its override. Only ordinary
+    // discretionary peer stalls use the wider, independent six-frame limit.
     unsigned lead = read_ms_option("GOODBOY_BGB_LEAD_MS", 0xffffffffu, 0, 5000);
-    sync_lead_ticks = lead == 0xffffffffu ? static_cast<int64_t>(frame_clocks) :
+    sync_lead_ticks = lead == 0xffffffffu ? default_catchup_lead_ticks :
         static_cast<int64_t>(lead) * stamp_frequency / 1000;
+    unsigned stall = read_ms_option("GOODBOY_BGB_STALL_LEAD_MS", 0xffffffffu, 0, 5000);
+    stall_lead_ticks = stall == 0xffffffffu ? default_stall_lead_ticks :
+        static_cast<int64_t>(stall) * stamp_frequency / 1000;
 }
 
 struct socket_failure
@@ -218,10 +231,12 @@ void begin_diagnostics()
     session_start = last_report = clock_type::now();
     configure_latency();
     if (trace_level || reply_timeout_ms != default_io_timeout || send_timeout_ms != default_io_timeout ||
-        pace_wait_ms != 10 || sync_lead_ticks != static_cast<int64_t>(frame_clocks))
-        std::fprintf(stderr, "[BGB link] reply_timeout=%u ms send_timeout=%u ms lead=%.3f ms pace_wait=%u ms%s\n",
+        pace_wait_ms != 10 || sync_lead_ticks != default_catchup_lead_ticks ||
+        stall_lead_ticks != default_stall_lead_ticks || stall_progress_timeout_ms != 250)
+        std::fprintf(stderr, "[BGB link] reply_timeout=%u ms send_timeout=%u ms catchup_lead=%.3f ms stall_lead=%.3f ms pace_wait=%u ms stall_timeout=%u ms%s\n",
             reply_timeout_ms, send_timeout_ms, sync_lead_ticks * 1000.0 / stamp_frequency,
-            pace_wait_ms, pace_wait_ms == 0 ? " (pacing disabled)" : "");
+            stall_lead_ticks * 1000.0 / stamp_frequency,
+            pace_wait_ms, stall_progress_timeout_ms, pace_wait_ms == 0 ? " (pacing disabled)" : "");
 }
 void dump_history()
 {
@@ -625,17 +640,243 @@ bool remote_running = false, remote_paused = false, have_remote_time = false;
 uint32_t previous_remote_stamp = 0;
 int64_t remote_elapsed = 0;
 uint64_t local_origin = 0;
+uint32_t remote_origin = 0;
+// Timestamp delivery is independent of CPU and frame pacing. Advertise
+// already executed guest clocks at the nominal wire cadence (4096 T).
+// The sub-nanosecond rounding is host-only, not a guest clock adjustment.
+constexpr uint64_t timestamp_quantum = 2048;
+constexpr auto timestamp_period = std::chrono::nanoseconds(976563);
+constexpr auto frozen_timestamp_interval = milliseconds(2);
+struct timestamp_delivery
+{
+    uint64_t published = 0;
+    clock_type::time_point nominal_due{}, next_due{}, last_tx{};
 
+    void immediate(clock_type::time_point now, uint64_t actual)
+    {
+        published = actual;
+        last_tx = now;
+        nominal_due = next_due = now + timestamp_period;
+    }
+
+    bool take(clock_type::time_point now, uint64_t actual, uint64_t& value)
+    {
+        if (now < next_due || actual < published) return false;
+        const uint64_t available = actual - published;
+        // Preserve the nominal wire phase across ordinary timer overshoot.
+        // Repay a few missed slots with individually spaced real stamps,
+        // rather than collapsing them into a single large clock jump.
+        // No unbounded wall-time credit or back-to-back packet burst.
+        if (!available)
+        {
+            // Keep the SAME wire cadence even when guest clocks are
+            // frozen. A slower duplicate-only cadence can itself starve
+            // a packet-sensitive peer during the six-frame hold. Drop
+            // missed duplicate slots, not genuine advancing clock slots.
+            nominal_due += timestamp_period * (1 + (now - nominal_due) / timestamp_period);
+            next_due = (std::max)(nominal_due, now + timestamp_period / 2);
+        }
+        else
+        {
+            if (nominal_due < now - 4 * timestamp_period)
+                nominal_due = now - 4 * timestamp_period;
+            nominal_due += timestamp_period;
+            next_due = (std::max)(nominal_due, now + timestamp_period / 2);
+        }
+        // During legitimate host catch-up, do not accumulate an unbounded
+        // wire backlog. Advertise at least the last completed-frame range.
+        // This is a delivery bound, NOT a change to the actual-clock gate.
+        const uint64_t minimum = available > uint64_t(frame_stamp_ticks) ?
+            available - uint64_t(frame_stamp_ticks) : 0;
+        const uint64_t advance = (std::min)(available, (std::max)(timestamp_quantum, minimum));
+        value = published += advance;
+        last_tx = now;
+        return true;
+    }
+} delivery;
+host_wait::adaptive_margin timestamp_wait_margin;
+
+// The first packet is a provisional phase, not proof both endpoints
+// have reached a common running relation. Acquire once, at frame service
+// boundaries where the local clock is not in the middle of a fast burst.
+// Acquisition is bounded by time AND the original provisional stall
+// threshold. NO recovery credit is granted until a reference has been
+// established or fallen back; a slow peer cannot build excess startup debt.
+constexpr auto calibration_grace = milliseconds(1000);
+constexpr size_t calibration_samples = 8;
+constexpr int64_t calibration_spread_ticks = frame_stamp_ticks / 2;
+constexpr int64_t calibration_min_progress = 4 * frame_stamp_ticks;
+enum class reference_stage { immediate, acquiring, calibrated, fallback };
+struct phase_calibration
+{
+    struct sample { uint64_t local; int64_t remote, lead; };
+    std::array<sample, calibration_samples> samples{};
+    size_t count = 0;
+    clock_type::time_point deadline{};
+    reference_stage stage = reference_stage::immediate;
+    int64_t correction = 0;
+    void begin(clock_type::time_point now)
+    {
+        *this = {};
+        stage = reference_stage::acquiring;
+        deadline = now + calibration_grace;
+    }
+    void observe(clock_type::time_point now, uint64_t local, int64_t remote, int64_t lead)
+    {
+        if (stage != reference_stage::acquiring) return;
+        if (now >= deadline) { stage = reference_stage::fallback; return; }
+        // Repeated service of the same or nearly same guest frame cannot
+        // manufacture samples. Both counters must really have advanced.
+        if (count && local - samples[count - 1].local < uint64_t(frame_stamp_ticks / 2)) return;
+        if (count == samples.size())
+        {
+            for (size_t i = 1; i < count; ++i) samples[i - 1] = samples[i];
+            --count;
+        }
+        samples[count++] = {local, remote, lead};
+        if (count != samples.size() || local - samples[0].local < uint64_t(calibration_min_progress) ||
+            remote - samples[0].remote < calibration_min_progress) return;
+        std::array<int64_t, calibration_samples> sorted{};
+        for (size_t i = 0; i < count; ++i) sorted[i] = samples[i].lead;
+        std::sort(sorted.begin(), sorted.end());
+        if (sorted.back() - sorted.front() > calibration_spread_ticks) return;
+        correction = sorted[count / 2 - 1] + (sorted[count / 2] - sorted[count / 2 - 1]) / 2;
+        stage = reference_stage::calibrated;
+    }
+    const char* name() const
+    {
+        switch (stage)
+        {
+        case reference_stage::acquiring: return "acquiring";
+        case reference_stage::calibrated: return "calibrated";
+        case reference_stage::fallback: return "fallback";
+        default: return "immediate";
+        }
+    }
+} phase;
+// Serial activity can establish a different clock relationship than idle
+// timestamps. Acquire at the start of an accepted serial epoch, never on
+// every byte or simply because the old reference is approaching its gate.
+// Both clocks must advance for a new idle period; host stalls do not count.
+constexpr int64_t serial_idle_ticks = 60 * frame_stamp_ticks;
+constexpr auto serial_reference_window = milliseconds(50);
+enum class serial_reference_stage { idle, awaiting, locked, fallback };
+struct serial_reference_acquisition
+{
+    serial_reference_stage stage = serial_reference_stage::idle;
+    bool have_exchange = false, have_sample = false;
+    uint64_t last_local = 0, start_local = 0;
+    int64_t last_remote = 0, sample_lead = 0, sample_remote = 0;
+    clock_type::time_point deadline{};
+    bool pending() const { return stage == serial_reference_stage::awaiting; }
+} serial_reference;
+bool peer_status_seen = false;
+bool paced_timestamps() { return host_frame_pacing && remote_running && !remote_paused; }
 uint32_t stamp() { return static_cast<uint32_t>(clocks / 2) & timestamp_mask; }
+int64_t signed_stamp_delta(uint32_t local, uint32_t remote)
+{
+    const uint32_t delta = (local - remote) & timestamp_mask;
+    return delta < 0x40000000u ? static_cast<int64_t>(delta) :
+        static_cast<int64_t>(delta) - 0x80000000LL;
+}
+int64_t reference_offset()
+{
+    return signed_stamp_delta(static_cast<uint32_t>(local_origin) +
+        static_cast<uint32_t>(phase.correction), remote_origin);
+}
 int64_t normalized_lead()
 {
-    return static_cast<int64_t>(clocks / 2 - local_origin) - remote_elapsed;
+    // Change in the relative offset since the start of this running
+    // epoch. Unwrap elapsed clocks so even multiple 31-bit rollovers do
+    // not create catch-up credit. Never compare the absolute clocks.
+    return static_cast<int64_t>(clocks / 2 - local_origin) - remote_elapsed - phase.correction;
 }
 int64_t raw_stamp_delta()
 {
-    uint32_t delta = (stamp() - previous_remote_stamp) & timestamp_mask;
-    return delta < 0x40000000u ? static_cast<int64_t>(delta) :
-        static_cast<int64_t>(delta) - 0x80000000LL;
+    return signed_stamp_delta(stamp(), previous_remote_stamp);
+}
+void serial_reference_fallback(const char* reason)
+{
+    if (!serial_reference.pending()) return;
+    serial_reference.stage = serial_reference_stage::fallback;
+    if (trace_level)
+        std::fprintf(stderr, "[BGB trace] serial reference fallback reason=%s offset=%lld\n",
+            reason, num(reference_offset()));
+}
+void expire_serial_reference(clock_type::time_point now)
+{
+    if (serial_reference.pending() &&
+        (now >= serial_reference.deadline ||
+         clocks / 2 - serial_reference.start_local > 2 * uint64_t(frame_stamp_ticks)))
+        serial_reference_fallback("no stable fresh timestamp pair");
+}
+void sample_serial_reference(clock_type::time_point now)
+{
+    expire_serial_reference(now);
+    auto& r = serial_reference;
+    if (!r.pending() || !have_remote_time || !remote_running || remote_paused) return;
+    if (remote_elapsed <= r.sample_remote) return; // duplicates/stale are never evidence
+    const int64_t lead = normalized_lead() + phase.correction;
+    const bool stable = r.have_sample &&
+        lead >= r.sample_lead - calibration_spread_ticks &&
+        lead <= r.sample_lead + calibration_spread_ticks;
+    r.have_sample = true;
+    r.sample_lead = lead;
+    r.sample_remote = remote_elapsed;
+    if (!stable) return;
+    // Do not turn a runaway/watchdog escape into arbitrary recovery credit.
+    // Permit a new phase within the actual gate plus one frame of sampling
+    // overshoot. This is a bound on reference *change*, not absolute clocks.
+    const int64_t shift = lead - phase.correction;
+    const int64_t max_shift = stall_lead_ticks + frame_stamp_ticks;
+    if (shift > max_shift || shift < -max_shift)
+    {
+        serial_reference_fallback("phase shift exceeds gate plus one frame");
+        return;
+    }
+    phase.correction = lead;
+    phase.stage = reference_stage::calibrated;
+    r.stage = serial_reference_stage::locked;
+    if (trace_level)
+        std::fprintf(stderr, "[BGB trace] serial reference calibrated offset=%lld correction=%lld shift=%lld lead=%lld\n",
+            num(reference_offset()), num(phase.correction), num(shift), num(normalized_lead()));
+}
+void accepted_serial_exchange(bool passive, bool fresh_request_stamp)
+{
+    if (!paced_timestamps() || !peer_status_seen || !have_remote_time) return;
+    const auto now = clock_type::now();
+    expire_serial_reference(now);
+    auto& r = serial_reference;
+    const uint64_t local = clocks / 2;
+    const bool new_epoch = !r.have_exchange ||
+        (local - r.last_local >= uint64_t(serial_idle_ticks) &&
+         remote_elapsed - r.last_remote >= serial_idle_ticks);
+    r.have_exchange = true;
+    r.last_local = local;
+    r.last_remote = remote_elapsed;
+    if (!new_epoch) return;
+    r.stage = serial_reference_stage::awaiting;
+    r.start_local = local;
+    r.deadline = now + serial_reference_window;
+    // SYNC2 has no timestamp. For an accepted external-clock request the
+    // actual fresh SYNC1 timestamp is a valid first sample; otherwise wait
+    // for TWO advancing SYNC3 timestamps AFTER the accepted exchange.
+    r.have_sample = passive && fresh_request_stamp;
+    r.sample_lead = normalized_lead() + phase.correction;
+    r.sample_remote = remote_elapsed;
+    if (trace_level)
+        std::fprintf(stderr, "[BGB trace] serial reference acquiring role=%s offset=%lld lead=%lld\n",
+            passive ? "slave" : "master", num(reference_offset()), num(normalized_lead()));
+}
+void invalidate_peer_reference()
+{
+    have_remote_time = false;
+    previous_remote_stamp = remote_origin = 0;
+    remote_elapsed = 0;
+    local_origin = 0;
+    phase = {};
+    serial_reference = {};
+    diag.rate_valid = false;
 }
 void report_state(const char* label)
 {
@@ -645,9 +886,11 @@ void report_state(const char* label)
         label, elapsed_us(session_start, now) / 1000.0, unum(clocks), unsigned(stamp()));
     if (have_remote_time)
     {
-        std::fprintf(stderr, " peer=%08X raw_delta=%lld normalized_lead=%lld (%.3f ms) stamp_age=%.3f ms",
-            unsigned(previous_remote_stamp), num(raw_stamp_delta()), num(normalized_lead()),
+        std::fprintf(stderr, " peer=%08X raw_delta=%lld reference_offset=%lld normalized_lead=%lld (%.3f ms) stamp_age=%.3f ms",
+            unsigned(previous_remote_stamp), num(raw_stamp_delta()), num(reference_offset()), num(normalized_lead()),
             normalized_lead() * 1000.0 / 2097152.0, elapsed_us(diag.last_stamp, now) / 1000.0);
+        std::fprintf(stderr, " reference=%s wire_lag=%.3f ms", phase.name(),
+            (clocks / 2 >= delivery.published ? clocks / 2 - delivery.published : 0) * 1000.0 / stamp_frequency);
     }
     else std::fprintf(stderr, " peer_timestamp=unknown");
     if (have_remote_time)
@@ -706,8 +949,11 @@ void reset_state()
     clocks = 0; next_sync = frame_clocks;
     master_active = master_waiting = master_deadline_valid = false; master_bits = 0; master_reply = 0xFF;
     slave_bits = 0; slave_edge = 0;
-    remote_running = remote_paused = have_remote_time = false;
-    previous_remote_stamp = 0; remote_elapsed = 0; local_origin = 0;
+    remote_running = remote_paused = false;
+    invalidate_peer_reference();
+    peer_status_seen = false;
+    delivery = {};
+    timestamp_wait_margin = {};
 }
 void detach(const char* reason, bool keep_listener = true)
 {
@@ -748,7 +994,7 @@ int flush_outgoing()
     if (r < 0) detach("send failed");
     return r;
 }
-bool send(const packet& p)
+bool send(const packet& p, bool scheduled_timestamp = false)
 {
     // Give a full queue one last nonblocking drain attempt before
     // failing the link; never overwrite a packet or reorder the stream.
@@ -759,19 +1005,41 @@ bool send(const packet& p)
         detach("send failed");
         return false;
     }
+    // A real serial request must never wait for the heartbeat schedule.
+    // It advertises the exact current clock and supersedes any unpublished
+    // older stamps. Existing queued packets retain their TCP order.
+    if (!scheduled_timestamp && (p[0] == sync1 || (p[0] == sync3 && p[1] == 0)))
+        delivery.immediate(clock_type::now(), clocks / 2);
     return flush_outgoing() >= 0;
+}
+bool publish_due_timestamp(clock_type::time_point now)
+{
+    // A blocked transport must not accumulate a burst of overdue
+    // periodic packets behind pending serial traffic. Retry once drained.
+    if (!paced_timestamps() || stream.tx_count) return true;
+    uint64_t value = 0;
+    if (!delivery.take(now, clocks / 2, value)) return true;
+    return send(make_packet(sync3, 0, 0, static_cast<uint32_t>(value) & timestamp_mask), true);
 }
 void observe_timestamp(uint32_t value)
 {
+    // A stopped/paused peer has no running-clock reference. Its next
+    // active epoch may start at a different guest timestamp (new ROM,
+    // reset, debugger resume). Do not carry that time into our lead.
+    if (!remote_running || remote_paused) return;
+    value &= timestamp_mask;
     if (!have_remote_time)
     {
         have_remote_time = true;
-        previous_remote_stamp = value;
+        previous_remote_stamp = remote_origin = value;
         local_origin = clocks / 2;
+        if (host_frame_pacing && peer_status_seen)
+            phase.begin(clock_type::now());
         if (trace_level)
         {
             diag.last_stamp = clock_type::now();
-            std::fprintf(stderr, "[BGB trace] timestamp origin local=%08X remote=%08X\n", unsigned(stamp()), unsigned(value));
+            std::fprintf(stderr, "[BGB trace] timestamp origin local=%08X remote=%08X reference_offset=%lld reference=%s\n",
+                unsigned(stamp()), unsigned(value), num(reference_offset()), phase.name());
         }
         return;
     }
@@ -800,15 +1068,25 @@ void handle(const packet& p)
     switch (p[0])
     {
     case status:
+    {
+        const bool was_active = remote_running && !remote_paused;
+        peer_status_seen = true;
         remote_running = (p[1] & 1) != 0;
         remote_paused = (p[1] & 2) != 0;
+        const bool is_active = remote_running && !remote_paused;
+        if (was_active != is_active)
+            invalidate_peer_reference();
         if (trace_level)
             std::fprintf(stderr, "[BGB trace] peer status=0x%02X running=%d paused=%d reconnect=%d\n",
                 unsigned(p[1]), int(remote_running), int(remote_paused), int((p[1] & 4) != 0));
         break;
+    }
     case sync1:
     {
+        const bool had_time = have_remote_time;
+        const int64_t before = remote_elapsed;
         observe_timestamp(timestamp(p));
+        const bool fresh = have_remote_time && (!had_time || remote_elapsed > before);
         if (trace_level) ++diag.passive_requests;
         uint8_t outgoing = 0xFF;
         // Only normal-speed DMG transfers. No overlapping byte requests.
@@ -827,6 +1105,7 @@ void handle(const packet& p)
             break;
         }
         if (!send(make_packet(sync2, outgoing, 0x80))) break;
+        accepted_serial_exchange(true, fresh);
         slave_byte = p[1];
         slave_bits = 8;
         slave_edge = clocks + 512;
@@ -836,6 +1115,7 @@ void handle(const packet& p)
         if (master_waiting && p[2] == 0x80)
         {
             record_reply(false);
+            accepted_serial_exchange(false, false);
             master_reply = p[1];
             master_waiting = false;
             master_deadline_valid = false;
@@ -850,7 +1130,13 @@ void handle(const packet& p)
             master_waiting = false;
             master_deadline_valid = false;
         }
-        else if (p[1] == 0) observe_timestamp(timestamp(p));
+        else if (p[1] == 0)
+        {
+            const int64_t before = remote_elapsed;
+            observe_timestamp(timestamp(p));
+            if (serial_reference.pending() && remote_elapsed > before)
+                sample_serial_reference(clock_type::now());
+        }
         else if (p[1] == 1 && trace_level) ++diag.unexpected_replies;
         break;
     case 109:
@@ -978,6 +1264,7 @@ void activate_link()
 {
     handshake = handshake_phase::idle;
     link_bgb_connected = true;
+    delivery.immediate(clock_type::now(), clocks / 2);
     serial_set_console_output(false);
     serial_set_control_callback(on_control);
     serial_set_exchange_callback(exchange_bit);
@@ -1267,9 +1554,17 @@ void link_bgb_tick()
         for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
             if (!pump(clock_type::now())) break;
     if (!link_bgb_connected) return;
-    // Keep the proven ~1 ms timestamp cadence independent of frame pacing.
+    // The guest observation boundary is unchanged. For a host-paced active
+    // peer, publication is spread across the host frame instead of burst
+    // sending all 17 guest-heartbeat stamps at the start of that frame.
     if ((clocks & 4095) == 0)
-        if (!send(make_packet(sync3, 0, 0, stamp()))) return;
+    {
+        if (paced_timestamps())
+        {
+            if (!publish_due_timestamp(clock_type::now())) return;
+        }
+        else if (!send(make_packet(sync3, 0, 0, stamp()))) return;
+    }
     if (clocks < next_sync) return;
     next_sync += frame_clocks;
     if (!host_frame_pacing) link_bgb_pace_peer();
@@ -1285,13 +1580,30 @@ static void service_host_packets()
 {
     for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
         if (!pump(clock_type::now(), false)) break;
+    if (link_bgb_connected && paced_timestamps())
+        publish_due_timestamp(clock_type::now());
 }
 
 static void host_wait_slice(clock_type::time_point deadline)
 {
-    auto next = clock_type::now() + milliseconds(1);
-    if (deadline < next) next = deadline;
-    host_wait::sleep_until(next);
+    const auto now = clock_type::now();
+    const bool paced = link_bgb_connected && paced_timestamps();
+    if (paced)
+    {
+        if (!publish_due_timestamp(now)) return;
+    }
+    else if (link_bgb_connected && remote_running && !remote_paused &&
+        now - delivery.last_tx >= frozen_timestamp_interval)
+        if (!send(make_packet(sync3, 0, 0, stamp()))) return;
+    auto next = (std::min)(deadline, now + milliseconds(1));
+    if (paced)
+    {
+        if (!stream.tx_count) next = (std::min)(next, delivery.next_due);
+        // Use the existing high-resolution wait and adaptive wake margin
+        // for regular host wire deadlines, never extend the frame deadline.
+        host_wait::wait_until(next, timestamp_wait_margin, [](clock_type::time_point) {});
+    }
+    else host_wait::sleep_until(next);
 }
 
 void link_bgb_service_until(clock_type::time_point deadline)
@@ -1304,42 +1616,109 @@ void link_bgb_service_until(clock_type::time_point deadline)
     }
 }
 
+unsigned link_bgb_catchup_budget_ms()
+{
+    if (!link_bgb_connected || !pace_wait_ms) return UINT32_MAX;
+    // Use observed, unwrapped peer time, not extrapolated host time.
+    // Receive any available heartbeats before calculating permission.
+    service_host_packets();
+    if (!link_bgb_connected) return 0;
+    expire_serial_reference(clock_type::now());
+    if (!have_remote_time || !remote_running || remote_paused ||
+        (phase.stage == reference_stage::acquiring || serial_reference.pending())) return 0;
+
+    // Stamp units are half T-clocks. Reserve one guest frame for the
+    // next ordinary frame; only the remaining lead allowance can be
+    // spent accelerating delivery. A slow peer cannot grant more credit
+    // just because the local wall clock has advanced.
+    const int64_t spare = sync_lead_ticks - normalized_lead() -
+                          static_cast<int64_t>(frame_clocks / 2);
+    if (spare <= 0) return 0;
+    // Divide before multiplying over long sessions and saturate the API.
+    const uint64_t ticks = static_cast<uint64_t>(spare);
+    const uint64_t ms = ticks / stamp_frequency * 1000 +
+        (ticks % stamp_frequency) * 1000 / stamp_frequency;
+    return ms > UINT32_MAX ? UINT32_MAX : static_cast<unsigned>(ms);
+}
+
 void link_bgb_pace_peer(unsigned max_wait_ms)
 {
     if (!link_bgb_connected) return;
 
-    // The host may have just slept through a full frame's heartbeats.
-    // Drain queued timestamps without waiting before comparing clocks.
+    // Drain queued timestamps after the normal host wait.
     service_host_packets();
     if (!link_bgb_connected) return;
 
-    // Coarse, bounded pacing only. A configurable lead window and
-    // per-frame wait do not change the serial divider or hardware clocks.
-    // A zero wait is useful when the peer is a serial terminal rather
-    // than a second running emulator.
-    auto wait_start = clock_type::now();
-    const unsigned wait_ms = pace_wait_ms < max_wait_ms ? pace_wait_ms : max_wait_ms;
-    auto deadline = wait_start + milliseconds(wait_ms);
-    bool waited = false;
-    while (wait_ms && link_bgb_connected && have_remote_time && remote_running && !remote_paused &&
-        normalized_lead() > sync_lead_ticks &&
-        clock_type::now() < deadline)
+    const auto wait_start = clock_type::now();
+    expire_serial_reference(wait_start);
+    if (have_remote_time && remote_running && !remote_paused &&
+        phase.stage == reference_stage::acquiring)
     {
-        // A host deadline is not a request/reply timeout. Never let a
-        // positive select timeout extend this discretionary wait.
+        const int64_t provisional_lead = normalized_lead();
+        if (!serial_reference.pending())
+            phase.observe(wait_start, clocks / 2, remote_elapsed, provisional_lead);
+        else if (wait_start >= phase.deadline)
+            phase.stage = reference_stage::fallback;
+        // If a valid phase has not settled by the original gate boundary,
+        // fall back right here. Do not accumulate a full second of guest
+        // debt against a genuinely slower/frozen peer during acquisition.
+        if (phase.stage == reference_stage::acquiring && provisional_lead >= stall_lead_ticks)
+            phase.stage = reference_stage::fallback;
+        if (trace_level && phase.stage != reference_stage::acquiring)
+            std::fprintf(stderr, "[BGB trace] reference %s offset=%lld correction=%lld lead=%lld\n",
+                phase.name(), num(reference_offset()), num(phase.correction), num(normalized_lead()));
+    }
+    const bool enforce = max_wait_ms == UINT32_MAX;
+    const unsigned wait_ms = pace_wait_ms < max_wait_ms ? pace_wait_ms : max_wait_ms;
+    // The normal frame path repeats bounded service slices until the
+    // actual lead is below six frames. Do not repay/erase guest time or
+    // shift the host frame epoch. Explicit finite callers still get the
+    // original bounded service, and a zero option disables peer pacing.
+    const auto progress_timeout = milliseconds(stall_progress_timeout_ms);
+    auto deadline = wait_start + (enforce ? progress_timeout : milliseconds(wait_ms));
+    int64_t last_progress = remote_elapsed;
+    bool waited = false;
+    auto needs_gate = [] {
+        return link_bgb_connected && have_remote_time && remote_running &&
+            !remote_paused && phase.stage != reference_stage::acquiring &&
+            normalized_lead() >= stall_lead_ticks;
+    };
+    while (wait_ms && needs_gate())
+    {
         service_host_packets();
-        if (!link_bgb_connected ||
-            normalized_lead() <= sync_lead_ticks ||
-            !remote_running || remote_paused || clock_type::now() >= deadline)
+        if (!needs_gate()) break;
+        const auto now = clock_type::now();
+        expire_serial_reference(now);
+        // Renew only on actual timestamp progress, not heartbeat chatter.
+        // On silence permit one guest frame to break a mutual wait; a
+        // persistently frozen running peer gets another full guard on
+        // the next frame, never an unrestricted return to normal speed.
+        if (enforce && remote_elapsed != last_progress)
+        {
+            last_progress = remote_elapsed;
+            deadline = now + progress_timeout;
+        }
+        if (now >= deadline)
+        {
+            if (enforce && trace_level)
+                std::fprintf(stderr, "[BGB trace] peer gate no clock progress for %u ms; allowing one frame\n",
+                    stall_progress_timeout_ms);
             break;
+        }
         if (!waited && trace_level) ++diag.pace_waits;
         waited = true;
         host_wait_pending = true;
-        host_wait_slice(deadline);
+        if (enforce && host_wait_callback && !host_wait_callback(host_wait_context))
+            break;
+        // The existing 1 ms host sleep/poll handles prompt packet release.
+        // Neither the repeatable service interval nor the independent
+        // no-progress watchdog advances a guest clock.
+        const auto slice = now + milliseconds(wait_ms);
+        host_wait_slice(slice < deadline ? slice : deadline);
     }
     if (link_bgb_connected && trace_level)
     {
-        auto now = clock_type::now();
+        const auto now = clock_type::now();
         if (waited) diag.pace_us += elapsed_us(wait_start, now);
         if (now - last_report >= std::chrono::seconds(1))
         {
