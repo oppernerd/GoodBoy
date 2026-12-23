@@ -13,10 +13,57 @@ public:
     static constexpr uint64_t clocks_per_frame = 70224;
     static constexpr uint64_t frame_numerator = clocks_per_frame * 1000000000ULL;
 
+    static constexpr uint64_t default_recovery_overspeed = 15;
+
+    // Nonnegative decimal percentage points above nominal speed.
+    // Extremely large values saturate safely; the clock cannot represent
+    // a delivery interval shorter than one nanosecond.
+    bool configure_recovery_overspeed(const char* value)
+    {
+        uint64_t percent = default_recovery_overspeed;
+        if (value && *value)
+        {
+            percent = 0;
+            for (const char* c = value; *c; ++c)
+            {
+                if (*c < '0' || *c > '9')
+                {
+                    set_recovery_overspeed(default_recovery_overspeed);
+                    return false;
+                }
+                const uint64_t digit = static_cast<uint64_t>(*c - '0');
+                if (percent > (UINT64_MAX - digit) / 10)
+                    percent = UINT64_MAX;
+                else
+                    percent = percent * 10 + digit;
+            }
+        }
+        set_recovery_overspeed(percent);
+        return true;
+    }
+
+    void set_recovery_overspeed(uint64_t percent)
+    {
+        recovery_overspeed_ = percent;
+        minimum_interval_ = recovery_interval(percent);
+    }
+
+    uint64_t recovery_overspeed() const { return recovery_overspeed_; }
+
+    static constexpr std::chrono::nanoseconds recovery_interval(uint64_t percent)
+    {
+        constexpr uint64_t numerator = frame_numerator * 100;
+        // Beyond this representable rate, avoid overflow and round up to 1 ns.
+        if (percent >= numerator / clocks_per_second)
+            return std::chrono::nanoseconds(1);
+        const uint64_t denominator = clocks_per_second * (100 + percent);
+        return std::chrono::nanoseconds(1 + (numerator - 1) / denominator);
+    }
+
     // Establish a wall-clock epoch once, before the first guest frame.
     void reset(time_point now)
     {
-        deadline_ = delivery_deadline_ = now;
+        deadline_ = delivery_deadline_ = last_release_ = now;
         remainder_ = 0;
     }
 
@@ -29,6 +76,7 @@ public:
         // change the ideal wall-clock deadline or its fractional phase.
         const uint64_t numerator = frame_numerator + remainder_;
         const auto interval = std::chrono::nanoseconds(numerator / clocks_per_second);
+        frame_interval_ = interval;
         deadline_ += interval;
         remainder_ = numerator % clocks_per_second;
 
@@ -52,11 +100,40 @@ public:
         const auto next = delivery_deadline_ - budget;
         delivery_deadline_ = next > earliest ? next : earliest;
         if (delivery_deadline_ < deadline_) delivery_deadline_ = deadline_;
-        return delivery_deadline_;
+        // The rate floor is based on actual release, not stale scheduled
+        // delivery time: a long host/peer stall cannot bank burst credit.
+        // Audio and peer budgets can be stricter than the configured cap.
+        auto permitted_interval = frame_interval_ - budget;
+        if (permitted_interval < minimum_interval_)
+            permitted_interval = minimum_interval_;
+        return constrain_delivery(delivery_deadline_, permitted_interval);
     }
 
+    // Keep the cadence bound on the final frame of recovery too, even
+    // if its ideal target is now in the future. No change to that target.
+    time_point limit_delivery(time_point desired)
+    {
+        return constrain_delivery(desired, minimum_interval_);
+    }
+
+    // Record actual completion of host sleep AND peer service, not a
+    // scheduled deadline. This is delivery state only, never a reanchor.
+    void frame_released(time_point now) { last_release_ = now; }
+
 private:
+    time_point constrain_delivery(time_point desired, std::chrono::nanoseconds interval)
+    {
+        const auto earliest = last_release_ + interval;
+        if (desired < earliest) desired = earliest;
+        if (delivery_deadline_ < desired) delivery_deadline_ = desired;
+        return desired;
+    }
+
+    uint64_t recovery_overspeed_ = default_recovery_overspeed;
+    std::chrono::nanoseconds minimum_interval_ = recovery_interval(default_recovery_overspeed);
+    std::chrono::nanoseconds frame_interval_{};
     time_point deadline_{};
     time_point delivery_deadline_{};
+    time_point last_release_{};
     uint64_t remainder_ = 0;
 };

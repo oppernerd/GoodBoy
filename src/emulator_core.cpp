@@ -623,6 +623,21 @@ static bool core_link_wait_events(void*)
 // Worker thread: all device initialization, guest clocks and persistence.
 void core_start()
 {
+    // Host-only configuration, read once per worker start. Link epoch
+    // resets retain the same configured speed limit.
+#ifdef _MSC_VER
+    char* recovery_option = nullptr;
+    _dupenv_s(&recovery_option, nullptr, "GOODBOY_MAX_RECOVERY_OVERSPEED");
+    const bool valid_recovery_option = core_frame_pacer.configure_recovery_overspeed(recovery_option);
+    std::free(recovery_option);
+#else
+    const bool valid_recovery_option = core_frame_pacer.configure_recovery_overspeed(
+        std::getenv("GOODBOY_MAX_RECOVERY_OVERSPEED"));
+#endif
+    if (!valid_recovery_option)
+        std::fprintf(stderr, "[Host pacing] invalid GOODBOY_MAX_RECOVERY_OVERSPEED; using 15\n");
+    std::fprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
+        static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
     if (cart_has_battery()) cart_load_sram();
     cart_print_info();
     memset(memory, 0, MEMORY_SIZE);
@@ -664,6 +679,8 @@ bool core_iterate()
     core_frame_completed = false;
     while (!core_frame_completed && !core_quitting())
     {
+        if (link_bgb_connected && link_bgb_resume_turnaround() && core_quitting())
+            break;
         if (link_bgb_connected && link_bgb_poll_reply())
         {
             if (core_cartridge_has_rtc) rtc_checkpoint();
@@ -745,7 +762,10 @@ void core_on_frame()
                 std::chrono::milliseconds(budget));
         }
         else
+        {
             apu_host_finish_catchup();
+            target = core_frame_pacer.limit_delivery(target);
+        }
         if (target > now)
         {
             core_sleep_until(target);
@@ -753,11 +773,12 @@ void core_on_frame()
         }
     }
     // Enforce the separate six-frame peer gate after the ordinary host
-    // deadline. The guest is frozen until peer progress permits release;
-    // the modern wall-clock target and recovery allowance remain intact.
+    // deadline. Normally the guest is frozen until peer progress permits
+    // release; only a deferred slave byte may borrow a bounded turnaround.
+    // The modern wall-clock target and recovery allowance remain intact.
     // Audio observes local PCM production independently of this gate.
     if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
-        link_bgb_pace_peer();
+        link_bgb_pace_peer_at_frame();
     link_bgb_take_host_wait();
     // A transport failure can also occur during packet service or a hold.
     if (linked != link_bgb_connected)
@@ -766,6 +787,7 @@ void core_on_frame()
         apu_host_finish_catchup();
     }
     core_previous_linked = link_bgb_connected;
+    core_frame_pacer.frame_released(host_frame_pacer::clock::now());
 }
 
 static void core_account_clocks(const uint8_t clocks, bool active)
