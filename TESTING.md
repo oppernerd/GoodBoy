@@ -10,49 +10,89 @@ legitimately produce different results.
 
 ## Building and running
 
-Build using the cross-platform CMake target with a C++20 compiler, a C
-compiler and CMake 3.16+. An installed SDL3 3.2+ is used if available;
-otherwise CMake downloads and builds pinned SDL3 3.4.0 automatically:
+GoodBoy uses CMake on all supported desktop platforms. Build with a
+C++20 compiler, a C compiler and CMake 3.16 or later. An installed SDL3
+package compatible with version 3.2 or newer is used if available;
+otherwise CMake downloads and builds pinned SDL3 3.4.0 automatically.
+See [README.md](README.md#getting-started) for platform requirements.
+
+From the repository root, using a single-configuration generator on Linux:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-./build/GoodBoy -rom "tests/example.gb"
+cmake -S . -B build
+cmake --build build --parallel
+./build/GoodBoy -rom "/path/to/test.gb"
 ```
 
-On Windows, the existing Visual Studio 2022 solution remains available.
-Choose Release | x64 for normal testing; also compile the debug
-configuration when changing core or debug-rendering code. Use the
-appropriate output directory and SDL3 runtime DLL.
+Release is the default when no build type is specified. To test a Debug
+build, configure a separate directory with `-DCMAKE_BUILD_TYPE=Debug`.
 
-Select a test ROM with the file chooser or pass `-rom PATH`. Joypad controls
-are A and S for Game Boy A and B, Enter for Start, Space for Select, and
-the arrow keys for the D-pad. Use disposable copies of cartridge ROMs and
-their saves for persistence or mapper tests. For ordinary test ROMs, omit
-`-bgb-listen` and `-bgb-connect` to disable the BGB link.
+On Windows, generate a Visual Studio 2022 solution with CMake (3.21+):
 
-The desktop executable does not provide a general headless test-runner CLI.
-An external test harness can attach directly to the core for automated
-testing; the procedures and result conventions below are also applicable
-when testing manually. Do not assume that a normal desktop run and a
-headless run exercise the same host audio, pacing or persistence paths.
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --parallel
+.\build\Release\GoodBoy.exe -rom "C:\path\to\test.gb"
+```
 
-### Native Linux smoke test
+For Debug, use `cmake --build build --config Debug` and the executable in
+the Debug configuration's output directory. With a multi-configuration
+generator, choose the configuration at build time, not with
+`CMAKE_BUILD_TYPE`. CMake also places the linked SDL3 DLL beside the Windows
+executable when using shared SDL3. On Linux you may instead test an
+installed executable with `GoodBoy -rom /path/to/test.gb`.
 
-After building the desktop executable, the real SDL3 library integration
-can be exercised with a locally owned ROM:
+Select a test ROM with the file chooser or pass `-rom PATH`. Default joypad
+controls are A and S for Game Boy A and B, Enter for Start, Space for Select,
+and the arrow keys for the D-pad. Use disposable copies of cartridge ROMs
+and their saves for persistence or mapper tests. For ordinary test ROMs,
+omit `-bgb-listen` and `-bgb-connect` to disable the BGB link.
+
+The repository is source-only: test ROMs, reference outputs, automated
+regression harnesses and raw test reports are not bundled. Obtain the test
+inputs from the upstream projects listed below. The desktop executable has
+no general headless test-runner switch. Automated register, memory, pixel
+or audio checks require your own instrumentation or an external harness
+attached to the core. The procedures and result conventions below apply
+also to manual checks where the suite exposes a visible result. Do not
+assume that a desktop run and a headless run exercise the same host audio,
+pacing or persistence paths.
+
+### Native desktop smoke test
+
+In addition to hardware-oriented tests, build and launch the actual SDL3
+frontend on each platform you intend to support. Substitute the path to
+your own test ROM for the example below. On Linux, for example:
 
 ```sh
-bash tests/run-native-linux.sh ./build/GoodBoy /path/to/test.gb build/native-audit
+./build/GoodBoy -help
+./build/GoodBoy -rom "/path/to/test ROM.gb"
+./build/GoodBoy
 ```
 
-This uses real offscreen rendering and disk audio and tests the actual SDL
-Zenity subprocess integration with a controlled dialog subprocess. It is
-not a substitute for opening the visible GTK/portal chooser on a real
-desktop. For that, launch GoodBoy without `-rom`; try cancel, a path
-with spaces/non-ASCII characters, and a valid cartridge. Listen on your
-normal playback device without forcing headless test backends. See
-[Linux verification](verification/LINUX-NATIVE.md) for measured results.
+Check that help exits without opening a window, that a direct ROM path
+opens the correct game, and that launching without a ROM opens a native
+file chooser. Test selection of a file whose name contains spaces and
+non-ASCII characters, cancellation, and a missing ROM path. Confirm that
+the program exits normally when cancelling the picker, reports invalid ROM
+paths instead of starting the worker, and loads valid ROMs only once.
+
+Exercise normal window presentation, input and audio on a real desktop.
+Verify keyboard and gamepad bindings, including the Linux XDG user
+configuration location documented in [README.md](README.md#controls).
+Check that missing or invalid binding files leave the default mappings in
+place. Close the emulator cleanly and verify cartridge persistence using a
+disposable ROM copy. If testing an installation on Linux, also run the
+installed executable from a directory unrelated to the build or source
+tree. Test both a build using an existing SDL3 installation and the pinned
+automatic dependency path when changing the build system.
+
+Previous Linux native-library tests used actual SDL3 offscreen rendering,
+disk audio, a virtual PulseAudio sink and controlled Zenity subprocess
+responses. These were integration observations, not proof of correct
+behavior on every physical desktop, display server, or audio device.
+Do not treat a headless smoke test as a replacement for visible file-picker
+and normal audio-device testing.
 
 ## Test ROMs
 
@@ -91,7 +131,9 @@ Install [WLA-DX](https://github.com/vhelin/wla-dx), with `wla-gb` and
 built with WLA-DX 10.9
 ([a8880e7427b7ca5e58f1c780d9fce209dc8edc72](https://github.com/vhelin/wla-dx/tree/a8880e7427b7ca5e58f1c780d9fce209dc8edc72)).
 
-In a Bash shell (e.g. Git Bash or WSL):
+In a Bash shell (e.g. Git Bash or WSL), clone the upstream GBMicrotest
+repository to a separate directory. The following `tests/*.s` and `bin/`
+paths refer to that external repository, not to the GoodBoy source tree:
 
 ```sh
 git clone https://github.com/aappleby/GBMicrotest.git
@@ -225,7 +267,8 @@ A separate corrected-expectation diagnostic gives 483/483 for the scored
 GBMicrotest cases; the unmodified source suite remains 481/483. The 30
 manual cases are not implicitly passes.
 
-The last audit replayed all 2,229 non-GBMicrotest matrix entries using
+The earlier reference matrix audit replayed all 2,229 non-GBMicrotest
+matrix entries using
 the same ROM hashes and emulated clock budgets. All recorded observables
 matched the previous baseline, including the 2,120 previously passing
 entries. The historical matrix classifications were preserved by a
@@ -246,7 +289,17 @@ rows with the 513 source-built ROMs gives 2,742 matrix entries:
 Mealybug and dmg-acid2 are reported separately from this matrix. Do not
 add these totals into a single hardware-accuracy percentage. RTC, live
 BGB interoperability and host audio/pacing were not independently rerun
-in this last audit, which did not modify the emulator.
+in that reference matrix audit, which did not modify the emulator.
+
+A later regression of the continuous-clock reply-wait revision (23 December
+2026) recorded 2,594 ROM executions, including debug-rendering repeats and
+RTC result pages. The recorded result sets matched the preceding revision.
+These results were also preserved across the native Linux portability work.
+See [README.md](README.md#test-suite-results) for the selected suite totals,
+including the AGE visual and RTC results. These are historical regression
+observations, not a new count of independent passing hardware tests.
+The cleaned source-only checkout was verified to build and install on
+Linux; the full matrix was not rerun as part of the repository cleanup.
 
 ## Integration tests
 

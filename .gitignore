@@ -4,8 +4,7 @@
 ## Get latest from https://github.com/github/gitignore/blob/main/VisualStudio.gitignore
 
 
-Runtime_x64/
-Runtime_x86/
+build/
 
 *.user
 *.rsuser

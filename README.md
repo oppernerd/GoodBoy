@@ -38,11 +38,13 @@ supported targets. The ROM extension alone does not determine compatibility.
 
 ## Getting started
 
-### Building with CMake (recommended)
+### Building with CMake
 
-GoodBoy has a single CMake build for Windows and Linux, also intended for
+GoodBoy uses a single CMake build for Windows and Linux, also intended for
 macOS. The hardware core is shared across platforms; SDL3 handles desktop
-windows, native file selection, audio and gamepads.
+windows, native file selection, audio and gamepads. The repository contains
+source code and documentation rather than prebuilt binaries, generated IDE
+projects or a bundled SDL SDK.
 
 Requirements:
 
@@ -82,7 +84,13 @@ now defaults to Release when no build type is specified. To choose another
 configuration explicitly, pass e.g. `-DCMAKE_BUILD_TYPE=Debug` at configure
 time.
 
-The last command opens the file chooser. To build for 32-bit Windows,
+The last command opens the file chooser. If you prefer the Visual Studio
+IDE, open the CMake-generated solution in `build/`. GoodBoy is the default
+startup project, with `Source Files` and `Header Files` filters; automatically
+built SDL3 targets are grouped in an `SDL3` solution folder. CMake's utility
+projects handle build coordination and regeneration and can be left alone.
+
+To build for 32-bit Windows,
 use a separate build directory and replace `-A x64` with `-A Win32`.
 CMake copies the linked SDL3 DLL beside GoodBoy when linking against
 a shared SDL3 target; no separate runtime download is needed for this
@@ -100,9 +108,9 @@ sudo apt install build-essential cmake pkg-config
 
 If SDL3 is built from source, ensure the desktop and audio development
 libraries are available too (for example X11 or Wayland, ALSA or
-PulseAudio, and the relevant OpenGL libraries). The SDL release's
-`docs/README-linux.md` lists distribution-specific development dependencies.
-SDL's CMake configuration reports which backends are enabled.
+PulseAudio, and the relevant OpenGL libraries). SDL's own Linux build documentation, included in its source release,
+lists distribution-specific development dependencies. SDL's CMake
+configuration reports which backends are enabled.
 CMake does not install system packages automatically.
 
 From the repository root:
@@ -178,31 +186,14 @@ To explicitly use the pinned release rather than an installed copy, use
 `-DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON` at configure time. Use a fresh build
 directory when changing generators, compiler, architecture or SDL3 setup.
 
-Native Linux builds were verified with GCC and SDL3 3.2.10 and 3.4.0,
-including the installed-package and automatic-download paths. Native
-library tests exercised rendering, audio and asynchronous file selection;
-see [Linux verification](verification/LINUX-NATIVE.md) and
-[SDL3 dependency verification](verification/SDL-AUTOFETCH.md) for the test
-conditions and limitations. The Windows CMake configuration and macOS
-build instructions have not been independently run in these tests.
-
-### Building with Visual Studio (alternative)
-
-The existing Visual Studio 2022 solution and bundled Windows SDL3
-development files are retained for developers who prefer the traditional
-MSBuild workflow. Open `GoodBoy.sln`, select **Release** and the desired
-platform, or use a Developer PowerShell:
-
-```powershell
-msbuild GoodBoy.sln /m /p:Configuration=Release /p:Platform=x64
-.\Runtime_x64\GoodBoy.exe
-```
-
-The solution's x86 platform uses the project's Win32 configuration and
-`Runtime_x86` output directory. Unlike the CMake workflow, this solution
-uses the bundled SDL3 SDK configuration. Ensure `SDL3.dll` matches the
-executable's architecture; the bundled runtime is 32-bit. For x64, supply
-a compatible 64-bit DLL if using the solution directly.
+Native Linux builds have been verified with GCC and SDL3 3.2.10 and 3.4.0,
+including both installed-package and automatic-download paths. Previous
+native-library tests exercised offscreen rendering, audio and asynchronous
+file selection using SDL's actual dialog backend with a controlled subprocess.
+These checks do not replace testing a visible desktop file chooser or physical
+audio device. The cleaned source tree was also built and installed using an
+existing SDL3 installation. Windows CMake and macOS builds were not part of
+these Linux verification runs.
 
 ### Running a game
 
@@ -694,7 +685,10 @@ pacing switches on the next launch. Options apply only to that process.
 ## Debugging and development
 
 The project separates its guest hardware implementation from presentation,
-audio delivery and network synchronization.
+audio delivery and network synchronization. Production `.cpp` and `.h` files
+in `src/` are discovered automatically by CMake. Adding or removing files
+there updates the generated project; keep standalone test programs outside
+`src/`. Build and dependency artifacts belong in a separate build directory.
 
 | Source | Responsibility |
 | --- | --- |
@@ -725,9 +719,12 @@ Mealybug, Gambatte's DMG tests, SameSuite, AGE and RTC3test. Hardware traces,
 reference screenshots and DMG netlist investigations help distinguish
 hardware behavior from assumptions made by a test or another emulator.
 
-See [TESTING.md](TESTING.md) for the test procedures, expected results and
-hardware-revision caveats. In particular, rebuild GBMicrotest from source:
-some of the distributed compiled ROMs are stale or defective.
+See [TESTING.md](TESTING.md) for suite sources, test procedures, expected
+results and hardware-revision caveats. Obtain the test ROMs and their
+references separately from the linked upstream projects; GoodBoy does not
+bundle ROMs or an automated regression harness. In particular, rebuild
+GBMicrotest from source: some of the distributed compiled ROMs are stale or
+defective.
 
 ### Test suite results
 
@@ -757,19 +754,20 @@ model (dmg-sim). A separate diagnostic run with corrected expected values
 passes 483/483 scored cases, but the original suite result remains
 481/483. The 30 manual cases are not counted as passes or failures.
 
-The latest continuous-clock reply-wait change was regression-tested in a
-headless portability harness with **2,594 ROM executions**, including the
-debug-rendering repeats and RTC pages. All seven result CSVs matched the
-preceding revision. Separate socket, serial timing, host recovery and
-two-instance gameplay tests covered the network path.
+The continuous-clock reply-wait revision was regression-tested with
+**2,594 ROM executions**, including debug-rendering repeats and RTC pages.
+All recorded result sets matched the preceding revision. Separate socket,
+serial timing, host recovery and two-instance gameplay tests covered the
+network path. These are historical regression results, not a newly executed
+suite on the cleaned source-only checkout.
 
 These results apply to the selected test ROMs and their specific hardware
 oracles. Suites contain differing numbers of tests, different target
 revisions and sometimes overlapping coverage; their results should not
 be combined into a single hardware-accuracy percentage. They are not a
 claim of complete hardware accuracy or validation of every Windows/BGB
-combination. See [TESTING.md](TESTING.md) for the full selection,
-known discrepancies, excluded cases and reproduction instructions.
+combination. See [TESTING.md](TESTING.md) for suite sources, result
+conventions, known discrepancies and reproduction guidance.
 
 When changing the emulator, preserve guest timing and compare hardware
 test results before and after the change. Test ordinary games as well:
