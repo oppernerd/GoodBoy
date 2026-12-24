@@ -17,14 +17,9 @@ static uint8_t dma_data_latch = 0xFF;
 
 // MATU: the physical run pin is distinct from CPU access sampling.
 clock_level_latch dma_ppu_run;
-enum class dma_event : uint8_t
-{
-	startup,
-	ppu_release,
-	cpu_release,
-	count
-};
-static clock_delayed_events<dma_event> dma_events;
+using dma_clock_detail::dma_event;
+using dma_clock_detail::dma_events;
+clock_delayed_events<dma_event> dma_clock_detail::dma_events;
 
 static void dma_schedule_release()
 {
@@ -60,17 +55,12 @@ void dma_start(uint8_t value)
 	dma_events.schedule(dma_event::startup, 4);
 }
 
-bool dma_clock_idle()
-{
-	return !dma_active && !dma_events.any_pending();
-}
-
 void dma_advance_clocks()
 {
 	// With no running byte counter and no pending pin transition,
 	// this edge cannot change DMA state. Startup and bus-release
 	// events still use the same local edge and priority below.
-	if (!dma_active && !dma_events.any_pending())
+	if (dma_clock_idle())
 		return;
 
 	// BELU gates the CPU data clock feeding UVYT (DMA_PHI).

@@ -8,8 +8,25 @@ extern bool dma_active;
 void dma_init();
 void dma_start(uint8_t value);
 void dma_advance_clocks();
+// Internal event storage used by the hot idle predicate. There is still
+// only one event bank; its scheduling and consumption stay in dma.cpp.
+namespace dma_clock_detail
+{
+    enum class dma_event : uint8_t
+    {
+        startup,
+        ppu_release,
+        cpu_release,
+        count
+    };
+    extern clock_delayed_events<dma_event> dma_events;
+}
+
 // Entire DMA domain is settled, including startup and release events.
-bool dma_clock_idle();
+inline bool dma_clock_idle()
+{
+    return !dma_active && !dma_clock_detail::dma_events.any_pending();
+}
 bool dma_cpu_bus_blocked(uint16_t addr);
 uint8_t dma_cpu_conflict_read(uint16_t addr);
 bool dma_cpu_fetch_needs_end_sample(uint16_t addr);
