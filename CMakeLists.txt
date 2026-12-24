@@ -1,10 +1,21 @@
 cmake_minimum_required(VERSION 3.16)
 project(GoodBoy LANGUAGES CXX)
 
+# Prefer an optimized build when a single-configuration generator is used
+# without an explicit build type. Multi-config generators select the
+# configuration at build time instead.
+get_property(goodboy_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT goodboy_multi_config AND "${CMAKE_BUILD_TYPE}" STREQUAL "")
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+    message(STATUS "No build type specified; defaulting to Release")
+endif()
+
 # Use any compatible installed SDL3 first. Otherwise, build the exact
 # release tested with GoodBoy, as part of this same CMake build.
 find_package(SDL3 3.2 CONFIG QUIET)
+set(goodboy_sdl_fetched FALSE)
 if(NOT TARGET SDL3::SDL3)
+    set(goodboy_sdl_fetched TRUE)
     message(STATUS "Compatible SDL3 not found; fetching SDL3 3.4.0")
     include(FetchContent)
     if(POLICY CMP0135)
@@ -48,4 +59,31 @@ if(WIN32)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "$<TARGET_FILE:SDL3::SDL3>" "$<TARGET_FILE_DIR:GoodBoy>")
     endif()
+endif()
+
+# Install the Linux executable and, if necessary, its privately built SDL3
+# runtime. Use standard install directories and a relative runtime search
+# path so the installation does not depend on the original build tree.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    include(GNUInstallDirs)
+    if(goodboy_sdl_fetched AND TARGET SDL3-shared)
+        set(goodboy_sdl_install_dir "${CMAKE_INSTALL_LIBDIR}/goodboy")
+        file(RELATIVE_PATH goodboy_sdl_from_bin
+            "${CMAKE_INSTALL_FULL_BINDIR}"
+            "${CMAKE_INSTALL_FULL_LIBDIR}/goodboy")
+        set_target_properties(GoodBoy PROPERTIES
+            INSTALL_RPATH "$ORIGIN/${goodboy_sdl_from_bin}")
+        # Include the versioned shared object and its SONAME link, not the
+        # development symlink, headers or system-wide SDL3 package files.
+        install(TARGETS SDL3-shared LIBRARY
+            DESTINATION "${goodboy_sdl_install_dir}" NAMELINK_SKIP)
+        install(FILES "${sdl3_SOURCE_DIR}/LICENSE.txt"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/GoodBoy"
+            RENAME SDL3-LICENSE.txt)
+    elseif(NOT goodboy_sdl_fetched)
+        # A system SDL3 remains a system dependency. Retain non-system
+        # library paths for explicitly selected SDL3 installation prefixes.
+        set_target_properties(GoodBoy PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+    endif()
+    install(TARGETS GoodBoy RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()

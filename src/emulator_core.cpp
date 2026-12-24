@@ -150,15 +150,50 @@ static int core_resolve_pad(const std::string& name)
     return button >= 0 && button < SDL_GAMEPAD_BUTTON_COUNT ? button : -1;
 }
 
+// Linux uses the XDG configuration directory, not SDL_GetPrefPath()'s
+// XDG data directory. On other platforms preserve the portable layout.
+static std::string core_binding_directory()
+{
+#if defined(__linux__)
+    std::string directory;
+    const char* config_home = SDL_getenv("XDG_CONFIG_HOME");
+    // XDG base directories must be absolute. An empty or relative setting
+    // is equivalent to leaving it unset.
+    if (config_home && config_home[0] == '/')
+        directory = config_home;
+    else
+    {
+        const char* home = SDL_GetUserFolder(SDL_FOLDER_HOME);
+        if (!home || home[0] != '/')
+        {
+            std::fprintf(stderr, "[Input] No user configuration directory; using default bindings.\n");
+            return {};
+        }
+        directory = std::string(home) + ".config";
+    }
+    if (directory.back() != '/') directory += '/';
+    directory += "goodboy";
+    if (!SDL_CreateDirectory(directory.c_str()))
+    {
+        std::fprintf(stderr, "[Input] Cannot create configuration directory %s: %s; using default bindings.\n",
+            directory.c_str(), SDL_GetError());
+        return {};
+    }
+    return directory + '/';
+#else
+    const char* base = SDL_GetBasePath();
+    return base ? std::string(base) : std::string{};
+#endif
+}
+
 // Same alias/partial-override format for both input devices. Parse into
 // temporary storage, including optional rumble strength, before committing.
 template<size_t N, typename Resolver>
-static void core_load_bindings(const char* filename, const char* kind,
+static void core_load_bindings(const std::string& directory, const char* filename, const char* kind,
     std::array<uint8_t, N>& bindings, Resolver resolve, unsigned* rumble = nullptr)
 {
-    const char* base = SDL_GetBasePath();
-    if (!base) return;
-    const std::string path = std::string(base) + filename;
+    if (directory.empty()) return;
+    const std::string path = directory + filename;
     SDL_PathInfo info;
     if (!SDL_GetPathInfo(path.c_str(), &info)) return;
     size_t size = 0;
@@ -480,8 +515,9 @@ int core_init()
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
         return -1;
 
-    core_load_bindings("goodboy.keys", "keys", core_key_bindings, core_resolve_key);
-    core_load_bindings("goodboy.pad", "controller bindings", core_pad_bindings,
+    const std::string binding_dir = core_binding_directory();
+    core_load_bindings(binding_dir, "goodboy.keys", "keys", core_key_bindings, core_resolve_key);
+    core_load_bindings(binding_dir, "goodboy.pad", "controller bindings", core_pad_bindings,
         core_resolve_pad, &core_rumble_percent);
     core_gamepads_available = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     if (!core_gamepads_available)

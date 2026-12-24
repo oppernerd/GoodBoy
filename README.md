@@ -73,6 +73,15 @@ cmake --build build --config Release --parallel
 .\build\Release\GoodBoy.exe
 ```
 
+Visual Studio is a multi-configuration generator: choose Release at build
+time using `--config Release`. Do not pass `-DCMAKE_BUILD_TYPE=Release`
+when configuring Visual Studio (or Xcode or Ninja Multi-Config); CMake
+will ignore it and may report that the variable was unused. Ordinary
+Ninja and Unix Makefiles are single-configuration generators. GoodBoy
+now defaults to Release when no build type is specified. To choose another
+configuration explicitly, pass e.g. `-DCMAKE_BUILD_TYPE=Debug` at configure
+time.
+
 The last command opens the file chooser. To build for 32-bit Windows,
 use a separate build directory and replace `-A x64` with `-A Win32`.
 CMake copies the linked SDL3 DLL beside GoodBoy when linking against
@@ -99,11 +108,14 @@ CMake does not install system packages automatically.
 From the repository root:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build
 cmake --build build --parallel
 ./build/GoodBoy -help
 ./build/GoodBoy
 ```
+
+Single-configuration builds default to Release. Explicit build types,
+including Debug and RelWithDebInfo, are respected.
 
 The same single-configuration CMake commands can be used on macOS with
 the Xcode command-line tools (Clang) and CMake. macOS is not yet a verified
@@ -117,15 +129,50 @@ appropriate backend must be available; otherwise use `-rom` to skip the
 chooser. A working video and audio backend is still needed for normal
 desktop gameplay.
 
+#### Installing on Linux
+
+After building, install GoodBoy to the default CMake prefix (`/usr/local`
+by default on Linux):
+
+```sh
+sudo cmake --install build
+GoodBoy -rom "/path/to/game.gb"
+```
+
+The executable is installed as `GoodBoy` (case-sensitive) in the prefix's
+`bin` directory. Run it from any working directory where that directory is
+on `PATH`. Launch `GoodBoy` without arguments to open the file chooser.
+For installation without administrator privileges, use a per-user prefix:
+
+```sh
+cmake --install build --prefix "$HOME/.local"
+"$HOME/.local/bin/GoodBoy" -help
+```
+
+If needed, add `$HOME/.local/bin` to your shell's `PATH`. You can also set
+`-DCMAKE_INSTALL_PREFIX=...` when configuring CMake. For a multi-configuration
+build, add `--config Release` to the install command.
+
+When CMake built its own shared SDL3, installation includes the required
+SDL3 runtime and license in the installation prefix. The library lives in
+GoodBoy's private library directory, with a relative runtime search path;
+it does not replace a distribution's SDL3 package or require access to the
+build directory. If CMake found an already-installed SDL3, GoodBoy continues
+to use that installation. A statically linked SDL3 requires no separate
+runtime library.
+
+Input binding files are read from your user configuration directory (see
+[Controls](#controls)), so a system-wide install does not require elevated
+permissions to customize controls. Battery saves and RTC files continue
+to live alongside the ROM, not the installed executable.
+
 #### Optional SDL3 configuration
 
 The default build needs no SDL-specific arguments. If you have an existing
 SDL3 installation in a nonstandard location, you can optionally point
-CMake to its installation prefix:
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/SDL3
-```
+CMake to its installation prefix by adding
+`-DCMAKE_PREFIX_PATH=/path/to/SDL3` to your platform's configure command
+above. Keep the appropriate generator and any explicit configuration arguments.
 
 To explicitly use the pinned release rather than an installed copy, use
 `-DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON` at configure time. Use a fresh build
@@ -200,8 +247,23 @@ if cartridges save persistent data, to avoid competing writes.
 | Select | Space | Back |
 
 Keyboard and gamepad inputs can be combined. To customize them, create a
-`goodboy.keys` or `goodboy.pad` text file beside the executable. The format is
-`Action = input name`. Unspecified actions retain their defaults.
+`goodboy.keys` or `goodboy.pad` text file in the configuration directory:
+
+| Platform | Configuration directory |
+| --- | --- |
+| Linux | `$XDG_CONFIG_HOME/goodboy/`, or `~/.config/goodboy/` if unset or empty |
+| Windows and other platforms | Beside the executable (portable layout) |
+
+GoodBoy creates the Linux configuration directory automatically on startup.
+An absolute `XDG_CONFIG_HOME` is respected; relative values are ignored.
+These are standard desktop configuration paths, not GoodBoy-specific
+command-line options. If upgrading from a previous portable Linux build,
+copy your existing binding files into the new directory. Files beside the
+executable are no longer read on Linux. Missing files use built-in defaults;
+if the configuration directory is unavailable, GoodBoy still starts with
+default controls. The files are read once before starting emulation.
+
+The format is `Action = input name`. Unspecified actions retain their defaults.
 
 For example, to change just the keyboard buttons:
 
