@@ -24,6 +24,7 @@
 #if GOODBOY_DRAW_COUNTS
 uint64_t draw_probe_calls=0, draw_span_calls=0, draw_span_clocks=0;
 uint64_t draw_fused_calls=0, draw_fused_clocks=0;
+uint64_t draw_refill_calls=0, draw_refill_clocks=0, draw_initial_refills=0, draw_mid_refills=0;
 #endif
 
 extern uint16_t timer_internal_sysclk;
@@ -2847,15 +2848,20 @@ static void ppu_fetcher_push_obj()
 		static_cast<unsigned>(ppu_oam_buffer[ppu_oam_sprite_fetcher_index].x));
 }
 
+// This comparison is also needed by a fused span at the first empty
+// FIFO aperture, where the coordinate can be ahead of the current X.
+static inline bool ppu_fetcher_blank_at(int x)
+{
+    return ppu_window_y_triggered && !LCDC_WINDOW_ENABLE &&
+        !ppu_window_blank_suppressed && x == int(ppu_lcd_registers->wx) - 7;
+}
+
+static void ppu_fetcher_push_bg_row(unsigned cursor);
+
 static void ppu_fetcher_push_bg()
 {
-	// A disabled window can insert a blank pixel
-	// when its X comparison coincides with an empty FIFO.
-	if (ppu_window_y_triggered &&
-		!LCDC_WINDOW_ENABLE &&
-		!ppu_window_blank_suppressed &&
-		ppu_shifter_pixel_x ==
-		(int16_t)ppu_lcd_registers->wx - 7)
+    // A disabled window can insert a blank pixel at the refill aperture.
+    if (ppu_fetcher_blank_at(ppu_shifter_pixel_x))
 	{
 		ppu_pixel_fifo[ppu_pixel_fifo_cursor].color = 0;
 		ppu_pixel_fifo[ppu_pixel_fifo_cursor].from_sprite = false;
@@ -2870,10 +2876,16 @@ static void ppu_fetcher_push_bg()
 		return;
 	}
 
+    ppu_fetcher_push_bg_row(ppu_pixel_fifo_cursor);
+}
+
+// Normal tile insertion at the logical FIFO cursor, after the last
+// retired pixel (possibly within a certified multi-dot window).
+static void ppu_fetcher_push_bg_row(unsigned cursor)
+{
 	const ppu_tile_row row(ppu_fetcher_tile_data[0], ppu_fetcher_tile_data[1]);
 	// Copy complete groups into the empty ring; neither the
 	// shifter nor a clock callback runs during insertion.
-	const uint8_t cursor = ppu_pixel_fifo_cursor;
 	ppu_fetcher_copy_bg_group(cursor, uint8_t(row.pixels));
 	ppu_fetcher_copy_bg_group((cursor + 4) & 15, uint8_t(row.pixels >> 8));
 #if CORE_RENDER_PPU_DEBUG
@@ -3515,8 +3527,49 @@ static inline void ppu_advance_fused_drawing()
     }
 
 #if GOODBOY_DRAW_EXPERIMENT >= 3
-    ppu_fetcher_advance_bg_nonempty(Clocks);
-    ppu_horizontal.count += Clocks;
+    const unsigned initial = ppu_pixel_fifo_occupancy;
+    if (initial < Clocks)
+    {
+        // Admission proved that the first empty fetcher dot can insert
+        // a complete tile. All preceding dots have an existing pixel.
+        // Keep the address/plane captures at their original H apertures.
+        if (initial)
+        {
+            ppu_fetcher_advance_bg_nonempty(initial);
+            ppu_horizontal.count += initial;
+        }
+
+        // If the high plane is captured on the refill dot, retain the
+        // original held-address logic. At phase 6 the complete row is
+        // already waiting; this operation is then a no-op.
+        ppu_fetcher_advance_bg_nonempty(1);
+        ppu_fetcher_push_bg_row((cursor + initial) & 15);
+
+        // The refill dot retires the first new pixel. The next tile's
+        // address setup observes H after that retirement, not before.
+        ++ppu_horizontal.count;
+        const unsigned remaining = Clocks - initial - 1;
+        if (remaining)
+            ppu_fetcher_advance_bg_nonempty(remaining);
+        ppu_horizontal.count += remaining;
+
+        // The retired old and newly inserted pixels occupy disjoint
+        // ring slots (initial < 4, row size 8, ring size 16). Preserve
+        // them until LCD output below consumes the logical span.
+        // Account the full window once, after its output stages.
+        ppu_pixel_fifo_occupancy += initial;
+#if GOODBOY_DRAW_COUNTS
+        ++draw_refill_calls;
+        draw_refill_clocks += Clocks;
+        if (!initial) ++draw_initial_refills;
+        else ++draw_mid_refills;
+#endif
+    }
+    else
+    {
+        ppu_fetcher_advance_bg_nonempty(Clocks);
+        ppu_horizontal.count += Clocks;
+    }
 #else
     // Keep the original fetch step for each dot, at that dot's H.
     // Occupancy stays nonzero at every fetch; no row can be inserted.
@@ -3573,7 +3626,16 @@ static bool ppu_try_advance_drawing_span(uint8_t clocks)
     ++draw_span_calls; draw_span_clocks += clocks;
 #endif
 #if GOODBOY_DRAW_EXPERIMENT >= 2
+#if GOODBOY_DRAW_EXPERIMENT >= 3
+    const unsigned occupancy = ppu_pixel_fifo_occupancy;
+    if (ppu_lcd_registers->ly < LCD_PIXELS_HEIGHT &&
+        (occupancy >= clocks ||
+            ((clocks == 2 || clocks == 4) &&
+                unsigned(ppu_fetcher_internal_clock) + occupancy >= 5 &&
+                !ppu_fetcher_blank_at(ppu_shifter_pixel_x + int(occupancy)))))
+#else
     if (ppu_pixel_fifo_occupancy >= clocks && ppu_lcd_registers->ly < LCD_PIXELS_HEIGHT)
+#endif
     {
         if (clocks == 2)
         {
