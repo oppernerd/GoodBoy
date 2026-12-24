@@ -4,6 +4,7 @@
 #include "cpu.h"
 #include "emulator_core.h"
 #include "memory_bus.h"
+#include "hardware_model.h"
 
 // CPU machine-cycle timing. An ordinary M-cycle is four T-cycles.
 // cpu_fetch() charges the opcode fetch cycle (two for CB-prefixed opcodes).
@@ -12,6 +13,7 @@
 // A count of zero still drains the pending fetch tail before a bus sample.
 static constexpr uint8_t cpu_machine_cycle_clocks = 4;
 void cpu_flush_pending_clocks();
+void cpu_wait_vram_dma();
 uint8_t cpu_read_pc_mcycle(const uint8_t mcycles = 1);
 void cpu_idu_mcycle(const uint16_t addr);
 
@@ -19,7 +21,16 @@ static inline void cpu_advance_mcycles(const uint8_t mcycles = 1)
 {
     cpu_flush_pending_clocks();
 
-    if (mcycles != 0)
+    // Only multi-cycle idle operations need an intervening DMA grant.
+    if (mcycles > 1 && hardware_is_cgb()) [[unlikely]]
+    {
+        for (uint8_t i = 0; i < mcycles; ++i)
+        {
+            if (i && cgb_vram_dma_request) cpu_wait_vram_dma();
+            core_advance_cpu_clocks(cpu_machine_cycle_clocks);
+        }
+    }
+    else if (mcycles != 0)
         core_advance_cpu_clocks(mcycles * cpu_machine_cycle_clocks);
 }
 

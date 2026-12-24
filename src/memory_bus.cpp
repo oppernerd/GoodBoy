@@ -75,6 +75,17 @@ uint8_t memory[MEMORY_SIZE] = { 0x00 };
 uint8_t cgb_vram_bank1[0x2000] = {};
 static uint8_t* cpu_vram_window = memory + 0x8000;
 static uint8_t cgb_vbk = 0;
+// C000-CFFF always selects bank zero. D000-DFFF and its echo share
+// one decoded window; selecting zero aliases bank one.
+static uint8_t cgb_wram_extra[6][0x1000];
+static uint8_t* wram_windows[2] = { memory + 0xC000, memory + 0xD000 };
+static uint8_t cgb_svbk = 0;
+
+void memory_bus_write_vram_dma(uint16_t addr, uint8_t value)
+{
+    // Dedicated DMA write port, not the CPU's mode-3 access gate.
+    cpu_vram_window[addr & 0x1FFF] = value;
+}
 
 void memory_bus_init_vram()
 {
@@ -129,6 +140,13 @@ static void memory_bus_refresh_rom_mapping()
 void memory_bus_init_wram()
 {
     memory_bus_reset_rumble();
+    // The CGB post-boot SVBK readback is F8; zero maps to bank one.
+    cgb_svbk = 0;
+    wram_windows[1] = memory + 0xD000;
+    // Deterministic cold RAM, not an assertion about CGB power-on contents.
+    for (auto& bank : cgb_wram_extra)
+        for (unsigned offset = 0; offset < sizeof bank; ++offset)
+            bank[offset] = (offset & 0x100) ? 0x00 : 0xFF;
 	// Deterministic DMG cold-power WRAM profile. Real SRAM power-on
 	// bits vary by chip; this represents the observed A8 polarity
 	// bias rather than assuming RAM was cleared by the boot ROM.
@@ -359,11 +377,8 @@ uint8_t memory_bus_read(
         return eram_window.base[offset] | eram_window.force_high;
     }
 
-	if (addr <= 0xDFFF) // WRAM
-		return memory[addr];
-
-	if (addr <= 0xFDFF) // Echo RAM
-		return memory[addr - 0x2000];
+    if (addr <= 0xFDFF) // WRAM and its echo have the same decoded windows.
+        return wram_windows[(addr >> 12) & 1][addr & 0xFFF];
 
 	if (addr <= 0xFE9F) // OAM
 		return dma_access ? memory[addr] : ppu_read_cpu_oam(addr);
@@ -382,6 +397,8 @@ uint8_t memory_bus_read(
 		case 0xFF02: return memory[addr] | (cgb_clock.native_mode ? 0x7C : 0x7E);
         case 0xFF4D: return cgb_clock.key1();
         case 0xFF4F: return cgb_clock.native_mode ? uint8_t(0xFE | cgb_vbk) : 0xFF;
+        case 0xFF55: return cgb_clock.native_mode ? cgb_vram_dma_status() : 0xFF;
+        case 0xFF70: return cgb_clock.native_mode ? uint8_t(0xF8 | cgb_svbk) : 0xFF;
         case 0xFF68: case 0xFF69: case 0xFF6A: case 0xFF6B: case 0xFF6C:
             return cgb_clock.native_mode ? ppu_read_cgb_color_register(addr) : 0xFF;
 		case 0xFF07: return timer_registers->timer_tac | 0xF8;
@@ -509,16 +526,11 @@ void memory_bus_write(uint16_t addr,
         return;
     }
 
-	if (addr <= 0xDFFF) // WRAM
-	{
-		memory[addr] = value;
-		return;
-	}
-	if (addr <= 0xFDFF) // Echo RAM
-	{
-		memory[addr - 0x2000] = value;
-		return;
-	}
+    if (addr <= 0xFDFF) // WRAM and echo
+    {
+        wram_windows[(addr >> 12) & 1][addr & 0xFFF] = value;
+        return;
+    }
 
 	if (addr <= 0xFE9F) // OAM
 	{
@@ -550,6 +562,18 @@ void memory_bus_write(uint16_t addr,
                 cpu_vram_window = cgb_vbk ? cgb_vram_bank1 : memory + 0x8000;
             }
             else memory[addr] = value; // preserve the DMG backing byte
+            return;
+        case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: case 0xFF55:
+            if (cgb_clock.native_mode) cgb_vram_dma_write(addr, value);
+            else memory[addr] = value;
+            return;
+        case 0xFF70:
+            if (cgb_clock.native_mode)
+            {
+                cgb_svbk = value & 7;
+                wram_windows[1] = cgb_svbk <= 1 ? memory + 0xD000 : cgb_wram_extra[cgb_svbk - 2];
+            }
+            else memory[addr] = value;
             return;
         case 0xFF68: case 0xFF69: case 0xFF6A: case 0xFF6B: case 0xFF6C:
             if (cgb_clock.native_mode) ppu_write_cgb_color_register(addr, value);

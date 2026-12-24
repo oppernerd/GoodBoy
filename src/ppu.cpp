@@ -2233,6 +2233,9 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 
     if (new_mode != ppu_mode)
 	{
+        if (new_mode == LCDS_MODE_0_H_BLANK && ppu_mode == LCDS_MODE_3_DRAWING &&
+            cgb_clock.native_mode)
+            cgb_vram_dma_hblank();
 		ppu_trace("MODE", "%u->%u",
 			static_cast<unsigned>(ppu_mode),
 			static_cast<unsigned>(new_mode));
@@ -2542,6 +2545,8 @@ void ppu_on_lcd_control_write(const uint8_t value)
 
 	if (new_lcd_enabled == prev_lcd_enabled)
 		return;
+    if (!new_lcd_enabled && cgb_clock.native_mode)
+        cgb_vram_dma_lcd_off();
 
 #if CORE_RENDER_PPU_DEBUG
 	// Never carry an incomplete frame or stale timing across LCD power changes.

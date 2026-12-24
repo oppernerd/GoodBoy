@@ -19,6 +19,7 @@ constexpr uint32_t ERAM_SIZE = 128 * 1024;;
 extern uint8_t memory[MEMORY_SIZE];
 extern uint8_t cgb_vram_bank1[0x2000];
 void memory_bus_init_vram();
+void memory_bus_write_vram_dma(uint16_t addr, uint8_t value);
 
 // Call on cold power-up, not a CPU-only reset or state load.
 void memory_bus_init_wram();

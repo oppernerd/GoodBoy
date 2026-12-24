@@ -5,6 +5,20 @@
 
 extern bool dma_active;
 
+// Separate CGB VRAM DMA controller; never reuses OAM DMA state.
+extern bool cgb_vram_dma_request;
+extern bool cgb_vram_dma_running;
+extern bool cgb_vram_dma_pending_edge;
+void cgb_vram_dma_reset();
+uint8_t cgb_vram_dma_status();
+void cgb_vram_dma_write(uint16_t addr, uint8_t value);
+void cgb_vram_dma_hblank();
+void cgb_vram_dma_lcd_off();
+void cgb_vram_dma_begin();
+void cgb_vram_dma_cpu_sleep();
+void cgb_vram_dma_cpu_wake();
+void cgb_vram_dma_dot();
+
 void dma_init();
 void dma_start(uint8_t value);
 void dma_advance_clocks();

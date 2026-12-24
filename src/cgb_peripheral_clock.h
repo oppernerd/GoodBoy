@@ -17,7 +17,7 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
         if (cgb_clock.master_edge())
         {
             ++dots;
-            if (active) { ppu(); apu_clock_tick(); }
+            if (active) { ppu(); apu_clock_tick(); if (cgb_vram_dma_running || cgb_vram_dma_pending_edge) cgb_vram_dma_dot(); }
             if (active && link_bgb_connected) link_bgb_tick();
         }
 
@@ -38,6 +38,7 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
     if (active && dot) apu_clock_tick();
     observe(clock_phase::after_apu);
     if (cpu_enabled) dma_advance_clocks();
+    if (active && dot && (cgb_vram_dma_running || cgb_vram_dma_pending_edge)) cgb_vram_dma_dot();
     observe(clock_phase::after_dma);
     if (cpu_enabled) serial_advance_clocks();
     observe(clock_phase::after_serial);

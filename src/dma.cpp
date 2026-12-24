@@ -1,6 +1,7 @@
 #include "dma.h"
 #include "clock_phase.h"
 #include "cpu.h"
+#include "cgb_clock.h"
 #include "memory_bus.h"
 #include "ppu.h"
 #include <stdio.h>
@@ -36,6 +37,7 @@ static void dma_cancel_release()
 
 void dma_init()
 {
+    cgb_vram_dma_reset();
 	dma_active = false;
 
 	dma_source_addr = 0;
@@ -226,4 +228,170 @@ bool dma_cpu_conflict_write(uint16_t& addr, const uint8_t value)
 	else
 		memory[0xFE00 + index] &= value;
 	return true;
+}
+
+// CGB VRAM DMA. A block request and a running transfer are distinct:
+// the CPU acknowledges the request at a machine-cycle boundary;
+// once acknowledged the DMA uses the fixed-frequency dot domain.
+bool cgb_vram_dma_request = false;
+bool cgb_vram_dma_running = false;
+bool cgb_vram_dma_pending_edge = false;
+namespace
+{
+    // DMA request/acknowledge aperture, independent of STAT's CPU-visible mode.
+    // These are CGB-C timing measurements inferred from the hardware tests,
+    // not yet a transistor-level model of the arbitration circuit.
+    constexpr unsigned hdma_delay = 1;
+    constexpr unsigned gdma_extra = 4;
+    struct vram_dma_state
+    {
+        uint16_t source = 0;
+        uint16_t destination = 0;
+        uint8_t blocks = 0;
+        uint8_t byte = 0;
+        uint8_t source_latch = 0xFF;
+        bool first_sample = true;
+        bool hblank = false;
+        bool release = false;
+        uint64_t next_dot = 0;
+        uint64_t hblank_dot = 0;
+        bool hblank_at_sleep = false;
+    } vdma;
+}
+
+void cgb_vram_dma_reset()
+{
+    vdma = {};
+    cgb_vram_dma_request = cgb_vram_dma_running = cgb_vram_dma_pending_edge = false;
+}
+
+uint8_t cgb_vram_dma_status()
+{
+    return uint8_t(((vdma.hblank || cgb_vram_dma_request || cgb_vram_dma_running) ? 0 : 0x80) |
+        ((unsigned(vdma.blocks) - 1) & 0x7F));
+}
+
+extern uint16_t ppu_scanline_dot;
+static bool vram_dma_hblank_period()
+{
+    return LCDS_PPU_MODE == LCDS_MODE_0_H_BLANK &&
+        ppu_scanline_dot < 456 - (cgb_clock.double_speed ? 5 : 7) &&
+        (!cgb_vram_dma_pending_edge || cgb_clock.dot_edges >= vdma.hblank_dot);
+}
+
+void cgb_vram_dma_cpu_sleep()
+{
+    vdma.hblank_at_sleep = vram_dma_hblank_period();
+}
+
+void cgb_vram_dma_cpu_wake()
+{
+    if (vdma.hblank && !vdma.hblank_at_sleep && vram_dma_hblank_period())
+        cgb_vram_dma_request = true;
+}
+
+void cgb_vram_dma_write(uint16_t addr, uint8_t value)
+{
+    switch (addr)
+    {
+    case 0xFF51: vdma.source = uint16_t((value << 8) | (vdma.source & 0xF0)); break;
+    case 0xFF52: vdma.source = uint16_t((vdma.source & 0xFF00) | (value & 0xF0)); break;
+    case 0xFF53: vdma.destination = uint16_t((value << 8) | (vdma.destination & 0xF0)); break;
+    case 0xFF54: vdma.destination = uint16_t((vdma.destination & 0xFF00) | (value & 0xF0)); break;
+    case 0xFF55:
+        vdma.blocks = (value & 0x7F) + 1;
+        if (vdma.hblank && !(value & 0x80))
+        {
+            // Cancellation is not a request for a general transfer.
+            vdma.hblank = cgb_vram_dma_request = false;
+            return;
+        }
+        if (vdma.hblank) return;
+        vdma.hblank = value & 0x80;
+        // Starting HBlank DMA during mode 0 requests the current block.
+        cgb_vram_dma_request = !vdma.hblank || !(memory[0xFF40] & 0x80) ||
+            vram_dma_hblank_period();
+        break;
+    }
+}
+
+void cgb_vram_dma_hblank()
+{
+    cgb_vram_dma_pending_edge = true;
+    vdma.hblank_dot = cgb_clock.dot_edges + hdma_delay;
+}
+
+void cgb_vram_dma_lcd_off()
+{
+    cgb_vram_dma_pending_edge = false;
+    if (vdma.hblank && LCDS_PPU_MODE != LCDS_MODE_0_H_BLANK)
+        cgb_vram_dma_request = true;
+}
+
+void cgb_vram_dma_begin()
+{
+    if (!cgb_vram_dma_request || cgb_vram_dma_running) return;
+    cgb_vram_dma_request = false;
+    cgb_vram_dma_running = true;
+    vdma.byte = 0;
+    vdma.first_sample = true;
+    vdma.release = false;
+    // Two-dot startup, then one byte per two dots. Normal-speed
+    // release adds two dots; double-speed release needs no extra dots.
+    // General DMA at normal speed also holds a four-dot request/acknowledge
+    // cycle (as resolved by the gdma_cycles_* STAT timing probes).
+    vdma.next_dot = cgb_clock.dot_edges + 2 + (!vdma.hblank && !cgb_clock.double_speed ? gdma_extra : 0);
+}
+
+static void vram_dma_sample_source()
+{
+    const uint16_t source = vdma.source++;
+    // VRAM and echo/internal bus are not valid VRAM DMA source regions.
+    vdma.source_latch = (source < 0x8000 || (source >= 0xA000 && source < 0xE000))
+        ? memory_bus_read(source, true) : 0xFF;
+}
+
+void cgb_vram_dma_dot()
+{
+    if (cgb_vram_dma_pending_edge && cgb_clock.dot_edges >= vdma.hblank_dot)
+    {
+        cgb_vram_dma_pending_edge = false;
+        if (vdma.hblank && cpu_data_clock_running())
+            cgb_vram_dma_request = true;
+    }
+    if (!cgb_vram_dma_running || cgb_clock.dot_edges < vdma.next_dot) return;
+    if (vdma.release)
+    {
+        cgb_vram_dma_running = false;
+        return;
+    }
+    // Source and destination are separate strobes. The source byte
+    // remains latched for the two-dot transfer; the destination
+    // retirement can share its edge with the next source sample.
+    vdma.next_dot += 2;
+    if (vdma.first_sample)
+    {
+        vdma.first_sample = false;
+        vram_dma_sample_source();
+        return;
+    }
+    memory_bus_write_vram_dma(vdma.destination++, vdma.source_latch);
+    if (++vdma.byte != 16)
+    {
+        vram_dma_sample_source();
+        return;
+    }
+    vdma.byte = 0;
+    --vdma.blocks;
+    if (!vdma.blocks || !vdma.destination)
+        vdma.hblank = false;
+    else if (!vdma.hblank)
+    {
+        vram_dma_sample_source();
+        return; // successive GDMA blocks have no intervening setup.
+    }
+    if (cgb_clock.double_speed)
+        cgb_vram_dma_running = false;
+    else
+        vdma.release = true;
 }

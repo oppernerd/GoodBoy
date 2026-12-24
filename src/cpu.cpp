@@ -68,12 +68,23 @@ void cpu_idu_mcycle(const uint16_t addr)
 	core_advance_cpu_clocks(cpu_machine_cycle_clocks);
 }
 
+void cpu_wait_vram_dma()
+{
+    if (!cgb_vram_dma_request || cgb_clock.cpu_held() || cpu_halt_count != 0)
+        return;
+    cgb_vram_dma_begin();
+    while (cgb_vram_dma_running)
+        core_advance_cpu_clocks(cpu_machine_cycle_clocks);
+}
+
 void cpu_flush_pending_clocks()
 {
 	const uint8_t clocks = cpu_take_fetch_tail();
 
 	if (clocks)
 		core_advance_cpu_clocks(clocks);
+    if (cgb_vram_dma_request) [[unlikely]]
+        cpu_wait_vram_dma();
 }
 
 // PC advances at the bus sample, never at the start of the M-cycle.
@@ -104,7 +115,13 @@ static inline uint8_t cpu_execute_read_mcycle(
 	if (mcycles > 1)
 	{
 		prefix_clocks = (mcycles - 1) * cpu_machine_cycle_clocks;
-		if (kind == cpu_bus_read_kind::data || oam)
+        if (cgb_clock.native_mode)
+        {
+            cpu_advance_mcycles(mcycles - 1);
+            if (cgb_vram_dma_request) cpu_wait_vram_dma();
+            prefix_clocks = 0;
+        }
+		else if (kind == cpu_bus_read_kind::data || oam)
 		{
 			core_advance_cpu_clocks(prefix_clocks);
 			prefix_clocks = 0;
@@ -180,7 +197,7 @@ static void cpu_execute_cycle_plan(const uint16_t addr,
     uint8_t count, void* context)
 {
     uint8_t tail = 0;
-    if (plan.overlap_fetch_tail)
+    if (plan.overlap_fetch_tail && !cgb_vram_dma_request)
         tail = cpu_take_fetch_tail();
     else
     {
@@ -366,6 +383,8 @@ static void cpu_finish_opcode_read_window(uint16_t addr, bool strobe,
 // HALT wake sampling stays independent of IME.
 static inline void cpu_service_instruction_interrupt()
 {
+    if (cgb_vram_dma_request && cpu_halt_count == 0) [[unlikely]]
+        cpu_wait_vram_dma();
     if (!cpu_crashed && cpu_halt_count == 0 && interrupt_master_enable &&
         cpu_pending_interrupt_pins())
         interrupt_service_routine();
@@ -386,6 +405,8 @@ static void cpu_finish_instruction()
 
 void cpu_tick()
 {
+    if (cgb_vram_dma_request && cpu_halt_count == 0) [[unlikely]]
+        cpu_wait_vram_dma();
     if (cpu_halt_count == 1 && !cpu_crashed)
     {
         const bool first = cpu_halt_decode_pending.pending();
@@ -417,6 +438,8 @@ void cpu_tick()
         if (wake)
         {
             cpu_halt_count = 0;
+            if (cgb_clock.native_mode)
+                cgb_vram_dma_cpu_wake();
             if (prefetch && early_request)
             {
                 if (interrupt_master_enable)
@@ -469,6 +492,7 @@ void cpu_tick()
                 {
                     cgb_clock.release_cpu();
                     cpu_halt_count = 0;
+                    cgb_vram_dma_cpu_wake();
                 }
             }
             return;
@@ -492,6 +516,8 @@ static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
 	{
 		// Complete M1, then begin the extended opcode fetch.
 		window.finish();
+        if (cgb_vram_dma_request) [[unlikely]]
+            cpu_wait_vram_dma();
 		window = cpu_mcycle_window{};
 
 		if ((cpu_registers.pc & 0xFF00) == 0xFE00)
@@ -755,10 +781,13 @@ void cpu_stop()
 
     if (cgb_clock.begin_switch())
     {
+        cgb_vram_dma_cpu_sleep();
         cpu_halt_count = 3;
         return;
     }
 	timer_on_div_write(0);
+    if (cgb_clock.native_mode)
+        cgb_vram_dma_cpu_sleep();
 	cpu_halt_count = 2;
 }
 
@@ -767,6 +796,8 @@ void cpu_wake_from_stop()
 	if (cpu_halt_count == 2)
 	{
 		cpu_halt_count = 0;
+        if (cgb_clock.native_mode)
+            cgb_vram_dma_cpu_wake();
 	}
 }
 
@@ -1369,6 +1400,8 @@ void cpu_halt()
 	else
 	{
 		cpu_halt_bug = false;
+        if (cgb_clock.native_mode)
+            cgb_vram_dma_cpu_sleep();
 		cpu_halt_count = 1;
         cpu_halt_decode_pending.sample();
 	}
