@@ -6,8 +6,6 @@
 #include "cpu.h"
 #include "host_audio_pacing.h"
 #include "host_audio_stretch.h"
-#include "host_audio_watchdog.h"
-#include "host_audio_stall_recovery.h"
 #include "host_codegen.h"
 #include "memory_bus.h"
 #include "debug_log.h"
@@ -18,8 +16,6 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
-#include <atomic>
-#include <climits>
 #include <cstdlib>
 
 // Keep uncommon or lower-frequency work out of the per-T dispatcher.
@@ -218,49 +214,6 @@ static host_pcm_recovery audio_pcm_recovery;
 static float audio_splice_buffer[APU_OUT_SAMPLES_PER_FRAME * 2];
 static constexpr unsigned audio_splice_frames = APU_SAMPLE_RATE / 500;
 static bool audio_playback_started = false;
-// Only the callback publishes these counters; the worker owns the device
-// lifetime and watchdog policy. The callback also accounts for missing
-// consumer time under the same stream lock; it never logs or reopens.
-static std::atomic<uint32_t> audio_device_progress{0}, audio_device_buffered_pulls{0},
-    audio_device_bad_pulls{0}, audio_device_failures{0}, audio_device_mismatches{0},
-    audio_device_queue_failures{0};
-static std::atomic<uint32_t> audio_device_last_expected{0};
-static std::atomic<int> audio_device_last_accepted{-1};
-
-static host_audio_watchdog::counters apu_audio_counts()
-{
-    return {audio_device_progress.load(std::memory_order_relaxed),
-        audio_device_buffered_pulls.load(std::memory_order_relaxed),
-        audio_device_bad_pulls.load(std::memory_order_relaxed),
-        audio_device_failures.load(std::memory_order_relaxed),
-        audio_device_mismatches.load(std::memory_order_relaxed),
-        audio_device_queue_failures.load(std::memory_order_relaxed)};
-}
-
-static void apu_reset_audio_counts()
-{
-    audio_device_progress.store(0, std::memory_order_relaxed);
-    audio_device_buffered_pulls.store(0, std::memory_order_relaxed);
-    audio_device_bad_pulls.store(0, std::memory_order_relaxed);
-    audio_device_failures.store(0, std::memory_order_relaxed);
-    audio_device_mismatches.store(0, std::memory_order_relaxed);
-    audio_device_queue_failures.store(0, std::memory_order_relaxed);
-    audio_device_last_expected.store(0, std::memory_order_relaxed);
-    audio_device_last_accepted.store(-1, std::memory_order_relaxed);
-}
-static host_audio_watchdog audio_watchdog;
-static host_audio_stall_recovery audio_stall_recovery;
-static uint64_t audio_source_skipped = 0; // worker only, per device
-static uint64_t audio_reported_skips = 0; // worker only
-// Only the main thread may initialize/quit SDL subsystems. The worker
-// owns the stream, and publishes a request only after destroying it and
-// clearing all host PCM; the main thread never accesses the FIFO.
-enum class audio_restart_phase { idle, requested, restarting, ready, failed };
-static std::atomic<audio_restart_phase> audio_restart{audio_restart_phase::idle};
-static bool audio_reopen_pending = false;
-static bool audio_resume_failed = false;
-static unsigned audio_device_fade_remaining = 0; // replacement device only
-static constexpr unsigned audio_device_fade_frames = APU_SAMPLE_RATE / 100;
 static constexpr double audio_queue_bytes_per_second =
     APU_SAMPLE_RATE * 2.0 * sizeof(float);
 
@@ -268,76 +221,20 @@ static constexpr double audio_queue_bytes_per_second =
 // the emulation worker is suspended. additional_amount is INPUT-format
 // bytes. Always supply enough 48 kHz stereo PCM for the current pull.
 static void SDLCALL apu_playback_callback(void*, SDL_AudioStream* stream,
-    int additional_amount, int total_amount)
+    int additional_amount, int)
 {
-    if (additional_amount <= 0)
-    {
-        // SDL can satisfy an actual pull from already queued input.
-        // This is consumer progress, not a new successful submission.
-        if (total_amount > 0) audio_device_buffered_pulls.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
+    if (additional_amount <= 0) return;
     constexpr int frame_bytes = 2 * sizeof(float);
-    // Retire stale host PCM before a late pull can replay it. The
-    // producer also does this while the consumer is absent.
-    audio_stall_recovery.trim(host_audio_stall_recovery::clock::now(), audio_stretch);
     float output[1024 * 2];
     unsigned remaining = (unsigned(additional_amount) + frame_bytes - 1) / frame_bytes;
-    const unsigned intended_bytes = remaining * frame_bytes;
-    unsigned acknowledged_bytes = 0;
-    bool put_failed = false;
-    // SDL invokes the callback under its recursive stream lock. No
-    // consumer can drain this input queue between these two queries.
-    // Queued bytes are unconverted input, not output/resampled bytes.
-    const int before = SDL_GetAudioStreamQueued(stream);
     while (remaining)
     {
         const unsigned n = std::min(remaining, 1024u);
         audio_stretch.render(output, n);
-        // Fade only the newly opened host device, not the native PCM or
-        // the time-stretch/catch-up algorithm. Normal playback is unchanged.
-        for (unsigned i = 0; i < n && audio_device_fade_remaining; ++i)
-        {
-            const float gain = float(audio_device_fade_frames - audio_device_fade_remaining)
-                / float(audio_device_fade_frames);
-            output[2 * i] *= gain;
-            output[2 * i + 1] *= gain;
-            --audio_device_fade_remaining;
-        }
         if (!SDL_PutAudioStreamData(stream, output, int(n * frame_bytes)))
-        {
-            put_failed = true;
-            audio_device_failures.fetch_add(1, std::memory_order_relaxed);
             break;
-        }
-        acknowledged_bytes += n * frame_bytes;
         remaining -= n;
     }
-    const int after = SDL_GetAudioStreamQueued(stream);
-    // INT_MAX is SDL's saturation sentinel; neither it nor -1 is an
-    // exact byte count. Do not equate such a result with a short write.
-    const bool query_failed = before < 0 || after < 0 || before == INT_MAX || after == INT_MAX;
-    const int accepted = query_failed ? -1 : after - before;
-    // On success SDL promises the entire write. On a failed put, check
-    // the bytes acknowledged by successful chunks separately (SDL may
-    // have enqueued part of the failed chunk before returning false).
-    const bool mismatch = !query_failed && (accepted < 0 || unsigned(accepted) != acknowledged_bytes);
-    if (query_failed) audio_device_queue_failures.fetch_add(1, std::memory_order_relaxed);
-    if (mismatch) audio_device_mismatches.fetch_add(1, std::memory_order_relaxed);
-    if (put_failed || query_failed || mismatch)
-    {
-        audio_device_bad_pulls.fetch_add(1, std::memory_order_relaxed);
-        audio_device_last_expected.store(intended_bytes, std::memory_order_relaxed);
-        audio_device_last_accepted.store(accepted, std::memory_order_relaxed);
-    }
-    else
-    {
-        audio_device_progress.fetch_add(1, std::memory_order_relaxed);
-        audio_stall_recovery.note_pull(unsigned(std::max(total_amount, additional_amount)) / frame_bytes);
-    }
-    // Account for input already rendered even when SDL rejected it;
-    // that PCM has already left the FIFO and must not be skipped twice.
-    audio_stall_recovery.trim(host_audio_stall_recovery::clock::now(), audio_stretch);
 }
 
 unsigned apu_host_catchup_budget_ms(bool substantial)
@@ -367,161 +264,7 @@ static void apu_reset_queue_control()
     audio_stretch.reset();
     audio_pcm_recovery = {};
     audio_playback_started = false;
-    audio_watchdog = {};
-    audio_stall_recovery = {};
-    audio_reported_skips = 0;
-    audio_source_skipped = 0;
-    audio_reopen_pending = audio_resume_failed = false;
-    audio_restart.store(audio_restart_phase::idle, std::memory_order_relaxed);
-    audio_device_fade_remaining = 0;
-    apu_reset_audio_counts();
 }
-
-static bool apu_open_audio_device()
-{
-    SDL_AudioSpec spec = {};
-    spec.channels = 2;
-    spec.format = SDL_AUDIO_F32;
-    spec.freq = APU_SAMPLE_RATE;
-    apu_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec,
-        apu_playback_callback, nullptr);
-    return apu_stream != nullptr;
-}
-
-static const char* apu_audio_fault_name(host_audio_watchdog::fault fault)
-{
-    switch (fault)
-    {
-    case host_audio_watchdog::fault::no_output: return "no successful audio pulls";
-    case host_audio_watchdog::fault::submission_failed: return "PCM submission failed";
-    case host_audio_watchdog::fault::length_mismatch: return "PCM accepted-length mismatch";
-    case host_audio_watchdog::fault::queue_query_failed: return "SDL queued-byte query failed";
-    case host_audio_watchdog::fault::lock_failed: return "SDL stream lock failed";
-    default: return "unknown";
-    }
-}
-
-// Worker only, never under the SDL stream lock or inside its callback.
-// A reopen is a hard playback epoch boundary, not a PCM recovery.
-// Disable the old consumer, discard its queue, destroy the device and
-// reset all host PCM state. Preserve only guest catch-up permission.
-static void apu_reopen_audio_device(host_audio_watchdog::time_point now, const char* reason)
-{
-    if (!audio_watchdog.retry_due(now)) return;
-    audio_watchdog.attempted(now);
-    if (apu_stream)
-    {
-        const auto counts = apu_audio_counts();
-        fprintf(stderr, "[Audio watchdog] %s; reopening default playback device\n"
-            "[Audio watchdog] good=%u buffered=%u bad=%u put errors=%u length mismatches=%u "
-            "queue errors=%u last requested=%u accepted=%d bytes\n",
-            reason, counts.good, counts.buffered, counts.bad, counts.put_failures,
-            counts.length_mismatches, counts.queue_failures,
-            audio_device_last_expected.load(std::memory_order_relaxed),
-            audio_device_last_accepted.load(std::memory_order_relaxed));
-        // Stop supplying PCM before clearing it. Even if the failed
-        // device cannot be paused, detach its producer callback. Never
-        // flush/drain the old stream: that would replay stale audio.
-        SDL_PauseAudioStreamDevice(apu_stream);
-        SDL_SetAudioStreamGetCallback(apu_stream, nullptr, nullptr);
-        const int discarded_bytes = SDL_GetAudioStreamQueued(apu_stream);
-        const bool cleared = SDL_ClearAudioStream(apu_stream);
-        SDL_DestroyAudioStream(apu_stream);
-        apu_stream = nullptr;
-        // The old SDL device is gone; no callback can access the FIFO.
-        fprintf(stderr, "[Audio watchdog] discarded old SDL PCM (%d bytes, clear %s) "
-            "and native FIFO (%.2f ms)\n",
-            discarded_bytes, cleared ? "ok" : "failed; stream destroyed",
-            1000.0 * audio_stretch.queue_seconds());
-    }
-    audio_playback_started = false;
-    audio_resume_failed = false;
-    audio_stretch.reset();
-    audio_stall_recovery = {};
-    audio_reported_skips = 0;
-    audio_source_skipped = 0;
-    // No waveform endpoint, overlap, partial hop, tempo history or
-    // pending splice may survive a playback-device replacement.
-    const bool catchup_requested = audio_pcm_recovery.requested;
-    const bool catchup_active = audio_pcm_recovery.active;
-    audio_pcm_recovery = {};
-    audio_pcm_recovery.requested = catchup_requested;
-    audio_pcm_recovery.active = catchup_active;
-    std::fill_n(audio_splice_buffer, APU_OUT_SAMPLES_PER_FRAME * 2, 0.0f);
-    apu_reset_audio_counts();
-    audio_device_fade_remaining = audio_device_fade_frames;
-    audio_watchdog.started(now, {});
-    audio_watchdog.lock_succeeded();
-    // No PCM is submitted while this request is outstanding. Do not
-    // wait for the UI thread: it joins the worker on shutdown.
-    audio_reopen_pending = true;
-    audio_restart.store(audio_restart_phase::requested, std::memory_order_release);
-}
-
-// Main thread only, serviced by the existing UI iteration. GoodBoy
-// owns one audio-subsystem reference; video/gamepad/events remain live.
-void apu_host_service_audio_restart()
-{
-    auto expected = audio_restart_phase::requested;
-    if (!audio_restart.compare_exchange_strong(expected, audio_restart_phase::restarting,
-            std::memory_order_acq_rel))
-        return;
-
-    if (SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
-
-    if (SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)
-    {
-        // An unexpected additional owner kept the audio subsystem alive.
-        // Restore our reference rather than quitting somebody else's.
-        SDL_InitSubSystem(SDL_INIT_AUDIO);
-        fprintf(stderr, "[Audio watchdog] audio subsystem still referenced; cannot restart\n");
-        audio_restart.store(audio_restart_phase::failed, std::memory_order_release);
-        return;
-    }
-
-    fprintf(stderr, "[Audio watchdog] SDL audio subsystem stopped; restarting\n");
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
-    {
-        fprintf(stderr, "[Audio watchdog] SDL audio subsystem restart failed: %s\n", SDL_GetError());
-        audio_restart.store(audio_restart_phase::failed, std::memory_order_release);
-        return;
-    }
-    fprintf(stderr, "[Audio watchdog] SDL audio subsystem restarted (%s)\n",
-        SDL_GetCurrentAudioDriver());
-    audio_restart.store(audio_restart_phase::ready, std::memory_order_release);
-}
-
-// Worker only. The subsystem result is published after all SDL
-// init/quit operations finish; opening the paused stream is thread-safe.
-static void apu_service_audio_reopen(host_audio_watchdog::time_point now)
-{
-    switch (audio_restart.load(std::memory_order_acquire))
-    {
-    case audio_restart_phase::requested:
-    case audio_restart_phase::restarting:
-        return; // still silent; discard this entire native block
-    case audio_restart_phase::ready:
-        audio_restart.store(audio_restart_phase::idle, std::memory_order_relaxed);
-        audio_reopen_pending = !apu_open_audio_device();
-        audio_watchdog.attempted(host_audio_watchdog::clock::now());
-        if (audio_reopen_pending)
-            fprintf(stderr, "[Audio watchdog] reopen failed: %s; retrying in 2 seconds\n", SDL_GetError());
-        else
-            fprintf(stderr, "[Audio watchdog] playback device reopened; all old PCM discarded, "
-                "priming from next native block\n");
-        return;
-    case audio_restart_phase::failed:
-        audio_restart.store(audio_restart_phase::idle, std::memory_order_relaxed);
-        audio_watchdog.attempted(now);
-        fprintf(stderr, "[Audio watchdog] retrying audio subsystem in 2 seconds\n");
-        return;
-    case audio_restart_phase::idle:
-        apu_reopen_audio_device(now, "retry");
-        return;
-    }
-}
-
 
 
 audio_register_set* audio_registers = (audio_register_set*)(memory + 0xFF10);
@@ -639,8 +382,13 @@ void apu_init()
 			sum * APU_SAMPLE_RATE, last };
 	}
 
+	SDL_AudioSpec spec = {};
+	spec.channels = 2;
+	spec.format = SDL_AUDIO_F32;
+	spec.freq = APU_SAMPLE_RATE;
 	apu_reset_queue_control();
-	if (!apu_open_audio_device())
+	apu_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, apu_playback_callback, NULL);
+	if (!apu_stream)
 	{
 		debug_log("APU Failed to create SDL audio stream\n");
 		return;
@@ -1430,12 +1178,6 @@ void apu_tick()
 
 void apu_shutdown()
 {
-    // Cancel an unserviced restart request; never wait for the main
-    // thread because it may already be joining this worker.
-    auto requested = audio_restart_phase::requested;
-    audio_restart.compare_exchange_strong(requested, audio_restart_phase::idle,
-        std::memory_order_acq_rel);
-    audio_reopen_pending = false;
 	apu_materialize_silent_noise();
 	SDL_DestroyAudioStream(apu_stream);
 	apu_stream = NULL;
@@ -1474,48 +1216,16 @@ void apu_on_frame_end()
 	memset(noise_sample_buffer, 0, sizeof(noise_sample_buffer));
 #endif
 
-    const unsigned frames = apu_out_sample_index / 2;
-    // Do not touch the clock or SDL backend in the no-device/headless
-    // path unless a previously working device is awaiting a retry.
-    if (!apu_stream && !audio_reopen_pending) return;
-    const auto now = host_audio_watchdog::clock::now();
-    if (frames && audio_reopen_pending)
-    {
-        apu_service_audio_reopen(now);
-        // Even a successful retry begins a new playback epoch. This
-        // native block was generated before the replacement was opened.
-        return;
-    }
     if (apu_stream && SDL_LockAudioStream(apu_stream))
     {
-        audio_watchdog.lock_succeeded();
-        if (frames && audio_playback_started)
-        {
-            const auto fault = audio_watchdog.observe(now, apu_audio_counts());
-            if (fault != host_audio_watchdog::fault::none && audio_watchdog.retry_due(now))
-            {
-                SDL_UnlockAudioStream(apu_stream);
-                apu_reopen_audio_device(now, apu_audio_fault_name(fault));
-                // Do not seed the new stream with the block that
-                // detected the old device's failure.
-                return;
-            }
-        }
-        if (frames && audio_playback_started)
-            audio_stall_recovery.trim(host_audio_stall_recovery::clock::now(), audio_stretch, frames);
+        const unsigned frames = apu_out_sample_index / 2;
         audio_stretch.produced(frames);
-        // The FIFO's length is not the age of its source material:
-        // catch-up may have omitted many newly produced blocks. Keep
-        // the APU's playback analysis position near current guest PCM,
-        // even if device pulls and queue sizes appear healthy.
-        const bool source_expired = audio_stretch.source_expired();
-        unsigned source_skipped = source_expired ? audio_stretch.trim_source_age() : 0;
         const double queued = audio_stretch.queue_seconds();
         const double reserve = audio_stretch.reserve_seconds();
         // Keep exactly the old catch-up splice behavior on the HOST
         // copy, but make the discard decision using the native FIFO.
         const bool discarded = !audio_stretch.can_push(frames) ||
-            (!source_expired && audio_pcm_recovery.should_discard(audio_playback_started,
+            (audio_pcm_recovery.should_discard(audio_playback_started,
                 queued, reserve) &&
                 (audio_stretch.measured_speed() >= 0.975 || queued > reserve + 0.020));
         bool submitted = false;
@@ -1526,55 +1236,21 @@ void apu_on_frame_end()
             const float* playback = audio_pcm_recovery.prepare(apu_out_samples,
                 frames, audio_splice_buffer, audio_splice_frames);
             submitted = audio_stretch.push(playback, frames);
-            if (submitted)
-            {
-                audio_pcm_recovery.submitted(playback, frames);
-                // If only the old look-ahead grain was resident before
-                // this push, it is now possible to retire more of it.
-                if (source_expired) source_skipped += audio_stretch.trim_source_age();
-            }
+            if (submitted) audio_pcm_recovery.submitted(playback, frames);
         }
 
         const double after = audio_stretch.queue_seconds();
         const bool prime = !audio_playback_started &&
             audio_stretch.queued_frames() >= host_audio_stretch::prime_frames;
-        const bool resume_now = prime && (!audio_resume_failed || audio_watchdog.retry_due(now));
-        if (resume_now)
-            audio_stall_recovery.start(host_audio_stall_recovery::clock::now(), audio_stretch.output_frames());
-        // Report once when a stalled consumer catches up, not every PCM
-        // block, and never print while holding the audio thread's lock.
-        uint64_t recovered_skips = 0;
-        if (!audio_stall_recovery.active() && audio_stall_recovery.skipped_frames() > audio_reported_skips)
-        {
-            recovered_skips = audio_stall_recovery.skipped_frames() - audio_reported_skips;
-            audio_reported_skips = audio_stall_recovery.skipped_frames();
-        }
         SDL_UnlockAudioStream(apu_stream);
-        const bool first_source_skip = source_skipped && !audio_source_skipped;
-        audio_source_skipped += source_skipped;
-        if (first_source_skip)
-            fprintf(stderr, "[Audio timeline] guest source age limit exceeded; skipping stale retained PCM\n");
-        if (recovered_skips)
-            fprintf(stderr, "[Audio latency] skipped %.2f ms of stale PCM during consumer stall\n",
-                1000.0 * recovered_skips / APU_SAMPLE_RATE);
 
         // Never pause/re-prime an already-running device during a
         // slowdown. The independent consumer keeps producing sound.
-        if (resume_now)
+        if (prime)
         {
             if (SDL_ResumeAudioStreamDevice(apu_stream))
-            {
                 audio_playback_started = true;
-                audio_resume_failed = false;
-                audio_watchdog.started(host_audio_watchdog::clock::now(), apu_audio_counts());
-            }
-            else
-            {
-                if (!audio_resume_failed)
-                    fprintf(stderr, "[Audio watchdog] playback resume failed: %s\n", SDL_GetError());
-                audio_resume_failed = true;
-                // Reopen outside the lock, after the diagnostics below.
-            }
+            else printf("APU PLAYBACK RESUME FAILED: %s\n", SDL_GetError());
         }
 
 #if CORE_TIMING_DEBUG
@@ -1595,37 +1271,14 @@ void apu_on_frame_end()
             report_counter = 0;
             if (SDL_LockAudioStream(apu_stream))
             {
-                const auto counts = apu_audio_counts();
-                const int sdl_bytes = SDL_GetAudioStreamQueued(apu_stream);
-                printf("AUDIO: input %.2f ms | producer %.4fx | tempo %.4fx | pitch 1.0x | held %llu "
-                    "| good %u buffered %u bad %u | put errors %u | length mismatches %u | queue errors %u "
-                    "| last requested %u accepted %d bytes | skipped %.2f ms | trimming %d "
-                    "| source age %.2f ms | rendered source age %.2f ms | source skips %.2f ms | SDL input %.2f ms\n",
+                printf("AUDIO: input %.2f ms | producer %.4fx | tempo %.4fx | pitch 1.0x | held %llu\n",
                     audio_stretch.queue_seconds() * 1000.0,
                     audio_stretch.measured_speed(), audio_stretch.tempo(),
-                    (unsigned long long)audio_stretch.held_grains(),
-                    counts.good, counts.buffered, counts.bad, counts.put_failures,
-                    counts.length_mismatches, counts.queue_failures,
-                    audio_device_last_expected.load(std::memory_order_relaxed),
-                    audio_device_last_accepted.load(std::memory_order_relaxed),
-                    1000.0 * audio_stall_recovery.skipped_frames() / APU_SAMPLE_RATE,
-                    int(audio_stall_recovery.active()),
-                    1000.0 * audio_stretch.source_age_frames() / APU_SAMPLE_RATE,
-                    audio_stretch.has_rendered_source() ? 1000.0 * audio_stretch.rendered_source_age() / APU_SAMPLE_RATE : -1.0,
-                    1000.0 * audio_source_skipped / APU_SAMPLE_RATE,
-                    sdl_bytes < 0 ? -1.0 : 1000.0 * sdl_bytes / audio_queue_bytes_per_second);
+                    (unsigned long long)audio_stretch.held_grains());
                 SDL_UnlockAudioStream(apu_stream);
             }
         }
 #endif
-        if (audio_resume_failed && audio_watchdog.retry_due(now))
-            apu_reopen_audio_device(now, "playback resume failed");
-    }
-    else if (apu_stream && frames)
-    {
-        const auto fault = audio_watchdog.lock_failed(now);
-        if (fault != host_audio_watchdog::fault::none)
-            apu_reopen_audio_device(now, apu_audio_fault_name(fault));
     }
 }
 

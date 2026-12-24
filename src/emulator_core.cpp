@@ -548,7 +548,6 @@ void core_present()
     static bool presenting = false;
     if (presenting || core_quitting()) return;
     presenting = true;
-    apu_host_service_audio_restart();
     core_service_gamepads();
     const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed);
     ppu_present_frame(redraw);

@@ -21,10 +21,6 @@ public:
     static constexpr unsigned prime_frames = 3200; // 4 native PCM blocks
     static constexpr double normal_reserve = 0.050;
     static constexpr double adaptive_reserve = 0.070;
-    // The ring coordinate excludes omitted PCM. Source age must instead
-    // use the actual emulated sample coordinate, including omissions.
-    static constexpr unsigned max_source_age = sample_rate * 150 / 1000;
-    static constexpr unsigned target_source_age = sample_rate * 80 / 1000;
 
     void reset() { *this = {}; }
 
@@ -45,70 +41,8 @@ public:
         const unsigned first = std::min(frames, capacity - at);
         std::memcpy(input_ + 2 * at, pcm, first * 2 * sizeof(float));
         std::memcpy(input_, pcm + 2 * first, (frames - first) * 2 * sizeof(float));
-        // produced(frames) precedes push(), even when intervening
-        // native blocks were omitted. A tag is one native sample frame,
-        // not an SDL output frame or a position in the compact FIFO.
-        const uint64_t source_start = native_frames_ - frames;
-        for (unsigned i = 0; i < first; ++i)
-            source_position_[at + i] = source_start + i;
-        for (unsigned i = first; i < frames; ++i)
-            source_position_[i - first] = source_start + i;
         write_ += frames;
         return true;
-    }
-
-    // Explicit host-device latency recovery only. Retire the oldest
-    // unplayed input while preserving one complete grain of look-ahead.
-    // Keep an already rendered partial hop and the overlap tail: the
-    // next ordinary WSOLA hop naturally crossfades into the new position.
-    // Neither native production nor physical output counters advance.
-    unsigned discard_stale(unsigned frames)
-    {
-        const unsigned available = unsigned(std::max(0.0, queued_frames() - grain));
-        const unsigned n = std::min(frames, available);
-        cursor_ += n;
-        return n;
-    }
-
-    // Age of the next analysis position in the guest PCM timeline.
-    // The same number of retained frames can represent very different
-    // spans of emulated time when fresh blocks have been dropped.
-    uint64_t source_age_frames() const
-    {
-        if (write_ == 0 || cursor_ >= double(write_)) return 0;
-        return source_age_at(uint64_t(cursor_));
-    }
-
-    bool source_expired() const { return source_age_frames() > max_source_age; }
-
-    // Only intervene on an actual source-time overrun. Normally WSOLA
-    // and the selective catch-up splice are unchanged. Keep one grain
-    // of look-ahead; the usual overlap blends a jump into recent PCM.
-    unsigned trim_source_age()
-    {
-        if (!source_expired() || write_ < grain) return 0;
-        const uint64_t first = uint64_t(cursor_);
-        const uint64_t latest = write_ - grain;
-        if (first >= latest) return 0;
-        uint64_t lo = first, hi = latest;
-        while (lo < hi)
-        {
-            const uint64_t mid = lo + (hi - lo) / 2;
-            if (source_age_at(mid) > target_source_age) lo = mid + 1;
-            else hi = mid;
-        }
-        // Never move backwards or alter native/output frame counts.
-        const auto count = unsigned(std::max(0.0, double(lo) - cursor_));
-        cursor_ = std::max(cursor_, double(lo));
-        return count;
-    }
-
-    // Last chosen source sample handed to the device (before device
-    // buffering). A WSOLA overlap may also contain the preceding tail.
-    bool has_rendered_source() const { return rendered_source_ != no_source; }
-    uint64_t rendered_source_age() const
-    {
-        return has_rendered_source() ? native_frames_ - rendered_source_ : 0;
     }
 
     double queued_frames() const { return std::max(0.0, double(write_) - cursor_); }
@@ -133,7 +67,6 @@ public:
             if (pending_at_ == hop) make_hop();
             const unsigned n = std::min(frames, hop - pending_at_);
             std::memcpy(output, pending_ + 2 * pending_at_, n * 2 * sizeof(float));
-            rendered_source_ = pending_sources_[pending_at_ + n - 1];
             output += 2 * n;
             pending_at_ += n;
             output_frames_ += n;
@@ -146,10 +79,6 @@ private:
     // ideal analysis position; MATCH SEARCH OFFSETS NEVER accumulate
     // into it, which keeps the average tempo tied to actual production.
     float input_[capacity * 2]{};
-    uint64_t source_position_[capacity]{};
-    static constexpr uint64_t no_source = UINT64_MAX;
-    uint64_t pending_sources_[hop]{};
-    uint64_t rendered_source_ = no_source;
     float tail_[hop * 2]{};
     float pending_[hop * 2]{};
     uint64_t write_ = 0, native_frames_ = 0, output_frames_ = 0;
@@ -166,11 +95,6 @@ private:
     static double clamp(double x, double lo, double hi)
     {
         return x < lo ? lo : (x > hi ? hi : x);
-    }
-
-    uint64_t source_age_at(uint64_t frame) const
-    {
-        return native_frames_ - source_position_[frame & (capacity - 1)];
     }
 
     const float* sample(uint64_t frame) const
@@ -293,7 +217,6 @@ private:
         {
             // Device is normally started only after prime_frames.
             std::fill(pending_, pending_ + 2 * hop, 0.0f);
-            std::fill(pending_sources_, pending_sources_ + hop, no_source);
             return;
         }
         update_rate();
@@ -323,7 +246,6 @@ private:
         for (unsigned i = 0; i < hop; ++i)
         {
             const auto* p = sample(start + i);
-            pending_sources_[i] = source_position_[(start + i) & (capacity - 1)];
             if (direct)
             {
                 pending_[2*i] = p[0];
