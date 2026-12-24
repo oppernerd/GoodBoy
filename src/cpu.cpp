@@ -124,7 +124,23 @@ static inline uint8_t cpu_execute_read_mcycle(
 		addr, kind, cpu_early_ppu_write_phase);
     const clock_position sample = plan.sample.offset(prefix_clocks);
     uint8_t value = 0;
-    if (plan.drive_aperture || plan.discharge_mask)
+    // In CGB double speed a data read can overlap the dot which
+    // closes VRAM access. Retain the pre-PPU sample if the gate closes
+    // during the final CPU T-clock; otherwise use the usual final sample.
+    if (kind == cpu_bus_read_kind::data && addr >= 0x8000 && addr < 0xA000 &&
+        cgb_clock.native_mode && cgb_clock.double_speed) [[unlikely]]
+    {
+        bool early_available = false;
+        uint8_t early = 0;
+        clock_execute_at(sample.clock, { sample.clock, clock_phase::after_timer }, [&]() {
+            early_available = !ppu_vram_read_blocked();
+            if (early_available)
+                early = memory_bus_read(addr);
+        });
+        value = ppu_vram_read_blocked() && early_available
+            ? early : cpu_sample_read<kind>(addr);
+    }
+    else if (plan.drive_aperture || plan.discharge_mask)
         value = memory_bus_execute_read_aperture(addr, plan, prefix_clocks,
             [&]() { return cpu_sample_read<kind>(addr); });
     else
@@ -298,8 +314,17 @@ static inline uint8_t cpu_pending_interrupt_pins()
 
 static uint8_t cpu_sample_halt_wake(uint8_t remaining)
 {
-    cpu_mcycle_window window(cpu_machine_cycle_clocks - remaining);
     uint8_t request = 0;
+    // In CGB double speed the HALT wake latch observes the request
+    // before the coincident PPU step. The final T-clock still completes.
+    if (cgb_clock.native_mode && cgb_clock.double_speed && remaining) [[unlikely]]
+    {
+        clock_execute_at(remaining, { remaining, clock_phase::after_timer }, [&]() {
+            request = cpu_pending_interrupt_pins();
+        });
+        return request;
+    }
+    cpu_mcycle_window window(cpu_machine_cycle_clocks - remaining);
     window.sample_at(cpu_halt_sample_clock, [&]() { request = cpu_pending_interrupt_pins(); });
     return request;
 }

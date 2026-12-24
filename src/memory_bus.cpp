@@ -267,11 +267,15 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 		return true;
 	}
 
-	// IF is latched one clock before the cycle completes. Peripheral
-	// requests asserted on the final clock survive this CPU write.
+	// DMG and CGB normal speed latch IF one clock before completion.
+	// In native CGB double speed the write follows the final peripheral
+	// step, so a coincident request can be cleared by the CPU write.
 	if (addr == ADDR_IO_IF)
 	{
-		plan = cpu_bus_write_plan::commit({ 3 }, value);
+        if (cgb_clock.native_mode && cgb_clock.double_speed)
+            plan = cpu_bus_write_plan::commit({ 4 }, value);
+        else
+		    plan = cpu_bus_write_plan::commit({ 3 }, value);
 		return true;
 	}
 
@@ -378,6 +382,9 @@ uint8_t memory_bus_read(
 
 		case 0xFF41:
 			return ppu_read_stat();
+
+        case 0xFF44:
+            return cgb_clock.native_mode ? ppu_read_ly() : memory[addr];
 
 		default:
 			if (addr >= 0xFF4C && addr <= 0xFF7F)

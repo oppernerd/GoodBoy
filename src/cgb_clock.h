@@ -31,7 +31,9 @@ struct cgb_clock_domains
     {
         if (!native_mode || !armed || cpu_held()) return false;
         stage = cgb_speed_stage::settling;
-        remaining_cpu_clocks = 2; // provisional short gate in old-speed units
+        // The short clock-selection gate is measured in old-speed T-clocks.
+        // The long CPU hold below is measured in new-speed T-clocks.
+        remaining_cpu_clocks = double_speed ? 8 : 7;
         return true;
     }
     uint8_t hold_slice() const

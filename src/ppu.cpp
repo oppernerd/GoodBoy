@@ -1216,6 +1216,26 @@ static uint8_t ppu_mode_next_vertical()
     return ppu_final_vblank_line ? 0 : uint8_t(ppu_lcd_registers->ly + 1);
 }
 
+// CGB CPU-visible LY readout precedes the raster counter boundary.
+// Observe the readout aperture without advancing LY, LYC or the PPU.
+uint8_t ppu_read_ly()
+{
+    const uint8_t ly = ppu_lcd_registers->ly;
+    if (!cgb_clock.native_mode || !(ppu_lcd_registers->control & 0x80) ||
+        ppu_final_vblank_line)
+        return ly;
+
+    const int half_dot = 2 * ppu_scanline_dot + cgb_clock.dot_phase;
+    const int remaining = 2 * int(ppu_mode_line_end()) - half_dot;
+    if (remaining <= 2)
+        return uint8_t(ly + 1);
+    // The normal-speed read aperture can observe the intermediate
+    // cleared bits during the ripple. Do not apply it in double speed.
+    if (!cgb_clock.double_speed && remaining == 4)
+        return uint8_t(ly & (ly + 1));
+    return ly;
+}
+
 // An explicit SRAM read strobe is needed only if a parser ownership
 // handoff can occur during the M-cycle. Keep the existing CPU sample
 // policy for other reads, including DMA startup/retained-opcode windows.
@@ -2071,6 +2091,14 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 	// The PPU sees this pulse for one real T-cycle before the data latches.
 	if (addr == 0xFF41)
 	{
+        // CGB hardware has no DMG all-high STAT write pulse, including
+        // monochrome compatibility mode. Commit the enables at T4.
+        if (hardware_is_cgb())
+        {
+            plan = cpu_bus_write_plan::commit({ 4 }, value);
+            return true;
+        }
+
 		// The real enable data is already transparent at the local
         // H/STAT evaluation edge of T3. Keep the transient all-high
         // aperture at T2, then commit the data before this PPU step.
