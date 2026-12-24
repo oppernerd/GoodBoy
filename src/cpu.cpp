@@ -100,6 +100,15 @@ static void cpu_wait_vram_dma_at_boundary()
     cpu_wait_vram_dma();
 }
 
+// A native normal-speed HBlank request is acknowledged at instruction
+// retirement. A data/operand cycle already issued by the decoder is not
+// reissued after DMA. Double speed retains its earlier per-cycle grants.
+void cpu_wait_vram_dma_mid_instruction()
+{
+    if (cgb_clock.double_speed)
+        cpu_wait_vram_dma();
+}
+
 void cpu_flush_pending_clocks()
 {
 	const uint8_t clocks = cpu_take_fetch_tail();
@@ -109,7 +118,7 @@ void cpu_flush_pending_clocks()
     if (cgb_vram_dma_request) [[unlikely]]
     {
         if (!clocks || !cgb_vram_dma_request_during_fetch_tail(clocks))
-            cpu_wait_vram_dma();
+            cpu_wait_vram_dma_mid_instruction();
     }
 }
 
@@ -130,18 +139,6 @@ static inline uint8_t cpu_execute_read_mcycle(
 {
 	cpu_flush_pending_clocks();
 
-    // A normal-speed data read samples the raster grant at the
-    // bus handoff, before issuing its data M-cycle. An operand or
-    // an already-issued write retains its existing bus aperture.
-    if constexpr (kind == cpu_bus_read_kind::data)
-    {
-        if (cgb_vram_dma_pending_edge && !cgb_clock.double_speed) [[unlikely]]
-        {
-            cgb_vram_dma_capture_request();
-            cpu_wait_vram_dma();
-        }
-    }
-
 	if (kind == cpu_bus_read_kind::pc_operand)
 		addr = cpu_registers.pc;
 
@@ -156,7 +153,7 @@ static inline uint8_t cpu_execute_read_mcycle(
         if (cgb_clock.native_mode)
         {
             cpu_advance_mcycles(mcycles - 1);
-            if (cgb_vram_dma_request) cpu_wait_vram_dma();
+            if (cgb_vram_dma_request) cpu_wait_vram_dma_mid_instruction();
             prefix_clocks = 0;
         }
 		else if (kind == cpu_bus_read_kind::data || oam)
@@ -179,15 +176,17 @@ static inline uint8_t cpu_execute_read_mcycle(
 		addr, kind, cpu_early_ppu_write_phase);
     const clock_position sample = plan.sample.offset(prefix_clocks);
     uint8_t value = 0;
-    // In CGB double speed a data read can overlap the dot which
-    // closes VRAM access. Retain the pre-PPU sample if the gate closes
-    // during the final CPU T-clock; otherwise use the usual final sample.
+    // The VRAM data bus can already be driven when the renderer closes
+    // access. Retain that observation through T4. At normal speed the
+    // aperture opens at T2; at double speed it opens on the final T-clock.
+    // The final sample still handles opening gates and bus conflicts.
     if (kind == cpu_bus_read_kind::data && addr >= 0x8000 && addr < 0xA000 &&
-        cgb_clock.native_mode && cgb_clock.double_speed) [[unlikely]]
+        cgb_clock.native_mode) [[unlikely]]
     {
         bool early_available = false;
         uint8_t early = 0;
-        clock_execute_at(sample.clock, { sample.clock, clock_phase::after_timer }, [&]() {
+        const uint8_t aperture = cgb_clock.double_speed ? sample.clock : uint8_t(sample.clock - 2);
+        clock_execute_at(sample.clock, { aperture, clock_phase::after_timer }, [&]() {
             early_available = !ppu_vram_read_blocked();
             if (early_available)
                 early = memory_bus_read(addr);
@@ -374,11 +373,15 @@ static inline uint8_t cpu_pending_interrupt_pins()
 static uint8_t cpu_sample_halt_wake(uint8_t remaining)
 {
     uint8_t request = 0;
-    // In CGB double speed the HALT wake latch observes the request
-    // before the coincident PPU step. The final T-clock still completes.
-    if (cgb_clock.native_mode && cgb_clock.double_speed && remaining) [[unlikely]]
+    // Native CGB observes the wake latch before a coincident PPU step.
+    // With the CPU already halted, normal speed closes the request
+    // aperture at T3 rather than T4. Always complete the M-cycle;
+    // the original DS sample remains unchanged.
+    if (cgb_clock.native_mode && remaining) [[unlikely]]
     {
-        clock_execute_at(remaining, { remaining, clock_phase::after_timer }, [&]() {
+        const uint8_t aperture = uint8_t(remaining -
+            (!cgb_clock.double_speed && remaining == cpu_machine_cycle_clocks));
+        clock_execute_at(remaining, { aperture, clock_phase::after_timer }, [&]() {
             request = cpu_pending_interrupt_pins();
         });
         return request;
@@ -875,8 +878,8 @@ void cpu_stop()
         const uint8_t tail = cpu_take_fetch_tail();
         if (tail) core_advance_cpu_clocks(tail);
         cgb_vram_dma_capture_request();
-        if (cgb_vram_dma_request && !cgb_clock.double_speed)
-            cpu_wait_vram_dma();
+        // A coincident normal-speed raster request belongs to the
+        // STOP handoff, not to an ordinary running-CPU grant.
         operand = memory_bus_read(cpu_registers.pc++);
     }
     else

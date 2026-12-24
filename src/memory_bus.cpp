@@ -288,6 +288,16 @@ static inline void memory_bus_set_mapping_latch(T& latch, U value)
 bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	cpu_bus_write_plan& plan)
 {
+    // A normal-speed FF55 cancel closes the enable latch at the
+    // issued bus aperture. A raster request already latched remains
+    // eligible for retirement's grant. Writing a new GDMA request
+    // here still cannot grant until the instruction retires.
+    if (addr == 0xFF55 && cgb_clock.native_mode &&
+        !cgb_clock.double_speed && !(value & 0x80))
+    {
+        plan = cpu_bus_write_plan::commit({ 0 }, value);
+        return true;
+    }
     // Native double-speed FF55 commits before the coincident DMA grant.
     if (addr == 0xFF55 && cgb_clock.native_mode && cgb_clock.double_speed)
     {

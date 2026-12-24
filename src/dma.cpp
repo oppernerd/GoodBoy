@@ -283,16 +283,13 @@ static constexpr unsigned hdma_sleep_margin = 3;
 static constexpr unsigned hdma_double_wake_margin = 1;
 static constexpr unsigned hdma_startup_double_sleep_margin = 1;
 static constexpr unsigned hdma_grant_delay = 2;
-static constexpr unsigned hdma_switch_window = 4;
-static constexpr unsigned hdma_enable_margin = 7;
-static constexpr unsigned hdma_enable_margin_ds = 3;
+static constexpr unsigned hdma_enable_margin = 3;
 extern uint8_t cpu_halt_count;
 namespace
 {
     // DMA request/acknowledge aperture, independent of STAT's CPU-visible mode.
     // These are CGB-C timing measurements inferred from the hardware tests,
     // not yet a transistor-level model of the arbitration circuit.
-    constexpr unsigned gdma_extra = 4;
     struct vram_dma_state
     {
         uint16_t source = 0;
@@ -315,7 +312,6 @@ namespace
         bool block_transfer = false;
         bool pending_hblank = false;
         bool oam_write_pending = false;
-        uint64_t sleep_dot = 0;
         uint64_t request_cpu_edge = 0;
     } vdma;
 }
@@ -340,7 +336,7 @@ static bool vram_dma_hblank_period(hdma_aperture aperture = hdma_aperture::ordin
 {
     unsigned margin = hdma_sleep_margin;
     if (aperture == hdma_aperture::enable_write)
-        margin = cgb_clock.double_speed ? hdma_enable_margin_ds : hdma_enable_margin;
+        margin = hdma_enable_margin;
     else if (cgb_clock.double_speed)
     {
         // HALT release and the LCD-start raster origin have a distinct
@@ -409,8 +405,11 @@ void cgb_vram_dma_cpu_sleep()
     if (!cgb_clock.cpu_held())
         cgb_vram_dma_capture_request();
     vdma.hblank_at_sleep = vram_dma_hblank_period(hdma_aperture::sleep);
-    vdma.switch_request = false;
-    vdma.sleep_dot = cgb_clock.dot_edges;
+    // If STOP closes the CPU clock with the raster request already
+    // latched, keep that request through the speed selector. A later
+    // HBlank edge during settling is not a request from the old CPU.
+    vdma.switch_request = cgb_clock.stage == cgb_speed_stage::settling &&
+        !cgb_clock.double_speed && cgb_vram_dma_request;
 }
 
 void cgb_vram_dma_cpu_wake()
@@ -438,11 +437,8 @@ void cgb_vram_dma_write(uint16_t addr, uint8_t value)
         vdma.blocks = (value & 0x7F) + 1;
         if (vdma.hblank && !(value & 0x80))
         {
-            // Normal speed: sample the raster request before clearing
-            // HDMA enable. Cancellation cannot erase a latched block.
-            // Double-speed FF55 already commits at its earlier T3 phase.
-            if (!cgb_clock.double_speed)
-                cgb_vram_dma_capture_request();
+            // The CPU's write aperture and raster request latch are
+            // independent. Cancellation cannot erase a latched block.
             // Cancellation is not a request for a general transfer.
             vdma.hblank = false;
             if (!cgb_vram_dma_request)
@@ -490,9 +486,8 @@ void cgb_vram_dma_begin()
     vdma.release = false;
     // Two-dot startup, then one byte per two dots. Normal-speed
     // release adds two dots; double-speed release needs no extra dots.
-    // General DMA at normal speed also holds a four-dot request/acknowledge
-    // cycle (as resolved by the gdma_cycles_* STAT timing probes).
-    vdma.next_dot = cgb_clock.dot_edges + 2 + (!cgb_clock.double_speed ? (vdma.block_transfer ? 0 : gdma_extra) : 0);
+    // GDMA and HDMA share the same transfer setup.
+    vdma.next_dot = cgb_clock.dot_edges + 2;
 }
 
 // If the VRAM DMA source is selected, the OAM controller still
@@ -541,15 +536,9 @@ void cgb_vram_dma_dot()
                 final_double_byte;
             if (cgb_vram_dma_running && !releasing)
                 cgb_vram_dma_pending_edge = false;
-            else if (vdma.hblank && cgb_clock.stage == cgb_speed_stage::settling &&
-                !cgb_clock.double_speed && cgb_clock.dot_edges - vdma.sleep_dot <= unsigned(hdma_switch_window))
-            {
-                vdma.switch_request = true;
-                vram_dma_request_hblank();
-                cgb_vram_dma_pending_edge = false;
-            }
+
         }
-        if (cgb_vram_dma_pending_edge && cgb_clock.dot_edges >= vdma.hblank_dot + hdma_grant_delay)
+        if (cgb_vram_dma_pending_edge && cgb_clock.dot_edges >= vdma.hblank_dot + (cgb_clock.double_speed ? hdma_grant_delay : 0))
         {
             cgb_vram_dma_pending_edge = false;
             if (vdma.hblank && cpu_halt_count == 0)

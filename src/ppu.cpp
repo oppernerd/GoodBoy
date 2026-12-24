@@ -93,6 +93,7 @@ enum class ppu_mode_event : uint8_t
     hreset_fall,
     nype_rise,
     mode3_release,
+    cgb_mode0_irq,
     count
 };
 
@@ -277,6 +278,29 @@ struct cgb_palette_ram
 };
 static cgb_palette_ram cgb_bg_palette, cgb_obj_palette;
 static uint64_t cgb_palette_release_at = 0;
+
+// The LCD oscillator's reset phase is established by LCDC enable,
+// not subsequent KEY1 changes. The CGB double-speed CPU can sample
+// the Mode 3 readout on the very dot that releases the render bus.
+// When the LCD was started in double speed, retain the CPU-facing
+// mode-3/VRAM gate across that coincident master edge. The renderer,
+// OAM mux and HDMA request continue to observe their original pins.
+// The Mode 0 IRQ source has its own preceding, one-dot handoff.
+static bool cgb_lcd_started_double_speed = false;
+static uint64_t cgb_render_cpu_hold_until = 0;
+static bool cgb_mode0_irq_ready = false;
+
+static inline bool cgb_render_cpu_hold()
+{
+    return cgb_clock.native_mode && cgb_clock.double_speed &&
+        cgb_clock.master_ticks < cgb_render_cpu_hold_until &&
+        (ppu_lcd_registers->control & 0x80);
+}
+
+static inline bool cgb_delays_mode0_irq()
+{
+    return cgb_lcd_started_double_speed && cgb_clock.double_speed;
+}
 static uint8_t cgb_opri = 0; // post-boot arbitration is locked to OAM index
 static uint8_t cgb_bg_attributes = 0, cgb_saved_bg_attributes = 0;
 uint8_t sprite_palette_0[4] = { 0, 1, 2, 3 };
@@ -1074,6 +1098,9 @@ void ppu_reset()
     ppu_quiet_span.invalidate();
     dmg_modes = {}; // post-boot physical VBlank, mode1 set
     const bool cgb_boot = hardware_is_cgb();
+    cgb_lcd_started_double_speed = false; // boot finishes at normal speed
+    cgb_render_cpu_hold_until = 0;
+    cgb_mode0_irq_ready = false;
     dmg_modes.vbl = cgb_boot; // CGB starts on physical scanline 144
     ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
@@ -1189,6 +1216,8 @@ static void ppu_begin_ly_compare()
 
 uint8_t ppu_read_stat()
 {
+    if (!dmg_modes.mode3 && cgb_render_cpu_hold())
+        return (ppu_lcd_registers->status & 0xFC) | 0x83;
     return (ppu_lcd_registers->status & 0xFC) | dmg_modes.read_mode() | 0x80;
 }
 
@@ -1230,8 +1259,14 @@ static inline ppu_bus_gates ppu_decode_bus_gates()
     };
 }
 
-bool ppu_vram_read_blocked() { return ppu_decode_bus_gates().vram_read; }
-bool ppu_vram_write_blocked() { return ppu_decode_bus_gates().vram_write; }
+bool ppu_vram_read_blocked()
+{
+    return ppu_decode_bus_gates().vram_read || cgb_render_cpu_hold();
+}
+bool ppu_vram_write_blocked()
+{
+    return ppu_decode_bus_gates().vram_write || cgb_render_cpu_hold();
+}
 
 // The palette port has a distinct sampling aperture from VRAM. It
 // remains accessible during the initial render dots and retains the
@@ -1244,11 +1279,17 @@ static inline bool ppu_cgb_palette_blocked()
         return ppu_scanline_dot >= (cgb_clock.double_speed ? 82 : 84);
     return cgb_clock.master_ticks < cgb_palette_release_at;
 }
-static inline void ppu_cgb_palette_release()
+static inline void ppu_cgb_render_release(bool falling)
 {
     if (cgb_clock.native_mode)
+    {
         cgb_palette_release_at = cgb_clock.master_ticks +
             (cgb_clock.double_speed ? 4 : 8);
+        // The shortened startup line may notify palette release again
+        // at final pixel retirement. Do not retrigger a closed CPU gate.
+        if (falling && cgb_clock.double_speed && cgb_lcd_started_double_speed)
+            cgb_render_cpu_hold_until = cgb_clock.master_ticks + 1;
+    }
 }
 uint8_t ppu_read_cgb_color_register(uint16_t addr)
 {
@@ -1425,6 +1466,14 @@ static uint8_t ppu_mode_next_vertical()
 uint8_t ppu_read_ly()
 {
     const uint8_t ly = ppu_lcd_registers->ly;
+    // At double speed the final-VBlank CPU read aperture still
+    // sees 153 on dot 4, although the renderer's LY is already zero.
+    // The following dot closes this readout interval. Leave the
+    // vertical counter, comparator and STAT interrupt clocks alone.
+    if (cgb_clock.native_mode && cgb_clock.double_speed &&
+        (ppu_lcd_registers->control & 0x80) && ppu_final_vblank_line &&
+        ppu_scanline_dot == 4)
+        return 153;
     if (!cgb_clock.native_mode || !(ppu_lcd_registers->control & 0x80) ||
         ppu_final_vblank_line)
         return ly;
@@ -1630,6 +1679,11 @@ static void ppu_advance_mode_signals()
 {
     const auto due = dmg_modes.events.advance();
     bool changed = false;
+    if (due[ppu_mode_event::cgb_mode0_irq])
+    {
+        cgb_mode0_irq_ready = true;
+        changed = true;
+    }
     if (due[ppu_mode_event::vclk_end])
     {
         dmg_modes.vclk = false;
@@ -1671,8 +1725,9 @@ static void ppu_advance_mode_signals()
         ppu_clocks.bus.release_data[0] = memory[addr];
         ppu_clocks.bus.release_data[1] = memory[addr + 1];
         ppu_clocks.bus.release_read_latched = true;
+        const bool falling = dmg_modes.mode3;
         dmg_modes.mode3 = false;
-        ppu_cgb_palette_release();
+        ppu_cgb_render_release(falling);
     }
     // STOP_OAM_PARSING releases BESU and sets XYMU. Native startup
     // rise is ~78.47T from LCD enable; ordinary rise ~79.03T from
@@ -2169,7 +2224,24 @@ void ppu_check_stat_signal()
     }
 
     uint8_t sources = 0;
-    if (dmg_modes.mode0_pin()) sources |= 0x08;
+    if (dmg_modes.mode0_pin())
+    {
+        // Raw WODU is earlier than the CPU-facing STAT source in this
+        // LCD clock-reset phase. Commit a real source edge on the next
+        // dot, not a delayed IF write. Other enabled sources can keep
+        // the combined STAT wire high throughout the handoff.
+        if (!cgb_delays_mode0_irq() || cgb_mode0_irq_ready ||
+            (ppu_clocks.source_pins & 0x08))
+            sources |= 0x08;
+        else if (!dmg_modes.events.pending(ppu_mode_event::cgb_mode0_irq))
+            dmg_modes.events.schedule(ppu_mode_event::cgb_mode0_irq, 1);
+    }
+    else if (cgb_lcd_started_double_speed)
+    {
+        cgb_mode0_irq_ready = false;
+        if (dmg_modes.events.pending(ppu_mode_event::cgb_mode0_irq))
+            dmg_modes.events.cancel(ppu_mode_event::cgb_mode0_irq);
+    }
     if (dmg_modes.mode1) sources |= 0x10;
     if (dmg_modes.oam_irq_pin()) sources |= 0x20;
 
@@ -2586,6 +2658,9 @@ void ppu_on_lcd_control_write(const uint8_t value)
     ppu_clocks.obj_enable_rise.clear();
     cgb_lyc_irq_release_at = 0;
     cgb_palette_release_at = 0;
+    cgb_render_cpu_hold_until = 0;
+    cgb_mode0_irq_ready = false;
+    cgb_lcd_started_double_speed = false;
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
     ppu_window_select_request.clear();
@@ -2619,6 +2694,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	// LCD enabled. The local hclk divider starts on LCD reset release.
 	ppu_clocks.hclk_reset_phase = ppu_hclk_phase();
 	ppu_first_frame_after_lcd_enable = true;
+    cgb_lcd_started_double_speed = cgb_clock.native_mode && cgb_clock.double_speed;
 
 	// Restart coincidence comparison.
 	// Preserve the previous STAT line for edge detection.
@@ -3873,8 +3949,9 @@ static void ppu_retire_exceptional_pixel(bool write_aperture)
         // XYMU. Quantize the ~0.45T separation onto the following tick.
         if (ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0)
         {
+            const bool falling = dmg_modes.mode3;
             dmg_modes.mode3 = false;
-            ppu_cgb_palette_release();
+            ppu_cgb_render_release(falling);
         }
         else if (dmg_modes.mode3 && !dmg_modes.events.pending(ppu_mode_event::mode3_release))
             dmg_modes.events.schedule(ppu_mode_event::mode3_release, 1);

@@ -14,6 +14,7 @@
 static constexpr uint8_t cpu_machine_cycle_clocks = 4;
 void cpu_flush_pending_clocks();
 void cpu_wait_vram_dma();
+void cpu_wait_vram_dma_mid_instruction();
 uint8_t cpu_read_pc_mcycle(const uint8_t mcycles = 1);
 void cpu_idu_mcycle(const uint16_t addr);
 
@@ -26,7 +27,7 @@ static inline void cpu_advance_mcycles(const uint8_t mcycles = 1)
     {
         for (uint8_t i = 0; i < mcycles; ++i)
         {
-            if (i && cgb_vram_dma_request) cpu_wait_vram_dma();
+            if (i && cgb_vram_dma_request) cpu_wait_vram_dma_mid_instruction();
             core_advance_cpu_clocks(cpu_machine_cycle_clocks);
         }
     }
