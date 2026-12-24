@@ -670,7 +670,7 @@ void core_start()
     memory[ADDR_IO_IF] = 0x01;
     cgb_clock.reset(hardware_is_cgb() && cartridge_supports_cgb(cartridge_header->cgb_flag));
     if (hardware_is_cgb())
-        std::fprintf(stderr, "[CGB] clock foundation; rendering, banking, HDMA and BGB link are incomplete\n");
+        std::fprintf(stderr, "[CGB] native RGB555 rendering and VRAM banking; WRAM banking, HDMA and BGB link remain incomplete\n");
     joypad_init();
     serial_init();
     dma_init();

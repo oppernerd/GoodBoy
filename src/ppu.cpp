@@ -248,6 +248,37 @@ static inline uint8_t ppu_hclk_phase()
 }
 static constexpr bool clock_lyc_source = true;
 uint8_t frame_pixels[LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT];
+// The DMG shade buffer is unchanged; native CGB retains the full 15-bit LCD color.
+uint16_t cgb_frame_pixels[LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT];
+struct cgb_palette_ram
+{
+    uint8_t bytes[64] = {};
+    uint8_t index = 0;
+    uint16_t color(unsigned palette_color) const
+    {
+        return uint16_t(bytes[palette_color * 2] | ((bytes[palette_color * 2 + 1] & 0x7F) << 8));
+    }
+    void initialize()
+    {
+        index = 0x80;
+        // Deterministic white until guest palette setup. OBJ power-up RAM
+        // is not guaranteed by hardware; this is not a measured boot dump.
+        for (unsigned i = 0; i < 64; i += 2)
+        {
+            bytes[i] = 0xFF;
+            bytes[i + 1] = 0x7F;
+        }
+    }
+    void write(uint8_t value, bool blocked)
+    {
+        if (!blocked) bytes[index & 63] = value;
+        if (index & 0x80) index = uint8_t(0x80 | ((index + 1) & 63));
+    }
+};
+static cgb_palette_ram cgb_bg_palette, cgb_obj_palette;
+static uint64_t cgb_palette_release_at = 0;
+static uint8_t cgb_opri = 0; // post-boot arbitration is locked to OAM index
+static uint8_t cgb_bg_attributes = 0, cgb_saved_bg_attributes = 0;
 uint8_t sprite_palette_0[4] = { 0, 1, 2, 3 };
 uint8_t sprite_palette_1[4] = { 0, 1, 2, 3 };
 uint8_t background_palette[4] = { 0, 1, 2, 3 };
@@ -371,7 +402,7 @@ pixel_fifo_data ppu_pixel_fifo[16] = {
 struct sprite_fifo_data
 {
 	uint8_t color;
-	bool palette;
+	uint8_t palette; // DMG 0/1 or native CGB 0..7
 	bool bg_priority;
 	uint8_t sprite_x;
 	uint8_t oam_id;
@@ -390,11 +421,16 @@ struct ppu_output_latch_data
     // Explicit signal encoding, independent of host bitfield layout.
     // BG0/1, OBJ0/1, palette, priority, sampled BG/OBJ enables.
     uint8_t signals;
+    // BG palette bits 0..2, BG priority bit 3, OBJ palette bits 4..6.
+    // The byte was padding in the non-debug DMG latch.
+    uint8_t attributes = 0;
 #if CORE_RENDER_PPU_DEBUG
 	ppu_debug_source source;
 #endif
 };
+#if !CORE_RENDER_PPU_DEBUG
 static_assert(sizeof(ppu_output_latch_data) == 4, "LCD signal payload must fit in four bytes");
+#endif
 
 // A frame coordinate needs only 15 bits. Retain the ST/CP selection
 // alongside it from the actual shifter coordinate, through both stages.
@@ -430,6 +466,7 @@ struct ppu_cgb_bg_fetch_state
     uint8_t bg_y = 0;
     uint8_t column = 0;
     uint8_t address_h = 0;
+    uint8_t attributes = 0;
     bool tileset = false;
     bool first_scanline_steps = false;
     bool high_address_held = false;
@@ -444,6 +481,7 @@ struct ppu_cgb_bg_fetch_state
         bg_y = ppu_fetcher_bg_y;
         column = ppu_fetcher_internal_x_pos;
         address_h = ppu_horizontal.address_h;
+        attributes = cgb_bg_attributes;
         tileset = ppu_fetcher_bg_tileset;
         first_scanline_steps = ppu_fetcher_first_scanline_steps;
         high_address_held = ppu_bg_high_address_held.pending();
@@ -459,6 +497,7 @@ struct ppu_cgb_bg_fetch_state
         ppu_fetcher_bg_y = bg_y;
         ppu_fetcher_internal_x_pos = column;
         ppu_horizontal.address_h = address_h;
+        cgb_bg_attributes = attributes;
         ppu_fetcher_bg_tileset = tileset;
         ppu_fetcher_first_scanline_steps = first_scanline_steps;
         ppu_bg_high_address_held.sample(high_address_held);
@@ -842,9 +881,36 @@ static inline uint8_t ppu_pack_pixel_signals(uint8_t bg, uint8_t obj,
         (unsigned(priority) << 5));
 }
 
+static inline void ppu_resolve_cgb_pixel(const ppu_output_latch_data& pixel)
+{
+    const unsigned screen = pixel.screen_index & (ppu_first_pixel_bit - 1);
+    const unsigned bg = pixel.signals & 3;
+    const unsigned obj = (pixel.signals >> 2) & 3;
+    const bool bg_priority_enabled = (ppu_lcd_registers->control & 1) != 0;
+    const bool obj_enabled = LCDC_SPRITE_ENABLE;
+    // LCDC.0 is a master PRIORITY gate in native CGB, not a BG blanking gate.
+    const bool bg_wins = bg_priority_enabled && bg &&
+        ((pixel.attributes & 8) || (pixel.signals & 0x20));
+    const bool use_obj = obj_enabled && obj && !bg_wins;
+    const unsigned select = use_obj ? ((pixel.attributes >> 4) & 7) * 4 + obj :
+        (pixel.attributes & 7) * 4 + bg;
+    cgb_frame_pixels[screen] = (use_obj ? cgb_obj_palette : cgb_bg_palette).color(select);
+    // Keep a raw index for the legacy diagnostic buffer; RGB555 is authoritative.
+    frame_pixels[screen] = uint8_t(use_obj ? obj : bg);
+#if CORE_RENDER_PPU_DEBUG
+    ppu_debug_frame[screen].shade = frame_pixels[screen];
+    ppu_debug_frame[screen].source = use_obj ? ppu_debug_source::obj : pixel.source;
+#endif
+}
+
 template<bool quiet_palette>
 static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 {
+    if (cgb_clock.native_mode)
+    {
+        ppu_resolve_cgb_pixel(pixel);
+        return;
+    }
     // The LCD samples its first pixel on falling ST, whereas ordinary
     // pixels use falling CP. Keep the FIFO pixel until that aperture;
     // the first sample observes the live BG/OBJ mux pins.
@@ -992,6 +1058,13 @@ void ppu_init()
 	memset(frame_pixels, 0,
 		LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT);
 
+    memory_bus_init_vram();
+    cgb_bg_palette.initialize();
+    cgb_obj_palette.initialize();
+    cgb_opri = 0;
+    cgb_palette_release_at = 0;
+    std::fill_n(cgb_frame_pixels, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT, uint16_t(0x7FFF));
+    cgb_bg_attributes = cgb_saved_bg_attributes = 0;
 	ppu_init_boot_vram();
 }
 
@@ -1158,6 +1231,40 @@ static inline ppu_bus_gates ppu_decode_bus_gates()
 
 bool ppu_vram_read_blocked() { return ppu_decode_bus_gates().vram_read; }
 bool ppu_vram_write_blocked() { return ppu_decode_bus_gates().vram_write; }
+
+// The palette port has a distinct sampling aperture from VRAM. It
+// remains accessible during the initial render dots and retains the
+// block for a short interval after XYMU releases. The index latch is
+// independent, including auto-increment on a blocked data write.
+static inline bool ppu_cgb_palette_blocked()
+{
+    if (!LCDC_ENABLE_LCD) return false;
+    if (dmg_modes.mode3)
+        return ppu_scanline_dot >= (cgb_clock.double_speed ? 82 : 84);
+    return cgb_clock.master_ticks < cgb_palette_release_at;
+}
+static inline void ppu_cgb_palette_release()
+{
+    if (cgb_clock.native_mode)
+        cgb_palette_release_at = cgb_clock.master_ticks +
+            (cgb_clock.double_speed ? 4 : 8);
+}
+uint8_t ppu_read_cgb_color_register(uint16_t addr)
+{
+    if (addr == 0xFF6C) return uint8_t(0xFE | cgb_opri);
+    const auto& ram = addr < 0xFF6A ? cgb_bg_palette : cgb_obj_palette;
+    if (!(addr & 1)) return ram.index | 0x40;
+    return ppu_cgb_palette_blocked() ? 0xFF : ram.bytes[ram.index & 63];
+}
+void ppu_write_cgb_color_register(uint16_t addr, uint8_t value)
+{
+    // OPRI is readable/writable after boot, but the object priority
+    // arbitration selection itself was latched by the boot ROM.
+    if (addr == 0xFF6C) { cgb_opri = value & 1; return; }
+    auto& ram = addr < 0xFF6A ? cgb_bg_palette : cgb_obj_palette;
+    if (!(addr & 1)) ram.index = value & 0xBF;
+    else ram.write(value, ppu_cgb_palette_blocked());
+}
 
 // OAM is scanned as 20 rows of 8 bytes. Row zero cannot be the next
 // parser row, but can be selected transiently by an address transition.
@@ -1564,6 +1671,7 @@ static void ppu_advance_mode_signals()
         ppu_clocks.bus.release_data[1] = memory[addr + 1];
         ppu_clocks.bus.release_read_latched = true;
         dmg_modes.mode3 = false;
+        ppu_cgb_palette_release();
     }
     // STOP_OAM_PARSING releases BESU and sets XYMU. Native startup
     // rise is ~78.47T from LCD enable; ordinary rise ~79.03T from
@@ -2474,6 +2582,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
     cgb_lyc_irq_release_at = 0;
+    cgb_palette_release_at = 0;
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
     ppu_window_select_request.clear();
@@ -2593,9 +2702,16 @@ void render_frame()
     auto& mailbox = lcd_presentation();
     auto& frame = mailbox.write();
     frame.blank = !LCDC_ENABLE_LCD || ppu_first_frame_after_lcd_enable;
+    frame.cgb_color = cgb_clock.native_mode;
     if (!frame.blank)
     {
-        memcpy(frame.pixels.data(), frame_pixels, frame.pixels.size());
+        if (frame.cgb_color)
+        {
+            memcpy(frame.colors.data(), cgb_frame_pixels, sizeof(cgb_frame_pixels));
+            std::fill_n(cgb_frame_pixels, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT, uint16_t(0x7FFF));
+        }
+        else
+            memcpy(frame.pixels.data(), frame_pixels, frame.pixels.size());
         // The working LCD buffer must not depend on host rendering success.
         memset(frame_pixels, 0, sizeof(frame_pixels));
     }
@@ -2614,13 +2730,8 @@ void ppu_present_frame(bool redraw)
 	if (blank || !gfx_covers_output(gfx_render_ctx,
 		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE, LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE))
 	{
-		SDL_SetRenderDrawColor(
-			renderer,
-			ppu_lcd_color_lit.r,
-			ppu_lcd_color_lit.g,
-			ppu_lcd_color_lit.b,
-			ppu_lcd_color_lit.a
-		);
+        const SDL_Color clear = frame->cgb_color ? SDL_Color{255,255,255,255} : ppu_lcd_color_lit;
+        SDL_SetRenderDrawColor(renderer, clear.r, clear.g, clear.b, clear.a);
 
 		if (!SDL_RenderClear(renderer)) return;
 	}
@@ -2648,6 +2759,7 @@ void ppu_present_frame(bool redraw)
 		palette[i] = SDL_MapRGBA(format, nullptr, color.r, color.g, color.b, color.a);
 	}
 
+    const uint16_t* color_src = frame->colors.data();
 	const uint8_t* src = frame->pixels.data();
 	uint8_t* dst = static_cast<uint8_t*>(pixels);
 
@@ -2656,10 +2768,20 @@ void ppu_present_frame(bool redraw)
 	{
 		uint32_t* row = reinterpret_cast<uint32_t*>(dst);
 
-		for (uint16_t x = 0; x < LCD_PIXELS_WIDTH; x++)
-		{
-			row[x] = palette[*src++];
-		}
+        if (frame->cgb_color)
+        {
+            // RGB555 -> full-range RGB888; LCD color correction is host policy.
+            auto expand = [](uint8_t v) { return uint8_t((v << 3) | (v >> 2)); };
+            for (unsigned x = 0; x < LCD_PIXELS_WIDTH; ++x)
+            {
+                const uint16_t c = *color_src++;
+                row[x] = SDL_MapRGBA(format, nullptr, expand(c & 31),
+                    expand((c >> 5) & 31), expand((c >> 10) & 31), 255);
+            }
+        }
+        else
+            for (uint16_t x = 0; x < LCD_PIXELS_WIDTH; ++x)
+                row[x] = palette[*src++];
 
 		dst += pitch;
 	}
@@ -2796,6 +2918,7 @@ static void ppu_fetcher_save_bg_state()
 	ppu_fetcher_saved_bg_clock =
 		ppu_fetcher_internal_clock;
 
+	cgb_saved_bg_attributes = cgb_bg_attributes;
 	ppu_fetcher_saved_bg_tile_no =
 		ppu_fetcher_tile_no;
 
@@ -2812,6 +2935,7 @@ static void ppu_fetcher_restore_bg_state()
 	ppu_fetcher_internal_clock =
 		ppu_fetcher_saved_bg_clock;
 
+	cgb_bg_attributes = cgb_saved_bg_attributes;
 	ppu_fetcher_tile_no =
 		ppu_fetcher_saved_bg_tile_no;
 
@@ -2952,8 +3076,10 @@ static inline void ppu_fetcher_begin_bg_map()
 // MATU low leaves the renderer's own VRAM address selected.
 // A live DMA pin can select either source bus; keep the decoder and
 // byte-index arbitration in DMA, including during an FF46 restart.
-static inline uint8_t ppu_read_vram(uint16_t addr)
+static inline uint8_t ppu_read_vram(uint16_t addr, bool bank1 = false)
 {
+    if (bank1 && !dma_vram_bus_owned())
+        return cgb_vram_bank1[addr & 0x1FFF];
     if (!dma_ppu_owns_oam_bus())
         return memory[addr];
     return dma_ppu_vram_read(addr);
@@ -2971,8 +3097,11 @@ static inline void ppu_fetcher_read_bg_map()
     const uint8_t tile_x_offset = ppu_fetcher_window_pixels
         ? (ppu_fetcher_internal_x_pos & 31)
         : ppu_horizontal.bg_column(ppu_lcd_registers->scx);
-    ppu_fetcher_tile_no =
-        ppu_read_vram(ppu_fetcher_tile_map_row_address + tile_x_offset);
+    const uint16_t addr = ppu_fetcher_tile_map_row_address + tile_x_offset;
+    ppu_fetcher_tile_no = ppu_read_vram(addr);
+    // CGB captures map ID and its attribute byte at the same aperture.
+    if (cgb_clock.native_mode)
+        cgb_bg_attributes = ppu_read_vram(addr, true);
 }
 
 static inline void ppu_fetcher_sample_bg_plane_address()
@@ -2986,10 +3115,12 @@ static inline void ppu_fetcher_read_bg_plane(bool high_byte)
     const int32_t base = ppu_fetcher_bg_tileset ? 0x8000 : 0x9000;
     const int32_t tile_index = ppu_fetcher_bg_tileset
         ? ppu_fetcher_tile_no : (int8_t)ppu_fetcher_tile_no;
-    const unsigned row = ppu_fetcher_window_pixels
+    unsigned row = ppu_fetcher_window_pixels
         ? ppu_fetcher_window_line_counter & 7 : ppu_fetcher_bg_y & 7;
+    const uint8_t attributes = cgb_clock.native_mode ? cgb_bg_attributes : 0;
+    if (attributes & 0x40) row ^= 7;
     ppu_fetcher_tile_data[high_byte] = ppu_read_vram(
-        uint16_t(base + tile_index * 16 + 2 * row + high_byte));
+        uint16_t(base + tile_index * 16 + 2 * row + high_byte), attributes & 8);
 }
 
 static inline void ppu_fetcher_read_obj_attributes()
@@ -3012,13 +3143,15 @@ static inline void ppu_fetcher_read_obj_plane(bool high_byte)
     if (CHECK_BIT(ppu_fetcher_sprite_flags, 6))
         row ^= row_mask;
     ppu_fetcher_tile_data[high_byte] = ppu_read_vram(
-        uint16_t(0x8000 + tile_index * 16 + row * 2 + high_byte));
+        uint16_t(0x8000 + tile_index * 16 + row * 2 + high_byte),
+        cgb_clock.native_mode && (ppu_fetcher_sprite_flags & 8));
 }
 
 static void ppu_fetcher_push_obj()
 {
-	const bool sprite_uses_palette_1 =
-		CHECK_BIT(ppu_fetcher_sprite_flags, 4);
+    const bool native = cgb_clock.native_mode;
+    const uint8_t sprite_palette = native ? ppu_fetcher_sprite_flags & 7 :
+        CHECK_BIT(ppu_fetcher_sprite_flags, 4);
 
 	const bool sprite_flip_x =
 		CHECK_BIT(ppu_fetcher_sprite_flags, 5);
@@ -3046,14 +3179,13 @@ static void ppu_fetcher_push_obj()
 
 		sprite_fifo_data& pixel = ppu_sprite_fifo[index];
 
-		// DMG OBJ priority: smaller X, then smaller OAM index.
-		if (pixel.color == 0 ||
-			sprite_x < pixel.sprite_x ||
-			(sprite_x == pixel.sprite_x &&
-				oam_id < pixel.oam_id))
+        // Native CGB uses OAM order, DMG uses X then OAM index.
+        if (pixel.color == 0 || (native ? oam_id < pixel.oam_id :
+            sprite_x < pixel.sprite_x ||
+            (sprite_x == pixel.sprite_x && oam_id < pixel.oam_id)))
 		{
 			pixel.color = pixel_value_sprite;
-			pixel.palette = sprite_uses_palette_1;
+			pixel.palette = sprite_palette;
 			pixel.bg_priority = sprite_bg_priority;
 			pixel.sprite_x = sprite_x;
 			pixel.oam_id = oam_id;
@@ -3118,8 +3250,21 @@ static void ppu_fetcher_push_bg_row(unsigned cursor)
 	const ppu_tile_row row(ppu_fetcher_tile_data[0], ppu_fetcher_tile_data[1]);
 	// Copy complete groups into the empty ring; neither the
 	// shifter nor a clock callback runs during insertion.
-	ppu_fetcher_copy_bg_group(cursor, uint8_t(row.pixels));
-	ppu_fetcher_copy_bg_group((cursor + 4) & 15, uint8_t(row.pixels >> 8));
+    if (cgb_clock.native_mode)
+    {
+        // Keep palette/priority metadata in the unused high BG color bits.
+        const uint8_t tag = uint8_t(((cgb_bg_attributes & 7) << 2) |
+            ((cgb_bg_attributes & 0x80) >> 2));
+        const bool flip = cgb_bg_attributes & 0x20;
+        for (unsigned i = 0; i < 8; ++i)
+            ppu_pixel_fifo[(cursor + i) & 15] = {
+                uint8_t(tag | ((row.pixels >> (2 * (flip ? 7-i : i))) & 3)), false};
+    }
+    else
+    {
+        ppu_fetcher_copy_bg_group(cursor, uint8_t(row.pixels));
+        ppu_fetcher_copy_bg_group((cursor + 4) & 15, uint8_t(row.pixels >> 8));
+    }
 #if CORE_RENDER_PPU_DEBUG
 	const auto source = ppu_fetcher_window_pixels
 		? ppu_debug_source::window : ppu_debug_source::bg;
@@ -3566,7 +3711,9 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 			ppu_output_screen_index(ppu_lcd_registers->ly, ppu_shifter_pixel_x),
             background_only ? uint8_t(ppu_pixel_fifo[ppu_pixel_fifo_cursor].color & 3) :
                 ppu_pack_pixel_signals(ppu_pixel_fifo[ppu_pixel_fifo_cursor].color,
-                    obj.color, obj.palette, obj.bg_priority)
+                    obj.color, obj.palette, obj.bg_priority),
+            uint8_t((ppu_pixel_fifo[ppu_pixel_fifo_cursor].color >> 2) |
+                (background_only ? 0 : (obj.palette << 4)))
 #if CORE_RENDER_PPU_DEBUG
 			, ppu_debug_source::unseen
 #endif
@@ -3719,7 +3866,10 @@ static void ppu_retire_exceptional_pixel(bool write_aperture)
         // VOGA samples the WODU edge on the local oscillator and resets
         // XYMU. Quantize the ~0.45T separation onto the following tick.
         if (ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0)
+        {
             dmg_modes.mode3 = false;
+            ppu_cgb_palette_release();
+        }
         else if (dmg_modes.mode3 && !dmg_modes.events.pending(ppu_mode_event::mode3_release))
             dmg_modes.events.schedule(ppu_mode_event::mode3_release, 1);
         ppu_set_lcd_mode(LCDS_MODE_0_H_BLANK);
@@ -3837,12 +3987,24 @@ static inline void ppu_advance_fused_drawing()
     // The only nonzero writes to an OBJ slot also set a nonzero color;
     // all retirement/reset paths zero the whole slot. No need to clear it.
     const uint8_t* shades = ppu_palette_shades + ((control & 1) ? 4 : 0);
-    for (unsigned i = 0; i < Clocks - 2; ++i)
-        frame_pixels[screen + i] = shades[ppu_pixel_fifo[(cursor + i) & 15].color & 3];
+    if (cgb_clock.native_mode)
+    {
+        for (unsigned i = 0; i < Clocks - 2; ++i)
+        {
+            const uint8_t bg = ppu_pixel_fifo[(cursor + i) & 15].color;
+            frame_pixels[screen + i] = bg & 3;
+            cgb_frame_pixels[screen + i] = cgb_bg_palette.color(bg & 31);
+        }
+    }
+    else
+        for (unsigned i = 0; i < Clocks - 2; ++i)
+            frame_pixels[screen + i] = shades[ppu_pixel_fifo[(cursor + i) & 15].color & 3];
+    const uint8_t penultimate = ppu_pixel_fifo[(cursor + Clocks - 2) & 15].color;
+    const uint8_t final = ppu_pixel_fifo[(cursor + Clocks - 1) & 15].color;
     lcd_palette_sample.capture({uint16_t(screen + Clocks - 2),
-        uint8_t((ppu_pixel_fifo[(cursor + Clocks - 2) & 15].color & 3) | enables)});
+        uint8_t((penultimate & 3) | enables), uint8_t(penultimate >> 2)});
     ppu_output_latch.capture({uint16_t(screen + Clocks - 1),
-        uint8_t(ppu_pixel_fifo[(cursor + Clocks - 1) & 15].color & 3)});
+        uint8_t(final & 3), uint8_t(final >> 2)});
 
     // Ordinary H edges before XANO's first decode at 167. The span
     // excludes deferred CPU write apertures; each edge samples false.

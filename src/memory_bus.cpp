@@ -71,6 +71,17 @@ uint16_t ram_bank_number = 0;
 bool ram_enabled = false;
 bool rom_ram_mode_select = false;
 uint8_t memory[MEMORY_SIZE] = { 0x00 };
+// CPU-selected VRAM window; the PPU has its own independent bank selection.
+uint8_t cgb_vram_bank1[0x2000] = {};
+static uint8_t* cpu_vram_window = memory + 0x8000;
+static uint8_t cgb_vbk = 0;
+
+void memory_bus_init_vram()
+{
+    memset(cgb_vram_bank1, 0, sizeof(cgb_vram_bank1));
+    cgb_vbk = 0;
+    cpu_vram_window = memory + 0x8000;
+}
 uint8_t eram[ERAM_SIZE] = { 0x00 };
 extern size_t cartridge_ram_size;
 uint32_t sram_write_count[4] = {};
@@ -284,7 +295,12 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	if (addr >= 0xFF10 && addr <= 0xFF3F)
 		return apu_plan_cpu_write(addr, value, plan);
 	if (addr >= 0xFF40 && addr <= 0xFF4B)
-		return ppu_plan_cpu_write(addr, value, plan);
+        return ppu_plan_cpu_write(addr, value, plan);
+    if (cgb_clock.native_mode && addr >= 0xFF68 && addr <= 0xFF6C)
+    {
+        plan = cpu_bus_write_plan::commit({ 3 }, value);
+        return true;
+    }
 	return false;
 }
 
@@ -331,7 +347,7 @@ uint8_t memory_bus_read(
 
 	if (addr <= 0x9FFF) // VRAM
 		return (!dma_access && ppu_vram_read_blocked())
-		? 0xFF : memory[addr];
+		? 0xFF : cpu_vram_window[addr & 0x1FFF];
 
 	if (addr <= 0xBFFF) // External RAM / RTC
     {
@@ -365,6 +381,9 @@ uint8_t memory_bus_read(
 		case 0xFF00: return joypad_read_input();
 		case 0xFF02: return memory[addr] | (cgb_clock.native_mode ? 0x7C : 0x7E);
         case 0xFF4D: return cgb_clock.key1();
+        case 0xFF4F: return cgb_clock.native_mode ? uint8_t(0xFE | cgb_vbk) : 0xFF;
+        case 0xFF68: case 0xFF69: case 0xFF6A: case 0xFF6B: case 0xFF6C:
+            return cgb_clock.native_mode ? ppu_read_cgb_color_register(addr) : 0xFF;
 		case 0xFF07: return timer_registers->timer_tac | 0xF8;
 
 		case 0xFF03:
@@ -469,7 +488,7 @@ void memory_bus_write(uint16_t addr,
 	}
 	if (addr <= 0x9FFF) // VRAM
 	{
-		if (!ppu_vram_write_blocked()) memory[addr] = value;
+		if (!ppu_vram_write_blocked()) cpu_vram_window[addr & 0x1FFF] = value;
 		return;
 	}
 	if (addr <= 0xBFFF) // External RAM / RTC
@@ -523,6 +542,18 @@ void memory_bus_write(uint16_t addr,
         case 0xFF4D:
             if (hardware_is_cgb()) cgb_clock.write_key1(value);
             else memory[addr] = value; // retain the original DMG backing-byte behavior
+            return;
+        case 0xFF4F:
+            if (cgb_clock.native_mode)
+            {
+                cgb_vbk = value & 1;
+                cpu_vram_window = cgb_vbk ? cgb_vram_bank1 : memory + 0x8000;
+            }
+            else memory[addr] = value; // preserve the DMG backing byte
+            return;
+        case 0xFF68: case 0xFF69: case 0xFF6A: case 0xFF6B: case 0xFF6C:
+            if (cgb_clock.native_mode) ppu_write_cgb_color_register(addr, value);
+            else memory[addr] = value;
             return;
         case 0xFF04: timer_on_div_write(value); return;
 		case 0xFF05: timer_on_tima_write(value); return;

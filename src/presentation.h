@@ -50,7 +50,9 @@ private:
 struct lcd_presentation_frame
 {
     bool blank = true;
+    bool cgb_color = false;
     std::array<uint8_t, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT> pixels{};
+    std::array<uint16_t, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT> colors{};
 };
 
 inline presentation_mailbox<lcd_presentation_frame>& lcd_presentation()

@@ -159,7 +159,10 @@ bool dma_vram_bus_owned()
 uint8_t dma_ppu_vram_read(uint16_t addr)
 {
     if (dma_vram_bus_owned())
+    {
         addr = dma_source_addr + (dma_transfer_index < dma_transfer_bytes ? dma_transfer_index : dma_transfer_bytes - 1);
+        return memory_bus_read(addr, true);
+    }
     return memory[addr];
 }
 
