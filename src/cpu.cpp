@@ -436,7 +436,7 @@ void cpu_tick()
             {
                 if (cgb_clock.stage == cgb_speed_stage::settling)
                 {
-                    timer_on_div_write(0);
+                    timer_on_cgb_speed_switch_reset();
                     cgb_clock.select_new_speed();
                     apu_on_div12_transition();
                 }

@@ -169,6 +169,29 @@ void timer_on_div_write(const uint8_t _value)
 	serial_on_div_reset(prev_sysclk);
 }
 
+// CGB speed switching has a timer-local reset sampling aperture. The
+// CGB04C hardware tests distinguish the slowest tap from the other three
+// by one M-cycle. Model the observed edge, not extra oscillator clocks.
+void timer_on_cgb_speed_switch_reset()
+{
+    const uint16_t prev_sysclk = timer_internal_sysclk;
+    timer_internal_sysclk &= 3;
+    timer_check_clock_edges(prev_sysclk);
+
+    // The ordinary reset already counted a previously high enabled tap.
+    // Count only a rising boundary captured within the wider aperture.
+    // These are effective T-clock sample offsets, not measured gate delays.
+    const uint8_t tac = timer_registers->timer_tac;
+    const uint16_t aperture = (tac & 3) == 0 ? 4 : 8;
+    const uint16_t sample = uint16_t(prev_sysclk + aperture);
+    if (!timer_get_input_signal(prev_sysclk, tac) &&
+         timer_get_input_signal(sample, tac))
+        timer_tick_tima();
+
+    timer_rearm_deadline();
+    serial_on_div_reset(prev_sysclk);
+}
+
 void timer_on_tima_write(const uint8_t value)
 {
 	// Writes during the reload cycle are ignored.

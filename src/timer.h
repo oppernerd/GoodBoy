@@ -29,6 +29,8 @@ inline bool timer_try_advance_quiet_clocks(uint8_t clocks)
     return true;
 }
 void timer_on_div_write(const uint8_t _value);
+// Only the CGB KEY1/STOP speed transition uses this reset path.
+void timer_on_cgb_speed_switch_reset();
 void timer_tick_tima();
 void timer_on_tima_write(const uint8_t value);
 void timer_on_tma_write(const uint8_t value);
