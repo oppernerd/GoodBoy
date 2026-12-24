@@ -252,6 +252,11 @@ static host_audio_watchdog audio_watchdog;
 static host_audio_stall_recovery audio_stall_recovery;
 static uint64_t audio_source_skipped = 0; // worker only, per device
 static uint64_t audio_reported_skips = 0; // worker only
+// Only the main thread may initialize/quit SDL subsystems. The worker
+// owns the stream, and publishes a request only after destroying it and
+// clearing all host PCM; the main thread never accesses the FIFO.
+enum class audio_restart_phase { idle, requested, restarting, ready, failed };
+static std::atomic<audio_restart_phase> audio_restart{audio_restart_phase::idle};
 static bool audio_reopen_pending = false;
 static bool audio_resume_failed = false;
 static unsigned audio_device_fade_remaining = 0; // replacement device only
@@ -367,6 +372,7 @@ static void apu_reset_queue_control()
     audio_reported_skips = 0;
     audio_source_skipped = 0;
     audio_reopen_pending = audio_resume_failed = false;
+    audio_restart.store(audio_restart_phase::idle, std::memory_order_relaxed);
     audio_device_fade_remaining = 0;
     apu_reset_audio_counts();
 }
@@ -446,15 +452,76 @@ static void apu_reopen_audio_device(host_audio_watchdog::time_point now, const c
     audio_device_fade_remaining = audio_device_fade_frames;
     audio_watchdog.started(now, {});
     audio_watchdog.lock_succeeded();
-    audio_reopen_pending = !apu_open_audio_device();
-    // Bound attempts even if opening/closing itself took a long time.
-    audio_watchdog.attempted(host_audio_watchdog::clock::now());
-    if (audio_reopen_pending)
-        fprintf(stderr, "[Audio watchdog] reopen failed: %s; retrying in 2 seconds\n", SDL_GetError());
-    else
-        fprintf(stderr, "[Audio watchdog] playback device reopened; all old PCM discarded, "
-            "priming from next native block\n");
+    // No PCM is submitted while this request is outstanding. Do not
+    // wait for the UI thread: it joins the worker on shutdown.
+    audio_reopen_pending = true;
+    audio_restart.store(audio_restart_phase::requested, std::memory_order_release);
 }
+
+// Main thread only, serviced by the existing UI iteration. GoodBoy
+// owns one audio-subsystem reference; video/gamepad/events remain live.
+void apu_host_service_audio_restart()
+{
+    auto expected = audio_restart_phase::requested;
+    if (!audio_restart.compare_exchange_strong(expected, audio_restart_phase::restarting,
+            std::memory_order_acq_rel))
+        return;
+
+    if (SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+
+    if (SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)
+    {
+        // An unexpected additional owner kept the audio subsystem alive.
+        // Restore our reference rather than quitting somebody else's.
+        SDL_InitSubSystem(SDL_INIT_AUDIO);
+        fprintf(stderr, "[Audio watchdog] audio subsystem still referenced; cannot restart\n");
+        audio_restart.store(audio_restart_phase::failed, std::memory_order_release);
+        return;
+    }
+
+    fprintf(stderr, "[Audio watchdog] SDL audio subsystem stopped; restarting\n");
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
+    {
+        fprintf(stderr, "[Audio watchdog] SDL audio subsystem restart failed: %s\n", SDL_GetError());
+        audio_restart.store(audio_restart_phase::failed, std::memory_order_release);
+        return;
+    }
+    fprintf(stderr, "[Audio watchdog] SDL audio subsystem restarted (%s)\n",
+        SDL_GetCurrentAudioDriver());
+    audio_restart.store(audio_restart_phase::ready, std::memory_order_release);
+}
+
+// Worker only. The subsystem result is published after all SDL
+// init/quit operations finish; opening the paused stream is thread-safe.
+static void apu_service_audio_reopen(host_audio_watchdog::time_point now)
+{
+    switch (audio_restart.load(std::memory_order_acquire))
+    {
+    case audio_restart_phase::requested:
+    case audio_restart_phase::restarting:
+        return; // still silent; discard this entire native block
+    case audio_restart_phase::ready:
+        audio_restart.store(audio_restart_phase::idle, std::memory_order_relaxed);
+        audio_reopen_pending = !apu_open_audio_device();
+        audio_watchdog.attempted(host_audio_watchdog::clock::now());
+        if (audio_reopen_pending)
+            fprintf(stderr, "[Audio watchdog] reopen failed: %s; retrying in 2 seconds\n", SDL_GetError());
+        else
+            fprintf(stderr, "[Audio watchdog] playback device reopened; all old PCM discarded, "
+                "priming from next native block\n");
+        return;
+    case audio_restart_phase::failed:
+        audio_restart.store(audio_restart_phase::idle, std::memory_order_relaxed);
+        audio_watchdog.attempted(now);
+        fprintf(stderr, "[Audio watchdog] retrying audio subsystem in 2 seconds\n");
+        return;
+    case audio_restart_phase::idle:
+        apu_reopen_audio_device(now, "retry");
+        return;
+    }
+}
+
 
 
 audio_register_set* audio_registers = (audio_register_set*)(memory + 0xFF10);
@@ -1363,6 +1430,12 @@ void apu_tick()
 
 void apu_shutdown()
 {
+    // Cancel an unserviced restart request; never wait for the main
+    // thread because it may already be joining this worker.
+    auto requested = audio_restart_phase::requested;
+    audio_restart.compare_exchange_strong(requested, audio_restart_phase::idle,
+        std::memory_order_acq_rel);
+    audio_reopen_pending = false;
 	apu_materialize_silent_noise();
 	SDL_DestroyAudioStream(apu_stream);
 	apu_stream = NULL;
@@ -1408,7 +1481,7 @@ void apu_on_frame_end()
     const auto now = host_audio_watchdog::clock::now();
     if (frames && audio_reopen_pending)
     {
-        apu_reopen_audio_device(now, "retry");
+        apu_service_audio_reopen(now);
         // Even a successful retry begins a new playback epoch. This
         // native block was generated before the replacement was opened.
         return;

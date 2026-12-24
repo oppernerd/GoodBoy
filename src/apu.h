@@ -103,6 +103,8 @@ void apu_init();
 void apu_reset();
 void apu_tick();
 void apu_shutdown();
+// Main thread only; service host audio subsystem restart requests.
+void apu_host_service_audio_restart();
 // Host-only catch-up budget; large deficits can use selective PCM removal.
 unsigned apu_host_catchup_budget_ms(bool substantial);
 void apu_host_finish_catchup();
