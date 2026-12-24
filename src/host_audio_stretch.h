@@ -45,6 +45,19 @@ public:
         return true;
     }
 
+    // Explicit host-device latency recovery only. Retire the oldest
+    // unplayed input while preserving one complete grain of look-ahead.
+    // Keep an already rendered partial hop and the overlap tail: the
+    // next ordinary WSOLA hop naturally crossfades into the new position.
+    // Neither native production nor physical output counters advance.
+    unsigned discard_stale(unsigned frames)
+    {
+        const unsigned available = unsigned(std::max(0.0, queued_frames() - grain));
+        const unsigned n = std::min(frames, available);
+        cursor_ += n;
+        return n;
+    }
+
     double queued_frames() const { return std::max(0.0, double(write_) - cursor_); }
     double reserve_seconds() const { return adapting_ ? adaptive_reserve : normal_reserve; }
     double queue_seconds() const { return queued_frames() / sample_rate; }
