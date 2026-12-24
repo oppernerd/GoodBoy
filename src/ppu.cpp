@@ -409,6 +409,56 @@ static sprite_fifo_data ppu_sprite_fifo[16] = {};
 
 uint8_t ppu_pixel_fifo_occupancy = 0;
 bool ppu_fetcher_first_scanline_steps = false;
+
+// CGB window selection can suspend an unfinished BG row before its
+// replacement map capture. Retain the fetch phase, address latches and
+// data together; the old pixel FIFO and live H counter are not copied.
+// The snapshot is valid only while cgb_window_refill is active.
+struct ppu_cgb_bg_fetch_state
+{
+    uint16_t map_row_address = 0;
+    uint8_t phase = 0;
+    uint8_t tile_number = 0;
+    uint8_t tile_data[2] = {};
+    uint8_t bg_y = 0;
+    uint8_t column = 0;
+    uint8_t address_h = 0;
+    bool tileset = false;
+    bool first_scanline_steps = false;
+    bool high_address_held = false;
+
+    void capture()
+    {
+        map_row_address = ppu_fetcher_tile_map_row_address;
+        phase = ppu_fetcher_internal_clock;
+        tile_number = ppu_fetcher_tile_no;
+        tile_data[0] = ppu_fetcher_tile_data[0];
+        tile_data[1] = ppu_fetcher_tile_data[1];
+        bg_y = ppu_fetcher_bg_y;
+        column = ppu_fetcher_internal_x_pos;
+        address_h = ppu_horizontal.address_h;
+        tileset = ppu_fetcher_bg_tileset;
+        first_scanline_steps = ppu_fetcher_first_scanline_steps;
+        high_address_held = ppu_bg_high_address_held.pending();
+    }
+
+    void restore() const
+    {
+        ppu_fetcher_tile_map_row_address = map_row_address;
+        ppu_fetcher_internal_clock = phase;
+        ppu_fetcher_tile_no = tile_number;
+        ppu_fetcher_tile_data[0] = tile_data[0];
+        ppu_fetcher_tile_data[1] = tile_data[1];
+        ppu_fetcher_bg_y = bg_y;
+        ppu_fetcher_internal_x_pos = column;
+        ppu_horizontal.address_h = address_h;
+        ppu_fetcher_bg_tileset = tileset;
+        ppu_fetcher_first_scanline_steps = first_scanline_steps;
+        ppu_bg_high_address_held.sample(high_address_held);
+    }
+};
+static ppu_cgb_bg_fetch_state cgb_retained_bg_fetch;
+
 int16_t ppu_shifter_pixel_x = -8;
 // ROXY holds CLKPIPE high until the live SCX[2:0] comparison
 // (RONE/PUXA/NYZE) releases it. RYKU/ROGA/RUBU count the
@@ -1197,6 +1247,11 @@ static constexpr unsigned ppu_normal_line_dots = 456;
 static constexpr unsigned ppu_startup_mode3_dot = 78;
 static constexpr unsigned ppu_normal_mode3_dot = 80;
 static constexpr unsigned ppu_final_vblank_clear_dot = 5;
+// CGB's retained vertical window enable is sampled at these raster
+// apertures. Use the actual line length on the shortened startup line.
+static constexpr unsigned ppu_cgb_wy_frame_start_dot = 2;
+static constexpr unsigned ppu_cgb_wy_current_before_end = 6;
+static constexpr unsigned ppu_cgb_wy_next_before_end = 2;
 // Stop before the earliest raw parsing-to-render ownership decode.
 // In particular, do not bypass the last parser word-line handoff.
 static constexpr unsigned ppu_quiet_scan_end = ppu_startup_mode3_dot - 1;
@@ -1208,7 +1263,8 @@ static constexpr unsigned ppu_quiet_scan_end = ppu_startup_mode3_dot - 1;
 enum ppu_dot_decode : uint8_t
 {
     ppu_dot_mode_edge = 1,
-    ppu_dot_vertical_input = 2
+    ppu_dot_vertical_input = 2,
+    ppu_dot_cgb_wy = 4
 };
 
 struct ppu_dot_decode_table
@@ -1223,6 +1279,11 @@ struct ppu_dot_decode_table
         flags[ppu_normal_line_dots - 3] |= ppu_dot_mode_edge;
         flags[ppu_startup_line_dots - 2] |= ppu_dot_vertical_input;
         flags[ppu_normal_line_dots - 2] |= ppu_dot_vertical_input;
+        flags[ppu_cgb_wy_frame_start_dot] |= ppu_dot_cgb_wy;
+        flags[ppu_startup_line_dots - ppu_cgb_wy_current_before_end] |= ppu_dot_cgb_wy;
+        flags[ppu_startup_line_dots - ppu_cgb_wy_next_before_end] |= ppu_dot_cgb_wy;
+        flags[ppu_normal_line_dots - ppu_cgb_wy_current_before_end] |= ppu_dot_cgb_wy;
+        flags[ppu_normal_line_dots - ppu_cgb_wy_next_before_end] |= ppu_dot_cgb_wy;
     }
     uint8_t at(unsigned dot) const
     {
@@ -1682,9 +1743,10 @@ void ppu_advance_clocks()
 	// started by LCD enable, not by CPU DIV or the renderer's mode.
 	if (clock_lyc_source && ppu_hclk_phase() == ppu_clocks.hclk_reset_phase)
 	{
-        // PALO gates the raw V-counter comparison with LCDC.5.
-        // SARY uses the very same HCLK edge as ROPO, not visible LY.
-        ppu_wy_sample = LCDC_WINDOW_ENABLE &&
+        // DMG PALO gates the raw V-counter comparison with LCDC.5.
+        // SARY uses the same HCLK edge as ROPO, not visible LY.
+        // CGB has a separate vertical window-enable sampling aperture.
+        ppu_wy_sample = !hardware_is_cgb() && LCDC_WINDOW_ENABLE &&
             ppu_ly_compare_input == ppu_lcd_registers->wy;
 		if (ppu_clocks.comparator_valid)
 		{
@@ -1724,6 +1786,21 @@ void ppu_advance_clocks()
         ppu_window_y_triggered = false;
     else if (ppu_wy_sample)
         ppu_window_y_triggered = true;
+    else if ((dot_decode & ppu_dot_cgb_wy) && hardware_is_cgb())
+    {
+        // CGB samples the stored WY at the frame-start aperture and
+        // near the end of each visible line. The delayed WY readout
+        // used for horizontal matching remains independent.
+        const unsigned line = ppu_lcd_registers->ly;
+        const unsigned dot = ppu_scanline_dot;
+        const unsigned line_end = ppu_mode_line_end();
+        if (line == 0 && dot == ppu_cgb_wy_frame_start_dot)
+            ppu_window_y_triggered = LCDC_WINDOW_ENABLE && ppu_lcd_registers->wy == 0;
+        if (line < LCD_PIXELS_HEIGHT - 1 && LCDC_WINDOW_ENABLE &&
+            ((dot == line_end - ppu_cgb_wy_current_before_end && line == ppu_lcd_registers->wy) ||
+             (dot == line_end - ppu_cgb_wy_next_before_end && line + 1 == ppu_lcd_registers->wy)))
+            ppu_window_y_triggered = true;
+    }
 
 	if (ppu_mode == LCDS_MODE_2_OAM_SEARCH)
 	{
@@ -1925,7 +2002,13 @@ void ppu_advance_clocks()
         bool(ppu_clocks.source_pins & ppu_lcd_registers->status) == interrupt_stat_signal)
     {
         ppu_quiet_drawing = quiet_draw;
-        ppu_quiet_span.arm(quiet_scan ? ppu_quiet_scan_end : 449);
+        unsigned quiet_end = quiet_scan ? ppu_quiet_scan_end : 449;
+        constexpr unsigned startup_wy_dot = ppu_startup_line_dots - ppu_cgb_wy_current_before_end;
+        if (!quiet_scan && ppu_scanline_dot < startup_wy_dot &&
+            ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0 &&
+            hardware_is_cgb())
+            quiet_end = startup_wy_dot;
+        ppu_quiet_span.arm(quiet_end);
         // H resets, bus changes and register writes are handled by the
         // existing outer certificate. Never retain an inner certificate
         // across a new outer interval.
@@ -2176,9 +2259,11 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 		addr != 0xFF4A && addr != 0xFF4B)
 		return false;
     const uint8_t lcdc_change = ppu_lcd_registers->control ^ value;
-    // XOFO enables the sampled PYCO/NUNU match before NOPA's next
-    // evaluation. Falling enable still follows the fetch cancellation path.
-    if (lcdc_data && (lcdc_change & 0xA0) == 0x20 && (value & 0x20))
+    // DMG XOFO enables the sampled PYCO/NUNU match before NOPA's next
+    // evaluation. CGB retains the ordinary T3 write aperture, so a late
+    // rising enable cannot retroactively qualify the preceding H edge.
+    if (!hardware_is_cgb() && lcdc_data &&
+        (lcdc_change & 0xA0) == 0x20 && (value & 0x20))
     {
         plan = cpu_bus_write_plan::commit({ 3, clock_phase::after_timer }, value);
         return true;
@@ -2282,14 +2367,23 @@ void ppu_on_lcd_control_write(const uint8_t value)
         ppu_fetcher_window_pixels = false;
         ppu_fetcher_internal_x_pos =
             (ppu_shifter_pixel_x + 8 + (ppu_lcd_registers->scx & 7)) / 8;
+        // Before the replacement map capture (phase two), cancellation
+        // resumes the interrupted BG fetch as well as the retained FIFO.
+        if (ppu_fetcher_internal_clock <= 1)
+        {
+            cgb_retained_bg_fetch.restore();
+            cgb_window_refill = false;
+        }
     }
     if (release_window_gate)
     {
         ppu_window_select_request.clear();
         ppu_window_start_delay.clear();
-        // Resume the deferred edge at the write boundary, preserving
-        // normal OBJ arbitration. No additional oscillator tick elapses.
-        ppu_shifter_tick(true);
+        // DMG can release the deferred edge at the write boundary.
+        // CGB has already consumed that dot: cancellation must not
+        // replay the shifter edge or remove the elapsed startup stall.
+        if (!hardware_is_cgb())
+            ppu_shifter_tick(true);
     }
 
 	const bool new_lcd_enabled = LCDC_ENABLE_LCD;
@@ -2381,6 +2475,8 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	// Restart coincidence comparison.
 	// Preserve the previous STAT line for edge detection.
 	ppu_set_ly_compare_input(0);
+    if (hardware_is_cgb())
+        ppu_window_y_triggered = LCDC_WINDOW_ENABLE && ppu_lcd_registers->wy == 0;
     // Initial hclk edge is coincident with the quantized LCD enable boundary.
     ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
     CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
@@ -2407,7 +2503,7 @@ void ppu_on_window_position_write(uint16_t addr, uint8_t value)
         {
             cgb_wy_previous = cgb_wy_readout();
             cgb_wy_ready_at = cgb_clock.master_ticks +
-                (cgb_clock.double_speed ? 2 : 6);
+                (cgb_clock.double_speed ? 2 : 10);
         }
         memory[addr] = value;
     }
@@ -3163,7 +3259,9 @@ static void ppu_fetcher_tick_impl()
         if (LCDC_WINDOW_ENABLE)
         {
             cgb_window_refill = hardware_is_cgb();
-            if (!cgb_window_refill)
+            if (cgb_window_refill)
+                cgb_retained_bg_fetch.capture();
+            else
             {
                 memset(ppu_pixel_fifo, 0, sizeof(ppu_pixel_fifo));
 #if CORE_RENDER_PPU_DEBUG
@@ -3299,20 +3397,15 @@ static void ppu_shifter_tick_impl(bool write_aperture)
     }
 
 	// Window switch BEFORE sprite fetching.
-    // Keep the existing late-comparison aperture, but use the
-    // previously sampled WXY match for it. A new WY latch value cannot
-    // manufacture a match at a horizontal position already retired.
-    // WX writes still inhibit this late aperture.
-	if (!background_only && LCDC_WINDOW_ENABLE &&
-        (ppu_wy_before_hclk || (hardware_is_cgb())) &&
-		!ppu_fetcher_window_pixels &&
-        ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6 &&
+    // CGB consumes the preceding WXY sample, including the sampled WX
+    // range. A later WX write must not revoke the retained equality.
+    // DMG keeps its original late-comparison and WX write aperture.
+	if (!background_only && LCDC_WINDOW_ENABLE && !ppu_fetcher_window_pixels &&
         (hardware_is_cgb() ? ppu_window_previous_match :
-		(ppu_shifter_pixel_x ==
-			(int16_t)ppu_lcd_registers->wx - 7 ||
-			(!ppu_wx_changed && ppu_window_previous_match &&
-				ppu_shifter_pixel_x ==
-				(int16_t)ppu_lcd_registers->wx - 6))))
+            ppu_wy_before_hclk && ppu_lcd_registers->wx < LCD_PIXELS_WIDTH + 6 &&
+            (ppu_shifter_pixel_x == (int16_t)ppu_lcd_registers->wx - 7 ||
+             (!ppu_wx_changed && ppu_window_previous_match &&
+              ppu_shifter_pixel_x == (int16_t)ppu_lcd_registers->wx - 6))))
 	{
         ppu_window_select_request.sample();
         // Retain the previous startup delay calculation at match time.
@@ -3451,8 +3544,18 @@ static void ppu_shifter_tick_impl(bool write_aperture)
         (ppu_wy_before_hclk || (hardware_is_cgb() &&
             cgb_wy_readout() == ppu_lcd_registers->ly)) &&
         (hardware_is_cgb() ? LCDC_WINDOW_ENABLE && !ppu_fetcher_window_pixels &&
+            ppu_lcd_registers->wx <= LCD_PIXELS_WIDTH + 6 &&
             ppu_shifter_pixel_x + 8 == ppu_lcd_registers->wx :
             ppu_shifter_pixel_x + 7 == ppu_lcd_registers->wx);
+    // CGB WX=A6 starts a replacement fetch before the last visible
+    // pixel. The M0 IRQ source asserts at the sampled H edge, but the
+    // renderer and VRAM/OAM ownership must finish the window fetch.
+    if (!background_only && ppu_window_previous_match && hardware_is_cgb() &&
+        ppu_lcd_registers->wx == LCD_PIXELS_WIDTH + 6)
+    {
+        dmg_modes.stop_mode3 = true;
+        ppu_check_stat_signal();
+    }
     // Keep an unselected comparison's visible shift open until the
     // window-select gate settles. Do not defer the terminal pixel
     // or the independent WODU release edge of the shortened line.
@@ -3500,11 +3603,11 @@ static void ppu_retire_exceptional_pixel(bool write_aperture)
 {
     ppu_begin_pixel_retirement();
 
-	// Terminal horizontal match occurs after the final visible pixel
-    // has been selected; it cannot restart this scanline's FIFO.
+    // DMG terminal match occurs after the final visible pixel has been
+    // selected. CGB handles WX=A6 as an ordinary window startup above.
     if (ppu_shifter_pixel_x + 7 == ppu_lcd_registers->wx &&
         ppu_shifter_pixel_x == LCD_PIXELS_WIDTH - 1 &&
-        LCDC_WINDOW_ENABLE && ppu_window_y_triggered && !ppu_fetcher_window_pixels)
+        !hardware_is_cgb() && LCDC_WINDOW_ENABLE && ppu_window_y_triggered && !ppu_fetcher_window_pixels)
         ++ppu_fetcher_window_line_counter;
     ppu_advance_pixel_position(write_aperture);
 
@@ -3537,7 +3640,9 @@ static void ppu_retire_exceptional_pixel(bool write_aperture)
     // startup quantization retains the established first-line fetch edge.
     if (ppu_first_frame_after_lcd_enable &&
         ppu_lcd_registers->ly == 0 &&
-        ppu_shifter_pixel_x == static_cast<int16_t>(LCD_PIXELS_WIDTH) - 2)
+        ppu_shifter_pixel_x == static_cast<int16_t>(LCD_PIXELS_WIDTH) - 2 &&
+        !(hardware_is_cgb() && ppu_lcd_registers->wx == LCD_PIXELS_WIDTH + 6 && LCDC_WINDOW_ENABLE &&
+            (ppu_window_y_triggered || cgb_wy_readout() == ppu_lcd_registers->ly)))
     {
         dmg_modes.stop_mode3 = true;
         // VOGA samples WODU on the following local oscillator step.
@@ -3561,10 +3666,11 @@ static void ppu_retire_exceptional_pixel(bool write_aperture)
 		ppu_fetcher_internal_clock = 0;
 		ppu_fetcher_first_scanline_steps = true;
 
-		// The terminal comparator is separate from the shifter reset.
-        // Its delayed selection is retained for the following scanline.
+        // DMG's terminal comparison is separate from the shifter reset
+        // and can retain selection into the following scanline.
+        // CGB completes its terminal window startup on this scanline.
         ppu_window_reselected_before_hreset = false;
-        ppu_window_terminal_match = ppu_window_y_triggered &&
+        ppu_window_terminal_match = !hardware_is_cgb() && ppu_window_y_triggered &&
             ppu_lcd_registers->wx == LCD_PIXELS_WIDTH + 6;
         ppu_window_terminal_latch = LCDC_WINDOW_ENABLE && ppu_window_terminal_match;
         if (ppu_window_terminal_latch)
