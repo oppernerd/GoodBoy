@@ -398,6 +398,24 @@ void apu_init()
 
 void apu_reset()
 {
+    // Mainline CGB boot ROM writes the alternating wave-RAM pattern.
+    // Retain the existing DMG wave RAM across same-process model changes,
+    // just as on DMG-only reloads; no extra state on the audio hot path.
+    static bool previous_cgb = false;
+    static uint8_t retained_dmg_wave[sizeof wave_table];
+    if (hardware_is_cgb())
+    {
+        if (!previous_cgb)
+            memcpy(retained_dmg_wave, wave_table, sizeof wave_table);
+        for (unsigned i = 0; i < 16; ++i)
+            wave_table[i] = (i & 1) ? 0xFF : 0x00;
+        previous_cgb = true;
+    }
+    else if (previous_cgb)
+    {
+        memcpy(wave_table, retained_dmg_wave, sizeof wave_table);
+        previous_cgb = false;
+    }
 	apu_reset_trigger_latches();
 	// At the DMG boot handoff DIV12 is low. The VRAM clear precedes
 	// NR52 power-on, leaving CARU/BYLU/envelope divider at binary 010.

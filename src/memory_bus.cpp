@@ -416,7 +416,16 @@ uint8_t memory_bus_read(
         case 0xFF4D: return cgb_clock.key1();
         case 0xFF4F: return cgb_clock.native_mode ? uint8_t(0xFE | cgb_vbk) : 0xFF;
         case 0xFF55: return cgb_clock.native_mode ? cgb_vram_dma_status() : 0xFF;
+        // Unconnected infrared port. The LED and read-enable bits are
+        // writable; no received light is modeled.
+        case 0xFF56: return cgb_clock.native_mode ? uint8_t(0x3E | (memory[addr] & 0xC1)) : 0xFF;
         case 0xFF70: return cgb_clock.native_mode ? uint8_t(0xF8 | cgb_svbk) : 0xFF;
+        case 0xFF72: case 0xFF73:
+            return hardware_is_cgb() ? memory[addr] : 0xFF;
+        case 0xFF74:
+            return cgb_clock.native_mode ? memory[addr] : 0xFF;
+        case 0xFF75:
+            return hardware_is_cgb() ? uint8_t(0x8F | (memory[addr] & 0x70)) : 0xFF;
         case 0xFF68: case 0xFF69: case 0xFF6A: case 0xFF6B: case 0xFF6C:
             return cgb_clock.native_mode ? ppu_read_cgb_color_register(addr) : 0xFF;
 		case 0xFF07: return timer_registers->timer_tac | 0xF8;
@@ -585,6 +594,9 @@ void memory_bus_write(uint16_t addr,
             if (cgb_clock.native_mode) cgb_vram_dma_write(addr, value);
             else memory[addr] = value;
             return;
+        case 0xFF56:
+            memory[addr] = cgb_clock.native_mode ? uint8_t(value & 0xC1) : value;
+            return;
         case 0xFF70:
             if (cgb_clock.native_mode)
             {
@@ -596,6 +608,12 @@ void memory_bus_write(uint16_t addr,
         case 0xFF68: case 0xFF69: case 0xFF6A: case 0xFF6B: case 0xFF6C:
             if (cgb_clock.native_mode) ppu_write_cgb_color_register(addr, value);
             else memory[addr] = value;
+            return;
+        case 0xFF72: case 0xFF73: case 0xFF74:
+            memory[addr] = value;
+            return;
+        case 0xFF75:
+            memory[addr] = hardware_is_cgb() ? uint8_t(value & 0x70) : value;
             return;
         case 0xFF04: timer_on_div_write(value); return;
 		case 0xFF05: timer_on_tima_write(value); return;

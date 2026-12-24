@@ -1,4 +1,5 @@
 #include "cgb_clock.h"
+#include "cart.h"
 #include "timer.h"
 #include "clock_phase.h"
 #include "memory_bus.h"
@@ -46,6 +47,21 @@ static inline bool timer_get_input_signal(const uint16_t sysclk, const uint8_t t
 	return (tac & 0x04) && ((sysclk >> timer_tac_edge_bits[tac & 0x03]) & 1);
 }
 
+// The CGB boot ROM checks the licensee before enabling the LCD.
+// Relative to the legacy non-Nintendo rejection path, rejecting an
+// extended licensee at its first character takes 4 T-clocks less;
+// rejecting at the second takes 32 more. Subsequent execution in
+// native mode is identical, and the LCD begins at the same raster phase.
+// Successful Nintendo palette lookups have additional title-dependent
+// timing; keep the measured reference estimate for those paths for now.
+static int cgb_boot_licensee_clock_offset()
+{
+    if (cartridge_header->old_licensee_code != 0x33) return 0;
+    if (cartridge_header->new_licensee_code[0] != '0') return -4;
+    if (cartridge_header->new_licensee_code[1] != '1') return 32;
+    return 0;
+}
+
 void timer_init()
 {
 	// The two low bits encode the T-clock phase of the physical
@@ -57,7 +73,7 @@ void timer_init()
         // Native CGB and CGB compatibility take different boot ROM paths.
         // Hardware-reference startup DIV/TIMA tests constrain each to a
         // four-T-clock interval; retain the shared two-clock alignment.
-        timer_internal_sysclk = cgb_clock.native_mode ? 0x1E9E : 0x2676;
+        timer_internal_sysclk = cgb_clock.native_mode ? uint16_t(0x1E9E + cgb_boot_licensee_clock_offset()) : 0x2676;
     }
 	// Initialization can replace the divider at an arbitrary phase.
 	apu_on_div12_transition();

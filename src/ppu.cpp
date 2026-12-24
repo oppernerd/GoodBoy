@@ -1011,7 +1011,7 @@ static void ppu_output_latch_tick()
 
 static void ppu_init_boot_vram()
 {
-	// Match the VRAM initialization performed by the DMG boot ROM.
+	// Both boot ROMs leave the doubled cartridge logo tiles in bank 0.
 	memset(memory + 0x8000, 0, 0x2000);
 
 	uint16_t dest = 0x8010;
@@ -1060,6 +1060,13 @@ static void ppu_init_boot_vram()
 		memory[dest++] = 0;
 	}
 
+	// Native CGB boot clears the tile map before cartridge handoff.
+    if (hardware_is_cgb())
+    {
+        // CGB also leaves the original cartridge logo buffered in HRAM.
+        memcpy(memory + 0xFF80, cartridge_data + 0x0104, 48);
+        if (cgb_clock.native_mode) return;
+    }
 	// Populate the background tile map.
 	for (uint8_t column = 0; column < 12; column++)
 	{
@@ -1086,6 +1093,14 @@ void ppu_init()
     memory_bus_init_vram();
     cgb_bg_palette.initialize();
     cgb_obj_palette.initialize();
+    if (cgb_clock.native_mode)
+    {
+        // The native boot animation writes only OBJ palette byte 0
+        // from cleared WRAM at D800. Model unwritten power-up bytes
+        // as deterministic zero; CGB-C reads OBPI=C1, OBPD=00.
+        memset(cgb_obj_palette.bytes, 0, sizeof(cgb_obj_palette.bytes));
+        cgb_obj_palette.index = 0x81;
+    }
     cgb_opri = 0;
     cgb_palette_release_at = 0;
     std::fill_n(cgb_frame_pixels, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT, uint16_t(0x7FFF));
@@ -1134,10 +1149,10 @@ void ppu_reset()
 	ppu_lcd_registers->status = cgb_boot ? 0x81 : 0x85;
 	ppu_lcd_registers->ly = cgb_boot ? 144 : 0;
 	ppu_lcd_registers->lyc = 0;
-	ppu_lcd_registers->oam_dma = 0xFF;
+	ppu_lcd_registers->oam_dma = cgb_boot ? 0x00 : 0xFF;
 	ppu_lcd_registers->bgp = 0xFC;
-	ppu_lcd_registers->obp0 = 0xFF;
-	ppu_lcd_registers->obp1 = 0xFF;
+	ppu_lcd_registers->obp0 = cgb_boot ? 0x00 : 0xFF;
+	ppu_lcd_registers->obp1 = cgb_boot ? 0x00 : 0xFF;
 	ppu_lcd_registers->wx = 0;
 	ppu_lcd_registers->wy = 0;
 
