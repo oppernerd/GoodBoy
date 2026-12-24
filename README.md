@@ -38,45 +38,112 @@ supported targets. The ROM extension alone does not determine compatibility.
 
 ## Getting started
 
-### Building with CMake (Windows, Linux and macOS)
+### Building with CMake (recommended)
 
-Requirements: a C++20 compiler, a C compiler and CMake 3.16 or later.
-A compatible installed SDL3 (3.2 or later) is used automatically. If none
-is found, CMake downloads the checksum-pinned SDL3 3.4.0 source release
-and builds it with GoodBoy. The first fallback build requires internet
-access and takes longer; later builds reuse the downloaded source and
-compiled objects. No manual SDL3 SDK installation is required.
+GoodBoy has a single CMake build for Windows and Linux, also intended for
+macOS. The hardware core is shared across platforms; SDL3 handles desktop
+windows, native file selection, audio and gamepads.
 
-SDL3 also needs the platform's usual development dependencies to enable
-native windowing, controller and audio backends. On Linux, ensure the
-desktop and audio development packages provided by your distribution are
-installed if CMake reports a missing SDL backend. GoodBoy does not install
-or modify system packages.
+Requirements:
+
+- CMake 3.16 or later (3.21 or later for the Visual Studio 2022 generator).
+- A C++20-capable toolchain (MSVC, GCC or Clang) and a C compiler for
+  building SDL3 when necessary.
+- The platform's usual development tools and libraries.
+- Internet access for the first build if a compatible SDL3 is not installed.
+
+**SDL3 is managed automatically.** CMake first looks for an installed SDL3
+package compatible with version 3.2 or newer. If it cannot find one, it
+downloads the official SDL3 3.4.0 release, verifies its pinned SHA-256
+checksum, and builds SDL3 as part of the same project. Subsequent builds in
+the same build directory reuse the downloaded source and build artifacts.
+There is no need to download an SDK, copy headers or configure library
+paths by hand.
+
+#### Windows
+
+Install Visual Studio 2022 (or its Build Tools) with the **Desktop
+development with C++** workload, Windows SDK and CMake tools. From a
+PowerShell in the repository root:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --parallel
+.\build\Release\GoodBoy.exe -help
+.\build\Release\GoodBoy.exe
+```
+
+The last command opens the file chooser. To build for 32-bit Windows,
+use a separate build directory and replace `-A x64` with `-A Win32`.
+CMake copies the linked SDL3 DLL beside GoodBoy when linking against
+a shared SDL3 target; no separate runtime download is needed for this
+build.
+
+#### Linux
+
+Install a C/C++ toolchain, CMake and your distribution's development
+packages for the SDL desktop and audio backends. For example, on a
+recent Debian or Ubuntu system, the basic build tools can be installed with:
+
+```sh
+sudo apt install build-essential cmake pkg-config
+```
+
+If SDL3 is built from source, ensure the desktop and audio development
+libraries are available too (for example X11 or Wayland, ALSA or
+PulseAudio, and the relevant OpenGL libraries). The SDL release's
+`docs/README-linux.md` lists distribution-specific development dependencies.
+SDL's CMake configuration reports which backends are enabled.
+CMake does not install system packages automatically.
 
 From the repository root:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
+cmake --build build --parallel
+./build/GoodBoy -help
+./build/GoodBoy
 ```
 
-With single-configuration generators, launch `./build/GoodBoy`.
-With Visual Studio or another multi-configuration generator, use the
-`build/Release/` directory (the executable is `GoodBoy.exe` on Windows).
-If you want to use an SDL3 installation in a nonstandard location, optionally
-provide its installation prefix with `-DCMAKE_PREFIX_PATH=/path/to/SDL3`.
-On Windows, the CMake build copies the matching shared SDL3 runtime beside
-the executable whether SDL3 was found or built from source.
-On Linux, the native file chooser requires an SDL-supported desktop dialog
-backend; use `-rom` when a desktop chooser is unavailable. Native Linux builds
-were verified with GCC and both SDL3 3.2.10 and 3.4.0; see
-[the verification report](verification/LINUX-NATIVE.md) for the actual
-render, audio and dialog integration tests and their limitations.
+The same single-configuration CMake commands can be used on macOS with
+the Xcode command-line tools (Clang) and CMake. macOS is not yet a verified
+build target. When using a multi-configuration generator instead, select
+the Release configuration with `cmake --build build --config Release`
+and look for the executable under `build/Release/`.
 
-### Building with Visual Studio
+On Linux, file selection uses an SDL-supported desktop dialog backend
+(for example Zenity or a desktop portal). A graphical session and the
+appropriate backend must be available; otherwise use `-rom` to skip the
+chooser. A working video and audio backend is still needed for normal
+desktop gameplay.
+
+#### Optional SDL3 configuration
+
+The default build needs no SDL-specific arguments. If you have an existing
+SDL3 installation in a nonstandard location, you can optionally point
+CMake to its installation prefix:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/SDL3
+```
+
+To explicitly use the pinned release rather than an installed copy, use
+`-DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON` at configure time. Use a fresh build
+directory when changing generators, compiler, architecture or SDL3 setup.
+
+Native Linux builds were verified with GCC and SDL3 3.2.10 and 3.4.0,
+including the installed-package and automatic-download paths. Native
+library tests exercised rendering, audio and asynchronous file selection;
+see [Linux verification](verification/LINUX-NATIVE.md) and
+[SDL3 dependency verification](verification/SDL-AUTOFETCH.md) for the test
+conditions and limitations. The Windows CMake configuration and macOS
+build instructions have not been independently run in these tests.
+
+### Building with Visual Studio (alternative)
 
 The existing Visual Studio 2022 solution and bundled Windows SDL3
-development files are retained. Select **Release** and the desired
+development files are retained for developers who prefer the traditional
+MSBuild workflow. Open `GoodBoy.sln`, select **Release** and the desired
 platform, or use a Developer PowerShell:
 
 ```powershell
@@ -85,23 +152,34 @@ msbuild GoodBoy.sln /m /p:Configuration=Release /p:Platform=x64
 ```
 
 The solution's x86 platform uses the project's Win32 configuration and
-`Runtime_x86` output directory. Ensure SDL3.dll matches the executable's
-architecture; the bundled runtime is 32-bit.
+`Runtime_x86` output directory. Unlike the CMake workflow, this solution
+uses the bundled SDL3 SDK configuration. Ensure `SDL3.dll` matches the
+executable's architecture; the bundled runtime is 32-bit. For x64, supply
+a compatible 64-bit DLL if using the solution directly.
 
 ### Running a game
 
-Launch without arguments to select a ROM through the SDL3 file chooser, or
-open a ROM directly from a terminal:
+Launch without arguments to select a ROM through the SDL3 file chooser,
+or open a ROM directly from a terminal. For example, from the repository
+root after the CMake Release build:
+
+**Linux (single-configuration generator):**
 
 ```sh
-./GoodBoy -rom "My games/Tetris.gb"
-./GoodBoy -help
+./build/GoodBoy -rom "My games/Tetris.gb"
 ```
 
-On Windows use `.\GoodBoy.exe` in place of `./GoodBoy`. Close the emulator
-normally to persist battery-backed cartridge data. Both startup paths load
-the ROM before starting the emulation worker. The desktop application starts
-from an initialized DMG post-boot state; a separate Nintendo boot ROM is not
+**Windows (Visual Studio CMake generator):**
+
+```powershell
+.\build\Release\GoodBoy.exe -rom "My games/Tetris.gb"
+```
+
+For the remaining examples, substitute the appropriate path to your built
+executable for `./GoodBoy`. Close the emulator normally to persist
+battery-backed cartridge data. Both startup paths load the ROM before
+starting the emulation worker. The desktop application starts from an
+initialized DMG post-boot state; a separate Nintendo boot ROM is not
 required.
 
 Use ROMs you are entitled to use. Games are not included with the emulator.
@@ -371,8 +449,7 @@ there is no accept timeout.
 ./GoodBoy -rom "Tetris.gb" -bgb-connect 127.0.0.1:8765
 ```
 
-The client should connect
-to the already-running listener. Wait for the link handshake to finish
+The client should connect to the already-running listener. Wait for the link handshake to finish
 before initiating multiplayer. A failed startup connection is not a
 request to wait indefinitely for a server to appear: start the listener
 first, and restart the connecting instance if necessary.
@@ -434,12 +511,25 @@ long-running sessions.
 
 ## Command-line options
 
-All switches are optional. Single and double hyphens are equivalent (e.g.
-`-rom` and `--rom`). Options are parsed once into a central configuration
-map before the desktop or worker starts. Unknown, duplicate or invalid
-options are reported rather than silently ignored. Omitting switches uses
-their normal defaults. Environment variables from earlier releases are no
-longer read.
+All options are optional and apply only to the current process. The
+command line is parsed once into a central configuration map before SDL
+initialization and before the emulation worker starts.
+
+- Both single and double hyphens are accepted (e.g. `-rom` and `--rom`).
+- Supply values as separate arguments: `-rom "My games/game.gb"`, not
+  `--rom=game.gb`. There is no positional ROM argument.
+- Options may appear in any order. Unknown, duplicate, missing or invalid
+  options are reported at startup and cause the program to exit.
+- Omitting an option selects its default; no settings need to be cleared
+  between launches. The old `GOODBOY_*` environment variables are no
+  longer used for application options.
+
+Use `./GoodBoy -help` or `.\GoodBoy.exe -help` to print the built-in
+option list without opening a window. For example, replace the old
+`GOODBOY_MAX_RECOVERY_OVERSPEED=25` setting with the option
+`-max-recovery-overspeed 25`. Likewise, replace the old link environment
+settings with `-bgb-listen` or `-bgb-connect` followed by the endpoint.
+No environment configuration is needed for normal use.
 
 | Switch | Default | Description |
 | --- | --- | --- |
@@ -450,7 +540,7 @@ longer read.
 
 | Switch | Default | Description |
 | --- | --- | --- |
-| `-max-recovery-overspeed` | `15` | Maximum recovery overspeed, in whole percentage points above nominal speed. Accepts nonnegative decimal integers. Applies both offline and during multiplayer. |
+| `-max-recovery-overspeed PERCENT` | `15` | Maximum recovery overspeed, in whole percentage points above nominal speed. Accepts nonnegative decimal integers. Applies both offline and during multiplayer. |
 
 The value is an **addition to 100%**, not the total emulation speed.
 
@@ -479,22 +569,25 @@ Larger values may require more noticeable audio recovery splices.
 
 | Switch | Default | Accepted values / purpose |
 | --- | --- | --- |
-| `-bgb-listen` | Unset | Local IPv4 address and port, e.g. `127.0.0.1:8765`. |
-| `-bgb-connect` | Unset | Remote IPv4 address and port. Mutually exclusive with `-bgb-listen`. |
-| `-bgb-trace` | `0` | 0 = off; 1 = link diagnostics and summaries; 2 = detailed serial/protocol events (omits routine continuous-clock packets); 3 = all packet tracing. |
-| `-bgb-wire-offset-512` | `0` | 0 = ordinary wire timestamp origin; 1 = add a 512-second offset to the wire timestamp origin for rollover experiments. Does not advance or change the guest hardware clock. |
+| `-bgb-listen IP:PORT` | Unset | Local IPv4 address and port, e.g. `127.0.0.1:8765`. |
+| `-bgb-connect IP:PORT` | Unset | Remote IPv4 address and port. Mutually exclusive with `-bgb-listen`. |
+| `-bgb-trace LEVEL` | `0` | 0 = off; 1 = link diagnostics and summaries; 2 = detailed serial/protocol events (omits routine continuous-clock packets); 3 = all packet tracing. |
+| `-bgb-wire-offset-512 0 or 1` | `0` | 0 = ordinary wire timestamp origin; 1 = add a 512-second offset to the wire timestamp origin for rollover experiments. Does not advance or change the guest hardware clock. |
 
 Do not specify `-bgb-listen` and `-bgb-connect` simultaneously. The connection
 and handshake have separate 10-second deadlines; the listener itself has no
 accept deadline.
 
 For normal play, leave `-bgb-trace` and `-bgb-wire-offset-512` at their defaults.
+Endpoints must contain a numeric IPv4 address and a port from 1 to 65535;
+hostnames such as `localhost` and IPv6 addresses are not currently accepted.
 To capture a detailed link trace, set the relevant link endpoint and run:
 
 ```sh
 ./GoodBoy -rom Tetris.gb -bgb-listen 127.0.0.1:8765 -bgb-trace 3 2> goodboy-link.log
 ```
 
+The same stderr redirection works in PowerShell with `.\GoodBoy.exe`.
 Level 2 is usually better for long sessions; level 3 is particularly useful
 for investigating clock reports. The 512-second offset is a diagnostic
 tool, not a recommended everyday setting or a universal workaround for
@@ -509,12 +602,12 @@ rejected before startup.
 
 | Switch | Default | Range (ms) | Purpose |
 | --- | ---: | ---: | --- |
-| `-bgb-lead-ms` | 2 frames (~33.485 ms) | 0–5000 | Relative peer lead allowance for additional host catch-up; one frame is reserved for ordinary progression. |
-| `-bgb-stall-lead-ms` | 6 frames (~100.456 ms) | 0–5000 | Separate relative lead threshold for frame-boundary stalls when a valid peer clock stream is available. |
-| `-bgb-pace-wait-ms` | 10 | 0–100 | Maximum peer pacing service slice. Zero disables peer pacing (both the peer recovery constraint and the discretionary stall gate); mandatory serial waits remain active. |
-| `-bgb-stall-timeout-ms` | 250 | 1–10000 | No-progress watchdog for the enforced peer gate. Expiry permits bounded progression instead of holding a frame indefinitely. |
-| `-bgb-reply-timeout-ms` | 250 | 1–10000 | Deadline for a required serial reply. |
-| `-bgb-send-timeout-ms` | 250 | 1–10000 | Deadline for sending pending link data. |
+| `-bgb-lead-ms MS` | 2 frames (~33.485 ms) | 0–5000 | Relative peer lead allowance for additional host catch-up; one frame is reserved for ordinary progression. |
+| `-bgb-stall-lead-ms MS` | 6 frames (~100.456 ms) | 0–5000 | Separate relative lead threshold for frame-boundary stalls when a valid peer clock stream is available. |
+| `-bgb-pace-wait-ms MS` | 10 | 0–100 | Maximum peer pacing service slice. Zero disables peer pacing (both the peer recovery constraint and the discretionary stall gate); mandatory serial waits remain active. |
+| `-bgb-stall-timeout-ms MS` | 250 | 1–10000 | No-progress watchdog for the enforced peer gate. Expiry permits bounded progression instead of holding a frame indefinitely. |
+| `-bgb-reply-timeout-ms MS` | 250 | 1–10000 | Deadline for a required serial reply. |
+| `-bgb-send-timeout-ms MS` | 250 | 1–10000 | Deadline for sending pending link data. |
 
 The default two- and six-frame values use exact guest-clock counts.
 Explicit overrides use integer milliseconds instead. The recovery speed
@@ -552,6 +645,8 @@ audio delivery and network synchronization.
 | [src/serial.cpp](src/serial.cpp), [src/link_bgb.cpp](src/link_bgb.cpp) | Guest serial hardware and BGB-compatible network transport |
 | [src/host_pacing.h](src/host_pacing.h), [src/host_audio_pacing.h](src/host_audio_pacing.h), [src/host_audio_stretch.h](src/host_audio_stretch.h) | Host frame pacing and adaptive audio |
 | [src/emulator_core.cpp](src/emulator_core.cpp), [src/main.cpp](src/main.cpp) | Core integration, input, worker and SDL application lifecycle |
+| [src/options.cpp](src/options.cpp), [src/options.h](src/options.h) | Command-line parsing, validation and shared startup configuration |
+| [CMakeLists.txt](CMakeLists.txt) | Cross-platform build and automatic SDL3 dependency resolution |
 
 The optional PPU and APU debug windows and the PPU pixel trace are
 compile-time settings in [src/emulator_core.h](src/emulator_core.h):
