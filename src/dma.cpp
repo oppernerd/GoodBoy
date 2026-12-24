@@ -280,6 +280,8 @@ bool cgb_vram_dma_running = false;
 bool cgb_vram_dma_pending_edge = false;
 // Distinct request, grant and write apertures, measured in PPU dots.
 static constexpr unsigned hdma_sleep_margin = 3;
+static constexpr unsigned hdma_double_wake_margin = 1;
+static constexpr unsigned hdma_startup_double_sleep_margin = 1;
 static constexpr unsigned hdma_grant_delay = 2;
 static constexpr unsigned hdma_switch_window = 4;
 static constexpr unsigned hdma_enable_margin = 7;
@@ -314,6 +316,7 @@ namespace
         bool pending_hblank = false;
         bool oam_write_pending = false;
         uint64_t sleep_dot = 0;
+        uint64_t request_cpu_edge = 0;
     } vdma;
 }
 
@@ -330,9 +333,23 @@ uint8_t cgb_vram_dma_status()
 }
 
 extern uint16_t ppu_scanline_dot;
-static bool vram_dma_hblank_period(bool enable_write = false)
+extern bool ppu_first_frame_after_lcd_enable;
+
+enum class hdma_aperture : uint8_t { ordinary, enable_write, sleep, wake };
+static bool vram_dma_hblank_period(hdma_aperture aperture = hdma_aperture::ordinary)
 {
-    const unsigned margin = enable_write ? (cgb_clock.double_speed ? hdma_enable_margin_ds : hdma_enable_margin) : hdma_sleep_margin;
+    unsigned margin = hdma_sleep_margin;
+    if (aperture == hdma_aperture::enable_write)
+        margin = cgb_clock.double_speed ? hdma_enable_margin_ds : hdma_enable_margin;
+    else if (cgb_clock.double_speed)
+    {
+        // HALT release and the LCD-start raster origin have a distinct
+        // final HBlank sampling aperture from a continuously running LCD.
+        if (aperture == hdma_aperture::wake)
+            margin = hdma_double_wake_margin;
+        else if (aperture == hdma_aperture::sleep && ppu_first_frame_after_lcd_enable)
+            margin = hdma_startup_double_sleep_margin;
+    }
     // The DMA request signal leads the final renderer mode transition.
     const bool ready = vdma.hblank_valid && vdma.hblank_line == ppu_lcd_registers->ly &&
         cgb_clock.dot_edges >= vdma.hblank_dot &&
@@ -351,8 +368,17 @@ uint8_t cgb_vram_dma_prefetch_read(uint16_t addr)
     return memory_bus_read(addr);
 }
 
+// An active HDMA handoff opens the shared VRAM bus for a CPU read
+// already in flight, before the ordinary renderer ownership pin releases.
+bool cgb_vram_dma_vram_read_aperture()
+{
+    return (vdma.hblank || vdma.pending_hblank) && vram_dma_hblank_period();
+}
+
 static void vram_dma_request_hblank()
 {
+    if (!cgb_vram_dma_request)
+        vdma.request_cpu_edge = cgb_clock.cpu_edges;
     cgb_vram_dma_request = true;
     vdma.pending_hblank = true;
 }
@@ -368,20 +394,36 @@ void cgb_vram_dma_capture_request()
     cgb_vram_dma_pending_edge = false;
 }
 
+// In double speed the request captured during a retained M1 tail
+// cannot stop the already-issued CPU bus operation. A request held
+// before the tail remains eligible for the ordinary grant path.
+bool cgb_vram_dma_request_during_fetch_tail(uint8_t clocks)
+{
+    return cgb_clock.double_speed && vdma.pending_hblank &&
+        cgb_clock.cpu_edges - vdma.request_cpu_edge < clocks;
+}
+
 void cgb_vram_dma_cpu_sleep()
 {
     // HALT's gate samples the DMA request before the ordinary grant path.
     if (!cgb_clock.cpu_held())
         cgb_vram_dma_capture_request();
-    vdma.hblank_at_sleep = vram_dma_hblank_period();
+    vdma.hblank_at_sleep = vram_dma_hblank_period(hdma_aperture::sleep);
     vdma.switch_request = false;
     vdma.sleep_dot = cgb_clock.dot_edges;
 }
 
 void cgb_vram_dma_cpu_wake()
 {
-    if (vdma.hblank && !vdma.hblank_at_sleep && vram_dma_hblank_period())
-        vram_dma_request_hblank();
+    if (vdma.hblank && vram_dma_hblank_period(hdma_aperture::wake))
+    {
+        if (!vdma.hblank_at_sleep)
+            vram_dma_request_hblank();
+        else
+            // Do not replay an edge from a high HBlank level observed
+            // on both sides of the CPU clock gate.
+            cgb_vram_dma_pending_edge = false;
+    }
 }
 
 void cgb_vram_dma_write(uint16_t addr, uint8_t value)
@@ -396,6 +438,11 @@ void cgb_vram_dma_write(uint16_t addr, uint8_t value)
         vdma.blocks = (value & 0x7F) + 1;
         if (vdma.hblank && !(value & 0x80))
         {
+            // Normal speed: sample the raster request before clearing
+            // HDMA enable. Cancellation cannot erase a latched block.
+            // Double-speed FF55 already commits at its earlier T3 phase.
+            if (!cgb_clock.double_speed)
+                cgb_vram_dma_capture_request();
             // Cancellation is not a request for a general transfer.
             vdma.hblank = false;
             if (!cgb_vram_dma_request)
@@ -406,8 +453,9 @@ void cgb_vram_dma_write(uint16_t addr, uint8_t value)
         vdma.hblank = value & 0x80;
         // Starting HBlank DMA during mode 0 requests the current block.
         cgb_vram_dma_request = !vdma.hblank || !(memory[0xFF40] & 0x80) ||
-            vram_dma_hblank_period(true);
+            vram_dma_hblank_period(hdma_aperture::enable_write);
         vdma.pending_hblank = cgb_vram_dma_request && vdma.hblank;
+        if (vdma.pending_hblank) vdma.request_cpu_edge = cgb_clock.cpu_edges;
         if (vdma.pending_hblank) cgb_vram_dma_pending_edge = false;
         break;
     }

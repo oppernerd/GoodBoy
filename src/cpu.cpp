@@ -107,7 +107,10 @@ void cpu_flush_pending_clocks()
 	if (clocks)
 		core_advance_cpu_clocks(clocks);
     if (cgb_vram_dma_request) [[unlikely]]
-        cpu_wait_vram_dma();
+    {
+        if (!clocks || !cgb_vram_dma_request_during_fetch_tail(clocks))
+            cpu_wait_vram_dma();
+    }
 }
 
 // PC advances at the bus sample, never at the start of the M-cycle.
@@ -126,6 +129,18 @@ static inline uint8_t cpu_execute_read_mcycle(
 	uint16_t addr, const uint8_t mcycles, const bool idu)
 {
 	cpu_flush_pending_clocks();
+
+    // A normal-speed data read samples the raster grant at the
+    // bus handoff, before issuing its data M-cycle. An operand or
+    // an already-issued write retains its existing bus aperture.
+    if constexpr (kind == cpu_bus_read_kind::data)
+    {
+        if (cgb_vram_dma_pending_edge && !cgb_clock.double_speed) [[unlikely]]
+        {
+            cgb_vram_dma_capture_request();
+            cpu_wait_vram_dma();
+        }
+    }
 
 	if (kind == cpu_bus_read_kind::pc_operand)
 		addr = cpu_registers.pc;
@@ -664,6 +679,10 @@ bool cpu_fetch()
     // during M1. Like a DMA-owned bus, sample at T4, not at M1 entry.
     const bool strobe = memory_bus_cpu_read_has_strobe(fetch_pc);
     const bool late_sample = cpu_opcode_read_is_late(fetch_pc, strobe);
+    // HALT bug: the already-sampled opcode survives the suppressed
+    // PC increment. Retire that bus operation before a later DMA grant.
+    if (halt_bug_fetch && cgb_clock.native_mode)
+        cpu_dma_retiring_prefetch = true;
 	if (!late_sample)
 		cpu_current_op_code = memory_bus_read(fetch_pc);
 

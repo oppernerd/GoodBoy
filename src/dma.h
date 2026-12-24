@@ -12,6 +12,8 @@ extern bool cgb_vram_dma_pending_edge;
 inline constexpr int cgb_hdma_request_pixel = 159;
 bool cgb_vram_dma_speed_select();
 void cgb_vram_dma_capture_request();
+bool cgb_vram_dma_request_during_fetch_tail(uint8_t clocks);
+bool cgb_vram_dma_vram_read_aperture();
 uint8_t cgb_vram_dma_prefetch_read(uint16_t addr);
 void cgb_vram_dma_reset();
 uint8_t cgb_vram_dma_status();

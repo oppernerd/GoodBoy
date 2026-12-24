@@ -370,7 +370,9 @@ uint8_t memory_bus_read(
     }
 
 	if (addr <= 0x9FFF) // VRAM
-		return (!dma_access && ppu_vram_read_blocked())
+		return (!dma_access && ppu_vram_read_blocked() &&
+            !((cgb_vram_dma_pending_edge || cgb_vram_dma_request) &&
+              cgb_vram_dma_vram_read_aperture()))
 		? 0xFF : cpu_vram_window[addr & 0x1FFF];
 
 	if (addr <= 0xBFFF) // External RAM / RTC
