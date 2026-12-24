@@ -34,6 +34,12 @@ using cpu_mcycle_window = clock_window<cpu_machine_cycle_clocks>;
 // sufficient; there is no separate validity bit to maintain on every fetch.
 static clock_retained_latch<uint8_t> cpu_pending_fetch_clocks;
 static clock_pulse_latch cpu_halt_decode_pending;
+// An already sampled opcode may survive a HALT/STOP DMA handoff.
+static bool cpu_dma_prefetch_pending = false;
+static bool cpu_dma_prefetch_credit = false;
+static bool cpu_dma_retiring_prefetch = false;
+static uint8_t cpu_dma_prefetched = 0;
+static uint8_t cpu_stop_operand = 0;
 
 static uint8_t cpu_take_fetch_tail()
 {
@@ -70,7 +76,7 @@ void cpu_idu_mcycle(const uint16_t addr)
 
 void cpu_wait_vram_dma()
 {
-    if (!cgb_vram_dma_request || cgb_clock.cpu_held() || cpu_halt_count != 0)
+    if (!cgb_vram_dma_request || cpu_dma_retiring_prefetch || cgb_clock.cpu_held() || cpu_halt_count != 0)
         return;
     cgb_vram_dma_begin();
     while (cgb_vram_dma_running)
@@ -305,6 +311,9 @@ void cpu_reset()
 	cpu_halt_count = 0;
     cpu_halt_decode_pending.clear();
 	cpu_halt_bug = false;
+    cpu_dma_prefetch_pending = false;
+    cpu_dma_prefetch_credit = false;
+    cpu_dma_retiring_prefetch = false;
 	cpu_crashed = false;
 
 	interrupt_master_enable = false;
@@ -401,10 +410,13 @@ static void cpu_finish_instruction()
 		if (clock_countdown_edge(interrupt_enable_ime_delay))
 			interrupt_master_enable = true;
 	}
+    cpu_dma_retiring_prefetch = false;
 }
 
 void cpu_tick()
 {
+    if (cgb_vram_dma_pending_edge && cpu_halt_count == 0) [[unlikely]]
+        cgb_vram_dma_capture_request();
     if (cgb_vram_dma_request && cpu_halt_count == 0) [[unlikely]]
         cpu_wait_vram_dma();
     if (cpu_halt_count == 1 && !cpu_crashed)
@@ -442,6 +454,7 @@ void cpu_tick()
                 cgb_vram_dma_cpu_wake();
             if (prefetch && early_request)
             {
+                cpu_dma_prefetch_pending = false;
                 if (interrupt_master_enable)
                 {
                     // YOII prevents YNKW from entering HALT. The
@@ -487,6 +500,12 @@ void cpu_tick()
                     timer_on_cgb_speed_switch_reset();
                     cgb_clock.select_new_speed();
                     apu_on_div12_transition();
+                    if (cgb_vram_dma_speed_select())
+                    {
+                        cpu_dma_prefetch_pending = true;
+                        cpu_dma_prefetch_credit = false;
+                        cpu_dma_prefetched = cpu_stop_operand;
+                    }
                 }
                 else
                 {
@@ -567,6 +586,29 @@ static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
 
 bool cpu_fetch()
 {
+    if (cpu_dma_prefetch_pending) [[unlikely]]
+    {
+        cpu_dma_prefetch_pending = false;
+        const bool consumed = cpu_dma_prefetch_credit;
+        cpu_dma_prefetch_credit = false;
+        cpu_mcycle_window window(consumed ? cpu_machine_cycle_clocks : 0);
+        if (!consumed && interrupt_master_enable &&
+            (memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK))
+        {
+            const bool irq = cpu_sample_fetch_request(window);
+            if (irq)
+            {
+                --cpu_registers.pc;
+                interrupt_jump_to(cpu_fetch_request_clock);
+                return false;
+            }
+        }
+        cpu_current_op_code = cpu_dma_prefetched;
+        cpu_dma_retiring_prefetch = consumed;
+        const bool ok = cpu_decode_fetched_opcode(window);
+        if (!ok) cpu_dma_retiring_prefetch = false;
+        return ok;
+    }
 	if (cpu_debug_instructions)
 	{
 		cpu_dump_registers(cpu_registers);
@@ -769,9 +811,25 @@ void cpu_rrca()
 
 void cpu_stop()
 {
-	cpu_flush_pending_clocks();
-
-	if (cpu_read_pc_mcycle(0) != 0)
+    uint8_t operand;
+    if (cgb_clock.native_mode && cgb_clock.armed)
+    {
+        // The STOP operand belongs to the clock gate's retained bus value.
+        // On double->normal transitions a coincident request is deferred.
+        const uint8_t tail = cpu_take_fetch_tail();
+        if (tail) core_advance_cpu_clocks(tail);
+        cgb_vram_dma_capture_request();
+        if (cgb_vram_dma_request && !cgb_clock.double_speed)
+            cpu_wait_vram_dma();
+        operand = memory_bus_read(cpu_registers.pc++);
+    }
+    else
+    {
+        cpu_flush_pending_clocks();
+        operand = cpu_read_pc_mcycle(0);
+    }
+    cpu_stop_operand = operand;
+	if (operand != 0)
 	{
 		debug_log(
 			"CPU - Corrupted STOP at PC: %04X, "
@@ -782,6 +840,12 @@ void cpu_stop()
     if (cgb_clock.begin_switch())
     {
         cgb_vram_dma_cpu_sleep();
+        if (cgb_clock.double_speed && cgb_vram_dma_request)
+        {
+            cpu_dma_prefetch_pending = true;
+            cpu_dma_prefetch_credit = true;
+            cpu_dma_prefetched = operand;
+        }
         cpu_halt_count = 3;
         return;
     }
@@ -1401,7 +1465,15 @@ void cpu_halt()
 	{
 		cpu_halt_bug = false;
         if (cgb_clock.native_mode)
+        {
             cgb_vram_dma_cpu_sleep();
+            if (cgb_vram_dma_request)
+            {
+                cpu_dma_prefetched = memory_bus_read(cpu_registers.pc);
+                cpu_dma_prefetch_pending = true;
+                cpu_dma_prefetch_credit = true;
+            }
+        }
 		cpu_halt_count = 1;
         cpu_halt_decode_pending.sample();
 	}

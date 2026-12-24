@@ -236,12 +236,18 @@ bool dma_cpu_conflict_write(uint16_t& addr, const uint8_t value)
 bool cgb_vram_dma_request = false;
 bool cgb_vram_dma_running = false;
 bool cgb_vram_dma_pending_edge = false;
+// Distinct request, grant and write apertures, measured in PPU dots.
+static constexpr unsigned hdma_sleep_margin = 3;
+static constexpr unsigned hdma_grant_delay = 2;
+static constexpr unsigned hdma_switch_window = 4;
+static constexpr unsigned hdma_enable_margin = 7;
+static constexpr unsigned hdma_enable_margin_ds = 3;
+extern uint8_t cpu_halt_count;
 namespace
 {
     // DMA request/acknowledge aperture, independent of STAT's CPU-visible mode.
     // These are CGB-C timing measurements inferred from the hardware tests,
     // not yet a transistor-level model of the arbitration circuit.
-    constexpr unsigned hdma_delay = 1;
     constexpr unsigned gdma_extra = 4;
     struct vram_dma_state
     {
@@ -256,6 +262,14 @@ namespace
         uint64_t next_dot = 0;
         uint64_t hblank_dot = 0;
         bool hblank_at_sleep = false;
+        bool hblank_valid = false;
+        uint8_t hblank_line = 0;
+        bool stopped_transfer = false;
+        bool switch_request = false;
+        bool pin_evaluated = false;
+        bool block_transfer = false;
+        bool pending_hblank = false;
+        uint64_t sleep_dot = 0;
     } vdma;
 }
 
@@ -272,22 +286,48 @@ uint8_t cgb_vram_dma_status()
 }
 
 extern uint16_t ppu_scanline_dot;
-static bool vram_dma_hblank_period()
+static bool vram_dma_hblank_period(bool enable_write = false)
 {
-    return LCDS_PPU_MODE == LCDS_MODE_0_H_BLANK &&
-        ppu_scanline_dot < 456 - (cgb_clock.double_speed ? 5 : 7) &&
-        (!cgb_vram_dma_pending_edge || cgb_clock.dot_edges >= vdma.hblank_dot);
+    const unsigned margin = enable_write ? (cgb_clock.double_speed ? hdma_enable_margin_ds : hdma_enable_margin) : hdma_sleep_margin;
+    // The DMA request signal leads the final renderer mode transition.
+    const bool ready = vdma.hblank_valid && vdma.hblank_line == ppu_lcd_registers->ly &&
+        cgb_clock.dot_edges >= vdma.hblank_dot &&
+        cgb_clock.dot_edges - vdma.hblank_dot < 456;
+    return ready &&
+        ppu_scanline_dot < 456 - margin;
+}
+
+static void vram_dma_request_hblank()
+{
+    cgb_vram_dma_request = true;
+    vdma.pending_hblank = true;
+}
+
+void cgb_vram_dma_capture_request()
+{
+    if (!vdma.hblank || !cgb_vram_dma_pending_edge || !vram_dma_hblank_period())
+        return;
+    if (cgb_clock.double_speed &&
+        cgb_clock.dot_edges == vdma.hblank_dot)
+        return;
+    vram_dma_request_hblank();
+    cgb_vram_dma_pending_edge = false;
 }
 
 void cgb_vram_dma_cpu_sleep()
 {
+    // HALT's gate samples the DMA request before the ordinary grant path.
+    if (!cgb_clock.cpu_held())
+        cgb_vram_dma_capture_request();
     vdma.hblank_at_sleep = vram_dma_hblank_period();
+    vdma.switch_request = false;
+    vdma.sleep_dot = cgb_clock.dot_edges;
 }
 
 void cgb_vram_dma_cpu_wake()
 {
     if (vdma.hblank && !vdma.hblank_at_sleep && vram_dma_hblank_period())
-        cgb_vram_dma_request = true;
+        vram_dma_request_hblank();
 }
 
 void cgb_vram_dma_write(uint16_t addr, uint8_t value)
@@ -303,14 +343,18 @@ void cgb_vram_dma_write(uint16_t addr, uint8_t value)
         if (vdma.hblank && !(value & 0x80))
         {
             // Cancellation is not a request for a general transfer.
-            vdma.hblank = cgb_vram_dma_request = false;
+            vdma.hblank = false;
+            if (!cgb_vram_dma_request)
+                cgb_vram_dma_request = vdma.pending_hblank = false;
             return;
         }
         if (vdma.hblank) return;
         vdma.hblank = value & 0x80;
         // Starting HBlank DMA during mode 0 requests the current block.
         cgb_vram_dma_request = !vdma.hblank || !(memory[0xFF40] & 0x80) ||
-            vram_dma_hblank_period();
+            vram_dma_hblank_period(true);
+        vdma.pending_hblank = cgb_vram_dma_request && vdma.hblank;
+        if (vdma.pending_hblank) cgb_vram_dma_pending_edge = false;
         break;
     }
 }
@@ -318,14 +362,18 @@ void cgb_vram_dma_write(uint16_t addr, uint8_t value)
 void cgb_vram_dma_hblank()
 {
     cgb_vram_dma_pending_edge = true;
-    vdma.hblank_dot = cgb_clock.dot_edges + hdma_delay;
+    vdma.hblank_valid = true;
+    vdma.pin_evaluated = false;
+    vdma.hblank_line = ppu_lcd_registers->ly;
+    vdma.hblank_dot = cgb_clock.dot_edges;
 }
 
 void cgb_vram_dma_lcd_off()
 {
     cgb_vram_dma_pending_edge = false;
+    vdma.hblank_valid = false;
     if (vdma.hblank && LCDS_PPU_MODE != LCDS_MODE_0_H_BLANK)
-        cgb_vram_dma_request = true;
+        vram_dma_request_hblank();
 }
 
 void cgb_vram_dma_begin()
@@ -333,6 +381,8 @@ void cgb_vram_dma_begin()
     if (!cgb_vram_dma_request || cgb_vram_dma_running) return;
     cgb_vram_dma_request = false;
     cgb_vram_dma_running = true;
+    vdma.block_transfer = vdma.pending_hblank;
+    vdma.pending_hblank = false;
     vdma.byte = 0;
     vdma.first_sample = true;
     vdma.release = false;
@@ -340,7 +390,7 @@ void cgb_vram_dma_begin()
     // release adds two dots; double-speed release needs no extra dots.
     // General DMA at normal speed also holds a four-dot request/acknowledge
     // cycle (as resolved by the gdma_cycles_* STAT timing probes).
-    vdma.next_dot = cgb_clock.dot_edges + 2 + (!vdma.hblank && !cgb_clock.double_speed ? gdma_extra : 0);
+    vdma.next_dot = cgb_clock.dot_edges + 2 + (!cgb_clock.double_speed ? (vdma.block_transfer ? 0 : gdma_extra) : 0);
 }
 
 static void vram_dma_sample_source()
@@ -355,9 +405,33 @@ void cgb_vram_dma_dot()
 {
     if (cgb_vram_dma_pending_edge && cgb_clock.dot_edges >= vdma.hblank_dot)
     {
-        cgb_vram_dma_pending_edge = false;
-        if (vdma.hblank && cpu_data_clock_running())
-            cgb_vram_dma_request = true;
+        if (!vdma.pin_evaluated)
+        {
+            vdma.pin_evaluated = true;
+            // A new HBlank edge during an outstanding DMA grant is
+            // consumed by its acknowledgement, not queued for replay.
+            const bool final_double_byte = cgb_clock.double_speed &&
+                !vdma.first_sample && vdma.byte == 15 &&
+                (vdma.block_transfer || vdma.blocks == 1) &&
+                cgb_clock.dot_edges >= vdma.next_dot;
+            const bool releasing = (vdma.release && cgb_clock.dot_edges >= vdma.next_dot) ||
+                final_double_byte;
+            if (cgb_vram_dma_running && !releasing)
+                cgb_vram_dma_pending_edge = false;
+            else if (vdma.hblank && cgb_clock.stage == cgb_speed_stage::settling &&
+                !cgb_clock.double_speed && cgb_clock.dot_edges - vdma.sleep_dot <= unsigned(hdma_switch_window))
+            {
+                vdma.switch_request = true;
+                vram_dma_request_hblank();
+                cgb_vram_dma_pending_edge = false;
+            }
+        }
+        if (cgb_vram_dma_pending_edge && cgb_clock.dot_edges >= vdma.hblank_dot + hdma_grant_delay)
+        {
+            cgb_vram_dma_pending_edge = false;
+            if (vdma.hblank && cpu_halt_count == 0)
+                vram_dma_request_hblank();
+        }
     }
     if (!cgb_vram_dma_running || cgb_clock.dot_edges < vdma.next_dot) return;
     if (vdma.release)
@@ -382,10 +456,19 @@ void cgb_vram_dma_dot()
         return;
     }
     vdma.byte = 0;
+    if (vdma.stopped_transfer)
+    {
+        // DMA may retire one block while the CPU is held during the
+        // normal-to-double-speed transition. The length latch is not clocked.
+        vdma.stopped_transfer = false;
+        vdma.hblank = false;
+        cgb_vram_dma_running = false;
+        return;
+    }
     --vdma.blocks;
     if (!vdma.blocks || !vdma.destination)
         vdma.hblank = false;
-    else if (!vdma.hblank)
+    else if (!vdma.block_transfer)
     {
         vram_dma_sample_source();
         return; // successive GDMA blocks have no intervening setup.
@@ -394,4 +477,15 @@ void cgb_vram_dma_dot()
         cgb_vram_dma_running = false;
     else
         vdma.release = true;
+}
+
+bool cgb_vram_dma_speed_select()
+{
+    if (!cgb_clock.double_speed || !vdma.switch_request ||
+        !cgb_vram_dma_request)
+        return false;
+    vdma.switch_request = false;
+    vdma.stopped_transfer = true;
+    cgb_vram_dma_begin();
+    return true;
 }

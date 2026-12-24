@@ -190,7 +190,7 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 // APU/PPU latch phase policies belong only to their owning subsystem.
 static inline bool memory_bus_cpu_write_may_be_phased(const uint16_t addr)
 {
-    return addr == ADDR_IO_IF || addr == 0xFF04 ||
+    return addr == ADDR_IO_IF || addr == 0xFF04 || addr == 0xFF55 ||
         (addr >= 0xFF10 && addr <= 0xFF4B);
 }
 

@@ -288,6 +288,12 @@ static inline void memory_bus_set_mapping_latch(T& latch, U value)
 bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	cpu_bus_write_plan& plan)
 {
+    // Native double-speed FF55 commits before the coincident DMA grant.
+    if (addr == 0xFF55 && cgb_clock.native_mode && cgb_clock.double_speed)
+    {
+        plan = cpu_bus_write_plan::commit({ 3 }, value);
+        return true;
+    }
 	// DIV reset is asserted during the T2 write aperture. All consumers
 	// observe the same divider transition, not an APU-specific early edge.
 	if (addr == 0xFF04)

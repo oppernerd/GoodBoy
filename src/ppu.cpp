@@ -2233,9 +2233,6 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 
     if (new_mode != ppu_mode)
 	{
-        if (new_mode == LCDS_MODE_0_H_BLANK && ppu_mode == LCDS_MODE_3_DRAWING &&
-            cgb_clock.native_mode)
-            cgb_vram_dma_hblank();
 		ppu_trace("MODE", "%u->%u",
 			static_cast<unsigned>(ppu_mode),
 			static_cast<unsigned>(new_mode));
@@ -3798,6 +3795,9 @@ static void ppu_retire_exceptional_pixel(bool write_aperture)
         !hardware_is_cgb() && LCDC_WINDOW_ENABLE && ppu_window_y_triggered && !ppu_fetcher_window_pixels)
         ++ppu_fetcher_window_line_counter;
     ppu_advance_pixel_position(write_aperture);
+    // Independent DMA grant aperture, not STAT readout or renderer release.
+    if (cgb_clock.native_mode && ppu_shifter_pixel_x == cgb_hdma_request_pixel)
+        cgb_vram_dma_hblank();
 
     // XANO is decoded from H, not from the last visible pixel.
     // When the gate has released a deferred edge at a register write,
