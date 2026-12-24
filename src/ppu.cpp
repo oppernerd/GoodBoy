@@ -837,12 +837,13 @@ static clock_pulse_bank lcd_palette_line_writes;
 // transparent write before the other LCDC consumers on this dot.
 static clock_retained_latch<bool> ppu_obj_size_pin;
 
-// AROR (OBJ enable) gates the transfer and shifter separately from the
-// CPU-visible LCDC register and the LCD output's pixel priority mux.
-static clock_retained_latch<bool> ppu_obj_enable_pin;
+// The OBJ transfer gate and LCD output mixer are distinct. On DMG
+// AROR follows LCDC.1 at its local aperture. Physical CGB continues
+// selecting and fetching sprites even when LCDC.1 masks their output.
+static clock_retained_latch<bool> ppu_obj_fetch_pin;
 static void ppu_sample_obj_pins(uint8_t value)
 {
-    ppu_obj_enable_pin.sample((value & 0x02) != 0);
+    ppu_obj_fetch_pin.sample(hardware_is_cgb() || (value & 0x02) != 0);
     ppu_obj_size_pin.sample((value & 0x04) != 0);
 }
 
@@ -2327,7 +2328,7 @@ static void ppu_observe_obj_gate(uint8_t value)
 {
     ppu_quiet_span.invalidate();
     ppu_sample_obj_pins(value);
-    if (!ppu_obj_enable_pin.level() && ppu_fetcher_sprite_active)
+    if (!ppu_obj_fetch_pin.level() && ppu_fetcher_sprite_active)
     {
         // This gate observation precedes the renderer step. Releasing
         // it does not put the horizontal counter in the *late* write
@@ -2412,7 +2413,7 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
         return true;
     }
 
-    const bool obj_alignment_disable = LCDC_ENABLE_LCD && LCDC_SPRITE_ENABLE &&
+    const bool obj_alignment_disable = !hardware_is_cgb() && LCDC_ENABLE_LCD && LCDC_SPRITE_ENABLE &&
         !(value & 0x02) && ppu_obj_fetch_interruptible() &&
         ppu_fetcher_sprite_alignment_clocks != 0;
     if (lcdc_data && ((lcdc_change & 0x84) == 0x04 || obj_alignment_disable))
@@ -2500,7 +2501,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
     }
     ppu_lcd_registers->control = value;
     ppu_sample_obj_pins(value);
-    if (!prev_obj_enabled && LCDC_SPRITE_ENABLE && prev_lcd_enabled &&
+    if (!hardware_is_cgb() && !prev_obj_enabled && LCDC_SPRITE_ENABLE && prev_lcd_enabled &&
         LCDC_ENABLE_LCD && LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
         ppu_clocks.obj_enable_rise.sample();
     else if (!LCDC_SPRITE_ENABLE)
@@ -2533,7 +2534,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 
 	// On DMG, clearing OBJ enable can also interrupt a fetch
 	// in progress. This is separate from masking OBJ at output.
-	if (prev_lcd_enabled && new_lcd_enabled &&
+	if (!hardware_is_cgb() && prev_lcd_enabled && new_lcd_enabled &&
 		prev_obj_enabled && !LCDC_SPRITE_ENABLE &&
 		LCDS_PPU_MODE == LCDS_MODE_3_DRAWING)
 	{
@@ -3519,7 +3520,7 @@ static void ppu_shifter_tick_impl(bool write_aperture)
         {
             if (LCDC_WINDOW_ENABLE && ppu_fetcher_window_pixels)
                 return;
-            if (ppu_obj_enable_pin.level() &&
+            if (ppu_obj_fetch_pin.level() &&
                 ppu_obj_x_candidates.contains(ppu_horizontal.count))
             {
                 for (unsigned i = 0; i < ppu_oam_buffer_count; ++i)
@@ -3532,7 +3533,7 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 
     // AROR removes the OBJ match from the VYBO/TYFA pixel gate
     // even if the transfer request is still in its final phase.
-	if (!background_only && ppu_fetcher_sprite_active && ppu_obj_enable_pin.level())
+	if (!background_only && ppu_fetcher_sprite_active && ppu_obj_fetch_pin.level())
 		return;
 
 	if (ppu_pixel_fifo_occupancy == 0)
@@ -3629,7 +3630,7 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 	}
 
 	// Sprite fetching.
-	if (!background_only && ppu_obj_enable_pin.level() && ppu_oam_buffer_count > 0 &&
+	if (!background_only && ppu_obj_fetch_pin.level() && ppu_oam_buffer_count > 0 &&
         ppu_obj_x_candidates.may_match(ppu_horizontal.count, late_obj_match))
 	{
 		for (uint8_t i = 0; i < ppu_oam_buffer_count; i++)
@@ -3807,7 +3808,7 @@ static void ppu_retire_exceptional_pixel(bool write_aperture)
         ppu_horizontal.terminal_decode() && !dmg_modes.stop_mode3)
     {
         bool obj_match = false;
-        if (LCDC_SPRITE_ENABLE && ppu_obj_x_candidates.contains(ppu_horizontal.count))
+        if ((hardware_is_cgb() || LCDC_SPRITE_ENABLE) && ppu_obj_x_candidates.contains(ppu_horizontal.count))
             for (unsigned i = 0; i < ppu_oam_buffer_count; ++i)
                 obj_match |= !ppu_oam_buffer[i].drawn &&
                     ppu_oam_buffer[i].x == ppu_horizontal.count;
