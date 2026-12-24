@@ -14,7 +14,7 @@ This document supplements the [official BGB 1.4 link protocol specification](htt
 
 The notes below describe a working interoperability strategy developed during testing of [GoodBoy](https://github.com/oppernerd/GoodBoy) against BGB. They are intended to help other emulator developers avoid a mutual slowdown that can occur even when the network transport and every serial byte are correct.
 
-**Scope and evidence.** Field-test numbers identify individual experimental sessions and are defined in §9. The protocol version was verified on the wire. Earlier test sessions did not record the exact BGB executable version. The recovery savestate accompanying the final upper-half experiment identifies `bgb1.6.7.w64` in normal-speed DMG mode; this does not retroactively identify every earlier executable. We did not inspect BGB's implementation; its internal synchronization algorithm is inferred from externally observable behaviour. The reference acquisition and pacing constants presented here are tested GoodBoy policies, not additional normative requirements of the BGB protocol.
+**Scope and evidence.** Field-test numbers identify individual experimental sessions and are defined in §9. The protocol version was verified on the wire. Earlier test sessions did not record the exact BGB executable version. A recovery savestate examined during the final upper-half experiment identified `bgb1.6.7.w64` in normal-speed DMG mode; this does not retroactively identify every earlier executable. We did not inspect BGB's implementation; its internal synchronization algorithm is inferred from externally observable behaviour. The reference acquisition and pacing constants presented here are tested GoodBoy policies, not additional normative requirements of the BGB protocol.
 
 ## 1. Executive summary
 
@@ -725,11 +725,13 @@ Test 16 began with BGB reporting paused; its first running-epoch timestamp was `
 
 #### 9.6.3 Independent clock evidence from the recovery savestate
 
-A BGB recovery savestate from Test 17 provides an independent observation
-of the guest clock. It is not a debug log or a dump of host-side
-link-scheduler variables. Its `BGB1.0` header and tagged fields identify the
-emulator version, normal-speed DMG mode and the two saved clock counters.
-The ROM identity was confirmed as Tetris v1.1.
+During Test 17, examination of a BGB recovery savestate provided an
+independent observation of the guest clock. This was not a dump of host-side
+link-scheduler variables. The `BGB1.0` header and tagged fields identified
+the emulator version, normal-speed DMG mode and the two saved clock counters.
+The ROM identity was confirmed as Tetris v1.1. The relevant observed values
+are reproduced below, so the original savestate is not needed to follow
+this comparison.
 
 | Field | Saved value |
 |---|---|
@@ -755,7 +757,7 @@ The recovery snapshot does not reveal the host-side next-publication deadline, l
 
 ### 9.7 Isolating continuous-clock authority: controlled replay
 
-The clock-stream patch was tested against the immediately preceding provisional-reference revision with actual GoodBoy CPU, serial hardware, frame pacer and host audio logic in a Linux portability/mock-host build. The peer was a recorded-event playback harness, **not the BGB executable**.
+The clock-stream patch was tested against the immediately preceding provisional-reference revision with actual GoodBoy CPU, serial hardware, frame pacer and host audio logic in a Linux portability/mock-host build. The peer replayed previously observed protocol events using a custom test program, **not the BGB executable**.
 
 Replayed the last 95 SYNC1 requests from Test 11, retaining byte payloads, timestamp values and relative host arrival intervals (18.053280–23.352822 s in Test 11). Waited 16.153012 seconds after the last request before sending the recorded-type pause event. Did not invent standalone timestamps. The synthetic passive ROM verifies the actual guest bytes and serial edge/IRQ behavior, but does not reproduce game-specific SC rearming or user interaction.
 
@@ -851,7 +853,7 @@ The 50 ms / ±15 ms run still reached ~20 frames of sampled slave lead, comparab
 
 The one-file fix passed the delayed-reply socket test, 19 existing BGB unit/policy invocations (including both wire origins), and four real TCP 64-byte loopback sessions verifying all 256 transfers and exact serial IRQ behavior. The 95-event replay of Test 11 at the shifted wire origin had 95/95 valid replies, no inactive replies, a maximum reply time of 1.874 ms, no peer-gate waits and measured replay speed 99.69–101.20% of nominal. That playback is not a new live BGB session. The linked worker recovery-cap check observed a minimum frame delivery interval of 14.560604 ms, above the 115% lower limit of 14.558876 ms, repaid the debt and completed the APU splice/recovery path. A linked tone test at 50% host throughput, freeze and recovery had no missing callback frames.
 
-All seven result CSVs from 2,594 hardware ROM executions were byte-for-byte identical to the earlier regression: 1,873 Gambatte DMG, 24 Mealybug + 24 debug, 513 rebuilt GBMicrotest (481 pass, two known failures, 30 manual), 94 Mooneye, 44 Blargg, 5 SameSuite, 14 AGE and 3 RTC3test pages. Existing discrepancies remained unchanged. The accelerated ROM harness stubs the link; it checks unrelated guest hardware, not the new serial-wait path. The live socket, loopback and worker tests provide that coverage.
+All seven groups of recorded results from 2,594 hardware ROM executions matched the earlier regression exactly: 1,873 Gambatte DMG, 24 Mealybug + 24 debug, 513 rebuilt GBMicrotest (481 pass, two known failures, 30 manual), 94 Mooneye, 44 Blargg, 5 SameSuite, 14 AGE and 3 RTC3test pages. Existing discrepancies remained unchanged. The accelerated ROM tests used a stubbed link and checked unrelated guest hardware, not the new serial-wait path. The live socket, loopback and worker tests provided that coverage. See [TESTING.md](TESTING.md) for the suite sources, result conventions and historical regression context.
 
 This investigation verifies the usefulness of truthful periodic timestamps throughout a mandatory wait in an emulator using BGB protocol 1.4 and GoodBoy's continuous-stream policy. It does not show that BGB uses the same freshness timer, that the earlier suspected BGB rollover/publication defect and this GoodBoy wait-path defect share an internal cause, or that BGB has identical WAN tolerance. Native GoodBoy ↔ BGB testing with this patch, startup latency, true packet loss/retransmission and long-duration WAN play remain separate coverage.
 
@@ -930,18 +932,41 @@ Do not remove the stall limit for a peer with a qualified continuous stream, con
 - [Official BGB 1.4 link protocol](https://bgb.bircd.org/bgblink.html) —
   wire semantics, timestamp units, version/status/reconnect rules.
   Consult this for complete packet layouts.
-- [GoodBoy fork](https://github.com/oppernerd/GoodBoy) — the implementation
-  discussed here is in `src/link_bgb.cpp`. The findings refer to the
-  experimental revisions described in this document; publication of every
-  intermediate revision is not assumed.
+- [GoodBoy fork](https://github.com/oppernerd/GoodBoy) — the current
+  implementation is in [src/link_bgb.cpp](src/link_bgb.cpp), with the guest
+  serial hardware in [src/serial.cpp](src/serial.cpp) and host frame pacing
+  in [src/host_pacing.h](src/host_pacing.h). The findings refer to the
+  experimental revisions described here; publication of every intermediate
+  revision is not assumed.
+- [README.md](README.md) — current CMake build, installation, command-line
+  options and practical link setup.
+- [TESTING.md](TESTING.md) — test methodology, upstream hardware test suites
+  and recorded regression results.
 
 ### Repeating the experiments
 
-The numbered field sessions and the controlled test results are summarized
-here as black-box observations. The underlying private recordings,
-savestates, intermediate builds and experimental harnesses are not
-distributed with this document. The numerical results are observations of
-those sessions, not downloadable conformance fixtures.
+The numbered field sessions and the controlled test results are historical
+black-box observations. The relevant packet examples, measurements and
+conditions are recorded in the document itself. GoodBoy's source-only
+repository does not include original traces, savestates, experimental
+builds, test programs or raw result tables. Use the procedures below to
+record new observations independently rather than looking for a bundled
+conformance suite.
+
+Build GoodBoy with CMake as described in [README.md](README.md#getting-started).
+For example, start a listener using your own multiplayer ROM and full
+packet logging (from the directory containing the built executable):
+
+```sh
+./GoodBoy -rom "/path/to/game.gb" -bgb-listen 127.0.0.1:8765 -bgb-trace 3
+```
+
+Connect BGB to that endpoint. To reverse TCP roles, start BGB's listener
+first and launch GoodBoy with `-bgb-connect 127.0.0.1:8765` instead of
+`-bgb-listen`. On Windows use `.\GoodBoy.exe` in place of `./GoodBoy`.
+The game, not the TCP role, decides which peer starts a serial exchange.
+Use an independent capture or your own scripted peer or relay for
+experiments that require delayed or synthetic protocol traffic.
 
 To investigate the mechanism independently:
 
