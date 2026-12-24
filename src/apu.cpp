@@ -24,13 +24,17 @@
 
 using namespace apu_clock_detail;
 
-const uint32_t APU_SAMPLE_RATE = 48000;
 const uint32_t APU_SAMPLES_PER_FRAME = 17556;
 const uint32_t APU_OUT_SAMPLES_PER_FRAME = (APU_SAMPLE_RATE / 60);
 const uint32_t APU_INTERNAL_SAMPLE_RATE = 4194304 / 4;
 uint8_t apu_clock_detail::apu_sample_clock = 0;
+uint8_t apu_clock_detail::apu_raw_quiet_samples = 0;
 // The last materialized square-clock position in this four-T raw sample.
 static uint8_t square_clock_checkpoint = 0;
+// The resampler coordinate advances for every raw interval, including
+// omitted visits. Materialize square clocks before a write/control edge
+// or a full raw sample. No quiet run crosses an output-bin boundary.
+static uint32_t square_clock_raw_checkpoint = 0;
 // Four copies of the DMG trigger path:
 // D7 write latch -> DOVA/APU_PHI start FF -> SR latch -> channel restart FF.
 // Bit 6 is sampled by ANUJ (clk_t4 & apu_wr), one T before APU_PHI.
@@ -85,6 +89,7 @@ static uint8_t sq1_pwm_latch = 0, sq2_pwm_latch = 0;
 
 static void apu_reset_trigger_latches()
 {
+	apu_raw_quiet_samples = 0;
 	apu_control_quiet.invalidate();
 	apu_phase = 0;
 	apu_div_latched = false;
@@ -196,7 +201,7 @@ static void apu_stop_wave_dac()
 uint8_t noise_sample_latest = 0;
 uint32_t apu_out_sample_index = 0;
 float apu_out_samples[APU_OUT_SAMPLES_PER_FRAME * 2];
-uint32_t apu_out_accumulator = 0;
+uint32_t apu_clock_detail::apu_out_accumulator = 0;
 static double apu_mix_sumL = 0.0;
 static double apu_mix_sumR = 0.0;
 SDL_AudioStream* apu_stream = NULL;
@@ -347,6 +352,17 @@ double hpf_charge_factor = 0.0;
 double hpf_capacitorL = 0.0;
 double hpf_capacitorR = 0.0;
 
+// A run spans only complete four-clock samples within one output
+// interval. The leftover part of its last sample is carried separately.
+static uint32_t analog_run_start = 0;
+static constexpr unsigned max_analog_run =
+	(APU_INTERNAL_SAMPLE_RATE + APU_SAMPLE_RATE - 1) / APU_SAMPLE_RATE;
+struct analog_run_coefficients
+{
+	double charge, weighted_sum, last;
+};
+static analog_run_coefficients analog_runs[max_analog_run + 1];
+
 
 float lpf_calculate_alpha(float cutoff_freq, float sample_rate);
 float lpf_process_sample(float input, float alpha, float prev_output);
@@ -356,6 +372,15 @@ void apu_init()
 	lpf_alpha = lpf_calculate_alpha(20000.f, (float)APU_SAMPLE_RATE);
 	// DMG charge factor over one four-clock internal sample.
 	hpf_charge_factor = pow(0.999958, 4194304.0 / APU_INTERNAL_SAMPLE_RATE);
+	double decay = 1.0, sum = 0.0;
+	for (unsigned n = 1; n <= max_analog_run; ++n)
+	{
+		sum += decay;
+		const double last = decay;
+		decay *= hpf_charge_factor;
+		analog_runs[n] = { sum * (1.0 - hpf_charge_factor),
+			sum * APU_SAMPLE_RATE, last };
+	}
 
 	SDL_AudioSpec spec = {};
 	spec.channels = 2;
@@ -381,7 +406,9 @@ void apu_reset()
 
 	apu_sample_clock = 0;
 	square_clock_checkpoint = 0;
+	square_clock_raw_checkpoint = 0;
 	apu_out_accumulator = 0;
+	analog_run_start = 0;
 	apu_mix_sumL = apu_mix_sumR = 0.0;
 	apu_out_sample_index = 0;
 	sq1_freq_counter = sq2_freq_counter = wave_freq_counter = 0;
@@ -495,13 +522,28 @@ static inline float apu_dac_sample(apu_dac_state& dac,
 	return dac.last_level * gain;
 }
 
-// DMG coupling capacitor. This runs only while at least one DAC is
-// electrically enabled (independent of NR51 routing or channel status).
-static inline float hpf_process_sample(const float input, double& capacitor)
+// Settle a run of identical analog inputs against the original four-T
+// capacitor recurrence, without evaluating it for every sample. Except
+// for floating-point rounding this is the same geometric series.
+struct analog_run_end { double left = 0.0, right = 0.0; };
+
+template<bool OutputBoundary>
+static inline analog_run_end apu_flush_analog_run()
 {
-	const double output = input - capacitor;
-	capacitor += output * (1.0 - hpf_charge_factor);
-	return static_cast<float>(output);
+	const unsigned n = (apu_out_accumulator - analog_run_start) / APU_SAMPLE_RATE;
+	analog_run_start = apu_out_accumulator;
+	if (!n || !mixer_cache.connected) return {};
+
+	const auto& k = analog_runs[n];
+	const double left = mixer_cache.left - hpf_capacitorL;
+	const double right = mixer_cache.right - hpf_capacitorR;
+	hpf_capacitorL += left * k.charge;
+	hpf_capacitorR += right * k.charge;
+	apu_mix_sumL += left * k.weighted_sum;
+	apu_mix_sumR += right * k.weighted_sum;
+	if constexpr (OutputBoundary)
+		return { left * k.last, right * k.last };
+	return {};
 }
 
 // Low-pass filter to attenuate high frequencies.
@@ -522,6 +564,10 @@ static void apu_drive_noise_tap(uint8_t nr43, bool reset)
 			noise_prng = (noise_prng >> 1) | (feedback << 14);
 			if (nr43 & 8)
 				noise_prng = (noise_prng & ~(1u << 6)) | (feedback << 6);
+			// Only an audible digital code can invalidate the mixer run.
+			// A silent LFSR still retains its exact hardware phase.
+			if (APU_STATUS_NOISE && noise_env_volume)
+				apu_raw_quiet_samples = 0;
 		}
 	}
 	noise_clock.lfsr_clock = clock;
@@ -809,7 +855,75 @@ float lpf_process_sample(float input, float alpha, float prev_output)
 }
 
 
-static inline void apu_mix_sample(float& sampleL, float& sampleR)
+// A cache miss is uncommon during game audio. Keep its register
+// pressure out of the four-clock cache-hit path.
+static GOODBOY_NOINLINE void apu_recompute_mixer(const uint64_t key)
+{
+	float left = 0.f;
+	float right = 0.f;
+	const bool sq1_powered = SQ1_DAC_POWER;
+	const bool sq2_powered = SQ2_DAC_POWER;
+	const bool wave_powered = WAVE_DAC_POWER;
+	const bool noise_powered = NOISE_DAC_POWER;
+
+	// Losing the last DAC disconnects both coupling capacitors.
+	const bool mixer_connected = APU_POWER_STATUS &&
+		(sq1_powered || sq2_powered || wave_powered || noise_powered);
+
+	const bool decaying =
+		(!sq1_powered && apu_dacs[0].decay_remaining) ||
+		(!sq2_powered && apu_dacs[1].decay_remaining) ||
+		(!wave_powered && apu_dacs[2].decay_remaining) ||
+		(!noise_powered && apu_dacs[3].decay_remaining);
+	const float sq1_sample = apu_dac_sample(apu_dacs[0], sq1_sample_latest, sq1_powered);
+	const float sq2_sample = apu_dac_sample(apu_dacs[1], sq2_sample_latest, sq2_powered);
+	const float wave_sample = apu_dac_sample(apu_dacs[2], wave_sample_latest, wave_powered);
+	const float noise_sample = apu_dac_sample(apu_dacs[3], noise_sample_latest, noise_powered);
+
+	if (mixer_connected)
+	{
+		if (!debug_mute_sq1)
+		{
+			if (APU_ENABLE_SQ1_LEFT) left += sq1_sample;
+			if (APU_ENABLE_SQ1_RIGHT) right += sq1_sample;
+		}
+
+		if (!debug_mute_sq2)
+		{
+			if (APU_ENABLE_SQ2_LEFT) left += sq2_sample;
+			if (APU_ENABLE_SQ2_RIGHT) right += sq2_sample;
+		}
+
+		if (!debug_mute_wave)
+		{
+			if (APU_ENABLE_WAVE_LEFT) left += wave_sample;
+			if (APU_ENABLE_WAVE_RIGHT) right += wave_sample;
+		}
+
+		if (!debug_mute_noise)
+		{
+			if (APU_ENABLE_NOISE_LEFT) left += noise_sample;
+			if (APU_ENABLE_NOISE_RIGHT) right += noise_sample;
+		}
+
+		const float volL = (APU_VOLUME_LEFT + 1) / 8.f;
+		const float volR = (APU_VOLUME_RIGHT + 1) / 8.f;
+		left = left * volL / 4.f;
+		right = right * volR / 4.f;
+	}
+
+	// Flush using the OLD mixer pins, even if a CPU write invalidated
+	// its cache key. Equal analog levels can remain in one run.
+	if (mixer_cache.connected != mixer_connected ||
+		mixer_cache.left != left || mixer_cache.right != right)
+		apu_flush_analog_run<false>();
+	mixer_cache.key = decaying ? apu_mixer_cache::invalid_key : key;
+	mixer_cache.connected = mixer_connected;
+	mixer_cache.left = left;
+	mixer_cache.right = right;
+}
+
+static inline void apu_update_mixer()
 {
 	// DAC power and routing change only through apu_write/reset.
 	// Include all four digital sample bytes and the debug mute state.
@@ -825,81 +939,13 @@ static inline void apu_mix_sample(float& sampleL, float& sampleR)
 	// A repeated code with unchanged mixer control needs no new DAC or
 	// routing evaluation, provided every unpowered DAC has settled.
 	if (key != mixer_cache.key)
-	{
-		float left = 0.f;
-		float right = 0.f;
-		const bool sq1_powered = SQ1_DAC_POWER;
-		const bool sq2_powered = SQ2_DAC_POWER;
-		const bool wave_powered = WAVE_DAC_POWER;
-		const bool noise_powered = NOISE_DAC_POWER;
-
-		// Losing the last DAC disconnects both coupling capacitors.
-		const bool mixer_connected = APU_POWER_STATUS &&
-			(sq1_powered || sq2_powered || wave_powered || noise_powered);
-
-		const bool decaying =
-			(!sq1_powered && apu_dacs[0].decay_remaining) ||
-			(!sq2_powered && apu_dacs[1].decay_remaining) ||
-			(!wave_powered && apu_dacs[2].decay_remaining) ||
-			(!noise_powered && apu_dacs[3].decay_remaining);
-		const float sq1_sample = apu_dac_sample(apu_dacs[0], sq1_sample_latest, sq1_powered);
-		const float sq2_sample = apu_dac_sample(apu_dacs[1], sq2_sample_latest, sq2_powered);
-		const float wave_sample = apu_dac_sample(apu_dacs[2], wave_sample_latest, wave_powered);
-		const float noise_sample = apu_dac_sample(apu_dacs[3], noise_sample_latest, noise_powered);
-
-		if (mixer_connected)
-		{
-			if (!debug_mute_sq1)
-			{
-				if (APU_ENABLE_SQ1_LEFT) left += sq1_sample;
-				if (APU_ENABLE_SQ1_RIGHT) right += sq1_sample;
-			}
-
-			if (!debug_mute_sq2)
-			{
-				if (APU_ENABLE_SQ2_LEFT) left += sq2_sample;
-				if (APU_ENABLE_SQ2_RIGHT) right += sq2_sample;
-			}
-
-			if (!debug_mute_wave)
-			{
-				if (APU_ENABLE_WAVE_LEFT) left += wave_sample;
-				if (APU_ENABLE_WAVE_RIGHT) right += wave_sample;
-			}
-
-			if (!debug_mute_noise)
-			{
-				if (APU_ENABLE_NOISE_LEFT) left += noise_sample;
-				if (APU_ENABLE_NOISE_RIGHT) right += noise_sample;
-			}
-
-			const float volL = (APU_VOLUME_LEFT + 1) / 8.f;
-			const float volR = (APU_VOLUME_RIGHT + 1) / 8.f;
-			left = left * volL / 4.f;
-			right = right * volR / 4.f;
-		}
-
-		mixer_cache.key = decaying ? apu_mixer_cache::invalid_key : key;
-		mixer_cache.connected = mixer_connected;
-		mixer_cache.left = left;
-		mixer_cache.right = right;
-	}
-
-	sampleL = mixer_cache.left;
-	sampleR = mixer_cache.right;
-
-	// Even a constant analog input charges the coupling capacitor.
-	// Preserve the original per-sample operation and rounding.
-	if (mixer_cache.connected)
-	{
-		sampleL = hpf_process_sample(sampleL, hpf_capacitorL);
-		sampleR = hpf_process_sample(sampleR, hpf_capacitorR);
-	}
+		apu_recompute_mixer(key);
 }
 
 
-// A square counter reload always spans at least four T-clocks. With
-// inputs unchanged, at most one edge can occur between raw samples.
+// A square counter reload always spans at least four T-clocks. A
+// silent square may cross several edges during a certified mixer run;
+// advance its hidden phase exactly when the run is materialized.
 // Preserve the zero-count convention of clock_period_edge().
 static inline void apu_advance_square_clock(uint16_t& counter, uint8_t& phase,
 	uint8_t& pwm, const uint8_t* regs, unsigned elapsed)
@@ -910,7 +956,16 @@ static inline void apu_advance_square_clock(uint16_t& counter, uint8_t& phase,
 	{
 		const unsigned edge = counter ? counter : 1;
 		const unsigned frequency = ((regs[4] & 7) << 8) | regs[3];
-		counter = 4 * (2048 - frequency) - (elapsed - edge);
+		const unsigned period = 4 * (2048 - frequency);
+		unsigned tail = elapsed - edge;
+		// Usually the next edge is the only one. Only the silent,
+		// deferred oscillator can take this division.
+		if (tail >= period)
+		{
+			phase = (phase + tail / period) & 7;
+			tail %= period;
+		}
+		counter = period - tail;
 		pwm = square_duty_cycles[(regs[1] >> 6) * 8 + phase];
 		phase = (phase + 1) & 7;
 	}
@@ -921,7 +976,10 @@ static inline void apu_advance_square_clock(uint16_t& counter, uint8_t& phase,
 // inputs (including sweep reloads and restart/DAC gating).
 static inline void apu_flush_square_clocks(uint8_t now)
 {
-	const unsigned elapsed = now - square_clock_checkpoint;
+	const unsigned raw_elapsed =
+		(apu_out_accumulator - square_clock_raw_checkpoint) / APU_SAMPLE_RATE;
+	const unsigned elapsed = 4 * raw_elapsed + now - square_clock_checkpoint;
+	square_clock_raw_checkpoint = apu_out_accumulator;
 	square_clock_checkpoint = now;
 	if (!elapsed || !APU_POWER_STATUS)
 		return;
@@ -934,7 +992,72 @@ static inline void apu_flush_square_clocks(uint8_t now)
 			audio_registers->nr2, elapsed);
 }
 
-// One raw sample for every four local T-clocks, after channel transitions.
+// Closing an output interval runs at only the guest PCM rate. Do
+// not let this path force extra register spills in the raw sample path.
+static GOODBOY_NOINLINE void apu_complete_analog_interval()
+{
+	const auto last = apu_flush_analog_run<true>();
+	const uint32_t excess = apu_out_accumulator - APU_INTERNAL_SAMPLE_RATE;
+	const double carryL = last.left * excess;
+	const double carryR = last.right * excess;
+
+	apu_out_samples[apu_out_sample_index++] =
+		(float)((apu_mix_sumL - carryL) / APU_INTERNAL_SAMPLE_RATE);
+	apu_out_samples[apu_out_sample_index++] =
+		(float)((apu_mix_sumR - carryR) / APU_INTERNAL_SAMPLE_RATE);
+
+#if CORE_TIMING_DEBUG
+	timing_debug.audio_samples++;
+#endif
+
+	apu_out_accumulator = analog_run_start = excess;
+	apu_mix_sumL = carryL;
+	apu_mix_sumR = carryR;
+
+	if (apu_out_sample_index == APU_OUT_SAMPLES_PER_FRAME * 2)
+	{
+		apu_materialize_silent_noise();
+		apu_on_frame_end();
+		apu_out_sample_index = 0;
+	}
+}
+
+// Certify the following whole raw intervals. The analog cache must be
+// settled (no DAC decay), no PCM boundary may be crossed, and a visible
+// square PWM edge ends the run. Wave/noise events and all control/write
+// paths explicitly revoke the certificate; their hardware clocks still
+// advance on the original T phases.
+static inline void apu_certify_raw_quiet()
+{
+#if !CORE_RENDER_APU_DEBUG
+	if (mixer_cache.key == apu_mixer_cache::invalid_key ||
+		(APU_POWER_STATUS && !apu_control_quiet.armed()))
+	{
+		apu_raw_quiet_samples = 0;
+		return;
+	}
+	unsigned samples = (APU_INTERNAL_SAMPLE_RATE - 1 - apu_out_accumulator) /
+		APU_SAMPLE_RATE;
+	if (APU_POWER_STATUS)
+	{
+		if (sq1_clock_enabled && APU_STATUS_SQ1 && sq1_env_volume)
+		{
+			const unsigned until_edge = sq1_freq_counter ? sq1_freq_counter - 1 : 0;
+			samples = std::min(samples, until_edge / 4);
+		}
+		if (sq2_clock_enabled && APU_STATUS_SQ2 && sq2_env_volume)
+		{
+			const unsigned until_edge = sq2_freq_counter ? sq2_freq_counter - 1 : 0;
+			samples = std::min(samples, until_edge / 4);
+		}
+	}
+	apu_raw_quiet_samples = uint8_t(samples);
+#endif
+}
+
+// One full raw sample, after channel transitions, whenever the quiet
+// certificate expires. The analytical resampler handles the omitted
+// constant samples as part of the same weighted geometric run.
 GOODBOY_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
 {
 	apu_flush_square_clocks(4);
@@ -1004,49 +1127,17 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
 	}
 #endif
 
-	float sampleL, sampleR;
-	apu_mix_sample(sampleL, sampleR);
+	apu_update_mixer();
 
-	// Integrate the already high-pass-filtered signal over each
-	// output interval, including DAC transitions within that interval.
+	// Advance the resampler coordinate without filtering or accumulating
+	// individual samples. If the output boundary splits this raw sample,
+	// settle the full run and carry its last held value into the next bin.
+	apu_out_accumulator += APU_SAMPLE_RATE;
+	if (apu_out_accumulator >= APU_INTERNAL_SAMPLE_RATE)
+		apu_complete_analog_interval();
 
-	const uint32_t remaining =
-		APU_INTERNAL_SAMPLE_RATE - apu_out_accumulator;
-
-	const uint32_t weight =
-		remaining < APU_SAMPLE_RATE ? remaining : APU_SAMPLE_RATE;
-
-	apu_mix_sumL += (double)sampleL * weight;
-	apu_mix_sumR += (double)sampleR * weight;
-
-	apu_out_accumulator += weight;
-
-	if (apu_out_accumulator == APU_INTERNAL_SAMPLE_RATE)
-	{
-		apu_out_samples[apu_out_sample_index++] =
-			(float)(apu_mix_sumL / APU_INTERNAL_SAMPLE_RATE);
-
-		apu_out_samples[apu_out_sample_index++] =
-			(float)(apu_mix_sumR / APU_INTERNAL_SAMPLE_RATE);
-
-#if CORE_TIMING_DEBUG
-		// Count one complete 48 kHz stereo sample frame.
-		timing_debug.audio_samples++;
-#endif
-
-		// Carry the fractional remainder into the next output interval.
-		apu_out_accumulator = APU_SAMPLE_RATE - weight;
-
-		apu_mix_sumL = (double)sampleL * apu_out_accumulator;
-		apu_mix_sumR = (double)sampleR * apu_out_accumulator;
-
-		if (apu_out_sample_index == APU_OUT_SAMPLES_PER_FRAME * 2)
-		{
-			apu_materialize_silent_noise();
-			apu_on_frame_end();
-			apu_out_sample_index = 0;
-		}
-	}
+	square_clock_raw_checkpoint = apu_out_accumulator;
+	apu_certify_raw_quiet();
 }
 
 void apu_on_div12_transition()
@@ -1054,12 +1145,14 @@ void apu_on_div12_transition()
 	// Do not clock BARA or the frame ripple here. In particular,
 	// an odd APU phase must retain the old divider sample until
 	// the following even phase.
+	apu_raw_quiet_samples = 0;
 	apu_control_quiet.invalidate();
 }
 
 // Materialize pending channel state before sampling new control inputs.
 GOODBOY_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t divider_key)
 {
+	apu_raw_quiet_samples = 0;
 	apu_materialize_silent_noise();
 	const bool old_noise_restart = (apu_restart_high & 8) != 0;
 	apu_flush_square_clocks(apu_sample_clock);
@@ -1097,7 +1190,7 @@ void apu_on_frame_end()
 		const float sampleL = apu_out_samples[i * 2];
 		const float sampleR = apu_out_samples[i * 2 + 1];
 
-		// The DMG high-pass stage has already run at the internal rate.
+		// The DMG high-pass stage has been integrated in four-clock runs.
 		// Retain the output-rate low-pass stage.
 		prev_sampleL = lpf_process_sample(
 			sampleL, lpf_alpha, prev_sampleL
@@ -1736,6 +1829,10 @@ void apu_clock_detail::apu_wave_frequency_edge()
 
 GOODBOY_NOINLINE void apu_clock_detail::apu_tick_wave_ram()
 {
+	// The pending SRAM pipeline can alter the playback nibble or DAVO.
+	// An entirely inactive wave channel retains digital zero.
+	if (APU_STATUS_WAVE || wave_clock.fozu)
+		apu_raw_quiet_samples = 0;
 	// DAVO and GUGU are independent of the pending SRAM strobes.
 	// Skip only when the oscillator, ownership handoff, fetch pipeline
 	// and CPU/precharge port are all settled.
@@ -2058,6 +2155,7 @@ bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 
 void apu_write(uint16_t addr, uint8_t value)
 {
+	apu_raw_quiet_samples = 0;
 	apu_materialize_silent_noise();
 	apu_flush_square_clocks(apu_sample_clock);
 	apu_control_quiet.invalidate();

@@ -3,6 +3,10 @@
 #include "clock_phase.h"
 #include "timer.h"
 #include "timing_debug.h"
+#include <bit>
+
+// Native guest PCM rate, shared by the resampler and quiet scheduler.
+inline constexpr uint32_t APU_SAMPLE_RATE = 48000;
 
 // Internal APU/scheduler clock interface. The retained state lives once
 // in apu.cpp; all register writes/reset paths still drive it there.
@@ -39,6 +43,10 @@ namespace apu_clock_detail
 	extern noise_clock_pipeline noise_clock;
 
 	extern uint8_t apu_sample_clock;
+	// Complete future four-T samples known to retain the previous
+	// digital mixer input. The PCM boundary is always excluded.
+	extern uint8_t apu_raw_quiet_samples;
+	extern uint32_t apu_out_accumulator;
 	extern uint8_t apu_phase;
 	extern clock_quiet_input<uint16_t> apu_control_quiet;
 	extern uint8_t noise_live_phases;
@@ -47,6 +55,14 @@ namespace apu_clock_detail
 
 	void apu_tick_control_transition(uint16_t divider_key);
 	void apu_tick_raw_sample();
+	inline void apu_advance_raw_quiet(unsigned samples)
+	{
+		apu_raw_quiet_samples -= uint8_t(samples);
+		apu_out_accumulator += samples * APU_SAMPLE_RATE;
+#if CORE_TIMING_DEBUG
+		timing_debug.apu_raw_samples += samples;
+#endif
+	}
 	void apu_tick_wave_ram();
 	void apu_wave_frequency_edge();
 	void apu_tick_noise_live(bool old_restart);
@@ -114,18 +130,26 @@ inline void apu_clock_tick()
 	}
 
 	if (++apu_sample_clock == 4)
-		apu_tick_raw_sample();
+	{
+		if (apu_raw_quiet_samples)
+		{
+			apu_sample_clock = 0;
+			apu_advance_raw_quiet(1);
+		}
+		else
+			apu_tick_raw_sample();
+	}
 }
 
 // A prefix of a timer/LCD-quiet window may omit APU calls only if
-// no local control, wave, noise or raw-sample boundary is reached.
-// Return zero without modifying state if fewer than two T-clocks
-// can be coalesced. The caller retains its accounting at each T.
+// no local control, wave, noise or uncertified raw-sample boundary is
+// reached. A certified constant raw sample is just a resampler-coordinate
+// increment. Return zero without modifying state for spans under two T.
 inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 {
 	using namespace apu_clock_detail;
-	// Stop before, not on, the next four-clock raw sample.
-	unsigned span = 3 - apu_sample_clock;
+	// Stop before the first raw sample not covered by the certificate.
+	unsigned span = 3 - apu_sample_clock + 4 * unsigned(apu_raw_quiet_samples);
 	if (span > clocks) span = clocks;
 	if (span < 2) return 0;
 
@@ -136,7 +160,11 @@ inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 		const unsigned live = (unsigned(noise_live_phases) |
 			(unsigned(noise_live_phases) << 8)) >> (apu_phase + 1);
 		if (live & 3) return 0;
-		if (live & 4) span = 2;
+		if (live)
+		{
+			const unsigned quiet = std::countr_zero(live);
+			if (span > quiet) span = quiet;
+		}
 
 		if (wave_counter_quiet)
 		{
@@ -150,7 +178,11 @@ inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 		apu_phase = (apu_phase + span) & 7;
 	}
 
-	apu_sample_clock += span;
+	const unsigned elapsed = apu_sample_clock + span;
+	apu_sample_clock = elapsed & 3;
+	const unsigned samples = elapsed >> 2;
+	if (samples)
+		apu_advance_raw_quiet(samples);
 #if CORE_TIMING_DEBUG
 	timing_debug.apu_clocks += span;
 #endif
