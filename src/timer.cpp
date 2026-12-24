@@ -52,6 +52,13 @@ void timer_init()
 	// 1 MHz divider clock. Start with the shared two-clock alignment
 	// previously applied only to serial.
 	timer_internal_sysclk = 0xABC8 | 2;
+    if (hardware_is_cgb())
+    {
+        // Native CGB and CGB compatibility take different boot ROM paths.
+        // Hardware-reference startup DIV/TIMA tests constrain each to a
+        // four-T-clock interval; retain the shared two-clock alignment.
+        timer_internal_sysclk = cgb_clock.native_mode ? 0x1E9E : 0x2676;
+    }
 	// Initialization can replace the divider at an arbitrary phase.
 	apu_on_div12_transition();
 	timer_registers->timer_div = timer_internal_sysclk >> 8;

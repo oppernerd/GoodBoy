@@ -254,15 +254,15 @@ void cpu_reset()
 	cpu_registers.sp = 0xFFFE;
 	cpu_registers.pc = 0x0100;
     cgb_clock.reset(hardware_is_cgb() && cartridge_supports_cgb(cartridge_header->cgb_flag));
-    if (cgb_clock.native_mode)
+    if (hardware_is_cgb())
     {
+        // CGB boot ROM handoff differs in native and compatibility mode.
+        // The compatibility defaults match Mooneye boot_regs-cgb.
         cpu_registers.af = 0x1180;
         cpu_registers.bc = 0x0000;
-        cpu_registers.de = 0xFF56;
-        cpu_registers.hl = 0x000D;
+        cpu_registers.de = cgb_clock.native_mode ? 0xFF56 : 0x0008;
+        cpu_registers.hl = cgb_clock.native_mode ? 0x000D : 0x007C;
     }
-    else if (hardware_is_cgb())
-        cpu_registers.a = 0x11; // provisional CGB compatibility post-boot state
 
 	cpu_pending_fetch_clocks.sample(0);
 	cpu_current_op_code = 0;

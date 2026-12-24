@@ -920,6 +920,8 @@ void ppu_reset()
 {
     ppu_quiet_span.invalidate();
     dmg_modes = {}; // post-boot physical VBlank, mode1 set
+    const bool cgb_boot = hardware_is_cgb();
+    dmg_modes.vbl = cgb_boot; // CGB starts on physical scanline 144
     ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
 
@@ -941,13 +943,14 @@ void ppu_reset()
 
 	// The DMG boot ROM exits near the end of physical scanline 153.
 	// LY has already wrapped to zero, but VBlank has not ended.
-	ppu_final_vblank_line = true;
+	// CGB exits during the first VBlank line, before LY wraps.
+	ppu_final_vblank_line = !cgb_boot;
 	ppu_post_boot_vblank_tail = true;
 
 	ppu_lcd_registers->control = 0x91;
     ppu_sample_obj_pins(ppu_lcd_registers->control);
-	ppu_lcd_registers->status = 0x85;
-	ppu_lcd_registers->ly = 0;
+	ppu_lcd_registers->status = cgb_boot ? 0x81 : 0x85;
+	ppu_lcd_registers->ly = cgb_boot ? 144 : 0;
 	ppu_lcd_registers->lyc = 0;
 	ppu_lcd_registers->oam_dma = 0xFF;
 	ppu_lcd_registers->bgp = 0xFC;
@@ -957,8 +960,10 @@ void ppu_reset()
 	ppu_lcd_registers->wy = 0;
 
 	ppu_fetcher_last_sprite_x = -32768;
-	// 60 dots remain before the first visible scanline begins.
-	ppu_scanline_dot = 396;
+	// CGB-C post-boot raster: line 144, dot 164 (reference model
+	// validated by display_startstate tests). DMG has 60 dots left
+	// on physical line 153.
+	ppu_scanline_dot = cgb_boot ? 164 : 396;
 	ppu_clocks.sampled_mode = LCDS_MODE_1_V_BLANK;
 
 	ppu_first_frame_after_lcd_enable = false;
@@ -970,9 +975,9 @@ void ppu_reset()
 
 	interrupt_drive_stat(false);
 	ppu_clocks.source_pins = 0;
-	ppu_ly_compare_input = 0;
-	ppu_clocks.lyc_source = true;
-	ppu_clocks.lyc_comparator = true;
+	ppu_ly_compare_input = ppu_lcd_registers->ly;
+	ppu_clocks.lyc_source = !cgb_boot;
+	ppu_clocks.lyc_comparator = !cgb_boot;
 	ppu_clocks.comparator_valid = true;
 	ppu_clocks.hclk_reset_phase = ppu_hclk_phase();
 
