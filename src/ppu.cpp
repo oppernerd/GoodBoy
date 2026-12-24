@@ -222,6 +222,13 @@ struct ppu_clock_latches
 };
 
 static ppu_clock_latches ppu_clocks;
+// CGB's falling LYC IRQ source can outlive the CPU-visible coincidence
+// flag after a normal-speed FF45 write. The release aperture is five
+// LCD dots (ten master-clock ticks), independent of the enabled modes.
+// Zero means no pending release.
+static constexpr uint64_t cgb_lyc_irq_retention_ticks = 10;
+static uint64_t cgb_lyc_irq_release_at = 0;
+
 // CGB's IRQ enable aperture precedes the visible STAT storage latch.
 // The temporary enable bank is valid only between the two T4 events.
 static bool cgb_stat_irq_aperture_active = false;
@@ -1051,6 +1058,7 @@ void ppu_reset()
 
 	interrupt_drive_stat(false);
 	ppu_clocks.source_pins = 0;
+    cgb_lyc_irq_release_at = 0;
 	ppu_ly_compare_input = ppu_lcd_registers->ly;
 	ppu_clocks.lyc_source = !cgb_boot;
 	ppu_clocks.lyc_comparator = !cgb_boot;
@@ -1638,6 +1646,18 @@ bool ppu_try_advance_quiet_clocks(uint8_t clocks)
     return false;
 }
 
+// Retire the retained IRQ source after this dot's raw mode edges.
+// A same-dot handover cannot clock a second STAT interrupt. Also call
+// this at line-end exits so no deadline is carried into the next dot.
+static inline void ppu_cgb_retire_lyc_irq_release()
+{
+    if (cgb_lyc_irq_release_at && cgb_clock.master_ticks >= cgb_lyc_irq_release_at) [[unlikely]]
+    {
+        cgb_lyc_irq_release_at = 0;
+        ppu_check_stat_signal();
+    }
+}
+
 void ppu_advance_clocks()
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
@@ -1868,6 +1888,7 @@ void ppu_advance_clocks()
 
 				ppu_fetcher_window_pixels = false;
 
+				ppu_cgb_retire_lyc_irq_release();
 				return;
 			}
 		}
@@ -1891,6 +1912,7 @@ void ppu_advance_clocks()
 				ppu_fetcher_window_pixels = false;
 			}
 
+			ppu_cgb_retire_lyc_irq_release();
 			return;
 		}
 	}
@@ -1961,10 +1983,12 @@ void ppu_advance_clocks()
 				ppu_begin_ly_compare();
 			}
 
+			ppu_cgb_retire_lyc_irq_release();
 			return;
 		}
 	}
 
+    ppu_cgb_retire_lyc_irq_release();
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
     // Certify only after the actual HCLK sampling edge. Raw bus and
     // mode control stages must be settled. Mode 2 retains its own data
@@ -1983,7 +2007,9 @@ void ppu_advance_clocks()
         LCDS_PPU_MODE == LCDS_MODE_3_DRAWING &&
         ppu_scanline_dot >= 88 && ppu_scanline_dot < 448 &&
         !dmg_modes.mode1 && !dmg_modes.oam_parsing;
-    if ((quiet_scan || quiet_blank || quiet_draw) &&
+    // A pending coincidence release is itself a scheduled STAT edge.
+    // Keep the ordinary control path until that aperture closes.
+    if (!cgb_lyc_irq_release_at && (quiet_scan || quiet_blank || quiet_draw) &&
         ppu_hclk_phase() == ppu_clocks.hclk_reset_phase &&
         !dmg_modes.events.any_pending() && dmg_modes.mode3 == quiet_draw &&
         ppu_clocks.bus.render_before_dot == quiet_draw &&
@@ -2038,7 +2064,7 @@ void ppu_check_stat_signal()
     if (dmg_modes.mode1) sources |= 0x10;
     if (dmg_modes.oam_irq_pin()) sources |= 0x20;
 
-	if (ppu_clocks.lyc_source)
+	if (ppu_clocks.lyc_source || cgb_lyc_irq_release_at)
 		sources |= 0x40;
 
 	// suko: four independently produced source pins ANDed with their
@@ -2069,6 +2095,15 @@ void ppu_check_stat_signal()
 
 void ppu_on_lyc_write(const uint8_t value)
 {
+    if (hardware_is_cgb() && !cgb_clock.double_speed && LCDC_ENABLE_LCD)
+    {
+        // Only a write breaking an asserted comparison starts the
+        // retention interval. A restored match cancels the release.
+        if (value == ppu_ly_compare_input)
+            cgb_lyc_irq_release_at = 0;
+        else if (ppu_clocks.lyc_source && ppu_clocks.lyc_comparator)
+            cgb_lyc_irq_release_at = cgb_clock.master_ticks + cgb_lyc_irq_retention_ticks;
+    }
 	ppu_lcd_registers->lyc = value;
 
 	if (LCDC_ENABLE_LCD)
@@ -2438,6 +2473,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	dmg_modes = {};
 	ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
+    cgb_lyc_irq_release_at = 0;
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
     ppu_window_select_request.clear();
