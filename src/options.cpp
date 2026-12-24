@@ -1,4 +1,5 @@
 #include "options.h"
+#include "hardware_model.h"
 
 #include <cstdio>
 #include <cstring>
@@ -9,7 +10,7 @@ namespace options
 {
 namespace
 {
-    enum class kind { text, address, decimal, bounded, flag };
+    enum class kind { text, address, decimal, bounded, model, flag };
     struct definition
     {
         const char* name;
@@ -20,6 +21,7 @@ namespace
     };
     constexpr definition definitions[] = {
         {"rom", "PATH", kind::text, 0, 0, "Open a ROM directly; otherwise show a file picker."},
+        {"model", "auto|dmg|cgb", kind::model, 0, 0, "Select hardware model (default auto, from ROM header)."},
         {"max-recovery-overspeed", "PERCENT", kind::decimal, 0, 0, "Maximum recovery percentage above 100% (default 15)."},
         {"bgb-listen", "IP:PORT", kind::address, 0, 0, "Listen for a BGB-compatible link peer."},
         {"bgb-connect", "IP:PORT", kind::address, 0, 0, "Connect to a BGB-compatible listener."},
@@ -113,6 +115,12 @@ bool parse(int argc, const char* const* argv, std::string& error)
             endpoint ep;
             if (!parse_endpoint(value.c_str(), ep))
             { error = "Invalid numeric IPv4 endpoint for " + arg; return false; }
+        }
+        else if (def->type == kind::model)
+        {
+            hardware_request request;
+            if (!parse_hardware_request(value, request))
+            { error = "Invalid model for " + arg + " (expected auto, dmg or cgb)"; return false; }
         }
         else if (def->type == kind::decimal)
         {

@@ -49,6 +49,25 @@ namespace
         }
     }
 
+    bool load_selected_rom(const char* path)
+    {
+        hardware_request request = hardware_request::automatic;
+        if (const char* model = options::get("model"))
+            if (!parse_hardware_request(model, request)) return false;
+        if (!cart_load(path, request)) return false;
+        if (hardware_is_cgb() && (options::get("bgb-listen") || options::get("bgb-connect")))
+        {
+            std::fprintf(stderr, "BGB networking on CGB hardware is not implemented yet; use -model dmg for a DMG session.\n");
+            cart_close();
+            return false;
+        }
+        std::fprintf(stderr, "[Hardware] %s%s (%s selection)\n",
+            hardware_is_cgb() ? "CGB" : "DMG",
+            hardware_is_cgb() && !cartridge_supports_cgb(cartridge_header->cgb_flag) ? " compatibility mode" : "",
+            request == hardware_request::automatic ? "automatic" : "explicit");
+        return true;
+    }
+
     SDL_AppResult start_worker()
     {
         try
@@ -87,7 +106,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
     // SDL's argv and dialog filenames are UTF-8. Load a direct path before
     // initializing the host, so bad paths and -help do not open windows.
     const char* rom = options::get("rom");
-    if (rom && !cart_load(rom)) return SDL_APP_FAILURE;
+    if (rom && !load_selected_rom(rom)) return SDL_APP_FAILURE;
 
     // This limits only UI polling, never the emulated clock.
     SDL_SetHintWithPriority(SDL_HINT_MAIN_CALLBACK_RATE, "120", SDL_HINT_OVERRIDE);
@@ -121,7 +140,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
             std::fprintf(stderr, "ROM selection failed: %s\n", error.c_str());
             return SDL_APP_FAILURE;
         }
-        if (!cart_load(path.c_str())) return SDL_APP_FAILURE;
+        if (!load_selected_rom(path.c_str())) return SDL_APP_FAILURE;
         if (core_quitting()) return SDL_APP_SUCCESS;
         return start_worker();
     }

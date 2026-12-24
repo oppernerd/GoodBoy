@@ -1,3 +1,6 @@
+#include "cart.h"
+#include "apu_clock.h"
+#include "cgb_clock.h"
 #include "cpu.h"
 #include "cpu_instructions.h"
 #include "cpu_routines.h"
@@ -17,7 +20,7 @@ extern uint8_t mbc1_bank_high;
 uint8_t cpu_current_op_code = 0;
 uint32_t cpu_instruction_counter = 0;
 cpu_execute_op cpu_current_instruction_execute = nullptr;
-uint8_t cpu_halt_count = 0; // 0 == not halted, 1 == halt instruction, 2 == stop instruction
+uint8_t cpu_halt_count = 0; // 0 == not halted, 1 == halt instruction, 2 == stop instruction, 3 == CGB speed switch hold
 bool cpu_halt_bug = false;
 bool cpu_crashed = false;
 bool cpu_debug_instructions = false;
@@ -250,6 +253,16 @@ void cpu_reset()
 	cpu_registers.hl = 0x014D;
 	cpu_registers.sp = 0xFFFE;
 	cpu_registers.pc = 0x0100;
+    cgb_clock.reset(hardware_is_cgb() && cartridge_supports_cgb(cartridge_header->cgb_flag));
+    if (cgb_clock.native_mode)
+    {
+        cpu_registers.af = 0x1180;
+        cpu_registers.bc = 0x0000;
+        cpu_registers.de = 0xFF56;
+        cpu_registers.hl = 0x000D;
+    }
+    else if (hardware_is_cgb())
+        cpu_registers.a = 0x11; // provisional CGB compatibility post-boot state
 
 	cpu_pending_fetch_clocks.sample(0);
 	cpu_current_op_code = 0;
@@ -414,6 +427,27 @@ void cpu_tick()
 	}
 	else
 	{
+        if (cpu_halt_count == 3)
+        {
+            const auto slice = cgb_clock.hold_slice();
+            core_advance_cpu_clocks(slice);
+            cgb_clock.consume_hold_slice(slice);
+            if (!cgb_clock.remaining_cpu_clocks)
+            {
+                if (cgb_clock.stage == cgb_speed_stage::settling)
+                {
+                    timer_on_div_write(0);
+                    cgb_clock.select_new_speed();
+                    apu_on_div12_transition();
+                }
+                else
+                {
+                    cgb_clock.release_cpu();
+                    cpu_halt_count = 0;
+                }
+            }
+            return;
+        }
 		core_advance_cpu_clocks(cpu_machine_cycle_clocks);
 	}
 
@@ -694,6 +728,11 @@ void cpu_stop()
 			cpu_registers.pc);
 	}
 
+    if (cgb_clock.begin_switch())
+    {
+        cpu_halt_count = 3;
+        return;
+    }
 	timer_on_div_write(0);
 	cpu_halt_count = 2;
 }

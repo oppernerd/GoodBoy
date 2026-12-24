@@ -1,3 +1,4 @@
+#include "cgb_clock.h"
 #include "timing_debug.h"
 #include <stdio.h>
 #include "ppu.h"
@@ -1078,6 +1079,7 @@ void ppu_oam_bus_conflict(const uint16_t addr, const ppu_oam_access access)
 		LCDS_PPU_MODE != LCDS_MODE_2_OAM_SEARCH ||
 		ppu_scanline_dot >= 76 || dma_active)
 		return;
+    if (hardware_is_cgb()) return; // no DMG OAM corruption on physical CGB
 
 	const unsigned row = 1 + ppu_scanline_dot / 4;
 	uint8_t* current = memory + OBJECT_ATTRIBUTE_ADDRESS + row * 8;

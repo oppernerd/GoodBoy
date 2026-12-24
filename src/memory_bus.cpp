@@ -1,3 +1,4 @@
+#include "cgb_clock.h"
 #include "memory_bus.h"
 #include "cart.h"
 #include "cart_type.h"
@@ -358,7 +359,8 @@ uint8_t memory_bus_read(
 		switch (addr)
 		{
 		case 0xFF00: return joypad_read_input();
-		case 0xFF02: return memory[addr] | 0x7E;
+		case 0xFF02: return memory[addr] | (cgb_clock.native_mode ? 0x7C : 0x7E);
+        case 0xFF4D: return cgb_clock.key1();
 		case 0xFF07: return timer_registers->timer_tac | 0xF8;
 
 		case 0xFF03:
@@ -511,7 +513,11 @@ void memory_bus_write(uint16_t addr,
 		case 0xFF02:
 			serial_on_sc_write(value);
 			return;
-		case 0xFF04: timer_on_div_write(value); return;
+        case 0xFF4D:
+            if (hardware_is_cgb()) cgb_clock.write_key1(value);
+            else memory[addr] = value; // retain the original DMG backing-byte behavior
+            return;
+        case 0xFF04: timer_on_div_write(value); return;
 		case 0xFF05: timer_on_tima_write(value); return;
 		case 0xFF06: timer_on_tma_write(value); return;
 		case 0xFF07: timer_on_tac_write(value); return;

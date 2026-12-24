@@ -1,5 +1,6 @@
 #pragma once
 #include "apu.h"
+#include "cgb_clock.h"
 #include "clock_phase.h"
 #include "timer.h"
 #include "timing_debug.h"
@@ -126,7 +127,7 @@ inline void apu_clock_tick()
 			apu_tick_channels(false);
 		}
 		else
-			apu_tick_control_transition(uint16_t((timer_internal_sysclk & 0x1000) | 1));
+            apu_tick_control_transition(uint16_t((timer_internal_sysclk & cgb_clock.apu_div_mask() ? 0x1000 : 0) | 1));
 	}
 
 	if (++apu_sample_clock == 4)

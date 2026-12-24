@@ -1,3 +1,4 @@
+#include "cgb_clock.h"
 #include "timing_debug.h"
 #include "clock_phase.h"
 #include "apu.h"
@@ -1739,7 +1740,7 @@ static void apu_tick_period_latches()
 	// BARA and BEXA use opposite phases of the local 2 MHz clock.
 	if (!(apu_phase & 1))
 	{
-		const bool div_latched = !(timer_internal_sysclk & 0x1000);
+		const bool div_latched = !(timer_internal_sysclk & cgb_clock.apu_div_mask());
 		bure_rising = div_latched && !apu_div_latched;
 		horu_rising = !div_latched && apu_div_latched;
 		apu_div_latched = div_latched;

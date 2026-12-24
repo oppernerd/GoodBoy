@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "hardware_model.h"
 #include <stddef.h>
 #include <filesystem>
 
@@ -35,7 +36,7 @@ extern cart_header_struct* cartridge_header;
 extern bool cartridge_mbc1_multicart;
 const std::filesystem::path& cart_rom_path();
 void cart_print_info();
-bool cart_load(const char* filename);
+bool cart_load(const char* filename, hardware_request request = hardware_request::automatic);
 
 uint16_t cart_get_rom_bank_count();
 uint16_t cart_get_ram_bank_count();

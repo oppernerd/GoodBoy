@@ -1,3 +1,4 @@
+#include "cgb_clock.h"
 #include "timer.h"
 #include "clock_phase.h"
 #include "memory_bus.h"
@@ -118,7 +119,7 @@ void timer_check_clock_edges(const uint16_t prev_sysclk)
 
 	// Both polarities of DIV12 feed BARA; its own APU phase
 	// determines when the new level is actually sampled.
-	if ((prev_sysclk ^ timer_internal_sysclk) & 0x1000)
+	if ((prev_sysclk ^ timer_internal_sysclk) & cgb_clock.apu_div_mask())
 		apu_on_div12_transition();
 
 	const uint8_t tac = timer_registers->timer_tac;

@@ -1,3 +1,4 @@
+#include "cgb_clock.h"
 #include "stdio.h"
 #include "serial.h"
 #include "clock_phase.h"
@@ -16,6 +17,8 @@ static uint8_t serial_bits_remaining = serial_byte_bits;
 // DMG serial clock: toggle on every falling edge of internal DIV bit 7.
 using serial_divider = clock_ripple_counter<serial_divider_bits>;
 static clock_level_latch serial_clock(true);
+// Retain the selected divider period; it changes only on SC writes.
+static unsigned serial_period = 256;
 
 static serial_exchange_bit_callback serial_exchange = nullptr;
 static void* serial_exchange_context = nullptr;
@@ -26,6 +29,7 @@ static void* serial_control_context = nullptr;
 void serial_init()
 {
     serial_transfer_active = false;
+    serial_period = cgb_clock.native_mode && (memory[serial_sc] & 2) ? 8 : 256;
     serial_bits_remaining = serial_byte_bits;
     // Reconstruct the post-boot serial clock latch.
     serial_clock.sample(true);
@@ -88,7 +92,8 @@ void serial_on_sc_write(uint8_t value)
     if (serial_clock.sample_falling(false))
         serial_internal_falling_edge();
 
-    memory[serial_sc] = value | 0x7E;
+    memory[serial_sc] = value | (cgb_clock.native_mode ? 0x7C : 0x7E);
+    serial_period = cgb_clock.native_mode && (value & 2) ? 8 : 256;
     serial_transfer_active = (value & 0x80) != 0;
 
     // Preserve the existing debug convention: print the initially written
@@ -131,8 +136,8 @@ uint16_t serial_clocks_until_internal_edge()
 {
     if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
         return 0;
-    const uint16_t until_toggle = serial_divider::clocks_until_wrap(timer_internal_sysclk);
-    return until_toggle + (serial_clock.level() ? 0 : serial_divider::mask + 1);
+    const unsigned period = serial_period;
+    return period - (timer_internal_sysclk & (period - 1)) + (serial_clock.level() ? 0 : period);
 }
 
 static void serial_toggle_clock()
@@ -144,7 +149,8 @@ static void serial_toggle_clock()
 static void serial_on_div_change(uint16_t previous, uint16_t current)
 {
     // DIV writes (including STOP) can also produce this falling edge.
-    if (clock_falling_edge(previous & 0x80, current & 0x80))
+    const unsigned tap = serial_period >> 1;
+    if (clock_falling_edge(previous & tap, current & tap))
         serial_toggle_clock();
 }
 
@@ -153,7 +159,7 @@ void serial_advance_clocks()
     // On an ordinary divider increment the bit-7 falling edge is
     // exactly the low-byte wrap. Preserve the free-running serial
     // latch even with no active transfer or with external clock selected.
-    if (timer_internal_sysclk & serial_divider::mask)
+    if (timer_internal_sysclk & (serial_period - 1))
         return;
 
     serial_toggle_clock();

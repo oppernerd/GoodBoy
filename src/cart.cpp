@@ -1,5 +1,6 @@
 
 #include "cart.h"
+#include "cgb_clock.h"
 #include "host_path.h"
 #include "cart_type.h"
 #include "memory_bus.h"
@@ -256,7 +257,7 @@ void cart_print_info()
 // LOAD ROM
 // --------------------------------------------------
 
-bool cart_load(const char* filename)
+bool cart_load(const char* filename, hardware_request request)
 {
 	if (filename == nullptr || !*filename)
 		return false;
@@ -403,6 +404,10 @@ bool cart_load(const char* filename)
 
 	current_rom = std::move(rom_path);
 
+    // Resolve only after the ROM has been successfully read and validated.
+    current_hardware_model = resolve_hardware(request, cartridge_header->cgb_flag);
+    cgb_clock.reset(hardware_is_cgb() && cartridge_supports_cgb(cartridge_header->cgb_flag));
+
 	// Detect MBC1M multicart ROM layout.
 	if (cart_info.type == CART_TYPE::MBC1 &&
 		cartridge_rom_size >= 0x44000)
@@ -427,6 +432,8 @@ void cart_close()
 {
 	memory_bus_reset_rumble();
 	current_rom.clear();
+    current_hardware_model = hardware_model::dmg;
+    cgb_clock.reset(false);
 	cartridge_mbc1_multicart = false;
 	memory_bus_refresh_cartridge_mapping();
 }

@@ -1,6 +1,7 @@
 #include "timing_debug.h"
 #include "emulator_core.h"
 #include "peripheral_clock.h"
+#include "cgb_peripheral_clock.h"
 #include "host_pacing.h"
 #include "host_wait.h"
 #include "rtc.h"
@@ -667,6 +668,9 @@ void core_start()
     memory_bus_init_wram();
     core_cartridge_has_rumble = core_rumble_percent && memory_bus_bind_rumble_clock(frame_clock_counter);
     memory[ADDR_IO_IF] = 0x01;
+    cgb_clock.reset(hardware_is_cgb() && cartridge_supports_cgb(cartridge_header->cgb_flag));
+    if (hardware_is_cgb())
+        std::fprintf(stderr, "[CGB] clock foundation; rendering, banking, HDMA and BGB link are incomplete\n");
     joypad_init();
     serial_init();
     dma_init();
@@ -678,7 +682,8 @@ void core_start()
 	ppu_reset();
 	apu_reset();
 	link_bgb_set_host_frame_pacing(true);
-	link_bgb_open_from_options();
+    if (!hardware_is_cgb())
+        link_bgb_open_from_options();
 	link_bgb_set_wait_callback(core_link_wait_events);
     core_previous_linked = link_bgb_connected;
     link_bgb_take_host_wait();
@@ -845,28 +850,23 @@ template<typename Observe>
 static void core_advance_cpu_clocks_impl(const uint8_t clocks, Observe observe)
 {
     const bool active = cpu_halt_count != 2;
+    unsigned dots = 0;
+    for (unsigned c = 0; c < clocks; ++c)
+        dots += model_peripheral_tick(active, ppu_advance_clocks, observe);
 #if CORE_TIMING_DEBUG
-    if (active) timing_debug.master_clocks += clocks;
+    if (active) timing_debug.master_clocks += dots;
 #endif
-    for (int c = 0; c < clocks; ++c)
-    {
-        clock_peripheral_tick(active, timer_advance_clocks,
-            ppu_advance_clocks, apu_clock_tick, dma_advance_clocks,
-            serial_advance_clocks, []() {
-                if (link_bgb_connected) link_bgb_tick();
-            }, observe);
-    }
-    core_account_clocks(clocks, active);
+    core_account_clocks(uint8_t(dots), active);
 }
 
 void core_advance_cpu_clocks(const uint8_t clocks)
 {
     const bool active = cpu_halt_count != 2;
+    const auto dots = model_peripheral_window(active, clocks, ppu_advance_clocks, [](){});
 #if CORE_TIMING_DEBUG
-    if (active) timing_debug.master_clocks += clocks;
+    if (active) timing_debug.master_clocks += dots;
 #endif
-    clock_peripheral_window(active, clocks, ppu_advance_clocks, []() {});
-    core_account_clocks(clocks, active);
+    core_account_clocks(dots, active);
 }
 
 void core_advance_cpu_clock_phased(clock_phase_action action, void* context)
