@@ -14,19 +14,6 @@
 #include <algorithm>
 #include "host_codegen.h"
 
-// Independent experimental variants: 1=dot span, 2=fused pixels, 3=fused pixels and fetch phases.
-#ifndef GOODBOY_DRAW_EXPERIMENT
-#define GOODBOY_DRAW_EXPERIMENT 3
-#endif
-#ifndef GOODBOY_DRAW_COUNTS
-#define GOODBOY_DRAW_COUNTS 0
-#endif
-#if GOODBOY_DRAW_COUNTS
-uint64_t draw_probe_calls=0, draw_span_calls=0, draw_span_clocks=0;
-uint64_t draw_fused_calls=0, draw_fused_clocks=0;
-uint64_t draw_refill_calls=0, draw_refill_clocks=0, draw_initial_refills=0, draw_mid_refills=0;
-#endif
-
 extern uint16_t timer_internal_sysclk;
 uint64_t ppu_total_clocks = 0;
 uint8_t ppu_fetcher_sprite_alignment_clocks = 0;
@@ -359,9 +346,6 @@ struct sprite_fifo_data
 	uint8_t sprite_x;
 	uint8_t oam_id;
 };
-
-// Experimental one-dot LCD output stage. Disable for a timing-neutral A/B test.
-static constexpr bool ppu_delay_pixel_output = true;
 
 #if CORE_RENDER_PPU_DEBUG
 enum class ppu_debug_source : uint8_t;
@@ -3316,8 +3300,6 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 #endif
 		});
 
-		if (!ppu_delay_pixel_output)
-			ppu_output_latch_tick();
 	}
 
     ppu_window_previous_match = !background_only && ppu_wy_before_hclk &&
@@ -3470,8 +3452,6 @@ static inline void ppu_retire_shifter_edge(bool write_aperture)
 }
 
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
-#if GOODBOY_DRAW_EXPERIMENT >= 2
-#if GOODBOY_DRAW_EXPERIMENT >= 3
 // Given a non-empty FIFO throughout, a held fetch at phase 6 cannot
 // push a row. Its H address setup, low/high data captures and phase-4
 // address sample can therefore run directly, in original phase order.
@@ -3503,7 +3483,6 @@ static inline void ppu_fetcher_advance_bg_nonempty(unsigned clocks)
     }
     ppu_fetcher_internal_clock = uint8_t(end);
 }
-#endif
 
 // Every dot retires a visible, non-first BG pixel. Both previous LCD
 // payloads may be live (including an OBJ or ST sample). Consume them at
@@ -3526,7 +3505,6 @@ static inline void ppu_advance_fused_drawing()
         ppu_resolve_palette_pixel<true>(previous);
     }
 
-#if GOODBOY_DRAW_EXPERIMENT >= 3
     const unsigned initial = ppu_pixel_fifo_occupancy;
     if (initial < Clocks)
     {
@@ -3558,27 +3536,12 @@ static inline void ppu_advance_fused_drawing()
         // them until LCD output below consumes the logical span.
         // Account the full window once, after its output stages.
         ppu_pixel_fifo_occupancy += initial;
-#if GOODBOY_DRAW_COUNTS
-        ++draw_refill_calls;
-        draw_refill_clocks += Clocks;
-        if (!initial) ++draw_initial_refills;
-        else ++draw_mid_refills;
-#endif
     }
     else
     {
         ppu_fetcher_advance_bg_nonempty(Clocks);
         ppu_horizontal.count += Clocks;
     }
-#else
-    // Keep the original fetch step for each dot, at that dot's H.
-    // Occupancy stays nonzero at every fetch; no row can be inserted.
-    for (unsigned i = 0; i < Clocks; ++i)
-    {
-        ppu_fetcher_step_bg();
-        ++ppu_horizontal.count;
-    }
-#endif
     // The existing BG certificate proves all OBJ pixels are empty.
     // The only nonzero writes to an OBJ slot also set a nonzero color;
     // all retirement/reset paths zero the whole slot. No need to clear it.
@@ -3607,13 +3570,9 @@ static inline void ppu_advance_fused_drawing()
     timing_debug.ppu_active_clocks += Clocks;
 #endif
 }
-#endif
 
 static bool ppu_try_advance_drawing_span(uint8_t clocks)
 {
-#if GOODBOY_DRAW_COUNTS
-    ++draw_probe_calls;
-#endif
     // H advances by at most one per dot, so the existing H certificate
     // can conservatively cover a CPU clock window. Keep terminal and
     // deferred write edges on the unchanged per-dot path.
@@ -3622,37 +3581,22 @@ static bool ppu_try_advance_drawing_span(uint8_t clocks)
         ppu_shifter_pixel_x < 1 || ppu_shifter_pixel_x + clocks > LCD_PIXELS_WIDTH - 3 ||
         unsigned(ppu_horizontal.count) + clocks >= 167)
         return false;
-#if GOODBOY_DRAW_COUNTS
-    ++draw_span_calls; draw_span_clocks += clocks;
-#endif
-#if GOODBOY_DRAW_EXPERIMENT >= 2
-#if GOODBOY_DRAW_EXPERIMENT >= 3
     const unsigned occupancy = ppu_pixel_fifo_occupancy;
     if (ppu_lcd_registers->ly < LCD_PIXELS_HEIGHT &&
         (occupancy >= clocks ||
             ((clocks == 2 || clocks == 4) &&
                 unsigned(ppu_fetcher_internal_clock) + occupancy >= 5 &&
                 !ppu_fetcher_blank_at(ppu_shifter_pixel_x + int(occupancy)))))
-#else
-    if (ppu_pixel_fifo_occupancy >= clocks && ppu_lcd_registers->ly < LCD_PIXELS_HEIGHT)
-#endif
     {
         if (clocks == 2)
         {
-#if GOODBOY_DRAW_COUNTS
-            ++draw_fused_calls; draw_fused_clocks += 2;
-#endif
             ppu_advance_fused_drawing<2>(); return true;
         }
         if (clocks == 4)
         {
-#if GOODBOY_DRAW_COUNTS
-            ++draw_fused_calls; draw_fused_clocks += 4;
-#endif
             ppu_advance_fused_drawing<4>(); return true;
         }
     }
-#endif
     // The existing dot operations remain in order. Even if the FIFO
     // stalls, the outer and inner certificates cover every H position.
     // APUs run after this PPU span using the original independent path.
