@@ -396,9 +396,9 @@ static const char* apu_audio_fault_name(host_audio_watchdog::fault fault)
 }
 
 // Worker only, never under the SDL stream lock or inside its callback.
-// Destroying the old stream/device ends its callbacks before resetting
-// shared host state. Discard its stale FIFO and prime the replacement
-// with current PCM. Preserve the frame pacer's catch-up request/permission.
+// A reopen is a hard playback epoch boundary, not a PCM recovery.
+// Disable the old consumer, discard its queue, destroy the device and
+// reset all host PCM state. Preserve only guest catch-up permission.
 static void apu_reopen_audio_device(host_audio_watchdog::time_point now, const char* reason)
 {
     if (!audio_watchdog.retry_due(now)) return;
@@ -413,11 +413,19 @@ static void apu_reopen_audio_device(host_audio_watchdog::time_point now, const c
             counts.length_mismatches, counts.queue_failures,
             audio_device_last_expected.load(std::memory_order_relaxed),
             audio_device_last_accepted.load(std::memory_order_relaxed));
+        // Stop supplying PCM before clearing it. Even if the failed
+        // device cannot be paused, detach its producer callback. Never
+        // flush/drain the old stream: that would replay stale audio.
+        SDL_PauseAudioStreamDevice(apu_stream);
+        SDL_SetAudioStreamGetCallback(apu_stream, nullptr, nullptr);
+        const int discarded_bytes = SDL_GetAudioStreamQueued(apu_stream);
+        const bool cleared = SDL_ClearAudioStream(apu_stream);
         SDL_DestroyAudioStream(apu_stream);
         apu_stream = nullptr;
-        // No callback can still touch the old FIFO or stall account.
-        fprintf(stderr, "[Audio watchdog] stale PCM skipped %.2f ms; discarding remaining %.2f ms on reconnect\n",
-            1000.0 * audio_stall_recovery.skipped_frames() / APU_SAMPLE_RATE,
+        // The old SDL device is gone; no callback can access the FIFO.
+        fprintf(stderr, "[Audio watchdog] discarded old SDL PCM (%d bytes, clear %s) "
+            "and native FIFO (%.2f ms)\n",
+            discarded_bytes, cleared ? "ok" : "failed; stream destroyed",
             1000.0 * audio_stretch.queue_seconds());
     }
     audio_playback_started = false;
@@ -426,8 +434,14 @@ static void apu_reopen_audio_device(host_audio_watchdog::time_point now, const c
     audio_stall_recovery = {};
     audio_reported_skips = 0;
     audio_source_skipped = 0;
-    audio_pcm_recovery.splice_pending = false;
-    audio_pcm_recovery.have_endpoint = false;
+    // No waveform endpoint, overlap, partial hop, tempo history or
+    // pending splice may survive a playback-device replacement.
+    const bool catchup_requested = audio_pcm_recovery.requested;
+    const bool catchup_active = audio_pcm_recovery.active;
+    audio_pcm_recovery = {};
+    audio_pcm_recovery.requested = catchup_requested;
+    audio_pcm_recovery.active = catchup_active;
+    std::fill_n(audio_splice_buffer, APU_OUT_SAMPLES_PER_FRAME * 2, 0.0f);
     apu_reset_audio_counts();
     audio_device_fade_remaining = audio_device_fade_frames;
     audio_watchdog.started(now, {});
@@ -438,7 +452,8 @@ static void apu_reopen_audio_device(host_audio_watchdog::time_point now, const c
     if (audio_reopen_pending)
         fprintf(stderr, "[Audio watchdog] reopen failed: %s; retrying in 2 seconds\n", SDL_GetError());
     else
-        fprintf(stderr, "[Audio watchdog] playback device reopened; priming fresh PCM\n");
+        fprintf(stderr, "[Audio watchdog] playback device reopened; all old PCM discarded, "
+            "priming from next native block\n");
 }
 
 
@@ -1392,7 +1407,12 @@ void apu_on_frame_end()
     if (!apu_stream && !audio_reopen_pending) return;
     const auto now = host_audio_watchdog::clock::now();
     if (frames && audio_reopen_pending)
+    {
         apu_reopen_audio_device(now, "retry");
+        // Even a successful retry begins a new playback epoch. This
+        // native block was generated before the replacement was opened.
+        return;
+    }
     if (apu_stream && SDL_LockAudioStream(apu_stream))
     {
         audio_watchdog.lock_succeeded();
@@ -1403,7 +1423,9 @@ void apu_on_frame_end()
             {
                 SDL_UnlockAudioStream(apu_stream);
                 apu_reopen_audio_device(now, apu_audio_fault_name(fault));
-                if (!apu_stream || !SDL_LockAudioStream(apu_stream)) return;
+                // Do not seed the new stream with the block that
+                // detected the old device's failure.
+                return;
             }
         }
         if (frames && audio_playback_started)
