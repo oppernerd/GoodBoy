@@ -11,7 +11,20 @@
 #include "dma.h"
 #include <stdarg.h>
 #include <bit>
+#include <algorithm>
 #include "host_codegen.h"
+
+// Independent experimental variants: 1=dot span, 2=fused pixels, 3=fused pixels and fetch phases.
+#ifndef GOODBOY_DRAW_EXPERIMENT
+#define GOODBOY_DRAW_EXPERIMENT 3
+#endif
+#ifndef GOODBOY_DRAW_COUNTS
+#define GOODBOY_DRAW_COUNTS 0
+#endif
+#if GOODBOY_DRAW_COUNTS
+uint64_t draw_probe_calls=0, draw_span_calls=0, draw_span_clocks=0;
+uint64_t draw_fused_calls=0, draw_fused_clocks=0;
+#endif
 
 extern uint16_t timer_internal_sysclk;
 uint64_t ppu_total_clocks = 0;
@@ -753,6 +766,9 @@ struct ppu_priority_decode_table
     }
 };
 static constexpr ppu_priority_decode_table ppu_priority_decode;
+// Decoded live palette banks, indexed directly by the priority mux result.
+// Bank zero is the blank output. Refresh the other banks on reset/writes.
+static uint8_t ppu_palette_shades[16] = {};
 
 static inline uint8_t ppu_pack_pixel_signals(uint8_t bg, uint8_t obj,
     bool palette, bool priority)
@@ -761,11 +777,9 @@ static inline uint8_t ppu_pack_pixel_signals(uint8_t bg, uint8_t obj,
         (unsigned(priority) << 5));
 }
 
-static inline void ppu_sample_palette_output()
+template<bool quiet_palette>
+static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 {
-    ppu_output_latch_data pixel;
-    if (!lcd_palette_sample.take(pixel))
-        return;
     // The LCD samples its first pixel on falling ST, whereas ordinary
     // pixels use falling CP. Keep the FIFO pixel until that aperture;
     // the first sample observes the live BG/OBJ mux pins.
@@ -781,16 +795,23 @@ static inline void ppu_sample_palette_output()
         (unsigned(first_pixel) << 10);
     const uint8_t decoded = ppu_priority_decode.entries[key];
     const unsigned bank = decoded >> 2;
-    const uint16_t addr = bank ? uint16_t(0xFF46 + bank) : 0;
-    const uint8_t color = decoded & 3;
 #if CORE_RENDER_PPU_DEBUG
     const bool use_sprite = bank >= 2;
     const bool bg_enable = bank == 1;
 #endif
-    const uint8_t palette = addr == 0 ? 0 :
-        (active_palette_transition.addr == addr ?
-            active_palette_transition.bits : memory[addr]);
-    const uint8_t shade = addr ? (palette >> (color * 2)) & 3 : 0;
+    uint8_t shade;
+    if constexpr (quiet_palette)
+        shade = ppu_palette_shades[decoded];
+    else
+    {
+        // Preserve the live register and transient selection on the cold path.
+        const uint16_t addr = bank ? uint16_t(0xFF46 + bank) : 0;
+        const uint8_t color = decoded & 3;
+        const uint8_t palette = addr == 0 ? 0 :
+            (active_palette_transition.addr == addr ?
+                active_palette_transition.bits : memory[addr]);
+        shade = addr ? (palette >> (color * 2)) & 3 : 0;
+    }
     frame_pixels[screen_index] = shade;
 #if CORE_RENDER_PPU_DEBUG
     ppu_debug_frame[screen_index].shade = shade;
@@ -798,6 +819,8 @@ static inline void ppu_sample_palette_output()
         (bg_enable ? pixel.source : ppu_debug_source::blank);
 #endif
 #if CORE_PPU_PIXEL_TRACE
+    const uint16_t addr = bank ? uint16_t(0xFF46 + bank) : 0;
+    const uint8_t color = decoded & 3;
     const unsigned out_x = screen_index % LCD_PIXELS_WIDTH;
     const unsigned out_y = screen_index / LCD_PIXELS_WIDTH;
     if (out_x == 0 || out_x == LCD_PIXELS_WIDTH - 1 ||
@@ -807,6 +830,14 @@ static inline void ppu_sample_palette_output()
             static_cast<unsigned>(addr), static_cast<unsigned>(color));
     ppu_trace_previous_shade = shade;
 #endif
+}
+
+template<bool quiet_palette = false>
+static inline void ppu_sample_palette_output()
+{
+    ppu_output_latch_data pixel;
+    if (lcd_palette_sample.take(pixel))
+        ppu_resolve_palette_pixel<quiet_palette>(pixel);
 }
 
 static void ppu_output_latch_tick()
@@ -1468,11 +1499,19 @@ static void ppu_advance_mode_signals()
         interrupt_raise_flag(INTERRUPT_FLAG_VBLANK);
 }
 
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+static bool ppu_try_advance_drawing_span(uint8_t clocks);
+#endif
 bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
-    if (ppu_quiet_span.covers(ppu_scanline_dot, clocks) && !ppu_quiet_drawing)
+    if (ppu_quiet_span.covers(ppu_scanline_dot, clocks))
     {
+        // The caller has already certified timer, DMA, serial and link.
+        // The drawing span may include live LCD pixel/fetch work, but not
+        // an external observer, a mode change or a new raster event.
+        if (ppu_quiet_drawing)
+            return ppu_try_advance_drawing_span(clocks);
         ppu_total_clocks += clocks;
         // The scheduler has excluded DMA, serial and CPU observations
         // inside this window. Sample each odd-dot OAM entry in order,
@@ -1516,7 +1555,8 @@ void ppu_advance_clocks()
             // Retained bus/STAT/WY pins are already settled. Do not
             // bypass the LCD's two independent pixel observations or
             // the prior-PYCO sample, even during a fetcher stall.
-            ppu_sample_palette_output();
+            // The outer certificate excludes pending and active palette transients.
+            ppu_sample_palette_output<true>();
             ppu_output_latch_tick();
             ppu_window_nunu_match = ppu_window_previous_match;
             if (ppu_bg_quiet_span.quiet(ppu_horizontal.count))
@@ -2431,6 +2471,8 @@ void extract_palette(uint16_t address, uint8_t* palette)
 	palette[1] = (pal & 0b00001100) >> 2;
 	palette[2] = (pal & 0b00110000) >> 4;
 	palette[3] = (pal & 0b11000000) >> 6;
+    if (address >= 0xFF47 && address <= 0xFF49)
+        memcpy(ppu_palette_shades + 4 * (address - 0xFF46), palette, 4);
 }
 void ppu_oam_search_tick()
 {
@@ -3414,6 +3456,161 @@ static inline void ppu_retire_shifter_edge(bool write_aperture)
 
     ppu_retire_exceptional_pixel(write_aperture);
 }
+
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+#if GOODBOY_DRAW_EXPERIMENT >= 2
+#if GOODBOY_DRAW_EXPERIMENT >= 3
+// Given a non-empty FIFO throughout, a held fetch at phase 6 cannot
+// push a row. Its H address setup, low/high data captures and phase-4
+// address sample can therefore run directly, in original phase order.
+// SCX/SCY/LCDC and VRAM cannot change within the certified window.
+static inline void ppu_fetcher_advance_bg_nonempty(unsigned clocks)
+{
+    const unsigned begin = ppu_fetcher_internal_clock;
+    if (begin >= 6) return;
+    const unsigned end = std::min(begin + clocks, 6u);
+    if (begin == 0)
+        ppu_fetcher_begin_bg_map();
+    if (begin <= 1 && end > 1)
+        ppu_fetcher_read_bg_map();
+    const bool sample_low = begin <= 3 && end > 3;
+    if (sample_low)
+    {
+        ppu_fetcher_sample_bg_plane_address();
+        ppu_fetcher_read_bg_plane(false);
+    }
+    const bool sample_middle = begin <= 4 && end > 4;
+    if (sample_middle && !sample_low)
+        ppu_fetcher_sample_bg_plane_address();
+    if (end == 6)
+    {
+        const bool held = ppu_bg_high_address_held.take();
+        if (!held && !sample_low && !sample_middle)
+            ppu_fetcher_sample_bg_plane_address();
+        ppu_fetcher_read_bg_plane(true);
+    }
+    ppu_fetcher_internal_clock = uint8_t(end);
+}
+#endif
+
+// Every dot retires a visible, non-first BG pixel. Both previous LCD
+// payloads may be live (including an OBJ or ST sample). Consume them at
+// their respective logical apertures, using unchanged resolver logic.
+// The two trailing payloads are reconstructed at the same boundaries.
+// No intermediate pixel or peripheral state is observable by the CPU.
+template<unsigned Clocks>
+static inline void ppu_advance_fused_drawing()
+{
+    static_assert(Clocks == 2 || Clocks == 4);
+    const unsigned cursor = ppu_pixel_fifo_cursor;
+    const uint16_t screen = ppu_output_screen_index(ppu_lcd_registers->ly, ppu_shifter_pixel_x);
+    const unsigned control = ppu_lcd_registers->control & 3;
+    const unsigned enables = control << 6;
+    ppu_sample_palette_output<true>();
+    ppu_output_latch_data previous;
+    if (ppu_output_latch.take(previous))
+    {
+        previous.signals = uint8_t((previous.signals & 0x3f) | enables);
+        ppu_resolve_palette_pixel<true>(previous);
+    }
+
+#if GOODBOY_DRAW_EXPERIMENT >= 3
+    ppu_fetcher_advance_bg_nonempty(Clocks);
+    ppu_horizontal.count += Clocks;
+#else
+    // Keep the original fetch step for each dot, at that dot's H.
+    // Occupancy stays nonzero at every fetch; no row can be inserted.
+    for (unsigned i = 0; i < Clocks; ++i)
+    {
+        ppu_fetcher_step_bg();
+        ++ppu_horizontal.count;
+    }
+#endif
+    // The existing BG certificate proves all OBJ pixels are empty.
+    // The only nonzero writes to an OBJ slot also set a nonzero color;
+    // all retirement/reset paths zero the whole slot. No need to clear it.
+    const uint8_t* shades = ppu_palette_shades + ((control & 1) ? 4 : 0);
+    for (unsigned i = 0; i < Clocks - 2; ++i)
+        frame_pixels[screen + i] = shades[ppu_pixel_fifo[(cursor + i) & 15].color & 3];
+    lcd_palette_sample.capture({uint16_t(screen + Clocks - 2),
+        uint8_t((ppu_pixel_fifo[(cursor + Clocks - 2) & 15].color & 3) | enables)});
+    ppu_output_latch.capture({uint16_t(screen + Clocks - 1),
+        uint8_t(ppu_pixel_fifo[(cursor + Clocks - 1) & 15].color & 3)});
+
+    // Ordinary H edges before XANO's first decode at 167. The span
+    // excludes deferred CPU write apertures; each edge samples false.
+    ppu_horizontal.terminal_decode_edge.clear();
+    ppu_window_nunu_match = ppu_window_previous_match; // false under BG certificate
+    ppu_window_previous_match = false;
+    ppu_window_terminal_match = false;
+    ppu_window_start_pending = false;
+    ppu_shifter_pixel_x += Clocks;
+    ppu_pixel_fifo_occupancy -= Clocks;
+    ppu_pixel_fifo_cursor = (cursor + Clocks) & 15;
+    ppu_scanline_dot += Clocks;
+    ppu_total_clocks += Clocks;
+#if CORE_TIMING_DEBUG
+    timing_debug.ppu_clocks += Clocks;
+    timing_debug.ppu_active_clocks += Clocks;
+#endif
+}
+#endif
+
+static bool ppu_try_advance_drawing_span(uint8_t clocks)
+{
+#if GOODBOY_DRAW_COUNTS
+    ++draw_probe_calls;
+#endif
+    // H advances by at most one per dot, so the existing H certificate
+    // can conservatively cover a CPU clock window. Keep terminal and
+    // deferred write edges on the unchanged per-dot path.
+    if (clocks < 2 || !ppu_bg_quiet_span.covers(ppu_horizontal.count, clocks) ||
+        ppu_pending_window_shift.pending() || ppu_horizontal.write_aperture_edge ||
+        ppu_shifter_pixel_x < 1 || ppu_shifter_pixel_x + clocks > LCD_PIXELS_WIDTH - 3 ||
+        unsigned(ppu_horizontal.count) + clocks >= 167)
+        return false;
+#if GOODBOY_DRAW_COUNTS
+    ++draw_span_calls; draw_span_clocks += clocks;
+#endif
+#if GOODBOY_DRAW_EXPERIMENT >= 2
+    if (ppu_pixel_fifo_occupancy >= clocks && ppu_lcd_registers->ly < LCD_PIXELS_HEIGHT)
+    {
+        if (clocks == 2)
+        {
+#if GOODBOY_DRAW_COUNTS
+            ++draw_fused_calls; draw_fused_clocks += 2;
+#endif
+            ppu_advance_fused_drawing<2>(); return true;
+        }
+        if (clocks == 4)
+        {
+#if GOODBOY_DRAW_COUNTS
+            ++draw_fused_calls; draw_fused_clocks += 4;
+#endif
+            ppu_advance_fused_drawing<4>(); return true;
+        }
+    }
+#endif
+    // The existing dot operations remain in order. Even if the FIFO
+    // stalls, the outer and inner certificates cover every H position.
+    // APUs run after this PPU span using the original independent path.
+    for (unsigned i = 0; i < clocks; ++i)
+    {
+        ++ppu_total_clocks;
+        ppu_sample_palette_output<true>();
+        ppu_output_latch_tick();
+        ppu_window_nunu_match = ppu_window_previous_match;
+        ppu_fetcher_tick_impl<true>();
+        ppu_shifter_tick_impl<true>(false);
+        ++ppu_scanline_dot;
+    }
+#if CORE_TIMING_DEBUG
+    timing_debug.ppu_clocks += clocks;
+    timing_debug.ppu_active_clocks += clocks;
+#endif
+    return true;
+}
+#endif
 
 #if CORE_RENDER_PPU_DEBUG
 // All debug panels write through a pitch-aware, bounds-checked helper.
