@@ -15,6 +15,9 @@ static uint8_t dma_clock_counter = 0;
 // Byte most recently driven by the DMA source bus. Keep it through the
 // existing final bus-release interval.
 static uint8_t dma_data_latch = 0xFF;
+// Native CGB STOP closes the OAM byte clock after one last old-speed M-cycle.
+static uint8_t cgb_oam_stop_tail = 0;
+static bool cgb_vram_dma_redirect_oam_byte();
 
 // MATU: the physical run pin is distinct from CPU access sampling.
 clock_level_latch dma_ppu_run;
@@ -44,6 +47,7 @@ void dma_init()
 	dma_transfer_index = 0;
 	dma_clock_counter = 0;
 	dma_data_latch = 0xFF;
+    cgb_oam_stop_tail = 0;
 
 	dma_ppu_run.sample(false);
 	dma_events = {};
@@ -57,7 +61,8 @@ void dma_start(uint8_t value)
 	dma_events.schedule(dma_event::startup, 4);
 }
 
-void dma_advance_clocks()
+template<bool stop_tail = false>
+static inline void dma_advance_clocks_impl()
 {
 	// With no running byte counter and no pending pin transition,
 	// this edge cannot change DMA state. Startup and bus-release
@@ -70,7 +75,7 @@ void dma_advance_clocks()
 	// closing edge. A terminal-counter write already sampled
 	// still completes its normal MATU run-pin/bus release.
 	const bool releasing = dma_events.pending(dma_event::cpu_release);
-	if (!cpu_data_clock_running() && !releasing)
+	if (!stop_tail && !cpu_data_clock_running() && !releasing)
 		return;
 
 	// Sample the events armed before this edge. A terminal byte can
@@ -98,8 +103,14 @@ void dma_advance_clocks()
 			if (source >= 0xE000)
 				source -= 0x2000;
 
-			dma_data_latch = memory_bus_read(source, true);
-			memory[0xFE00 + dma_transfer_index] = dma_data_latch;
+            // The higher-priority VRAM DMA source address/data can
+            // drive this OAM write, without stopping the OAM counter.
+            if (!(cgb_clock.native_mode && cgb_vram_dma_running &&
+                  cgb_vram_dma_redirect_oam_byte()))
+            {
+                dma_data_latch = memory_bus_read(source, true);
+                memory[0xFE00 + dma_transfer_index] = dma_data_latch;
+            }
 
 			if (++dma_transfer_index == dma_transfer_bytes)
 				dma_schedule_release();
@@ -118,6 +129,23 @@ void dma_advance_clocks()
 		dma_cancel_release();
 		dma_active = true;
 	}
+}
+
+void dma_advance_clocks()
+{
+    dma_advance_clocks_impl<>();
+}
+
+void cgb_oam_dma_begin_stop_tail()
+{
+    cgb_oam_stop_tail = dma_clock_idle() ? 0 : 4;
+}
+
+void cgb_oam_dma_advance_stop_tail()
+{
+    if (!cgb_oam_stop_tail) return;
+    --cgb_oam_stop_tail;
+    dma_advance_clocks_impl<true>();
 }
 
 // The CPU decoder distinguishes OAM and internal I/O from the two
@@ -170,7 +198,18 @@ uint8_t dma_ppu_vram_read(uint16_t addr)
 
 bool dma_cpu_bus_blocked(uint16_t addr)
 {
-	return dma_active && dma_source_bus_blocks(dma_source_addr, addr);
+	if (!dma_active) return false;
+    if (cgb_clock.native_mode)
+    {
+        if (addr >= 0xFE00) return addr < 0xFF00;
+        const bool vram = dma_address_is_vram(dma_source_addr);
+        if (vram) return dma_address_is_vram(addr);
+        if (dma_address_is_vram(addr)) return false;
+        // The CGB WRAM source bus does not disconnect cartridge ROM/RAM.
+        if (dma_source_addr >= 0xC000 && dma_source_addr < 0xE000)
+            return addr >= 0xC000;
+    }
+    return dma_source_bus_blocks(dma_source_addr, addr);
 }
 
 // A fetch that begins while DMA owns (or is restarting onto) its bus
@@ -190,7 +229,10 @@ uint8_t dma_cpu_conflict_read(const uint16_t addr)
 	if (addr >= 0xFE00)
 		return 0xFF;
 
-	return dma_data_latch;
+	if (cgb_clock.native_mode && dma_transfer_index)
+        return memory[0xFE00 + dma_transfer_index - 1];
+
+    return dma_data_latch;
 }
 
 // Called at the CPU write sample for a blocked address. DMG conflicts
@@ -252,6 +294,7 @@ namespace
     struct vram_dma_state
     {
         uint16_t source = 0;
+        uint16_t sampled_source = 0;
         uint16_t destination = 0;
         uint8_t blocks = 0;
         uint8_t byte = 0;
@@ -269,6 +312,7 @@ namespace
         bool pin_evaluated = false;
         bool block_transfer = false;
         bool pending_hblank = false;
+        bool oam_write_pending = false;
         uint64_t sleep_dot = 0;
     } vdma;
 }
@@ -295,6 +339,16 @@ static bool vram_dma_hblank_period(bool enable_write = false)
         cgb_clock.dot_edges - vdma.hblank_dot < 456;
     return ready &&
         ppu_scanline_dot < 456 - margin;
+}
+
+// A retained opcode can sample VRAM when the HBlank request pin
+// releases its CPU bus, before the renderer's ordinary mode readout.
+uint8_t cgb_vram_dma_prefetch_read(uint16_t addr)
+{
+    if (addr >= 0x8000 && addr < 0xA000 &&
+        !dma_cpu_bus_blocked(addr) && vram_dma_hblank_period())
+        return memory_bus_read(addr, true);
+    return memory_bus_read(addr);
 }
 
 static void vram_dma_request_hblank()
@@ -393,9 +447,30 @@ void cgb_vram_dma_begin()
     vdma.next_dot = cgb_clock.dot_edges + 2 + (!cgb_clock.double_speed ? (vdma.block_transfer ? 0 : gdma_extra) : 0);
 }
 
+// If the VRAM DMA source is selected, the OAM controller still
+// advances its byte counter, but its SRAM write address follows
+// the shared low source-address pins instead.
+static bool cgb_vram_dma_redirect_oam_byte()
+{
+    if (vdma.release || (vdma.first_sample && cgb_clock.dot_edges < vdma.next_dot))
+        return false;
+    vdma.oam_write_pending = true;
+    return true;
+}
+
+void cgb_vram_dma_finish_oam_overlap()
+{
+    if (!vdma.oam_write_pending) return;
+    vdma.oam_write_pending = false;
+    const unsigned low = vdma.sampled_source & 0xFF;
+    const unsigned index = low < dma_transfer_bytes ? low : (low & 0xE7);
+    memory[0xFE00 + index] = vdma.source_latch;
+}
+
 static void vram_dma_sample_source()
 {
     const uint16_t source = vdma.source++;
+    vdma.sampled_source = source;
     // VRAM and echo/internal bus are not valid VRAM DMA source regions.
     vdma.source_latch = (source < 0x8000 || (source >= 0xA000 && source < 0xE000))
         ? memory_bus_read(source, true) : 0xFF;

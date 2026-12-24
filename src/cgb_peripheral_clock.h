@@ -37,8 +37,12 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
     observe(clock_phase::after_ppu);
     if (active && dot) apu_clock_tick();
     observe(clock_phase::after_apu);
+    const bool overlapping_dma = dma_active && cgb_vram_dma_running;
     if (cpu_enabled) dma_advance_clocks();
+    else if (active && cgb_clock.stage == cgb_speed_stage::settling)
+        cgb_oam_dma_advance_stop_tail();
     if (active && dot && (cgb_vram_dma_running || cgb_vram_dma_pending_edge)) cgb_vram_dma_dot();
+    if (overlapping_dma) cgb_vram_dma_finish_oam_overlap();
     observe(clock_phase::after_dma);
     if (cpu_enabled) serial_advance_clocks();
     observe(clock_phase::after_serial);

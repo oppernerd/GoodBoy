@@ -12,6 +12,7 @@ extern bool cgb_vram_dma_pending_edge;
 inline constexpr int cgb_hdma_request_pixel = 159;
 bool cgb_vram_dma_speed_select();
 void cgb_vram_dma_capture_request();
+uint8_t cgb_vram_dma_prefetch_read(uint16_t addr);
 void cgb_vram_dma_reset();
 uint8_t cgb_vram_dma_status();
 void cgb_vram_dma_write(uint16_t addr, uint8_t value);
@@ -25,6 +26,9 @@ void cgb_vram_dma_dot();
 void dma_init();
 void dma_start(uint8_t value);
 void dma_advance_clocks();
+void cgb_oam_dma_begin_stop_tail();
+void cgb_oam_dma_advance_stop_tail();
+void cgb_vram_dma_finish_oam_overlap();
 // Internal event storage used by the hot idle predicate. There is still
 // only one event bank; its scheduling and consumption stay in dma.cpp.
 namespace dma_clock_detail

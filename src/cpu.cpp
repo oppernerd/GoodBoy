@@ -37,6 +37,7 @@ static clock_pulse_latch cpu_halt_decode_pending;
 // An already sampled opcode may survive a HALT/STOP DMA handoff.
 static bool cpu_dma_prefetch_pending = false;
 static bool cpu_dma_prefetch_credit = false;
+static bool cpu_dma_prefetch_advance_pc = false;
 static bool cpu_dma_retiring_prefetch = false;
 static uint8_t cpu_dma_prefetched = 0;
 static uint8_t cpu_stop_operand = 0;
@@ -81,6 +82,22 @@ void cpu_wait_vram_dma()
     cgb_vram_dma_begin();
     while (cgb_vram_dma_running)
         core_advance_cpu_clocks(cpu_machine_cycle_clocks);
+}
+
+// DMA grants at an instruction boundary retain the next bus opcode.
+// No fetch credit is charged here: its M1 still retires after the grant.
+// Mid-instruction grants retain the existing operand-cycle path.
+static void cpu_wait_vram_dma_at_boundary()
+{
+    if (!cgb_vram_dma_request || cpu_halt_count != 0 || cgb_clock.cpu_held()) return;
+    if (!cpu_dma_prefetch_pending && !cpu_crashed)
+    {
+        cpu_dma_prefetched = cgb_vram_dma_prefetch_read(cpu_registers.pc);
+        cpu_dma_prefetch_pending = true;
+        cpu_dma_prefetch_credit = false;
+        cpu_dma_prefetch_advance_pc = !cpu_halt_bug;
+    }
+    cpu_wait_vram_dma();
 }
 
 void cpu_flush_pending_clocks()
@@ -313,6 +330,7 @@ void cpu_reset()
 	cpu_halt_bug = false;
     cpu_dma_prefetch_pending = false;
     cpu_dma_prefetch_credit = false;
+    cpu_dma_prefetch_advance_pc = false;
     cpu_dma_retiring_prefetch = false;
 	cpu_crashed = false;
 
@@ -393,10 +411,15 @@ static void cpu_finish_opcode_read_window(uint16_t addr, bool strobe,
 static inline void cpu_service_instruction_interrupt()
 {
     if (cgb_vram_dma_request && cpu_halt_count == 0) [[unlikely]]
-        cpu_wait_vram_dma();
+        cpu_wait_vram_dma_at_boundary();
     if (!cpu_crashed && cpu_halt_count == 0 && interrupt_master_enable &&
         cpu_pending_interrupt_pins())
+    {
+        // A regular prefetched opcode is discarded by interrupt entry.
+        if (cpu_dma_prefetch_pending && !cpu_dma_prefetch_credit)
+            cpu_dma_prefetch_pending = false;
         interrupt_service_routine();
+    }
 }
 
 static void cpu_finish_instruction()
@@ -418,7 +441,7 @@ void cpu_tick()
     if (cgb_vram_dma_pending_edge && cpu_halt_count == 0) [[unlikely]]
         cgb_vram_dma_capture_request();
     if (cgb_vram_dma_request && cpu_halt_count == 0) [[unlikely]]
-        cpu_wait_vram_dma();
+        cpu_wait_vram_dma_at_boundary();
     if (cpu_halt_count == 1 && !cpu_crashed)
     {
         const bool first = cpu_halt_decode_pending.pending();
@@ -455,6 +478,7 @@ void cpu_tick()
             if (prefetch && early_request)
             {
                 cpu_dma_prefetch_pending = false;
+                cpu_dma_prefetch_advance_pc = false;
                 if (interrupt_master_enable)
                 {
                     // YOII prevents YNKW from entering HALT. The
@@ -502,9 +526,15 @@ void cpu_tick()
                     apu_on_div12_transition();
                     if (cgb_vram_dma_speed_select())
                     {
+                        // The grant is latched, but the first source
+                        // strobe has not yet occurred. Retain the VRAM
+                        // operand through the newly opened bus aperture.
+                        const uint16_t operand_addr = cpu_registers.pc - 1;
                         cpu_dma_prefetch_pending = true;
                         cpu_dma_prefetch_credit = false;
-                        cpu_dma_prefetched = cpu_stop_operand;
+                        cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
+                            ? cgb_vram_dma_prefetch_read(operand_addr) : cpu_stop_operand;
+                        cpu_dma_prefetch_advance_pc = false;
                     }
                 }
                 else
@@ -590,19 +620,23 @@ bool cpu_fetch()
     {
         cpu_dma_prefetch_pending = false;
         const bool consumed = cpu_dma_prefetch_credit;
+        const bool advance_pc = cpu_dma_prefetch_advance_pc;
+        cpu_dma_prefetch_advance_pc = false;
         cpu_dma_prefetch_credit = false;
         cpu_mcycle_window window(consumed ? cpu_machine_cycle_clocks : 0);
-        if (!consumed && interrupt_master_enable &&
+        if (!consumed && !cpu_halt_bug && interrupt_master_enable &&
             (memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK))
         {
             const bool irq = cpu_sample_fetch_request(window);
             if (irq)
             {
-                --cpu_registers.pc;
+                if (!advance_pc) --cpu_registers.pc;
                 interrupt_jump_to(cpu_fetch_request_clock);
                 return false;
             }
         }
+        if (advance_pc) ++cpu_registers.pc;
+        cpu_halt_bug = false;
         cpu_current_op_code = cpu_dma_prefetched;
         cpu_dma_retiring_prefetch = consumed;
         const bool ok = cpu_decode_fetched_opcode(window);
@@ -684,8 +718,11 @@ bool cpu_execute()
 
 	// No clocks carry across an instruction boundary. In particular,
 	// complete the fetch before the EI delay or interrupt polling.
-	cpu_flush_pending_clocks();
-	return true;
+    const uint8_t tail = cpu_take_fetch_tail();
+    if (tail) core_advance_cpu_clocks(tail);
+    if (cgb_vram_dma_request) [[unlikely]]
+        cpu_wait_vram_dma_at_boundary();
+    return true;
 }
 
 void cpu_dump_registers(const gb_cpu_registers& registers)
@@ -839,12 +876,16 @@ void cpu_stop()
 
     if (cgb_clock.begin_switch())
     {
+        cgb_oam_dma_begin_stop_tail();
         cgb_vram_dma_cpu_sleep();
         if (cgb_clock.double_speed && cgb_vram_dma_request)
         {
             cpu_dma_prefetch_pending = true;
             cpu_dma_prefetch_credit = true;
-            cpu_dma_prefetched = operand;
+            const uint16_t operand_addr = cpu_registers.pc - 1;
+            cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
+                ? cgb_vram_dma_prefetch_read(operand_addr) : operand;
+            cpu_dma_prefetch_advance_pc = false;
         }
         cpu_halt_count = 3;
         return;
@@ -1469,7 +1510,8 @@ void cpu_halt()
             cgb_vram_dma_cpu_sleep();
             if (cgb_vram_dma_request)
             {
-                cpu_dma_prefetched = memory_bus_read(cpu_registers.pc);
+                cpu_dma_prefetched = cgb_vram_dma_prefetch_read(cpu_registers.pc);
+                cpu_dma_prefetch_advance_pc = false;
                 cpu_dma_prefetch_pending = true;
                 cpu_dma_prefetch_credit = true;
             }
