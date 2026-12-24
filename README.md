@@ -777,7 +777,6 @@ are distinct properties that need their own verification.
 ## Project
 
 GoodBoy development builds on the original
-[GoodBoy repository](https://github.com/TheDrudgerist/GoodBoy) and its
-[oppernerd fork](https://github.com/oppernerd/GoodBoy). This README describes
+[GoodBoy repository](https://github.com/TheDrudgerist/GoodBoy) This README describes
 the extended, clock-phase-based fork with the current host pacing and serial
 link implementation.
