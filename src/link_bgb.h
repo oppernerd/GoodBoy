@@ -22,7 +22,7 @@ bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout_ms = 10000)
 // Advances accept, outbound connect and partial handshake without blocking.
 void link_bgb_poll();
 void link_bgb_poll_listener(); // compatible alias for the previous core integration
-bool link_bgb_open_from_environment(); // true also means intentionally disabled
+bool link_bgb_open_from_options(); // true also means intentionally disabled
 void link_bgb_close();
 
 // At a safe CPU instruction boundary, returns true iff CPU execution

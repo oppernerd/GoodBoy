@@ -1,0 +1,165 @@
+#include "options.h"
+
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+
+namespace options
+{
+namespace
+{
+    enum class kind { text, address, decimal, bounded, flag };
+    struct definition
+    {
+        const char* name;
+        const char* value;
+        kind type;
+        unsigned min, max;
+        const char* description;
+    };
+    constexpr definition definitions[] = {
+        {"rom", "PATH", kind::text, 0, 0, "Open a ROM directly; otherwise show a file picker."},
+        {"max-recovery-overspeed", "PERCENT", kind::decimal, 0, 0, "Maximum recovery percentage above 100% (default 15)."},
+        {"bgb-listen", "IP:PORT", kind::address, 0, 0, "Listen for a BGB-compatible link peer."},
+        {"bgb-connect", "IP:PORT", kind::address, 0, 0, "Connect to a BGB-compatible listener."},
+        {"bgb-trace", "LEVEL", kind::bounded, 0, 3, "Link logging level (default 0)."},
+        {"bgb-wire-offset-512", "0|1", kind::bounded, 0, 1, "Diagnostic wire-clock offset (default 0)."},
+        {"bgb-lead-ms", "MS", kind::bounded, 0, 5000, "Catch-up lead allowance (default two frames)."},
+        {"bgb-stall-lead-ms", "MS", kind::bounded, 0, 5000, "Stall lead threshold (default six frames)."},
+        {"bgb-pace-wait-ms", "MS", kind::bounded, 0, 100, "Peer service slice (default 10; 0 disables peer pacing)."},
+        {"bgb-stall-timeout-ms", "MS", kind::bounded, 1, 10000, "Peer gate no-progress watchdog (default 250)."},
+        {"bgb-reply-timeout-ms", "MS", kind::bounded, 1, 10000, "Mandatory serial reply deadline (default 250)."},
+        {"bgb-send-timeout-ms", "MS", kind::bounded, 1, 10000, "Transport send deadline (default 250)."},
+        {"help", nullptr, kind::flag, 0, 0, "Show this help and exit."}
+    };
+
+    std::unordered_map<std::string, std::string> values;
+
+    bool digits(const std::string& value)
+    {
+        return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos;
+    }
+
+    bool bounded(const std::string& value, unsigned min, unsigned max, unsigned& result)
+    {
+        if (!digits(value)) return false;
+        unsigned n = 0;
+        for (char c : value)
+        {
+            const unsigned digit = unsigned(c - '0');
+            if (n > (std::numeric_limits<unsigned>::max() - digit) / 10) return false;
+            n = n * 10 + digit;
+            if (n > max) return false;
+        }
+        if (n < min) return false;
+        result = n;
+        return true;
+    }
+}
+
+bool parse_endpoint(const char* value, endpoint& result)
+{
+    if (!value) return false;
+    const std::string text(value);
+    const auto colon = text.find(':');
+    if (colon == std::string::npos || colon == 0) return false;
+    const auto address = text.substr(0, colon);
+    unsigned port;
+    if (!bounded(text.substr(colon + 1), 1, 65535, port)) return false;
+
+    // Match inet_pton's dotted-decimal IPv4 syntax on all platforms.
+    size_t start = 0;
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        const size_t end = address.find('.', start);
+        if ((i < 3) != (end != std::string::npos)) return false;
+        const auto part = address.substr(start, end == std::string::npos ? end : end - start);
+        unsigned octet;
+        if (part.size() > 3 || (part.size() > 1 && part[0] == '0') ||
+            !bounded(part, 0, 255, octet)) return false;
+        if (end != std::string::npos) start = end + 1;
+    }
+    result = {address, static_cast<uint16_t>(port)};
+    return true;
+}
+
+bool parse(int argc, const char* const* argv, std::string& error)
+{
+    error.clear();
+    std::unordered_map<std::string, std::string> next;
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string arg = argv[i];
+        if (arg.empty() || arg[0] != '-')
+        {
+            error = "Unexpected argument: " + arg + " (use -rom PATH)";
+            return false;
+        }
+        const auto name = arg.substr(arg.size() > 1 && arg[1] == '-' ? 2 : 1);
+        const definition* def = nullptr;
+        for (const auto& candidate : definitions)
+            if (name == candidate.name) { def = &candidate; break; }
+        if (!def) { error = "Unknown option: " + arg; return false; }
+        if (next.count(name)) { error = "Duplicate option: " + arg; return false; }
+        if (def->type == kind::flag) { next.emplace(name, "1"); continue; }
+        if (i + 1 >= argc || !argv[i+1] || !*argv[i+1])
+        {
+            error = "Missing value for " + arg; return false;
+        }
+        std::string value = argv[++i];
+        if (def->type == kind::address)
+        {
+            endpoint ep;
+            if (!parse_endpoint(value.c_str(), ep))
+            { error = "Invalid numeric IPv4 endpoint for " + arg; return false; }
+        }
+        else if (def->type == kind::decimal)
+        {
+            if (!digits(value)) { error = "Expected a nonnegative decimal integer for " + arg; return false; }
+        }
+        else if (def->type == kind::bounded)
+        {
+            unsigned n;
+            if (!bounded(value, def->min, def->max, n))
+            {
+                error = "Invalid value for " + arg + " (expected " +
+                    std::to_string(def->min) + ".." + std::to_string(def->max) + ")";
+                return false;
+            }
+            // Canonical decimal form also preserves the existing exact
+            // string checks for trace level and the 512-second offset.
+            value = std::to_string(n);
+        }
+        else if (value[0] == '-')
+        {
+            // A literal filename starting with '-' can use ./ or an absolute path.
+            error = "Missing path for " + arg; return false;
+        }
+        next.emplace(name, std::move(value));
+    }
+    if (next.count("bgb-listen") && next.count("bgb-connect"))
+    {
+        error = "Specify only one of -bgb-listen and -bgb-connect";
+        return false;
+    }
+    values.swap(next);
+    return true;
+}
+
+const char* get(const char* name)
+{
+    const auto it = values.find(name);
+    return it == values.end() ? nullptr : it->second.c_str();
+}
+
+bool help_requested() { return get("help") != nullptr; }
+
+void print_help()
+{
+    std::puts("Usage: GoodBoy [options]");
+    for (const auto& def : definitions)
+        std::printf("  -%-27s %-8s %s\n", def.name, def.value ? def.value : "", def.description);
+    std::puts("Both single and double hyphen option names are accepted.");
+}
+}

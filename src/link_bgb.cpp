@@ -1,3 +1,4 @@
+#include "options.h"
 #include "link_bgb.h"
 #include "serial.h"
 #include <array>
@@ -17,9 +18,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#ifdef _MSC_VER
-#pragma comment(lib, "Ws2_32.lib")
-#endif
 using socket_handle = SOCKET;
 static constexpr socket_handle bad_socket = INVALID_SOCKET;
 static int socket_error() { return WSAGetLastError(); }
@@ -78,32 +76,25 @@ uint32_t wire_stamp(uint64_t guest_stamp_ticks)
     return (static_cast<uint32_t>(guest_stamp_ticks) + wire_timestamp_offset) & timestamp_mask;
 }
 
-std::string read_environment(const char* name)
+std::string read_option(const char* name)
 {
-#ifdef _MSC_VER
-    char* buffer = nullptr;
-    auto result = _dupenv_s(&buffer, nullptr, name);
-    std::unique_ptr<char, decltype(&std::free)> owner(buffer, &std::free);
-    return result == 0 && buffer ? buffer : "";
-#else
-    const char* value = std::getenv(name);
+    const auto* value = options::get(name);
     return value ? value : "";
-#endif
 }
 
 // Read once, before the first timestamp of each fresh TCP handshake.
 // Default/off produces exactly the original wire timestamps.
 void configure_wire_timestamp_offset()
 {
-    const auto value = read_environment("GOODBOY_BGB_WIRE_OFFSET_512");
+    const auto value = read_option("bgb-wire-offset-512");
     wire_timestamp_offset = value == "1" ? wire_offset_512 : 0;
     if (!value.empty() && value != "0" && value != "1")
-        std::fprintf(stderr, "[BGB link] invalid GOODBOY_BGB_WIRE_OFFSET_512 (use 0 or 1); using 0\n");
+        std::fprintf(stderr, "[BGB link] invalid bgb-wire-offset-512 (use 0 or 1); using 0\n");
 }
 
 unsigned read_ms_option(const char* name, unsigned fallback, unsigned minimum, unsigned maximum)
 {
-    const auto value = read_environment(name);
+    const auto value = read_option(name);
     if (value.empty()) return fallback;
     // Accept decimal values only; no sign, spaces or overflow.
     if (std::strspn(value.c_str(), "0123456789") == value.size())
@@ -120,16 +111,16 @@ unsigned read_ms_option(const char* name, unsigned fallback, unsigned minimum, u
 
 void configure_latency()
 {
-    reply_timeout_ms = read_ms_option("GOODBOY_BGB_REPLY_TIMEOUT_MS", default_io_timeout, 1, 10000);
-    send_timeout_ms = read_ms_option("GOODBOY_BGB_SEND_TIMEOUT_MS", default_io_timeout, 1, 10000);
-    pace_wait_ms = read_ms_option("GOODBOY_BGB_PACE_WAIT_MS", 10, 0, 100);
-    stall_progress_timeout_ms = read_ms_option("GOODBOY_BGB_STALL_TIMEOUT_MS", 250, 1, 10000);
+    reply_timeout_ms = read_ms_option("bgb-reply-timeout-ms", default_io_timeout, 1, 10000);
+    send_timeout_ms = read_ms_option("bgb-send-timeout-ms", default_io_timeout, 1, 10000);
+    pace_wait_ms = read_ms_option("bgb-pace-wait-ms", 10, 0, 100);
+    stall_progress_timeout_ms = read_ms_option("bgb-stall-timeout-ms", 250, 1, 10000);
     // Preserve the existing catch-up cap and its override. Only ordinary
     // discretionary peer stalls use the wider, independent six-frame limit.
-    unsigned lead = read_ms_option("GOODBOY_BGB_LEAD_MS", 0xffffffffu, 0, 5000);
+    unsigned lead = read_ms_option("bgb-lead-ms", 0xffffffffu, 0, 5000);
     sync_lead_ticks = lead == 0xffffffffu ? default_catchup_lead_ticks :
         static_cast<int64_t>(lead) * stamp_frequency / 1000;
-    unsigned stall = read_ms_option("GOODBOY_BGB_STALL_LEAD_MS", 0xffffffffu, 0, 5000);
+    unsigned stall = read_ms_option("bgb-stall-lead-ms", 0xffffffffu, 0, 5000);
     stall_lead_ticks = stall == 0xffffffffu ? default_stall_lead_ticks :
         static_cast<int64_t>(stall) * stamp_frequency / 1000;
 }
@@ -247,7 +238,7 @@ void record_packet(bool outgoing, const packet& p)
 }
 void begin_diagnostics()
 {
-    auto value = read_environment("GOODBOY_BGB_TRACE");
+    auto value = read_option("bgb-trace");
     trace_level = value == "3" ? 3 : value == "2" ? 2 : value == "1" ? 1 : 0;
     diag = diagnostics{};
     session_start = last_report = clock_type::now();
@@ -1798,31 +1789,20 @@ void link_bgb_set_wait_callback(link_bgb_wait_callback callback, void* context)
 
 void link_bgb_close() { detach("closed", false); }
 
-bool link_bgb_open_from_environment()
+bool link_bgb_open_from_options()
 {
-    const auto client_value = read_environment("GOODBOY_BGB_CONNECT");
-    const auto server_value = read_environment("GOODBOY_BGB_LISTEN");
-    const char* client = client_value.c_str();
-    const char* server = server_value.c_str();
-    if ((!client || !*client) && (!server || !*server)) return true;
-    if (client && *client && server && *server)
+    const auto* client = options::get("bgb-connect");
+    const auto* server = options::get("bgb-listen");
+    if (!client && !server) return true;
+    if (client && server)
     {
-        std::fprintf(stderr, "[BGB link] configure only CONNECT or LISTEN\n");
+        std::fprintf(stderr, "[BGB link] configure only -bgb-connect or -bgb-listen\n");
         return false;
     }
-    bool listener = server && *server;
-    const char* endpoint = listener ? server : client;
-    const char* colon = std::strrchr(endpoint, ':');
-    char ip[16]{};
-    if (!colon || colon == endpoint || static_cast<size_t>(colon - endpoint) >= sizeof(ip)) return false;
-    std::memcpy(ip, endpoint, static_cast<size_t>(colon - endpoint));
-    const char* digits = colon + 1;
-    if (!*digits || std::strspn(digits, "0123456789") != std::strlen(digits)) return false;
-    char* end = nullptr;
-    unsigned long port = std::strtoul(digits, &end, 10);
-    if (*end || !port || port > 65535) return false;
-    return listener ? link_bgb_listen(ip, static_cast<uint16_t>(port))
-        : link_bgb_connect(ip, static_cast<uint16_t>(port));
+    options::endpoint ep;
+    if (!options::parse_endpoint(server ? server : client, ep)) return false;
+    return server ? link_bgb_listen(ep.address.c_str(), ep.port)
+                  : link_bgb_connect(ep.address.c_str(), ep.port);
 }
 
 // Retain the newer bulk scheduler only between all old BGB observations.

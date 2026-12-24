@@ -6,6 +6,7 @@
 #include "cpu.h"
 #include "host_audio_pacing.h"
 #include "host_audio_stretch.h"
+#include "host_codegen.h"
 #include "memory_bus.h"
 #include "debug_log.h"
 #include "emulator_core.h"
@@ -19,13 +20,7 @@
 
 // Keep uncommon or lower-frequency work out of the per-T dispatcher.
 // This boundary affects host code generation, not the emulated clocks.
-#if defined(_MSC_VER)
-#define APU_NOINLINE __declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-#define APU_NOINLINE __attribute__((noinline))
-#else
-#define APU_NOINLINE
-#endif
+
 
 using namespace apu_clock_detail;
 
@@ -741,7 +736,7 @@ static void apu_tick_noise_transition(bool old_restart)
 		noise_clock.prescaler = apu_counter3::complemented_load(NOISE_DIVISOR_CODE);
 }
 
-static APU_NOINLINE void apu_tick_noise_slow(bool old_restart)
+static GOODBOY_NOINLINE void apu_tick_noise_slow(bool old_restart)
 {
 	apu_tick_noise_transition(old_restart);
 
@@ -762,7 +757,7 @@ static APU_NOINLINE void apu_tick_noise_slow(bool old_restart)
 			apu_counter3::terminal(noise_clock.prescaler)) ? 0xaa : apu_noise_nonterminal_phases();
 }
 
-APU_NOINLINE void apu_clock_detail::apu_tick_noise_live(bool old_restart)
+GOODBOY_NOINLINE void apu_clock_detail::apu_tick_noise_live(bool old_restart)
 {
 	// The phase mask certifies that GONE/GORA/GATY are low and
 	// JERY is enabled. CPU writes and control edges revoke it.
@@ -940,7 +935,7 @@ static inline void apu_flush_square_clocks(uint8_t now)
 }
 
 // One raw sample for every four local T-clocks, after channel transitions.
-APU_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
+GOODBOY_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
 {
 	apu_flush_square_clocks(4);
 	square_clock_checkpoint = 0;
@@ -1063,7 +1058,7 @@ void apu_on_div12_transition()
 }
 
 // Materialize pending channel state before sampling new control inputs.
-APU_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t divider_key)
+GOODBOY_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t divider_key)
 {
 	apu_materialize_silent_noise();
 	const bool old_noise_restart = (apu_restart_high & 8) != 0;
@@ -1739,7 +1734,7 @@ void apu_clock_detail::apu_wave_frequency_edge()
 	wave_fetch.wordline.sample();
 }
 
-APU_NOINLINE void apu_clock_detail::apu_tick_wave_ram()
+GOODBOY_NOINLINE void apu_clock_detail::apu_tick_wave_ram()
 {
 	// DAVO and GUGU are independent of the pending SRAM strobes.
 	// Skip only when the oscillator, ownership handoff, fetch pipeline

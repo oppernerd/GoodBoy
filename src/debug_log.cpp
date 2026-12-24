@@ -1,6 +1,7 @@
 #include "debug_log.h"
 #include <iostream>
 #include <cstdarg>
+#include <cstdio>
 
 bool log_to_console = true;
 bool log_to_file = true;
@@ -21,8 +22,8 @@ void debug_log(const char* fmt, ...)
 	{
 		if (!logfile)
 		{
-			const errno_t err = fopen_s(&logfile, "logfile.txt", "w");
-			if (err != 0)
+			logfile = std::fopen("logfile.txt", "w");
+			if (!logfile)
 			{
 				printf("Failed to open logfile.txt for writing!\n");
 				log_to_file = false;

@@ -38,49 +38,78 @@ supported targets. The ROM extension alone does not determine compatibility.
 
 ## Getting started
 
-### Building on Windows
+### Building with CMake (Windows, Linux and macOS)
 
-The repository includes a Visual Studio solution and SDL3 development files.
+Requirements: a C++20 compiler, a C compiler and CMake 3.16 or later.
+A compatible installed SDL3 (3.2 or later) is used automatically. If none
+is found, CMake downloads the checksum-pinned SDL3 3.4.0 source release
+and builds it with GoodBoy. The first fallback build requires internet
+access and takes longer; later builds reuse the downloaded source and
+compiled objects. No manual SDL3 SDK installation is required.
 
-Requirements:
+SDL3 also needs the platform's usual development dependencies to enable
+native windowing, controller and audio backends. On Linux, ensure the
+desktop and audio development packages provided by your distribution are
+installed if CMake reports a missing SDL backend. GoodBoy does not install
+or modify system packages.
 
-- Visual Studio 2022 with the Desktop development with C++ workload (MSVC v143).
-- Windows SDK.
-- SDL3 headers, import library and runtime DLL for the selected architecture.
-  The project includes SDL3 development dependencies.
+From the repository root:
 
-Open `GoodBoy.sln`, select **Release** and the desired platform, and build.
-Alternatively, run the following in a Visual Studio Developer PowerShell
-from the repository root:
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+```
+
+With single-configuration generators, launch `./build/GoodBoy`.
+With Visual Studio or another multi-configuration generator, use the
+`build/Release/` directory (the executable is `GoodBoy.exe` on Windows).
+If you want to use an SDL3 installation in a nonstandard location, optionally
+provide its installation prefix with `-DCMAKE_PREFIX_PATH=/path/to/SDL3`.
+On Windows, the CMake build copies the matching shared SDL3 runtime beside
+the executable whether SDL3 was found or built from source.
+On Linux, the native file chooser requires an SDL-supported desktop dialog
+backend; use `-rom` when a desktop chooser is unavailable. Native Linux builds
+were verified with GCC and both SDL3 3.2.10 and 3.4.0; see
+[the verification report](verification/LINUX-NATIVE.md) for the actual
+render, audio and dialog integration tests and their limitations.
+
+### Building with Visual Studio
+
+The existing Visual Studio 2022 solution and bundled Windows SDL3
+development files are retained. Select **Release** and the desired
+platform, or use a Developer PowerShell:
 
 ```powershell
 msbuild GoodBoy.sln /m /p:Configuration=Release /p:Platform=x64
 .\Runtime_x64\GoodBoy.exe
 ```
 
-For the 32-bit build, select the solution's `x86` platform (the project's
-`Win32` configuration) and use the `Runtime_x86` directory.
-Make sure the matching SDL3.dll is available beside the executable (copy a
-matching runtime into the output directory if necessary). Do not use the
-32-bit DLL with a 64-bit executable.
+The solution's x86 platform uses the project's Win32 configuration and
+`Runtime_x86` output directory. Ensure SDL3.dll matches the executable's
+architecture; the bundled runtime is 32-bit.
 
 ### Running a game
 
-1. Launch GoodBoy.
-2. Select a Game Boy ROM in the file picker.
-3. Play using the keyboard or a connected gamepad.
-4. Close the emulator normally to persist battery-backed cartridge data.
+Launch without arguments to select a ROM through the SDL3 file chooser, or
+open a ROM directly from a terminal:
 
-The desktop application starts from an initialized DMG post-boot state.
-A separate Nintendo boot ROM is not required. ROM selection is through the
-file picker rather than a positional command-line ROM argument.
+```sh
+./GoodBoy -rom "My games/Tetris.gb"
+./GoodBoy -help
+```
+
+On Windows use `.\GoodBoy.exe` in place of `./GoodBoy`. Close the emulator
+normally to persist battery-backed cartridge data. Both startup paths load
+the ROM before starting the emulation worker. The desktop application starts
+from an initialized DMG post-boot state; a separate Nintendo boot ROM is not
+required.
 
 Use ROMs you are entitled to use. Games are not included with the emulator.
 
 When applicable, GoodBoy stores battery-backed RAM in a `.sav` file and
 MBC3 clock state in a `.rtc` file alongside the ROM, using the same base
 filename. Use separate ROM directories for simultaneous emulator instances
-if the cartridges save persistent data, to avoid competing writes.
+if cartridges save persistent data, to avoid competing writes.
 
 ### Controls
 
@@ -318,36 +347,31 @@ optimization paths.
 
 ## Linking two emulators
 
-GoodBoy reads environment variables at startup (the BGB timing and diagnostic
-settings are applied when opening the link). Set them in the shell that will
-launch the process. The examples below use **PowerShell**; choose any free
-TCP port in place of 8765 if needed.
+Link parameters are command-line switches, collected before starting the
+emulation worker. The examples below use a POSIX-style executable path;
+on Windows use `.\GoodBoy.exe`. Choose any free TCP port in place of 8765.
 
 ### GoodBoy to GoodBoy on the same computer
 
-Open two separate PowerShell windows in the directory containing GoodBoy.exe.
+Open two separate terminals in the directory containing GoodBoy.
 
-**Window 1 — listener:**
+**Terminal 1 — listener:**
 
-```powershell
-Remove-Item Env:GOODBOY_BGB_CONNECT -ErrorAction SilentlyContinue
-$env:GOODBOY_BGB_LISTEN = '127.0.0.1:8765'
-.\GoodBoy.exe
+```sh
+./GoodBoy -rom "Tetris.gb" -bgb-listen 127.0.0.1:8765
 ```
 
-Select the ROM and wait for the console to report that it is listening.
+Wait for the console to report that it is listening.
 The listener can continue emulating while waiting for an incoming connection;
 there is no accept timeout.
 
-**Window 2 — connecting peer:**
+**Terminal 2 — connecting peer:**
 
-```powershell
-Remove-Item Env:GOODBOY_BGB_LISTEN -ErrorAction SilentlyContinue
-$env:GOODBOY_BGB_CONNECT = '127.0.0.1:8765'
-.\GoodBoy.exe
+```sh
+./GoodBoy -rom "Tetris.gb" -bgb-connect 127.0.0.1:8765
 ```
 
-Select the same or a compatible multiplayer ROM. The client should connect
+The client should connect
 to the already-running listener. Wait for the link handshake to finish
 before initiating multiplayer. A failed startup connection is not a
 request to wait indefinitely for a server to appear: start the listener
@@ -374,19 +398,15 @@ The connection uses a numeric IPv4 address and TCP port, written
 the listener can bind its own LAN address, or bind `0.0.0.0` to listen on all
 local IPv4 interfaces:
 
-```powershell
-$env:GOODBOY_BGB_LISTEN = '0.0.0.0:8765'
-Remove-Item Env:GOODBOY_BGB_CONNECT -ErrorAction SilentlyContinue
-.\GoodBoy.exe
+```sh
+./GoodBoy -rom "Tetris.gb" -bgb-listen 0.0.0.0:8765
 ```
 
 If the listener's actual LAN IP is, for example, 192.168.1.50, the connecting
 computer uses:
 
-```powershell
-$env:GOODBOY_BGB_CONNECT = '192.168.1.50:8765'
-Remove-Item Env:GOODBOY_BGB_LISTEN -ErrorAction SilentlyContinue
-.\GoodBoy.exe
+```sh
+./GoodBoy -rom "Tetris.gb" -bgb-connect 192.168.1.50:8765
 ```
 
 Allow the chosen inbound TCP port through the listener's firewall if
@@ -412,17 +432,25 @@ For rollover-sensitive troubleshooting, use the protocol document and a
 packet trace. Freshly started peers are a useful baseline before testing
 long-running sessions.
 
-## Environment variables
+## Command-line options
 
-All settings are optional. Leaving them unset gives the normal offline
-experience or the recommended link defaults, depending on whether a link
-endpoint is provided.
+All switches are optional. Single and double hyphens are equivalent (e.g.
+`-rom` and `--rom`). Options are parsed once into a central configuration
+map before the desktop or worker starts. Unknown, duplicate or invalid
+options are reported rather than silently ignored. Omitting switches uses
+their normal defaults. Environment variables from earlier releases are no
+longer read.
+
+| Switch | Default | Description |
+| --- | --- | --- |
+| `-rom PATH` | File chooser | Open a ROM directly, quoting paths with spaces. |
+| `-help` | Off | Print the list of switches and exit. |
 
 ### General host pacing
 
-| Variable | Default | Description |
+| Switch | Default | Description |
 | --- | --- | --- |
-| `GOODBOY_MAX_RECOVERY_OVERSPEED` | `15` | Maximum recovery overspeed, in whole percentage points above nominal speed. Accepts nonnegative decimal integers. Applies both offline and during multiplayer. |
+| `-max-recovery-overspeed` | `15` | Maximum recovery overspeed, in whole percentage points above nominal speed. Accepts nonnegative decimal integers. Applies both offline and during multiplayer. |
 
 The value is an **addition to 100%**, not the total emulation speed.
 
@@ -438,9 +466,8 @@ The value is an **addition to 100%**, not the total emulation speed.
 
 For example, to allow a slightly faster recovery after a host stall:
 
-```powershell
-$env:GOODBOY_MAX_RECOVERY_OVERSPEED = '25'
-.\GoodBoy.exe
+```sh
+./GoodBoy -rom game.gb -max-recovery-overspeed 25
 ```
 
 This permits recovery at up to 125%, not constant 125% gameplay. Audio
@@ -450,23 +477,22 @@ Larger values may require more noticeable audio recovery splices.
 
 ### Link setup and diagnostics
 
-| Variable | Default | Accepted values / purpose |
+| Switch | Default | Accepted values / purpose |
 | --- | --- | --- |
-| `GOODBOY_BGB_LISTEN` | Unset | Local IPv4 address and port, e.g. `127.0.0.1:8765`. |
-| `GOODBOY_BGB_CONNECT` | Unset | Remote IPv4 address and port. Mutually exclusive with LISTEN. |
-| `GOODBOY_BGB_TRACE` | `0` | 0 = off; 1 = link diagnostics and summaries; 2 = detailed serial/protocol events (omits routine continuous-clock packets); 3 = all packet tracing. |
-| `GOODBOY_BGB_WIRE_OFFSET_512` | `0` | 0 = ordinary wire timestamp origin; 1 = add a 512-second offset to the wire timestamp origin for rollover experiments. Does not advance or change the guest hardware clock. |
+| `-bgb-listen` | Unset | Local IPv4 address and port, e.g. `127.0.0.1:8765`. |
+| `-bgb-connect` | Unset | Remote IPv4 address and port. Mutually exclusive with `-bgb-listen`. |
+| `-bgb-trace` | `0` | 0 = off; 1 = link diagnostics and summaries; 2 = detailed serial/protocol events (omits routine continuous-clock packets); 3 = all packet tracing. |
+| `-bgb-wire-offset-512` | `0` | 0 = ordinary wire timestamp origin; 1 = add a 512-second offset to the wire timestamp origin for rollover experiments. Does not advance or change the guest hardware clock. |
 
-Do not set LISTEN and CONNECT simultaneously in one process. The connection
+Do not specify `-bgb-listen` and `-bgb-connect` simultaneously. The connection
 and handshake have separate 10-second deadlines; the listener itself has no
 accept deadline.
 
-For normal play, leave TRACE and WIRE_OFFSET_512 at their defaults.
+For normal play, leave `-bgb-trace` and `-bgb-wire-offset-512` at their defaults.
 To capture a detailed link trace, set the relevant link endpoint and run:
 
-```powershell
-$env:GOODBOY_BGB_TRACE = '3'
-.\GoodBoy.exe 2> goodboy-link.log
+```sh
+./GoodBoy -rom Tetris.gb -bgb-listen 127.0.0.1:8765 -bgb-trace 3 2> goodboy-link.log
 ```
 
 Level 2 is usually better for long sessions; level 3 is particularly useful
@@ -478,17 +504,17 @@ another emulator's rollover behavior.
 
 These options adjust transport deadlines and peer pacing policies. They do
 not alter the Game Boy's serial bit timing. Millisecond options accept
-unsigned decimal integers within the ranges shown; invalid values use
-their defaults.
+unsigned decimal integers within the ranges shown; invalid values are
+rejected before startup.
 
-| Variable | Default | Range (ms) | Purpose |
+| Switch | Default | Range (ms) | Purpose |
 | --- | ---: | ---: | --- |
-| `GOODBOY_BGB_LEAD_MS` | 2 frames (~33.485 ms) | 0–5000 | Relative peer lead allowance for additional host catch-up; one frame is reserved for ordinary progression. |
-| `GOODBOY_BGB_STALL_LEAD_MS` | 6 frames (~100.456 ms) | 0–5000 | Separate relative lead threshold for frame-boundary stalls when a valid peer clock stream is available. |
-| `GOODBOY_BGB_PACE_WAIT_MS` | 10 | 0–100 | Maximum peer pacing service slice. Zero disables peer pacing (both the peer recovery constraint and the discretionary stall gate); mandatory serial waits remain active. |
-| `GOODBOY_BGB_STALL_TIMEOUT_MS` | 250 | 1–10000 | No-progress watchdog for the enforced peer gate. Expiry permits bounded progression instead of holding a frame indefinitely. |
-| `GOODBOY_BGB_REPLY_TIMEOUT_MS` | 250 | 1–10000 | Deadline for a required serial reply. |
-| `GOODBOY_BGB_SEND_TIMEOUT_MS` | 250 | 1–10000 | Deadline for sending pending link data. |
+| `-bgb-lead-ms` | 2 frames (~33.485 ms) | 0–5000 | Relative peer lead allowance for additional host catch-up; one frame is reserved for ordinary progression. |
+| `-bgb-stall-lead-ms` | 6 frames (~100.456 ms) | 0–5000 | Separate relative lead threshold for frame-boundary stalls when a valid peer clock stream is available. |
+| `-bgb-pace-wait-ms` | 10 | 0–100 | Maximum peer pacing service slice. Zero disables peer pacing (both the peer recovery constraint and the discretionary stall gate); mandatory serial waits remain active. |
+| `-bgb-stall-timeout-ms` | 250 | 1–10000 | No-progress watchdog for the enforced peer gate. Expiry permits bounded progression instead of holding a frame indefinitely. |
+| `-bgb-reply-timeout-ms` | 250 | 1–10000 | Deadline for a required serial reply. |
+| `-bgb-send-timeout-ms` | 250 | 1–10000 | Deadline for sending pending link data. |
 
 The default two- and six-frame values use exact guest-clock counts.
 Explicit overrides use integer milliseconds instead. The recovery speed
@@ -498,9 +524,8 @@ Most users should keep the defaults. If experimenting with a less
 responsive connection, for example, a longer reply or send timeout can
 allow additional time for transport completion:
 
-```powershell
-$env:GOODBOY_BGB_REPLY_TIMEOUT_MS = '500'
-$env:GOODBOY_BGB_SEND_TIMEOUT_MS = '500'
+```sh
+./GoodBoy -rom Tetris.gb -bgb-connect 127.0.0.1:8765 -bgb-reply-timeout-ms 500 -bgb-send-timeout-ms 500
 ```
 
 This does not make a slow network faster and can increase the length of a
@@ -508,19 +533,8 @@ wait before a connection failure is detected. Raising the stall lead is
 different: it allows more relative peer separation rather than extending
 a serial deadline.
 
-To return to normal offline operation and default pacing in the current
-PowerShell window, remove the GoodBoy environment variables before
-launching again:
-
-```powershell
-Get-ChildItem Env:GOODBOY_* | ForEach-Object {
-    Remove-Item -LiteralPath ("Env:" + $_.Name)
-}
-.\GoodBoy.exe
-```
-
-PowerShell environment assignments apply to that shell and its child
-processes; they do not automatically change an already running instance.
+To return to offline operation and default pacing, omit all link and
+pacing switches on the next launch. Options apply only to that process.
 
 ## Debugging and development
 

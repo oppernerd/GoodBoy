@@ -1,10 +1,11 @@
 #include "rtc.h"
+#include "host_path.h"
 #include <chrono>
 #include <fstream>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
-#include <windows.h>
+#include "cart.h"
 	
 uint8_t live[5] = {};
 uint8_t latched[5] = {};
@@ -160,7 +161,7 @@ void advance(uint64_t elapsed)
 }
 
 
-extern char current_rom[MAX_PATH];
+
 
 
 
@@ -277,24 +278,6 @@ void rtc_latch(uint8_t value)
 	previous_latch = value;
 }
 
-static void make_rtc_path(const char* rom_path, char* out, size_t out_size)
-{
-	strncpy_s(out, out_size, rom_path, _TRUNCATE);
-
-	char* filename = out;
-
-	for (char* p = out; *p; ++p)
-		if (*p == '\\' || *p == '/')
-			filename = p + 1;
-
-	char* dot = strrchr(filename, '.');
-
-	if (dot)
-		strcpy_s(dot, out_size - (dot - out), ".rtc");
-	else
-		strcat_s(out, out_size, ".rtc");
-}
-
 // Version 1 (23 bytes): magic/version, live/latched, latch byte, Unix seconds.
 // Version 2 (31 bytes): same prefix, then Q0.32 divider phase and Unix
 // timestamp nanoseconds. Both four-byte fields are little-endian.
@@ -317,10 +300,10 @@ static uint64_t read_le(const uint8_t* in, unsigned bytes)
 
 bool rtc_save()
 {
-	char rtc_path[MAX_PATH];
-	if (strlen(current_rom) == 0) return false;
-	make_rtc_path(current_rom, rtc_path, sizeof(rtc_path));
-	printf("Saving RTC state: %s\n", rtc_path);
+	if (cart_rom_path().empty()) return false;
+	auto rtc_path = cart_rom_path();
+	rtc_path.replace_extension(".rtc");
+	printf("Saving RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
 	rtc_checkpoint();
 	const uint32_t phase = static_cast<uint32_t>(uint64_t(fractional_clocks) * phase_units_per_clock);
 
@@ -339,11 +322,11 @@ bool rtc_save()
 
 bool rtc_load()
 {
-	char rtc_path[MAX_PATH];
-	if (strlen(current_rom) == 0) return false;
-	make_rtc_path(current_rom, rtc_path, sizeof(rtc_path));
+	if (cart_rom_path().empty()) return false;
+	auto rtc_path = cart_rom_path();
+	rtc_path.replace_extension(".rtc");
 	uint8_t data[rtc_v2_size] = {};
-	printf("Loading RTC state: %s\n", rtc_path);
+	printf("Loading RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
 	std::ifstream file(rtc_path, std::ios::binary);
 
 	// Detect first, then validate the exact size for that version.

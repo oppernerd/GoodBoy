@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "dma.h"
 #include "clock_phase.h"
+#include "host_codegen.h"
 
 #define CLEAR_BIT(number, bit)		number &= ~(1UL << bit)
 #define CHECK_BIT(number, bit)		((number >> bit) & 1U)
@@ -106,11 +107,7 @@ static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
 // The caller supplies the final sample so PC/IDU side effects stay
 // with the CPU. Debug/DMA peeks bypass this CPU-only aperture entirely.
 template<typename Sample>
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__)
-__attribute__((noinline))
-#endif
+GOODBOY_NOINLINE
 uint8_t memory_bus_execute_read_aperture(uint16_t addr,
     const cpu_bus_read_plan& plan, uint8_t prefix, Sample sample_data)
 {

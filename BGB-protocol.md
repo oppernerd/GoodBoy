@@ -1,5 +1,7 @@
 # BGB link protocol: synchronization and timing interoperability
 
+> Configuration note: the current GoodBoy uses command-line switches. Earlier experiments used environment variables with the same option semantics; the switch spellings are shown here for reproducibility.
+
 **Unofficial implementation notes — findings from GoodBoy ↔ BGB testing**  
 23 December 2026 · Protocol version 1.4 · Normal-speed DMG serial
 
@@ -588,7 +590,7 @@ Turnaround resolved most deferred-response failures in Test 10, but the transien
 
 ### 9.6 Two distinct observed BGB clock-reporting behaviours
 
-The diagnostic logging level matters: GoodBoy's `GOODBOY_BGB_TRACE=2` prints serial/control events but deliberately suppresses ordinary standalone SYNC3(0) lines, even though its cumulative RX/TX counters include every complete packet. A teardown history dump can also repeat the last events and include timestamps omitted in the live log. Thus **zero printed RX TIMESTAMP lines alone does not prove that BGB sent none**.
+The diagnostic logging level matters: GoodBoy's `-bgb-trace 2` prints serial/control events but deliberately suppresses ordinary standalone SYNC3(0) lines, even though its cumulative RX/TX counters include every complete packet. A teardown history dump can also repeat the last events and include timestamps omitted in the live log. Thus **zero printed RX TIMESTAMP lines alone does not prove that BGB sent none**.
 
 Use unique packet events (direction, wall time, guest clock and bytes), aligned to the same cumulative counter boundary. Level 3 prints all routine clock packets at the cost of more host logging overhead. In Tests 11 and 12 below, the level-2 accounting is sufficient to distinguish the traffic patterns.
 
@@ -683,7 +685,7 @@ The recovery in Test 10 after rollover is consistent with that class of defect. 
 | Near 1,024 s in upper range | Possible event-only session; observe through wrap |
 | Low timestamp just after rollover | Check if/when publication recovers; distinguish delayed deadline recovery from immediate bit-boundary recovery |
 
-These are predictions to discriminate hypotheses, **not additional BGB measurements or known protocol rules**. Level 3 (`GOODBOY_BGB_TRACE=3`) logs routine timestamps directly; preferably corroborate using an independent local TCP capture filtered to the link port (e.g. `tcp.port == 8765`), reassembling the byte stream into eight-byte protocol commands rather than equating TCP segments with commands. Count SYNC3(0) separately from inactive SYNC3(1), and record the actual clock values immediately before and after the relevant transitions. Repeat upper-half tests at closely matched BGB clock positions with alternated GoodBoy origins to isolate any remaining relative-clock or connection-history dependence.
+These are predictions to discriminate hypotheses, **not additional BGB measurements or known protocol rules**. Level 3 (`-bgb-trace 3`) logs routine timestamps directly; preferably corroborate using an independent local TCP capture filtered to the link port (e.g. `tcp.port == 8765`), reassembling the byte stream into eight-byte protocol commands rather than equating TCP segments with commands. Count SYNC3(0) separately from inactive SYNC3(1), and record the actual clock values immediately before and after the relevant transitions. Repeat upper-half tests at closely matched BGB clock positions with alternated GoodBoy origins to isolate any remaining relative-clock or connection-history dependence.
 
 **Interoperability consequence.** Regardless of whether the missing stream is a BGB defect or an intentionally silent peer, the receiver should not require knowledge of its cause to keep emulating correctly. Use live standalone observations for pacing authority (§7.1), use genuine serial events for their serial/reference roles, and do not infer a stopped clock from absent samples. Do not introduce an absolute timestamp-range exception, force a rollover/reset, or remove the normal lead limits when a stream is live. This preserves the existing pacing decision even if the hypothesis is later disproved.
 
@@ -696,7 +698,7 @@ return (static_cast<uint32_t>(guest_stamp_ticks)
         + wire_timestamp_offset) & 0x7FFFFFFFu;
 ```
 
-With `GOODBOY_BGB_WIRE_OFFSET_512=1`, the offset is `0x40000000` (512 guest seconds); with `0` or unset it is zero. It is fixed for the TCP session. The initial handshake SYNC3(0), scheduled/frozen standalone timestamps and real SC-start SYNC1 timestamps all use that map. The actual unwrapped guest counters, publication watermark, incoming timestamp interpretation, serial timing, reference estimation and reacquisition, frame pacer, both lead limits, turnaround and audio policy are unchanged. Only the diagnostic raw/reference offsets are reported in the advertised wire epoch. This is a test instrument, **not a recommended production workaround**.
+With `-bgb-wire-offset-512 1`, the offset is `0x40000000` (512 guest seconds); with `0` or unset it is zero. It is fixed for the TCP session. The initial handshake SYNC3(0), scheduled/frozen standalone timestamps and real SC-start SYNC1 timestamps all use that map. The actual unwrapped guest counters, publication watermark, incoming timestamp interpretation, serial timing, reference estimation and reacquisition, frame pacer, both lead limits, turnaround and audio policy are unchanged. Only the diagnostic raw/reference offsets are reported in the advertised wire epoch. This is a test instrument, **not a recommended production workaround**.
 
 **Four observed configurations.** Values are the first complete timestamp observed from BGB (in silent sessions it necessarily comes later, on the first serial event), not necessarily the exact clock at connect. GoodBoy begins these sessions at guest T=0. All four tests have BGB acting as serial master. Packet counts include only the live complete-packet records before the teardown history; final cumulative RX counters corroborate the counts.
 
@@ -789,7 +791,7 @@ The network-only audit used the 115% host recovery revision, then repeated the t
 
 For nominal RTT R and jitter J, each direction independently selected a uniform one-way delay in [(R−J)/2, (R+J)/2] ms every 20 ms, preserving TCP stream order. Actual delivery could be later due to scheduling and head-of-line effects. No random packet loss, bandwidth cap, reordering or duplicate injection was applied. Actual receive-to-forward delays were logged. Each established-link trial had approximately 2.5 seconds of baseline, 12 seconds of impairment (20 seconds in extended trials), and five seconds after removal. Some trials ran alongside another pair; the isolated 100 ms retry was run separately.
 
-Both revisions used the existing two-frame recovery limit, six-frame stall threshold, 50 ms continuous-stream freshness requirement, 250 ms absolute serial reply timeout and general host audio policy. The host overspeed setting was `GOODBOY_MAX_RECOVERY_OVERSPEED=15` (maximum recovery speed 115% of nominal, not 15% total speed). Neither the link gate nor the recovery cap changes hardware clock frequencies. Audio device callbacks used SDL2's dummy backend at 48 kHz. No subjective listening, Windows device testing or real BGB executable was involved.
+Both revisions used the existing two-frame recovery limit, six-frame stall threshold, 50 ms continuous-stream freshness requirement, 250 ms absolute serial reply timeout and general host audio policy. The host overspeed setting was `-max-recovery-overspeed 15` (maximum recovery speed 115% of nominal, not 15% total speed). Neither the link gate nor the recovery cap changes hardware clock frequencies. Audio device callbacks used SDL2's dummy backend at 48 kHz. No subjective listening, Windows device testing or real BGB executable was involved.
 
 The original 17 valid network runs showed near-nominal 59.7 Hz operation at low latency, actual serial throughput limitation at higher latency, and severe relative drift at long reply waits. A fixed 50 ms RTT run achieved 26.6/26.5 FPS. At 75 and 100 ms with jitter, all measured impairment replies could still be accepted while the slave acquired tens or hundreds of frames of normalized lead. In a fixed 150 ms RTT run the slave reached 587.38 frames of lead despite all 117 impairment requests being answered. Only 0.37% of its sampled frame releases reported a live peer stream. This was not an original-reference or wraparound failure: the active sender's reply service path did not publish heartbeats. Large post-impairment lead corrections produced inactive replies and held audio grains.
 
@@ -893,7 +895,7 @@ Useful failure signatures:
 | Passive byte declines during overlapping transactions, or both emulators freeze at gameplay onset | Previous slave byte still shifting; defer one unresolved request, then allow bounded turnaround for real completion/rearm if a live peer gate holds. |
 | Normal play becomes slower merely above catch-up limit | Conflating accelerated recovery eligibility with ordinary-speed stall enforcement. |
 
-GoodBoy's diagnostic knobs include `GOODBOY_BGB_TRACE=2` for serial/reference events and periodic diagnostics; it omits ordinary SYNC3(0) from per-packet logging. Level 3 prints the timestamp traffic, which may itself affect timing. Inspect cumulative packet counters and align them with unique explicitly logged packets before concluding that no heartbeat stream exists; see §9.6. Avoid retaining the earlier diagnostic 5,000 ms stall override when verifying the normal policy.
+GoodBoy's diagnostic knobs include `-bgb-trace 2` for serial/reference events and periodic diagnostics; it omits ordinary SYNC3(0) from per-packet logging. Level 3 prints the timestamp traffic, which may itself affect timing. Inspect cumulative packet counters and align them with unique explicitly logged packets before concluding that no heartbeat stream exists; see §9.6. Avoid retaining the earlier diagnostic 5,000 ms stall override when verifying the normal policy.
 
 Suggested interoperability tests for another emulator:
 

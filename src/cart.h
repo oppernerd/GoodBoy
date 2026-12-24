@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <filesystem>
 
 constexpr size_t MAX_CART_SIZE = 8 * 1024 * 1024;
 extern uint8_t cartridge_data[MAX_CART_SIZE];
@@ -32,7 +33,7 @@ struct cart_header_struct
 
 extern cart_header_struct* cartridge_header;
 extern bool cartridge_mbc1_multicart;
-bool cart_open_file();
+const std::filesystem::path& cart_rom_path();
 void cart_print_info();
 bool cart_load(const char* filename);
 

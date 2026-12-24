@@ -10,9 +10,8 @@
 #include "cpu.h"
 #include "dma.h"
 #include <stdarg.h>
-#if defined(_MSC_VER)
-#include <intrin.h>
-#endif
+#include <bit>
+#include "host_codegen.h"
 
 extern uint16_t timer_internal_sysclk;
 uint64_t ppu_total_clocks = 0;
@@ -284,29 +283,7 @@ struct ppu_obj_x_mask
                 return 256;
             bits = words[word];
         }
-#if defined(_MSC_VER)
-        unsigned long bit;
-#if defined(_M_X64) || defined(_M_ARM64)
-        _BitScanForward64(&bit, bits);
-#else
-        if (!_BitScanForward(&bit, uint32_t(bits)))
-        {
-            _BitScanForward(&bit, uint32_t(bits >> 32));
-            bit += 32;
-        }
-#endif
-        return word * 64 + bit;
-#elif defined(__GNUC__) || defined(__clang__)
-        return word * 64 + unsigned(__builtin_ctzll(bits));
-#else
-        unsigned bit = 0;
-        while (!(bits & 1))
-        {
-            bits >>= 1;
-            ++bit;
-        }
-        return word * 64 + bit;
-#endif
+        return word * 64 + unsigned(std::countr_zero(bits));
     }
 
     bool may_match(uint8_t h, bool late) const
@@ -3333,11 +3310,7 @@ static inline void ppu_retire_pixel_fifo()
 
 // Keep the infrequent terminal path out of the ordinary retirement
 // path, as for the CPU/APU slow paths.
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
+GOODBOY_NOINLINE
 static void ppu_retire_exceptional_pixel(bool write_aperture)
 {
     ppu_begin_pixel_retirement();

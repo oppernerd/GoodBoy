@@ -16,7 +16,7 @@ gb_cpu_registers cpu_registers;
 extern uint8_t mbc1_bank_high;
 uint8_t cpu_current_op_code = 0;
 uint32_t cpu_instruction_counter = 0;
-void* cpu_current_instruction_execute = nullptr;
+cpu_execute_op cpu_current_instruction_execute = nullptr;
 uint8_t cpu_halt_count = 0; // 0 == not halted, 1 == halt instruction, 2 == stop instruction
 bool cpu_halt_bug = false;
 bool cpu_crashed = false;
@@ -155,11 +155,7 @@ static inline void cpu_write_t4(const uint16_t addr, const uint8_t value)
 
 // Execute a phased bus sequence only for registers that need it.
 // Keep the usual T4 write out of the event loop.
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__)
-__attribute__((noinline))
-#endif
+GOODBOY_NOINLINE
 static void cpu_execute_cycle_plan(const uint16_t addr,
     const cpu_bus_write_plan& plan, const cpu_cycle_event* events,
     uint8_t count, void* context)
@@ -557,7 +553,7 @@ bool cpu_execute()
 	}
 
 	// This actually executes the instruction.
-	((cpu_execute_op)cpu_current_instruction_execute)();
+	cpu_current_instruction_execute();
 
 	// No clocks carry across an instruction boundary. In particular,
 	// complete the fetch before the EI delay or interrupt polling.

@@ -16,7 +16,7 @@ const uint32_t PPU_DEBUG_HEIGHT = 892;
 const uint16_t OBJECT_ATTRIBUTE_ADDRESS = 0xFE00;
 
 
-enum ppu_oam_access
+enum class ppu_oam_access : unsigned int
 {
 	write,
 	read,

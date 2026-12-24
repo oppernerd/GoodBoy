@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <sstream>
 #include <string>
-#include <windows.h>
+#include "options.h"
 
 uint16_t host_sync_dots;
 gfx_context* gfx_debug_ctx = nullptr;
@@ -473,8 +473,8 @@ bool core_init_gfx_contexts();
 void core_on_key_press(SDL_Scancode sym, bool down);
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime);
 
-// Main thread only: SDL video, native file picker and renderer creation.
-// Cartridge initial loading is transferred to the worker before it starts.
+// Main thread only: SDL video, input and renderer creation.
+// The frontend selects/loads a cartridge before starting the worker.
 int core_init()
 {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
@@ -487,14 +487,8 @@ int core_init()
     if (!core_gamepads_available)
         std::fprintf(stderr, "[Input] Gamepad initialization failed; keyboard remains available.\n");
 
-    if (!cart_open_file())
-    {
-        SDL_Quit();
-        return -1;
-    }
     if (!core_init_gfx_contexts())
     {
-        cart_close();
         core_release_host();
         return -1;
     }
@@ -625,17 +619,10 @@ void core_start()
 {
     // Host-only configuration, read once per worker start. Link epoch
     // resets retain the same configured speed limit.
-#ifdef _MSC_VER
-    char* recovery_option = nullptr;
-    _dupenv_s(&recovery_option, nullptr, "GOODBOY_MAX_RECOVERY_OVERSPEED");
-    const bool valid_recovery_option = core_frame_pacer.configure_recovery_overspeed(recovery_option);
-    std::free(recovery_option);
-#else
     const bool valid_recovery_option = core_frame_pacer.configure_recovery_overspeed(
-        std::getenv("GOODBOY_MAX_RECOVERY_OVERSPEED"));
-#endif
+        options::get("max-recovery-overspeed"));
     if (!valid_recovery_option)
-        std::fprintf(stderr, "[Host pacing] invalid GOODBOY_MAX_RECOVERY_OVERSPEED; using 15\n");
+        std::fprintf(stderr, "[Host pacing] invalid -max-recovery-overspeed; using 15\n");
     std::fprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
         static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
     if (cart_has_battery()) cart_load_sram();
@@ -655,7 +642,7 @@ void core_start()
 	ppu_reset();
 	apu_reset();
 	link_bgb_set_host_frame_pacing(true);
-	link_bgb_open_from_environment();
+	link_bgb_open_from_options();
 	link_bgb_set_wait_callback(core_link_wait_events);
     core_previous_linked = link_bgb_connected;
     link_bgb_take_host_wait();

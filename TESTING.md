@@ -10,34 +10,49 @@ legitimately produce different results.
 
 ## Building and running
 
-Build `GoodBoy.sln` with Visual Studio 2022 (MSVC v143 and a Windows SDK).
-The SDL3 headers, libraries and runtime DLLs are supplied with the project.
-Choose **Release | x64** for normal testing; also compile the debug
-configuration when changing core or debug-rendering code.
+Build using the cross-platform CMake target with a C++20 compiler, a C
+compiler and CMake 3.16+. An installed SDL3 3.2+ is used if available;
+otherwise CMake downloads and builds pinned SDL3 3.4.0 automatically:
 
-From a Visual Studio Developer PowerShell, in the repository root:
-
-```powershell
-msbuild GoodBoy.sln /m /p:Configuration=Release /p:Platform=x64
-.\Runtime_x64\GoodBoy.exe
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+./build/GoodBoy -rom "tests/example.gb"
 ```
 
-Select a test ROM in the file picker. Joypad controls are A and S for Game Boy
-A and B, Enter for Start, Space for Select, and the arrow keys for the D-pad.
+On Windows, the existing Visual Studio 2022 solution remains available.
+Choose Release | x64 for normal testing; also compile the debug
+configuration when changing core or debug-rendering code. Use the
+appropriate output directory and SDL3 runtime DLL.
 
-Use disposable copies of cartridge ROMs and their saves for persistence or
-mapper tests. Keep the executable's SDL3 DLL beside it. Run ordinary test
-ROMs with the BGB link disabled:
-
-```powershell
-Remove-Item Env:GOODBOY_BGB_LISTEN, Env:GOODBOY_BGB_CONNECT -ErrorAction SilentlyContinue
-```
+Select a test ROM with the file chooser or pass `-rom PATH`. Joypad controls
+are A and S for Game Boy A and B, Enter for Start, Space for Select, and
+the arrow keys for the D-pad. Use disposable copies of cartridge ROMs and
+their saves for persistence or mapper tests. For ordinary test ROMs, omit
+`-bgb-listen` and `-bgb-connect` to disable the BGB link.
 
 The desktop executable does not provide a general headless test-runner CLI.
 An external test harness can attach directly to the core for automated
 testing; the procedures and result conventions below are also applicable
 when testing manually. Do not assume that a normal desktop run and a
 headless run exercise the same host audio, pacing or persistence paths.
+
+### Native Linux smoke test
+
+After building the desktop executable, the real SDL3 library integration
+can be exercised with a locally owned ROM:
+
+```sh
+bash tests/run-native-linux.sh ./build/GoodBoy /path/to/test.gb build/native-audit
+```
+
+This uses real offscreen rendering and disk audio and tests the actual SDL
+Zenity subprocess integration with a controlled dialog subprocess. It is
+not a substitute for opening the visible GTK/portal chooser on a real
+desktop. For that, launch GoodBoy without `-rom`; try cancel, a path
+with spaces/non-ASCII characters, and a valid cartridge. Listen on your
+normal playback device without forcing headless test backends. See
+[Linux verification](verification/LINUX-NATIVE.md) for measured results.
 
 ## Test ROMs
 
@@ -280,21 +295,17 @@ internal/external clock selection, eight shifted bits, DIV-induced edges,
 SB/SC readback and the serial interrupt.
 
 Then test GoodBoy-to-GoodBoy and GoodBoy-to-BGB via the BGB protocol.
-Use two separate PowerShell sessions with separate disposable cartridge
-copies and save paths. For a localhost listener:
+Use two separate terminals with disposable cartridge copies and separate
+save paths. For a localhost listener:
 
-```powershell
-Remove-Item Env:GOODBOY_BGB_CONNECT -ErrorAction SilentlyContinue
-$env:GOODBOY_BGB_LISTEN = '127.0.0.1:8765'
-.\Runtime_x64\GoodBoy.exe
+```sh
+./GoodBoy -rom "player1/game.gb" -bgb-listen 127.0.0.1:8765
 ```
 
-For the connecting GoodBoy instance:
+For the connecting GoodBoy instance (start it after the listener is ready):
 
-```powershell
-Remove-Item Env:GOODBOY_BGB_LISTEN -ErrorAction SilentlyContinue
-$env:GOODBOY_BGB_CONNECT = '127.0.0.1:8765'
-.\Runtime_x64\GoodBoy.exe
+```sh
+./GoodBoy -rom "player2/game.gb" -bgb-connect 127.0.0.1:8765
 ```
 
 Alternatively configure BGB to connect to the same endpoint. Test both

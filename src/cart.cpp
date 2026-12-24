@@ -1,5 +1,6 @@
 
 #include "cart.h"
+#include "host_path.h"
 #include "cart_type.h"
 #include "memory_bus.h"
 
@@ -7,12 +8,11 @@
 #include <fstream>
 #include <cstdio>
 #include <cstring>
-#include <Windows.h>
-#include <commdlg.h>
+#include <filesystem>
 #include "rtc.h"
-char current_rom[MAX_PATH] = { 0 };
+static std::filesystem::path current_rom;
 
-char runtime_path_buffer[MAX_PATH];
+const std::filesystem::path& cart_rom_path() { return current_rom; }
 
 uint8_t cartridge_data[MAX_CART_SIZE] = {};
 bool cartridge_loaded = false;
@@ -76,20 +76,6 @@ uint16_t cart_get_ram_bank_count()
 	}
 }
 
-// --------------------------------------------------
-// RUNTIME PATH
-// --------------------------------------------------
-
-bool get_runtime_path()
-{
-	if (GetCurrentDirectoryA(MAX_PATH, runtime_path_buffer) == 0)
-	{
-		return false;
-	}
-
-	return true;
-}
-
 // Battery-backed cartridge types (MBC1/2/3/5)
 bool cart_has_battery()
 {
@@ -101,37 +87,19 @@ bool cart_has_battery()
 		t == 0xFF; // extend as you add more MBC types
 }
 
-static void make_sav_path(const char* rom_path, char* out, size_t out_size)
-{
-	strncpy_s(out, out_size, rom_path, _TRUNCATE);
-
-	char* filename = out;
-
-	for (char* p = out; *p; ++p)
-		if (*p == '\\' || *p == '/')
-			filename = p + 1;
-
-	char* dot = strrchr(filename, '.');
-
-	if (dot)
-		strcpy_s(dot, out_size - (dot - out), ".sav");
-	else
-		strcat_s(out, out_size, ".sav");
-}
-
 void cart_load_sram()
 {
 	if (cartridge_ram_size == 0 ||
 		cartridge_ram_size > ERAM_SIZE  ||
-		strlen(current_rom) == 0)
+		current_rom.empty())
 	{
 		return;
 	}
 
-	char sav_path[MAX_PATH];
-	make_sav_path(current_rom, sav_path, sizeof(sav_path));
+	auto sav_path = current_rom;
+	sav_path.replace_extension(".sav");
 
-	printf("Loading persistent SRAM: %s\n", sav_path);
+	printf("Loading persistent SRAM: %s\n", host_path_to_utf8(sav_path).c_str());
 
 	std::ifstream file(sav_path,
 		std::ios::binary | std::ios::ate);
@@ -171,12 +139,12 @@ void cart_save_sram()
 
 	if (cartridge_ram_size == 0 ||
 		cartridge_ram_size > ERAM_SIZE ||
-		strlen(current_rom) == 0)
+		current_rom.empty())
 		return;
 
-	char sav_path[MAX_PATH];
-	make_sav_path(current_rom, sav_path, sizeof(sav_path));
-	printf("Saving persistent SRAM: %s.\n", sav_path);
+	auto sav_path = current_rom;
+	sav_path.replace_extension(".sav");
+	printf("Saving persistent SRAM: %s.\n", host_path_to_utf8(sav_path).c_str());
 
 	std::ofstream file(sav_path, std::ios::binary);
 
@@ -213,39 +181,6 @@ bool cart_has_rtc()
 	const uint8_t type = cartridge_header->cartridge_type;
 
 	return type == 0x0F || type == 0x10;
-}
-
-// --------------------------------------------------
-// OPEN ROM DIALOG
-// --------------------------------------------------
-
-bool cart_open_file()
-{
-	if (!get_runtime_path())
-		return false;
-
-	char filename[MAX_PATH] = {};
-
-	OPENFILENAMEA ofn = {};
-
-	ofn.lStructSize = sizeof(ofn);
-	ofn.hwndOwner = NULL;
-	ofn.lpstrFilter =
-		"GB ROM Files\0*.gb;*.gbc\0All Files\0*.*\0";
-	ofn.lpstrFile = filename;
-	ofn.lpstrInitialDir = runtime_path_buffer;
-	ofn.nMaxFile = MAX_PATH;
-	ofn.lpstrTitle = "Select a ROM file";
-	ofn.Flags = OFN_DONTADDTORECENT |
-		OFN_FILEMUSTEXIST |
-		OFN_PATHMUSTEXIST;
-
-	if (GetOpenFileNameA(&ofn))
-	{
-		return cart_load(filename);
-	}
-
-	return false;
 }
 
 // --------------------------------------------------
@@ -323,11 +258,25 @@ void cart_print_info()
 
 bool cart_load(const char* filename)
 {
-	if (filename == nullptr)
+	if (filename == nullptr || !*filename)
 		return false;
 
+	// SDL passes UTF-8 paths, including on Windows. Do not truncate paths.
+	std::filesystem::path rom_path;
+    try
+    {
+        rom_path = host_path_from_utf8(filename);
+    }
+    catch (const std::filesystem::filesystem_error& error)
+    {
+        std::fprintf(stderr, "Invalid ROM path: %s (%s)\n", filename, error.what());
+        return false;
+    }
+	std::error_code ec;
+	rom_path = std::filesystem::absolute(rom_path, ec);
+	if (ec) { std::fprintf(stderr, "Invalid ROM path: %s\n", filename); return false; }
 	std::ifstream file(
-		filename,
+		rom_path,
 		std::ios::binary | std::ios::ate);
 
 	if (!file.is_open())
@@ -452,8 +401,7 @@ bool cart_load(const char* filename)
 		return false;
 	}
 
-	strncpy_s(current_rom, sizeof(current_rom),
-		filename, _TRUNCATE);
+	current_rom = std::move(rom_path);
 
 	// Detect MBC1M multicart ROM layout.
 	if (cart_info.type == CART_TYPE::MBC1 &&
@@ -478,7 +426,7 @@ bool cart_load(const char* filename)
 void cart_close()
 {
 	memory_bus_reset_rumble();
-	strcpy_s(current_rom, "");
+	current_rom.clear();
 	cartridge_mbc1_multicart = false;
 	memory_bus_refresh_cartridge_mapping();
 }
