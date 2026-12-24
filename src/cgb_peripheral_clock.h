@@ -2,6 +2,7 @@
 #include "cgb_clock.h"
 #include "peripheral_clock.h"
 #include "host_codegen.h"
+#include "interrupts.h"
 
 // Scalar reference path: new cross-domain quiet certificates are future
 // work. Coincident edge order is provisional; CPU observations remain
@@ -22,7 +23,15 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
 
     const bool dot = cgb_clock.master_edge();
     dots += dot;
-    if (cpu_enabled) { ++cgb_clock.cpu_edges; timer_advance_clocks(); }
+    if (cpu_enabled)
+    {
+        ++cgb_clock.cpu_edges;
+        // Only CGB enters this path. The deadline uses CPU-domain edges,
+        // not elapsed dot/master clocks or the resettable DIV counter.
+        if (cgb_clock.cpu_edges == interrupt_cgb_ack_release_edge) [[unlikely]]
+            interrupt_release_cgb_ack();
+        timer_advance_clocks();
+    }
     observe(clock_phase::after_timer);
     if (active && dot) ppu();
     observe(clock_phase::after_ppu);

@@ -32,6 +32,11 @@ void interrupt_flag_write(uint8_t value);
 void interrupt_drive_stat(bool level);
 void interrupt_reset_latches();
 
+// Exclusive CPU-edge deadline for the CGB-only timer/serial ACK tail.
+// Zero means disarmed. The CGB scheduler retires it before timer sampling.
+extern uint64_t interrupt_cgb_ack_release_edge;
+void interrupt_release_cgb_ack();
+
 // The SM83 request latch is transparent during the low data phase and
 // retains its captured input through the high data phase.
 void interrupt_open_request_latch();

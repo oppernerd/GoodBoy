@@ -6,6 +6,7 @@
 #include "cpu.h"
 #include "cpu_routines.h"
 #include "ppu.h"
+#include "cgb_clock.h"
 
 extern uint16_t timer_internal_sysclk;
 extern uint8_t cpu_halt_count;
@@ -19,6 +20,16 @@ bool interrupt_stat_signal = false;
 // Active-low IF reset from the CPU's priority encoder, represented as
 // an active-high mask. An edge during the reset pulse is discarded.
 static clock_retained_latch<uint8_t> interrupt_ack_mask;
+
+// The CGB timer and serial IF reset stays effective through the next two
+// CPU edges after the common T20 release point. STAT/VBlank/joypad retain
+// the common schedule. An exclusive CPU-edge deadline lets the CGB clock
+// path retire this same retained latch before the following timer phase,
+// without adding any checks to IF writes/raises or the DMG clock path.
+static constexpr uint8_t cgb_ack_tail_sources =
+    INTERRUPT_FLAG_TIMER | INTERRUPT_FLAG_SERIAL;
+static constexpr uint8_t cgb_ack_tail_clocks = 2;
+uint64_t interrupt_cgb_ack_release_edge = 0;
 
 // dmg_cpu_b: lalu samples a rising STAT pin, regardless of the previous
 // IF value. SM83: irq_latch_inst0..4 capture IF & IE during data_phase_n.
@@ -49,8 +60,15 @@ static inline uint8_t interrupt_unacknowledged(uint8_t value)
 void interrupt_reset_latches()
 {
     cpu_irq_request = {};
+    interrupt_cgb_ack_release_edge = 0;
     interrupt_ack_mask.sample(0);
     interrupt_stat_signal = false;
+}
+
+void interrupt_release_cgb_ack()
+{
+    interrupt_cgb_ack_release_edge = 0;
+    interrupt_ack_mask.sample(0);
 }
 
 void interrupt_open_request_latch()
@@ -120,6 +138,14 @@ struct interrupt_entry_state
 
     static void release_ack(void*)
     {
+        if (hardware_is_cgb() && (interrupt_ack_mask.level() & cgb_ack_tail_sources))
+        {
+            // T21/T22, including their timer and serial phases, remain
+            // covered. Release at the beginning of T23's CPU edge.
+            interrupt_cgb_ack_release_edge =
+                cgb_clock.cpu_edges + cgb_ack_tail_clocks + 1;
+            return;
+        }
         interrupt_ack_mask.sample(0);
     }
 
@@ -202,7 +228,8 @@ void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
     core_advance_cpu_clocks(4);
 
     // M3-M5: stack bus operations and internal latch transitions share
-    // a single CPU phase schedule. No interrupt source has a timing exception.
+    // a single CPU phase schedule. Only the CGB timer/serial ACK can remain
+    // asserted past the common release point; entry still consumes 20 clocks.
     for (uint8_t mcycle = 3; mcycle <= 5; ++mcycle)
     {
         const bool high = mcycle == irq_push_high_cycle;
