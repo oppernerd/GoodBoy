@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 project(GoodBoy LANGUAGES CXX)
 
+# Enable solution folders even with older CMake releases.
+set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+
 # Prefer an optimized build when a single-configuration generator is used
 # without an explicit build type. Multi-config generators select the
 # configuration at build time instead.
@@ -29,19 +32,32 @@ if(NOT TARGET SDL3::SDL3)
         URL_HASH SHA256=082cbf5f429e0d80820f68dc2b507a94d4cc1b4e70817b119bbb8ec6a69584b8
         TLS_VERIFY TRUE
     )
+    # Group all targets created by SDL3, without moving GoodBoy itself.
+    set(goodboy_previous_folder "${CMAKE_FOLDER}")
+    set(CMAKE_FOLDER SDL3)
     FetchContent_MakeAvailable(SDL3)
+    set(CMAKE_FOLDER "${goodboy_previous_folder}")
+    unset(goodboy_previous_folder)
 else()
     message(STATUS "Using installed SDL3 ${SDL3_VERSION}")
 endif()
 find_package(Threads REQUIRED)
 
-add_executable(GoodBoy
-    src/apu.cpp src/cart.cpp src/cpu.cpp src/cpu_instructions.cpp
-    src/debug_log.cpp src/dma.cpp src/emulator_core.cpp src/gfx.cpp
-    src/interrupts.cpp src/joypad.cpp src/link_bgb.cpp src/main.cpp
-    src/memory_bus.cpp src/options.cpp src/ppu.cpp src/rtc.cpp
-    src/serial.cpp src/timer.cpp src/timing_debug.cpp
-)
+# Discover production source files and headers in src/. Recheck these globs
+# at build time so adding or removing a file regenerates the project.
+file(GLOB goodboy_sources LIST_DIRECTORIES false CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+file(GLOB goodboy_headers LIST_DIRECTORIES false CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h")
+add_executable(GoodBoy ${goodboy_sources} ${goodboy_headers})
+
+# Match the filters in the original Visual Studio project.
+source_group("Header Files" REGULAR_EXPRESSION "[.]h$")
+source_group("Source Files" REGULAR_EXPRESSION "[.]cpp$")
+
+# Select the emulator, not ALL_BUILD, in newly generated Visual Studio solutions.
+set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT GoodBoy)
+
 target_compile_features(GoodBoy PRIVATE cxx_std_20)
 set_target_properties(GoodBoy PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(GoodBoy PRIVATE SDL3::SDL3 Threads::Threads)
