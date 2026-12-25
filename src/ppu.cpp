@@ -1165,11 +1165,11 @@ void ppu_reset()
 	ppu_scanline_dot = cgb_boot ? 164 : 396;
     if (cgb_boot && !cgb_clock.native_mode)
     {
-        // Compatibility palette installation occurs after the final
-        // VBlank wait. The default CGB-C raster anchor is inferred from
-        // the native and compatibility DIV calibrations (no held keys).
-        const int vblank_dot = 2176 +
-            cgb_boot_profile_for(*cartridge_header).compatibility_tail_clocks();
+        // Post-VBlank palette selection and the logo comparison loop
+        // also advance the raster. Keep the final poll's phase separate
+        // from the title-dependent work done before LCD enable.
+        const int vblank_dot =
+            cgb_boot_profile_for(*cartridge_header).compatibility_vblank_dot();
         ppu_lcd_registers->ly = uint8_t(144 + vblank_dot / 456);
         ppu_scanline_dot = vblank_dot % 456;
     }

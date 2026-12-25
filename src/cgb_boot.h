@@ -22,9 +22,23 @@ struct cgb_boot_profile
     constexpr int compatibility_tail_clocks() const
     {
         // Palette pointer calculation: one 32T iteration per palette
-        // triplet. The optional logo-map reconstruction costs 1000T.
-        return 32 * (int(palette_index) - 28) +
-            (restore_logo_map() ? 1000 : 0);
+        // triplet. Reconstructing the logo adds 1000T (taken CALL plus
+        // its body). The callee leaves C=12, replacing the caller's
+        // two-byte loop counter. The remaining 11 comparisons cost
+        // 10 or 11 additional 40T iterations relative to no match.
+        const int logo_clocks = title_checksum == 0x58 ? 1400 :
+                               title_checksum == 0x43 ? 1440 : 0;
+        return 32 * (int(palette_index) - 28) + logo_clocks;
+    }
+
+    constexpr int compatibility_vblank_dot() const
+    {
+        // Native CGB-C handoff is 164 dots into VBlank. On the default
+        // compatibility path, the final mode/palette tail adds 2020T.
+        // The 68 unpressed-key scans each add 320T: modulo the 24T
+        // VBlank polling period, the successful BIT completes 8T
+        // earlier (20 -> 12). 70224T per frame is divisible by 24.
+        return 164 + 2020 - 8 + compatibility_tail_clocks();
     }
 };
 
