@@ -1438,6 +1438,16 @@ static bool ppu_cgb_terminal_stat_aperture()
 
 uint8_t ppu_read_stat()
 {
+    // On CGB-D/E, at normal speed the first line-0 CPU read aperture
+    // still sees the preceding VBlank mode. The IRQ and OAM parser
+    // use their existing raw mode edges.
+    if (hardware_is_cgb() && current_hardware_model >= hardware_model::cgb_d &&
+        !cgb_clock.double_speed && !cgb_lcd_started_double_speed &&
+        LCDC_ENABLE_LCD && !ppu_first_frame_after_lcd_enable &&
+        !ppu_final_vblank_line && ppu_lcd_registers->ly == 0 &&
+        ppu_scanline_dot == 0)
+        return (ppu_lcd_registers->status & 0xFC) | 0x81;
+
     if (cgb_lcd_started_double_speed && LCDC_ENABLE_LCD)
     {
         if (cgb_clock.double_speed)
@@ -1781,13 +1791,14 @@ static uint8_t ppu_mode_next_vertical()
 uint8_t ppu_read_ly()
 {
     const uint8_t ly = ppu_lcd_registers->ly;
-    // An LCD clock started in double speed retains 153 in the
-    // CPU read aperture on dot 4 of final VBlank. On the other
-    // LCD clock phase it has already released. Do not shift the
-    // vertical counter, comparator or STAT IRQ clocks.
-    if (cgb_clock.native_mode && cgb_clock.double_speed && cgb_lcd_started_double_speed &&
-        (ppu_lcd_registers->control & 0x80) && ppu_final_vblank_line &&
-        ppu_scanline_dot == 4)
+    // The CPU read aperture on dot 4 of final VBlank retains 153
+    // on a double-speed-started LCD in DS, and on CGB-D/E in NS.
+    // Neither the vertical counter nor the comparator is rephased.
+    if ((ppu_lcd_registers->control & 0x80) && ppu_final_vblank_line &&
+        ppu_scanline_dot == 4 &&
+        ((cgb_clock.native_mode && cgb_clock.double_speed && cgb_lcd_started_double_speed) ||
+         (hardware_is_cgb() && current_hardware_model >= hardware_model::cgb_d &&
+          !cgb_clock.double_speed)))
         return 153;
     if (!cgb_clock.native_mode || !(ppu_lcd_registers->control & 0x80) ||
         ppu_final_vblank_line)

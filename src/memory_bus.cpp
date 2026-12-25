@@ -513,7 +513,7 @@ uint8_t memory_bus_read(
 			return ppu_read_stat();
 
         case 0xFF44:
-            return cgb_clock.native_mode ? ppu_read_ly() : memory[addr];
+            return hardware_is_cgb() ? ppu_read_ly() : memory[addr];
 
 		default:
 			if (addr >= 0xFF4C && addr <= 0xFF7F)
