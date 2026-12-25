@@ -389,11 +389,12 @@ static inline uint8_t cpu_pending_interrupt_pins()
 static uint8_t cpu_sample_halt_wake(uint8_t remaining)
 {
     uint8_t request = 0;
-    // Native CGB observes the wake latch before a coincident PPU step.
+    // Physical CGB observes the wake latch before a coincident PPU step,
+    // including monochrome compatibility mode.
     // With the CPU already halted, normal speed closes the request
     // aperture at T3 rather than T4. Always complete the M-cycle;
     // the original DS sample remains unchanged.
-    if (cgb_clock.native_mode && remaining) [[unlikely]]
+    if (hardware_is_cgb() && remaining) [[unlikely]]
     {
         const uint8_t aperture = uint8_t(remaining -
             (!cgb_clock.double_speed && remaining == cpu_machine_cycle_clocks));
