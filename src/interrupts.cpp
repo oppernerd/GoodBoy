@@ -181,7 +181,7 @@ static void interrupt_entry_mcycle(uint8_t mcycle, uint8_t stack_value,
     };
     cpu_cycle_event events[4];
     uint8_t count = 0;
-    if (cgb_vram_dma_request) [[unlikely]]
+    if (cgb_vram_dma_request && cgb_clock.double_speed) [[unlikely]]
         cpu_wait_vram_dma();
     const uint8_t start = (mcycle - 1) * 4;
     for (const auto& event : absolute)
@@ -219,11 +219,15 @@ void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
     interrupt_entry_state state;
     ppu_trace_cpu_event("IRQ_START");
 
+    // A normal-speed CGB interrupt that has acquired the CPU bus owns
+    // the complete entry sequence. A later HBlank request remains
+    // latched until the next instruction boundary, after both PC writes.
+    // Retain the existing double-speed cycle grants.
     // M1: finish the discarded fetch, including any previously consumed tail.
     if (fetch_clocks_elapsed == 0)
         ppu_oam_bus_conflict(cpu_registers.pc, ppu_oam_access::read_idu);
     core_advance_cpu_clocks(4 - fetch_clocks_elapsed);
-    if (cgb_vram_dma_request) [[unlikely]]
+    if (cgb_vram_dma_request && cgb_clock.double_speed) [[unlikely]]
         cpu_wait_vram_dma();
 
     // M2: internal IDU/stack activity, unchanged from the baseline.
