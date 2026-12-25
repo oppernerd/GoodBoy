@@ -1689,6 +1689,7 @@ static uint8_t apu_envelope_clocks(uint8_t volume, bool gate, bool add)
 	return uint8_t(gate) | (((add ? volume : ~volume) & 7) << 1);
 }
 
+template<bool PreserveFirstGate = false>
 static void apu_envelope_drive_volume(uint8_t& volume, bool old_gate,
 	bool old_add, bool gate, bool add)
 {
@@ -1698,7 +1699,9 @@ static void apu_envelope_drive_volume(uint8_t& volume, bool old_gate,
 	// enables are briefly low, so even the first clock can fall
 	// while the input gate is held high. Restore the selected
 	// clocks before the TFF outputs propagate.
-	uint8_t falling = old_add && !add ? clocks : clocks & ~next;
+	uint8_t falling = old_add && !add
+        ? (PreserveFirstGate ? uint8_t((clocks & 0x0e) | (clocks & ~next & 1)) : clocks)
+        : uint8_t(clocks & ~next);
 	while (falling)
 	{
 		volume ^= falling;
@@ -2246,9 +2249,19 @@ static void apu_restart_wave_ram()
 	wave_fetch.access_index = 0;
 }
 
+enum class envelope_write_path : uint8_t { precharged, cgb_early, cgb_late };
+
+static envelope_write_path apu_square_envelope_write_path()
+{
+    if (!hardware_is_cgb()) return envelope_write_path::precharged;
+    return current_hardware_model == hardware_model::cgb_d ||
+           current_hardware_model == hardware_model::cgb_e
+        ? envelope_write_path::cgb_late : envelope_write_path::cgb_early;
+}
+
 static void apu_envelope_write(apu_envelope_latch& latch,
 	uint8_t& reg, uint8_t value, uint8_t& count, uint8_t& volume,
-	bool restart)
+	bool restart, envelope_write_path path = envelope_write_path::precharged)
 {
 	// The restart FF holds both TFF banks transparent. The period
 	// bank also loads while EG_TICK is high, including bus writes.
@@ -2258,6 +2271,27 @@ static void apu_envelope_write(apu_envelope_latch& latch,
 		count = apu_counter3::complemented_load(value);
 		latch = {};
 	}
+    else if (path == envelope_write_path::cgb_late)
+    {
+        const bool old_gate = apu_envelope_gate(latch, reg & 7);
+        if (latch.tick)
+            count = apu_counter3::complemented_load(value);
+        if (!(value & 7))
+            latch.tick = false;
+
+        const bool final_gate = apu_envelope_gate(latch, value & 7);
+        // D/E's NRx2 port drives the settled data directly; the held
+        // direction mux can change without clocking the first TFF.
+        // On the unblocked period-zero path an add-select write
+        // (including repeated $x8) produces a short first-clock pulse.
+        const bool pulse = !latch.stopped && !(reg & 7) &&
+            (value & 0x0f) == 8;
+        apu_envelope_drive_volume<true>(volume, old_gate, reg & 8,
+            pulse ? false : final_gate, value & 8);
+        if (pulse)
+            apu_envelope_drive_volume<true>(volume, false, value & 8,
+                final_gate, value & 8);
+    }
 	else
 	{
 		// NRx2 opens at APU_WR, first seeing the precharged $FF bus.
@@ -2271,8 +2305,15 @@ static void apu_envelope_write(apu_envelope_latch& latch,
 			count = apu_counter3::complemented_load(value);
 		if (!(value & 7))
 			latch.tick = false;
-		apu_envelope_drive_volume(volume, precharge_gate, true,
-			apu_envelope_gate(latch, value & 7), value & 8);
+        // The early CGB stop latch can hold the first TFF clock
+        // through a direction change even while the other mux clocks
+        // fall. Do not clear the stop latch or clock the first bit.
+        if (path == envelope_write_path::cgb_early && latch.stopped)
+            apu_envelope_drive_volume<true>(volume, precharge_gate, true,
+                apu_envelope_gate(latch, value & 7), value & 8);
+        else
+            apu_envelope_drive_volume(volume, precharge_gate, true,
+                apu_envelope_gate(latch, value & 7), value & 8);
 	}
 	reg = value;
 }
@@ -2664,7 +2705,8 @@ void apu_write(uint16_t addr, uint8_t value)
 	else if (addr == 0xFF12)
 	{
 		apu_envelope_write(env1_latch, audio_registers->nr1[2], value,
-			sq1_env_counter, sq1_env_volume, apu_restart_high & 1);
+			sq1_env_counter, sq1_env_volume, apu_restart_high & 1,
+            apu_square_envelope_write_path());
 
 		if (!SQ1_DAC_POWER)
 		{
@@ -2681,7 +2723,8 @@ void apu_write(uint16_t addr, uint8_t value)
 	else if (addr == 0xFF17)
 	{
 		apu_envelope_write(env2_latch, audio_registers->nr2[2], value,
-			sq2_env_counter, sq2_env_volume, apu_restart_high & 2);
+			sq2_env_counter, sq2_env_volume, apu_restart_high & 2,
+            apu_square_envelope_write_path());
 
 		if (!SQ2_DAC_POWER)
 		{
