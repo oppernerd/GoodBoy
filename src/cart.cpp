@@ -257,8 +257,13 @@ void cart_print_info()
 // LOAD ROM
 // --------------------------------------------------
 
-bool cart_load(const char* filename, hardware_request request)
+bool cart_load(const char* filename, hardware_request request, compatibility_request compatibility)
 {
+    if (!valid_hardware_request(request, compatibility))
+    {
+        std::fprintf(stderr, "Compatibility override requires CGB hardware; omit -model dmg.\n");
+        return false;
+    }
 	if (filename == nullptr || !*filename)
 		return false;
 
@@ -405,8 +410,9 @@ bool cart_load(const char* filename, hardware_request request)
 	current_rom = std::move(rom_path);
 
     // Resolve only after the ROM has been successfully read and validated.
-    current_hardware_model = resolve_hardware(request, cartridge_header->cgb_flag);
-    cgb_clock.reset(hardware_is_cgb() && cartridge_supports_cgb(cartridge_header->cgb_flag));
+    current_hardware_model = resolve_hardware(request, cartridge_header->cgb_flag, compatibility);
+    current_compatibility_request = compatibility;
+    cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
 
 	// Detect MBC1M multicart ROM layout.
 	if (cart_info.type == CART_TYPE::MBC1 &&
@@ -433,6 +439,7 @@ void cart_close()
 	memory_bus_reset_rumble();
 	current_rom.clear();
     current_hardware_model = hardware_model::dmg;
+    current_compatibility_request = compatibility_request::automatic;
     cgb_clock.reset(false);
 	cartridge_mbc1_multicart = false;
 	memory_bus_refresh_cartridge_mapping();

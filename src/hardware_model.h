@@ -7,14 +7,20 @@
 enum class hardware_model : uint8_t { dmg, cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e };
 enum class hardware_request : uint8_t { automatic, dmg, cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, cgb = cgb_c };
 
+// Forced compatibility changes the operating mode, not the physical
+// revision. dmg additionally overrides only A at cartridge entry.
+enum class compatibility_request : uint8_t { automatic, force, dmg };
+
 inline constexpr hardware_model default_cgb_model = hardware_model::cgb_c;
 inline hardware_model current_hardware_model = hardware_model::dmg;
+inline compatibility_request current_compatibility_request = compatibility_request::automatic;
 
 inline constexpr bool cartridge_supports_cgb(uint8_t flag)
 {
     return (flag & 0x80) != 0;
 }
-inline constexpr hardware_model resolve_hardware(hardware_request request, uint8_t flag)
+inline constexpr hardware_model resolve_hardware(hardware_request request, uint8_t flag,
+                                                 compatibility_request compatibility = compatibility_request::automatic)
 {
     switch (request)
     {
@@ -25,7 +31,41 @@ inline constexpr hardware_model resolve_hardware(hardware_request request, uint8
         case hardware_request::cgb_c: return hardware_model::cgb_c;
         case hardware_request::cgb_d: return hardware_model::cgb_d;
         case hardware_request::cgb_e: return hardware_model::cgb_e;
-        default: return cartridge_supports_cgb(flag) ? default_cgb_model : hardware_model::dmg;
+        default: return (compatibility != compatibility_request::automatic || cartridge_supports_cgb(flag))
+            ? default_cgb_model : hardware_model::dmg;
+    }
+}
+inline constexpr bool valid_hardware_request(hardware_request model, compatibility_request compatibility)
+{
+    // An override requires physical CGB hardware. Automatic model
+    // selection chooses the default CGB revision when forced.
+    return model != hardware_request::dmg || compatibility == compatibility_request::automatic;
+}
+inline constexpr bool resolve_native_cgb_mode(hardware_model model, uint8_t flag,
+                                               compatibility_request compatibility)
+{
+    return model != hardware_model::dmg && compatibility == compatibility_request::automatic &&
+           cartridge_supports_cgb(flag);
+}
+inline bool hardware_native_cgb(uint8_t flag)
+{
+    return resolve_native_cgb_mode(current_hardware_model, flag, current_compatibility_request);
+}
+inline constexpr bool parse_compatibility_request(std::string_view value, compatibility_request& result)
+{
+    if (value == "auto") result = compatibility_request::automatic;
+    else if (value == "force") result = compatibility_request::force;
+    else if (value == "dmg") result = compatibility_request::dmg;
+    else return false;
+    return true;
+}
+inline constexpr const char* compatibility_request_name(compatibility_request request)
+{
+    switch (request)
+    {
+        case compatibility_request::force: return "force";
+        case compatibility_request::dmg: return "dmg";
+        default: return "auto";
     }
 }
 inline constexpr bool parse_hardware_request(std::string_view value, hardware_request& result)

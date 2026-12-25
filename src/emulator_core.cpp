@@ -668,8 +668,8 @@ void core_start()
     memory_bus_init_wram();
     core_cartridge_has_rumble = core_rumble_percent && memory_bus_bind_rumble_clock(frame_clock_counter);
     memory[ADDR_IO_IF] = 0x01;
-    cgb_clock.reset(hardware_is_cgb() && cartridge_supports_cgb(cartridge_header->cgb_flag));
-    if (hardware_is_cgb())
+    cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
+    if (hardware_is_cgb() && cgb_clock.native_mode)
         std::fprintf(stderr, "[CGB] native RGB555 rendering, VRAM/WRAM banking and VRAM DMA; DMA edge cases and BGB link remain incomplete\n");
     joypad_init();
     serial_init();

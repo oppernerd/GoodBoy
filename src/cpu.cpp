@@ -324,12 +324,15 @@ void cpu_reset()
 	cpu_registers.hl = 0x014D;
 	cpu_registers.sp = 0xFFFE;
 	cpu_registers.pc = 0x0100;
-    cgb_clock.reset(hardware_is_cgb() && cartridge_supports_cgb(cartridge_header->cgb_flag));
+    cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
     if (hardware_is_cgb())
     {
         // CGB boot ROM handoff differs in native and compatibility mode.
         // The compatibility defaults match Mooneye boot_regs-cgb.
-        cpu_registers.af = 0x1180;
+        // Only the deliberate DMG identity override changes A. Keep
+        // all other CGB compatibility handoff state/revision timings.
+        cpu_registers.af = current_compatibility_request == compatibility_request::dmg
+            ? 0x0180 : 0x1180;
         cpu_registers.bc = 0x0000;
         cpu_registers.de = cgb_clock.native_mode ? 0xFF56 : 0x0008;
         cpu_registers.hl = cgb_clock.native_mode ? 0x000D : 0x007C;

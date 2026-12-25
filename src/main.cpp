@@ -54,7 +54,10 @@ namespace
         hardware_request request = hardware_request::automatic;
         if (const char* model = options::get("model"))
             if (!parse_hardware_request(model, request)) return false;
-        if (!cart_load(path, request)) return false;
+        compatibility_request compatibility = compatibility_request::automatic;
+        if (const char* value = options::get("compat"))
+            if (!parse_compatibility_request(value, compatibility)) return false;
+        if (!cart_load(path, request, compatibility)) return false;
         if (hardware_is_cgb() && (options::get("bgb-listen") || options::get("bgb-connect")))
         {
             std::fprintf(stderr, "BGB networking on CGB hardware is not implemented yet; use -model dmg for a DMG session.\n");
@@ -63,8 +66,16 @@ namespace
         }
         std::fprintf(stderr, "[Hardware] %s%s (%s selection)\n",
             hardware_model_name(current_hardware_model),
-            hardware_is_cgb() && !cartridge_supports_cgb(cartridge_header->cgb_flag) ? " compatibility mode" : "",
+            hardware_is_cgb() && !hardware_native_cgb(cartridge_header->cgb_flag) ? " compatibility mode" : "",
             request == hardware_request::automatic ? "automatic" : "explicit");
+        if (compatibility != compatibility_request::automatic)
+        {
+            std::fprintf(stderr, "[Hardware] compatibility override: %s (boot A=%02X)\n",
+                compatibility_request_name(compatibility),
+                compatibility == compatibility_request::dmg ? 0x01 : 0x11);
+            if ((cartridge_header->cgb_flag & 0xC0) == 0xC0)
+                std::fprintf(stderr, "[Hardware] warning: CGB-only cartridge may not run with compatibility forced.\n");
+        }
         return true;
     }
 

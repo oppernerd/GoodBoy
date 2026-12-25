@@ -10,7 +10,7 @@ namespace options
 {
 namespace
 {
-    enum class kind { text, address, decimal, bounded, model, flag };
+    enum class kind { text, address, decimal, bounded, model, compatibility, flag };
     struct definition
     {
         const char* name;
@@ -22,6 +22,7 @@ namespace
     constexpr definition definitions[] = {
         {"rom", "PATH", kind::text, 0, 0, "Open a ROM directly; otherwise show a file picker."},
         {"model", "auto|dmg|cgb|cgb-0|cgb-a|cgb-b|cgb-c|cgb-d|cgb-e", kind::model, 0, 0, "Select hardware revision (auto from ROM header; cgb defaults to CGB-C)."},
+        {"compat", "auto|force|dmg", kind::compatibility, 0, 0, "CGB compatibility override: force retains CGB boot A; dmg sets A=01 (default auto)."},
         {"max-recovery-overspeed", "PERCENT", kind::decimal, 0, 0, "Maximum recovery percentage above 100% (default 15)."},
         {"bgb-listen", "IP:PORT", kind::address, 0, 0, "Listen for a BGB-compatible link peer."},
         {"bgb-connect", "IP:PORT", kind::address, 0, 0, "Connect to a BGB-compatible listener."},
@@ -122,6 +123,12 @@ bool parse(int argc, const char* const* argv, std::string& error)
             if (!parse_hardware_request(value, request))
             { error = "Invalid model for " + arg + " (expected auto, dmg, cgb, or cgb-0/a/b/c/d/e)"; return false; }
         }
+        else if (def->type == kind::compatibility)
+        {
+            compatibility_request request;
+            if (!parse_compatibility_request(value, request))
+            { error = "Invalid compatibility for " + arg + " (expected auto, force, or dmg)"; return false; }
+        }
         else if (def->type == kind::decimal)
         {
             if (!digits(value)) { error = "Expected a nonnegative decimal integer for " + arg; return false; }
@@ -149,6 +156,15 @@ bool parse(int argc, const char* const* argv, std::string& error)
     if (next.count("bgb-listen") && next.count("bgb-connect"))
     {
         error = "Specify only one of -bgb-listen and -bgb-connect";
+        return false;
+    }
+    hardware_request model = hardware_request::automatic;
+    compatibility_request compatibility = compatibility_request::automatic;
+    if (next.count("model")) parse_hardware_request(next.at("model"), model);
+    if (next.count("compat")) parse_compatibility_request(next.at("compat"), compatibility);
+    if (!valid_hardware_request(model, compatibility))
+    {
+        error = "-compat force/dmg requires CGB hardware; cannot combine with -model dmg";
         return false;
     }
     values.swap(next);
