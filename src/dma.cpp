@@ -265,7 +265,17 @@ bool dma_cpu_conflict_write(uint16_t& addr, const uint8_t value)
         if (addr >= 0xC000)
         {
             if (dma_source_addr >= 0xC000 && dma_source_addr < 0xE000)
+            {
+                // Early CGB WRAM bus contention: the CPU write data can
+                // reach the current OAM DMA destination, but the CPU's
+                // requested WRAM address remains blocked. which.gb v0.4
+                // distinguishes CGB-A from B using this behavior.
+                // CGB-0 uses the same early-revision model provisionally.
+                if (current_hardware_model == hardware_model::cgb_0 ||
+                    current_hardware_model == hardware_model::cgb_a)
+                    memory[0xFE00 + index] = value;
                 return true;
+            }
             addr = 0xC000 | (dma_source_addr & 0x1000) | (addr & 0xFFF);
             return false;
         }
