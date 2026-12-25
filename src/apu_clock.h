@@ -59,6 +59,7 @@ namespace apu_clock_detail
 	void apu_tick_cgb_noise();
 	extern uint8_t cgb_noise_countdown;
 	void apu_tick_raw_sample();
+    void apu_tick_cgb_raw_sample();
 	inline void apu_advance_raw_quiet(unsigned samples)
 	{
 		apu_raw_quiet_samples -= uint8_t(samples);
@@ -149,8 +150,10 @@ inline void apu_clock_tick_model()
 			apu_sample_clock = 0;
 			apu_advance_raw_quiet(1);
 		}
-		else
-			apu_tick_raw_sample();
+		else if constexpr (Cgb)
+            apu_tick_cgb_raw_sample();
+        else
+            apu_tick_raw_sample();
 	}
 }
 
