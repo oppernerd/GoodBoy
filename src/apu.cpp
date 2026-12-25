@@ -209,6 +209,9 @@ struct wave_clock_pipeline
 	bool gyra = false;
 	bool frequency_enabled = false; // inverse of GUGU/ch3_fdis
 	bool restart_pending = false;   // projected GARA -> GYRA reload interval
+    // CGB-B: a disabled-length NR34 clock reaching zero retains the
+    // terminal indication until the next qualifying length clock.
+    bool length_terminal_pending = false;
 };
 static wave_clock_pipeline wave_clock;
 
@@ -1498,10 +1501,17 @@ void apu_clock_sq2_length()
 	}
 }
 
-void apu_clock_wave_length()
+static void apu_clock_wave_length(bool defer_terminal = false)
 {
-	if (clock_countdown_edge(wave_length_counter))
-	{
+    const bool retained_terminal = wave_clock.length_terminal_pending;
+    if (retained_terminal || clock_countdown_edge(wave_length_counter))
+    {
+        if (defer_terminal && !retained_terminal)
+        {
+            wave_clock.length_terminal_pending = true;
+            return;
+        }
+        wave_clock.length_terminal_pending = false;
 		// FEXU/GEDO reset FOZU. The independent GUGU clock keeps running.
 		wave_clock_pending = true;
 		wave_counter_quiet = false;
@@ -1931,13 +1941,24 @@ static bool apu_length_clock_low()
 	return !(apu_frame_ripple & 1);
 }
 
+// CH3's early-CGB write-clock gate sees the incoming divider edge
+// before the common 2 MHz frame-stage latch has sampled it. Only use
+// this projection for the unenabled-write glitch; the ordinary length
+// clock and the shared frame sequencer retain their existing phases.
+static bool apu_cgb_wave_extra_clock_low()
+{
+    const bool div_falling_pending = !apu_div_latched &&
+        !(timer_internal_sysclk & cgb_clock.apu_div_mask());
+    return apu_length_clock_low() != div_falling_pending;
+}
+
 static void apu_clock_lengths()
 {
 	if (SQ1_LENGTH_ENABLE && sq1_length_counter > 0)
 		apu_clock_sq1_length();
 	if (SQ2_LENGTH_ENABLE && sq2_length_counter > 0)
 		apu_clock_sq2_length();
-	if (WAVE_LENGTH_ENABLE && wave_length_counter > 0)
+	if (WAVE_LENGTH_ENABLE && (wave_length_counter > 0 || wave_clock.length_terminal_pending))
 		apu_clock_wave_length();
 	if (NOISE_LENGTH_ENABLE && noise_length_counter > 0)
 		apu_clock_noise_length();
@@ -2358,6 +2379,7 @@ static void apu_restart_wave()
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	apu_restart_wave_ram();
+    wave_clock.length_terminal_pending = false;
 	const bool wave_length_enable =
 		apu_restart_length(wave_length_counter, uint16_t(256), WAVE_LENGTH_ENABLE);
 
@@ -2423,14 +2445,19 @@ static void apu_write_control(unsigned ch, uint8_t value)
 	*regs[ch] = value & 0x7f;
 	// Early CGB parts can clock an unenabled length bank on an
     // NRx4 write even when the new length-enable bit is also clear.
-    if (!length_enable_prev && ((value & 0x40) ||
-        hardware_cgb_early_length_write()) && apu_length_clock_low())
+    const bool early_cgb = hardware_cgb_early_length_write();
+    const bool wave_extra_clock = ch == 2 && early_cgb && !(value & 0xc0);
+    if (!length_enable_prev && ((value & 0x40) || early_cgb) &&
+        (wave_extra_clock ? apu_cgb_wave_extra_clock_low() : apu_length_clock_low()))
 	{
 		switch (ch)
 		{
 		case 0: apu_clock_sq1_length(); break;
 		case 1: apu_clock_sq2_length(); break;
-		case 2: apu_clock_wave_length(); break;
+		case 2:
+            apu_clock_wave_length(wave_extra_clock &&
+                current_hardware_model == hardware_model::cgb_b);
+            break;
 		case 3: apu_clock_noise_length(); break;
 		}
 	}
@@ -2665,6 +2692,7 @@ void apu_write(uint16_t addr, uint8_t value)
 	{
 		audio_registers->nr3[1] = value;
 		wave_length_counter = 256 - (value & 0xFF);
+        wave_clock.length_terminal_pending = false;
 	}
 	else if (addr == 0xFF1C)
 	{
