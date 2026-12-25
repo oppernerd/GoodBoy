@@ -1,8 +1,10 @@
 # Testing GoodBoy
 
-GoodBoy targets the original monochrome Game Boy, with **DMG-CPU B** as the
-reference revision for cycle-sensitive behavior. The aim is to reproduce the
-hardware, not merely to match another emulator or obtain a higher test count.
+GoodBoy targets the original monochrome Game Boy (**DMG-CPU B**) and
+the Game Boy Color (**CPU-CGB 0, A, B, C, D and E**), with CGB-C as the
+default Color model. The aim is to reproduce hardware behavior, not merely
+to match another emulator or obtain a higher test count. Native CGB and
+CGB monochrome compatibility mode are distinct execution modes.
 
 A passing test is evidence for the behavior it exercises, not a guarantee of
 complete hardware accuracy. Tests written for other hardware revisions may
@@ -21,7 +23,7 @@ From the repository root, using a single-configuration generator on Linux:
 ```sh
 cmake -S . -B build
 cmake --build build --parallel
-./build/GoodBoy -rom "/path/to/test.gb"
+./build/GoodBoy -rom "/path/to/test.gb" -model dmg
 ```
 
 Release is the default when no build type is specified. To test a Debug
@@ -32,7 +34,7 @@ On Windows, generate a Visual Studio 2022 solution with CMake (3.21+):
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release --parallel
-.\build\Release\GoodBoy.exe -rom "C:\path\to\test.gb"
+.\build\Release\GoodBoy.exe -rom "C:\path\to\test.gb" -model dmg
 ```
 
 For Debug, use `cmake --build build --config Debug` and the executable in
@@ -57,6 +59,50 @@ attached to the core. The procedures and result conventions below apply
 also to manual checks where the suite exposes a visible result. Do not
 assume that a desktop run and a headless run exercise the same host audio,
 pacing or persistence paths.
+
+### Model selection for tests
+
+Always select the physical model explicitly for a reproducible test run.
+A cartridge's header is not a hardware test eligibility declaration.
+
+```sh
+./build/GoodBoy -rom "/path/to/dmg-test.gb" -model dmg
+./build/GoodBoy -rom "/path/to/cgb-test.gbc" -model cgb-c
+./build/GoodBoy -rom "/path/to/cgb-test.gbc" -model cgb-e
+./build/GoodBoy -rom "/path/to/dmg-mode-test.gb" -model cgb-b
+```
+
+Use any of `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d` and `cgb-e` for
+the six physical revisions. `cgb` is an alias for CGB-C. With the default
+`-compat auto`, CGB-capable headers enter native mode; DMG-only headers
+enter CGB compatibility mode on a selected CGB. Most ROMs in the pinned
+Mooneye set use DMG headers, even when exercising CGB compatibility-mode
+hardware. Do not silently modify those headers to force native operation.
+
+The compatibility overrides are for deliberate diagnostic or gameplay
+experiments on Color hardware:
+
+- `-compat force`: force compatibility mode and retain CGB boot A=11h.
+- `-compat dmg`: force compatibility mode and set boot A=01h for software
+  that branches on the boot identity. Other CGB state is unchanged.
+- Both overrides require CGB hardware; `-model auto` selects CGB-C
+  when either override is present. Neither overrides the physical model's
+  timing, and neither is interchangeable with `-model dmg`.
+- CGB-only ROMs may not execute correctly in forced compatibility mode.
+  Do not count resulting failures as normal native CGB failures.
+
+Record the effective model, operating mode, initial register state and
+ROM hash. In particular, boot-state tests exercise deterministic
+post-boot initialization, not the execution of the Nintendo boot ROM
+or the boot animation. Header-dependent CGB boot timing and title/licensee
+paths matter for LY, DIV and other initial register readbacks. Do not
+adjust running hardware timing to fix a post-boot discrepancy.
+
+Use elapsed LCD dots or master periods as the wall-independent time budget.
+There are 4,194,304 LCD dots or 8,388,608 CGB master periods per second,
+even when the CPU runs at twice its normal frequency. Count guest CPU
+T-edges separately. A nominal LCD frame is 70,224 dots; neither
+speed switching nor host pacing should alter that conversion.
 
 ### Native desktop smoke test
 
@@ -99,8 +145,11 @@ and normal audio-device testing.
 The [Game Boy Test ROMs collection](https://github.com/c-sp/gameboy-test-roms)
 provides a convenient collection of suites, expected screenshots and
 instructions. Use a fixed release rather than a moving latest download when
-comparing revisions. The reference audit below used
-[v7.0](https://github.com/c-sp/gameboy-test-roms/releases/tag/v7.0).
+comparing revisions. [v7.0](https://github.com/c-sp/gameboy-test-roms/releases/tag/v7.0)
+provides the acid test ROMs and reference images used in this audit.
+Several other audited ROM sets are older snapshots or source rebuilds;
+see [Scope and configuration](#scope-and-configuration) for the actual
+inputs rather than assuming byte identity with the collection.
 
 **Exception: always build GBMicrotest from source.** The distributed ROMs
 include stale binaries; use the rebuilt ROMs instead of mixing the two sets.
@@ -111,11 +160,12 @@ include stale binaries; use the rebuilt ROMs instead of mixing the two sets.
 | [Mooneye](https://github.com/Gekkio/mooneye-test-suite) | CPU, interrupts, timers, DMA, PPU, boot state, cartridge behavior |
 | [Mooneye (wilbertpol)](https://github.com/wilbertpol/mooneye-gb) | Additional timing and hardware observations |
 | [GBMicrotest](https://github.com/aappleby/GBMicrotest) | Small cycle-sensitive CPU, bus, timer, PPU and APU observations |
-| [Gambatte](https://github.com/pokemon-speedrunning/gambatte-core) | Register readbacks, audio activity, graphics and timing |
+| [Gambatte](https://github.com/pokemon-speedrunning/gambatte-core) | DMG/CGB numeric results, multi-byte DMA/IRQ patterns, RGB reference frames and audio activity |
 | [Mealybug Tearoom Tests](https://github.com/mattcurrie/mealybug-tearoom-tests) | PPU mode 3, mid-scanline writes, window/sprite/palette timing |
 | [SameSuite](https://github.com/LIJI32/SameSuite) | APU and other fine-grained hardware behavior; check model eligibility |
 | [AGE test ROMs](https://github.com/c-sp/age-test-roms) | Register accessibility, bus behavior, memory, timing and OAM |
-| [dmg-acid2](https://github.com/mattcurrie/dmg-acid2) | DMG rendering, sprite priority, window and background |
+| [dmg-acid2](https://github.com/mattcurrie/dmg-acid2) | DMG and CGB compatibility rendering, sprite priority, window and background |
+| [cgb-acid2](https://github.com/mattcurrie/cgb-acid2) / [cgb-acid-hell](https://github.com/mattcurrie/cgb-acid-hell) | Native Color drawing, VRAM attributes, sprite priority and raster stress |
 | [rtc3test](https://github.com/aaaaaa123456789/rtc3test) | MBC3 RTC registers, rollover, halt and sub-second timing |
 | [MBC3 Tester](https://github.com/EricKirschenmann/MBC3-Tester-gb) | MBC3 cartridge functionality |
 
@@ -207,6 +257,28 @@ the blob references for the two B-specific images, or describe all 24 as
 physical DMG-B captures. A common SoC package/board identifier by itself
 does not establish the silicon revision.
 
+For native CGB use the complete RGB555 framebuffer, not the legacy
+shade/index buffer. Apply the reference suite's exact color conversion:
+AGE and the acid tests expand each 5-bit channel with
+`(v << 3) | (v >> 2)`. Gambatte's CGB image tests use its reference
+matrix-based color conversion and mask off the low three bits per
+channel. Do not compare RGB888 screenshots from differently configured
+LCD color filters.
+
+In CGB compatibility mode the GoodBoy frontend currently presents
+monochrome shades. To compare a colorized hardware capture for timing,
+normalize the expected BG and OBJ boot colors independently to the
+four hardware shades. For the AGE/dmg-acid2 references used here:
+white → 0, bright green or pink → 1, blue or dark red → 2, black → 3.
+Such a match establishes shade/priority behavior, **not** faithful
+boot-palette colorization.
+
+Mealybug CGB-C and CGB-D have model-labelled references; not every ROM
+has an image for every model. A comparison against SameBoy is valuable
+when a capture is absent but is not a hardware-oracle score. Retain the
+number of pixels differing, the model and the available oracle, rather
+than calling a visually similar output exact.
+
 ### Result classifications
 
 Keep these cases distinct in the test report:
@@ -238,6 +310,7 @@ implementation changes.
 | AGE `oam-write-dmgC` | The source declares testing on DMG-CPU C (blob), not B. A mismatch with this oracle is not evidence by itself of a DMG-B OAM bug. Retain the C result separately; seek a DMG-B-specific oracle. |
 | Blargg `interrupt_time` | The standalone ROM's CGB-oriented expectation is not a DMG pass requirement. Keep model-specific results separate. |
 | Blargg OAM bug `7-timing_effect` | Covered by the passing combined OAM bug ROM in the reference audit; record stand-alone execution separately if available. |
+| Gambatte `scx_during_m3_spx2`, `scx_during_m3_spx2_ds`, `scx_attrib_during_m3_spx2_ds` | The eight differing pixels in each image are OBJ palette 0 color 2, which the ROMs do not initialize. All three original CGB boot ROMs leave the relevant bytes untouched in native mode. The unmodified ROMs match their references when the initial palette color is 0x4261; preserve the raw score. See [native CGB OBJ palette power-up](#native-cgb-obj-palette-power-up). |
 
 The two GBMicrotest readbacks were reproduced by executing the unmodified
 source-built ROMs in
@@ -251,55 +324,605 @@ be silently substituted for the original test suite.
 
 ## Reference regression results
 
-| Suite | Preserved / observed passes | Notes |
+### Scope and configuration
+
+The core results below were rechecked on 25 December 2026 on the
+locally audited final CGB source snapshot after the revision-specific
+LCD, OAM DMA/read and speed-switch timer investigations. The final
+CGB-0 DIV/TIMA investigation required no production source change.
+This is not an asserted upstream commit. The previous Release
+headless binary (GCC, C++20, production CPU, scheduler, memory, PPU,
+APU, DMA, serial and RTC modules) was reused because the source and
+binary were byte-for-byte unchanged, and the entire regression was
+re-executed. Separate instrumented and counterfactual builds were
+used only for diagnostics. Headless adapters capture output without
+an actual SDL window or audio device. The native Linux Release build
+with SDL3 3.4.0 succeeded at an earlier milestone; it was not rebuilt
+in this final headless run. Earlier RTC page, serial/network and
+infrared integration checks are recorded separately.
+
+Inputs: the previously audited ROM snapshots and source rebuilds,
+rather than an assumed byte-identical download of every suite from
+Game Boy Test ROMs v7.0.
+
+| Suite | Audited input |
+| --- | --- |
+| Blargg | Prior 58-ROM compiled snapshot; matches the corresponding v7.0 ROMs. |
+| Mooneye | Compiled 2021-10-31 snapshot at [1ae00bf](https://github.com/Gekkio/mooneye-test-suite/tree/1ae00bf). |
+| Mooneye (wilbertpol) | Selected ROMs in the previously audited wilbertpol snapshot; hashes verified against the preceding run. |
+| SameSuite / AGE | Rebuilt from the previously audited upstream source archives with RGBDS 1.0.4. The archive SHA-256 identifiers are listed below. |
+| GBMicrotest | Source revision and WLA-DX version specified in [Building GBMicrotest](#building-gbmicrotest). |
+| Gambatte / Mealybug | Recovered hardware test ROMs and model reference images used consistently during development. Exact upstream commit for these local snapshots was not established here. |
+| Acid tests | Game Boy Test ROMs v7.0 ROMs and reference images; the AGE supplemental image checks also used matching-named v7.0 reference images for the rebuilt AGE ROMs. |
+| rtc3test | v0.4, rebuilt with RGBDS 1.0.4 using legacy assembler-syntax compatibility changes, not altered timing instructions. |
+
+Source archive SHA-256 identities for the two rebuilt suites:
+
+- SameSuite: `366f2447a62c113ecb58c862e9c869ce3d11fbe84b2682cc2e8e6cafe1cb8648`.
+- AGE: `6958960f0129c8dcad828fb289f4769991f144ca60b75f3ff5cc168fbdf8b407`.
+
+These identify audited inputs, not files included with GoodBoy. The
+original test logic and expected values were not edited to obtain
+passes. The DMG regression checked the existing ROM hashes. The
+additional CGB scores below compare against the available reference
+results, not just unchanged baseline classifications. A different
+source version, assembler or capture may produce different results.
+
+### DMG-CPU B
+
+| Suite | Passes / scored | Other results and coverage |
 | --- | ---: | --- |
-| Blargg | 43 | 1 CGB-oriented expectation; 1 covered by combined ROM; 13 CGB sound entries excluded |
-| Mooneye | 94 | 9 other-model entries excluded |
-| Mooneye (wilbertpol) | 95 | 11 excluded |
-| SameSuite | 5 | 73 excluded by the reference DMG test selection |
-| Gambatte | 1873 | 1651 numeric, 133 image, 89 audio |
-| AGE DMG register tests | 10 | 1 DMG-C mismatch tracked separately |
-| GBMicrotest (rebuilt) | 481 / 483 | 30 manual, 2 original oracle mismatches; no code change needed |
-| Mealybug | 24 / 24 | 2 DMG-B and 22 blob references; zero differing pixels |
-| dmg-acid2 | Pass | Exact reference image in preceding patch validation |
+| Blargg | 43/44 | One incomplete standalone OAM test; passing combined OAM ROM. The CGB-oriented interrupt-time expectation and CGB sound entries are not part of this DMG run. |
+| Mooneye | 94/94 | Selected eligible DMG acceptance and mapper ROMs. |
+| Mooneye (wilbertpol) | 95/95 | Separately rerun with the `0xED` completion marker, using longer emulated limits for the six sprite timing cases. |
+| GBMicrotest, rebuilt | 481/483 | Two known original oracle mismatches; 30 manual cases excluded from the scored denominator. |
+| Gambatte DMG hardware tests | 1873/1873 | 1651 numeric, 133 image, 89 audio. |
+| Mealybug | 24/24 | Two hardware DMG-B and 22 DMG-blob shade references, no differing pixels. |
+| SameSuite | 5/5 | Selected DMG-compatible ROMs. |
+| AGE register | 10/11 | Cross-revision DMG-C OAM mismatch. |
+| AGE image | 2/3 | Cross-revision DMG-C palette-write mismatch. |
+| dmg-acid2 | 1/1 | 23,040/23,040 matching shade pixels. |
+| rtc3test | 3/3 pages matched | Earlier OAM DMA revision: Basic, Range, Sub-second Writes; differential comparison against prior page hashes. |
 
-A separate corrected-expectation diagnostic gives 483/483 for the scored
-GBMicrotest cases; the unmodified source suite remains 481/483. The 30
-manual cases are not implicitly passes.
+The broad DMG regression consists of **2,567 ROM executions**: 1,873
+Gambatte, 513 GBMicrotest, 94 Mooneye, 44 Blargg, 24 Mealybug, 14 AGE
+and five SameSuite. Results are 2,532 passes, 30 manual entries, two
+GBMicrotest oracle disagreements, one incomplete Blargg case and two
+AGE reference mismatches. Every recorded verdict, framebuffer hash,
+CPU/memory/timer state signature and PCM signature matches the same
+pre-CGB baseline. The 95 Wilbertpol tests and dmg-acid2 were rerun
+separately. The three earlier RTC page checks are also additional
+results rather than part of that count.
 
-The earlier reference matrix audit replayed all 2,229 non-GBMicrotest
-matrix entries using
-the same ROM hashes and emulated clock budgets. All recorded observables
-matched the previous baseline, including the 2,120 previously passing
-entries. The historical matrix classifications were preserved by a
-differential headless run, not independently re-certified against every
-physical-hardware oracle. Mealybug and rebuilt GBMicrotest were explicitly
-scored again.
+The original 481/483 GBMicrotest result is preserved even though the
+two discrepancies were reproduced against dmg-sim. A separate earlier
+diagnostic with corrected assertions passed 483/483; the 30 manual
+cases remain unscored. For AGE the references are from DMG-C and cannot
+on their own prove a revision-B defect. See
+[Known test discrepancies](#known-test-discrepancies).
 
-The historical matrix of 2,746 entries included four alternate builds of
-GBMicrotest. Replacing the 513 precompiled ROMs and those four alternate
-rows with the 513 source-built ROMs gives 2,742 matrix entries:
+### CGB timing and rendering
 
-- 2,601 passing entries (2,120 preserved + 481 source-built).
-- 2 known original test-oracle mismatches.
-- 30 manual GBMicrotest entries.
-- 107 out-of-scope entries (including the DMG-C OAM test).
-- 1 model-specific Blargg expectation and 1 covered subtest.
+#### Latest regression snapshot
 
-Mealybug and dmg-acid2 are reported separately from this matrix. Do not
-add these totals into a single hardware-accuracy percentage. RTC, live
-BGB interoperability and host audio/pacing were not independently rerun
-in that reference matrix audit, which did not modify the emulator.
+The table reports the final raw results for each physical model
+selection. The common Gambatte expectations are labelled CGB-04C
+(CGB-C) or are shared oracles. Repeating them across all six models
+is useful coverage, not an assertion that the reference applies
+unchanged to every revision.
 
-A later regression of the continuous-clock reply-wait revision (23 December
-2026) recorded 2,594 ROM executions, including debug-rendering repeats and
-RTC result pages. The recorded result sets matched the preceding revision.
-These results were also preserved across the native Linux portability work.
-See [README.md](README.md#test-suite-results) for the selected suite totals,
-including the AGE visual and RTC results. These are historical regression
-observations, not a new count of independent passing hardware tests.
-The cleaned source-only checkout was verified to build and install on
-Linux; the full matrix was not rerun as part of the repository cleanup.
+| Suite / reference | CGB-0 | CGB-A | CGB-B | CGB-C (default) | CGB-D | CGB-E |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gambatte single-value numeric (raw CGB-04C) | 2,552/2,555 | 2,555/2,555 | 2,555/2,555 | 2,555/2,555 | 2,548/2,555 | 2,539/2,555 |
+| Gambatte additional LCD-numeric (raw CGB-04C) | 451/465 | 455/465 | 455/465 | 465/465 | 465/465 | 439/465 |
+| Gambatte combined numeric (raw CGB-04C) | 3,003/3,020 | 3,010/3,020 | 3,010/3,020 | 3,020/3,020 | 3,013/3,020 | 2,978/3,020 |
+| OAM DMA LCD-numeric subset (raw CGB-04C) | 377/387 | 377/387 | 377/387 | 387/387 | 387/387 | 361/387 |
+| Gambatte native RGB images (raw CGB-04C) | 195/198 | 195/198 | 195/198 | 195/198 | 170/198 | 170/198 |
+| Mooneye (CGB-compatible selection) | 86/86 | 86/86 | 86/86 | 86/86 | 86/86 | 86/86 |
+| AGE register (B/C/E oracles) | — | — | 27/27 | 27/27 | — | 27/27 |
+| AGE caution speed-switch tests | — | — | 1/1 | 1/1 | — | 1/1 |
+| AGE images (native RGB / normalized compatibility shades) | — | — | 7/7 | 7/7 | — | 7/7 |
+| Mealybug (model-labelled shade references) | — | — | — | 27/27 | 20/20 | — |
+| Mealybug vs. SameBoy 1.0.2 (shade comparison) | — | — | — | 21/31 | 21/31 | 21/31 |
+| cgb-acid2 (exact RGB image) | Pass | Pass | Pass | Pass | Pass | Pass |
+| cgb-acid-hell (shared RGB reference) | Pass | Pass | Pass | Pass | 22864/23040 px | Pass |
+| dmg-acid2 (CGB compatibility, normalized shades) | Pass | Pass | Pass | Pass | Pass | Pass |
+
+A dash means no model-labelled score was established. The AGE
+caution ROMs are explicitly separated from the ordinary acceptance set.
+The acid tests compare 23,040 pixels at a fixed 3,000,000-dot capture.
+cgb-acid2 now passes on all six models (the historical 158-pixel
+bottom-label displacement was resolved). Against the shared RGB
+reference, cgb-acid-hell differs by 176 pixels on CGB-D only. The
+earlier comparison with SameBoy 1.0.2 configured for each model
+matched all 23,040 pixels for every revision. That is a per-model
+emulator comparison, not a newly measured hardware reference.
+The normalized compatibility-mode tests are not claims about
+full-color palette fidelity.
+
+**Gambatte numeric scoring:** the 2,555-case phase/timing selection
+compares the value at the ROM's result code at PC 7000h, applying its
+AND mask when required, with a 1,123,584-dot budget. The other 465
+`cgb04c_outHEX...` cases use the upstream hexadecimal-glyph oracle in
+the captured LCD output at the same budget. They include multi-byte
+values and cases without a suitable single-value result breakpoint.
+The two selections are disjoint. When scoring DMG-header LCD-numeric
+tests in CGB compatibility mode, decode the shade-index output, not
+the native-color pixel buffer. All 18 such model/test runs in the
+supplemental selection were rechecked with the correct capture channel.
+
+The earlier OAM DMA / auxiliary OAM, IRQ/HDMA and VRAM-write-aperture
+work addressed 209, nine and one LCD-numeric disagreements per model,
+respectively. Subsequent revision-specific investigations deliberately
+retain departures from shared CGB-C expectations. The 387-case OAM
+DMA row is a subset of the 465 LCD-numeric cases, not an additional
+independent suite.
+
+**Final raw numeric result:** 15,304/15,330 single-value and
+2,730/2,790 LCD-numeric cases, for **18,034/18,120** combined.
+CGB-C is 3,020/3,020. The 86 raw mismatches are separated by model and
+evidence in [Remaining CGB follow-up](#remaining-cgb-follow-up).
+There is no blanket adjusted 100% score: some differences are
+well-supported by model-specific hardware tests or original firmware
+execution, while others are provisional or require new hardware data.
+
+The common CGB-C images have three raw mismatches, each eight pixels
+different: `scx_attrib_during_m3_spx2_ds`, `scx_during_m3_spx2` and
+`scx_during_m3_spx2_ds`. The uninitialized OBJ palette explains these
+cases (see below). CGB-D/E disagree with another 25 CGB-04C image
+expectations each; late-silicon captures are needed to classify them.
+
+#### Native CGB OBJ palette power-up
+
+The three SCX image ROMs initialize BG palettes but not OBJ palette
+0, color 2 (bytes 4 and 5). All differ at X=0, Y=0–7 only. The
+instrumented GoodBoy, Gambatte and SameBoy renderers agree on the
+affected map column, tile data and sprite/pixel selection. The
+relevant map capture at the SCX 0x60-to-0xC0 transition retains
+address 0x981D; GoodBoy's OBJ mixer resolves palette 0, color 2 at
+the leftmost sprite pixel. Gambatte's fixed initial palette dump
+contains bytes 0x61 and 0xC2 (RGB555 0x4261). GoodBoy uses deterministic
+zero for unwritten native OBJ palette RAM; SameBoy initializes the
+palette with randomized data.
+
+To verify whether boot firmware initializes those bytes, run the
+original, separately supplied CGB-0 (`cgb0_boot.bin`), CGB
+(`cgb_boot.bin`, on a CGB-C model) and CGB-E (`cgbE_boot.bin`)
+boot ROMs in SameBoy 1.0.2, observing writes to FF68–FF6B until
+the FF50 boot-ROM handoff. Seed both palette banks with two different
+known patterns before boot; exercise a native CGB cartridge and two
+DMG-compatible cartridge headers (one matching a boot palette entry,
+one unrecognized).
+
+| Boot ROM / model | Distinct BG bytes written | Distinct OBJ bytes written (native) | Distinct OBJ bytes written (compatibility) |
+| --- | ---: | ---: | ---: |
+| CGB-0 | 64/64 | 1/64 | 16/64 |
+| CGB / CGB-C | 64/64 | 1/64 | 16/64 |
+| CGB-E | 64/64 | 1/64 | 16/64 |
+
+All 18 boot runs completed. In native mode each boot ROM writes
+zero to OBJ byte 0 107 times, leaves bytes 1–63 unchanged, and
+hands off with OBPI storage 0x81. In compatibility mode the boot
+program initializes the first two OBJ palettes with the selected
+colors (bytes 0–15); the remaining 48 bytes retain their initial
+contents. This is a firmware-execution result in an emulator, not
+a physical measurement of palette RAM power-up behavior.
+
+As a second experiment, run the three original, **unmodified** SCX
+test ROMs through each original boot ROM, with the following
+initial OBJ palette 0 color 2 values. The observed 15-bit color
+survives boot and is used by the guest.
+
+| Initial RGB555 color | Post-boot and displayed color | Differences from reference per ROM | Runs (3 ROMs × 3 boot revisions) |
+| --- | --- | ---: | ---: |
+| 0x0000 | 0x0000 | 8 | 9 |
+| 0x001F | 0x001F | 8 | 9 |
+| 0x4261 | 0x4261 | 0 | 9 |
+
+All 27 runs behaved as shown. In the independent guest-controlled
+experiment, explicitly initializing the same palette entry before
+LCD enable to 0x4261, 0x2D3F, 0x001F or 0x7FFF made the complete
+RGB555 framebuffers of all three ROMs match across GoodBoy, Gambatte
+and SameBoy (12 diagnostic variants). Logged GoodBoy raster events
+were unaffected by the extra palette initialization apart from the
+absolute starting epoch and resulting color. Only 0x4261 also
+matches the original reference color.
+
+The original Gambatte score remains **195/198** for CGB-0/A/B/C,
+not 198/198. All three discrepancies are explained by unspecified
+initial palette contents in the tested scenarios. This does not
+establish a universal hardware power-up distribution, nor prove
+perfect PPU emulation. No change was made to GoodBoy's timing or
+palette initialization, and neither the boot ROMs nor diagnostic
+ROMs are distributed with GoodBoy. There is no reason to copy a
+fixed reference palette dump solely to pass these images.
+
+#### Other CGB suite interpretations
+
+**Mooneye:** the CGB selection exercises generic acceptance and
+mapper tests, plus applicable CGB-labelled miscellaneous cases,
+excluding GS/DMG/MGB/SGB-only and AGB-only cases. Use the original
+ROM's header (the selected ROMs have DMG headers, so execute in CGB
+compatibility mode), test-defined terminal address and Fibonacci
+register/serial result. Extended the guest budget for initially
+incomplete cases to 83,886,080 dots; all selected cases completed.
+All six models score 86/86, including `misc/boot_div-cgb0` on CGB-0
+and the selected boot HWIO and VBlank/STAT cases. In particular, do
+not remove the CGB-0 firmware offset to match a CGB-C DIV oracle.
+
+**AGE:** use only explicit model-suffix B/C/E references from the
+available collection; the `ncm` cases exercise compatibility mode.
+Use the terminal signature of the register tests after the result
+screen is generated, and the complete final image for visual cases.
+For B, C and E the final selections each pass 27/27 register ROMs,
+1/1 separately declared speed-switch caution ROM and 7/7 images.
+The model-labelled LCD, OAM and TIMA tests help distinguish real
+revision behavior from raw shared-oracle mismatches.
+
+**Mealybug:** native Color is not implied by selecting a CGB model
+for a DMG-header ROM. The 31 ROMs compared per CGB-C/D/E use shade
+normalization for compatibility rendering. Available model-labelled
+captures score 27/27 for CGB-C and 20/20 for CGB-D; no CGB-E captures
+were available in this set. Against SameBoy 1.0.2, 21/31 match on
+each of C/D/E. A difference from an emulator is not a failure against
+a physical capture, especially where GoodBoy matches the available
+model-labelled image and SameBoy does not.
+
+#### Additional IRQ/HDMA and VRAM timing verification
+
+For normal-speed CGB IRQ/HDMA arbitration, an accepted interrupt
+completes its entry before granting a later latched HDMA request;
+HDMA already granted before interrupt acceptance retains precedence.
+The 20 four-digit IRQ tests read back the IRQ return address or the
+original stack value through HDMA, rather than only testing whether
+an interrupt occurred. The established double-speed and DMG paths
+were retained.
+
+For the VRAM write boundary, a CPU write overlapping the raw Mode 3
+ownership transition can still commit up to two dots after that
+transition (dot 82 on an ordinary normal-speed CGB line, dot 80 on
+the shortened startup line). The VRAM read, OAM write, STAT, DMA and
+double-speed paths are unchanged. Of the 62 VRAM/LCD-bus test ROMs,
+Gambatte passes 62/62 and SameBoy 1.0.2 passes 60/62; the latter
+disagrees on both `prewrite_lcdoffset2_1_cgb04c_out1.gbc` and
+`preread_lcdoffset2_1_cgb04c_out0.gbc`.
+
+A separate CGB-C diagnostic sweep varies zero through eight speed
+switches and the write-instruction delay (71 probes), with 11 further
+LCD-startup timing probes. Agreement with Gambatte improves from
+69/71 to 71/71 in the first sweep, including writes at dot 81 and 82,
+and remains 11/11 in the startup sweep. These 82 generated probes
+are differential checks, not independent hardware measurements, and
+are not added to the 3,020-case per-model numeric denominator.
+
+### CGB audio
+
+| Test selection | CGB-0 | CGB-A | CGB-B | CGB-C (default) | CGB-D | CGB-E |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gambatte audio activity (raw CGB-04C) | 86/95 | 95/95 | 95/95 | 95/95 | 74/95 | 74/95 |
+| Gambatte speed-switch audio subset (overlaps above) | 36/36 | 36/36 | 36/36 | 36/36 | 18/36 | 18/36 |
+| Blargg CGB sound singles | 11/12 | 11/12 | 11/12 | 12/12 | 12/12 | 12/12 |
+| SameSuite APU (raw 70-ROM comparison) | 43/70 | 57/70 | 43/70 | 39/70 | 57/70 | 57/70 |
+| SameSuite APU (explicit revision suffix filter) | 43/67 | 53/63 | 43/67 | 39/63 | 57/63 | 57/63 |
+
+For the Gambatte audio activity tests, compare whether audio is
+changing or constant during the final emulated frame, not whether an
+actual host audio device happens to be audible. The results here used
+the core PCM range against the encoded audio0/audio1 expectation at
+2,808,960 dots; the speed-switch subset is not added again. Blargg
+CGB sound uses 12 individual ROMs and the completion signature in
+cartridge RAM; the combined ROM is not counted. The early models'
+remaining failure is `03-trigger.gb`. A separate counterfactual
+disabled early-CGB extra length clocking on CGB-0/A/B: this made
+Blargg's trigger test pass, but reduced the explicitly model-labelled
+SameSuite CH1/CH2/CH4 length checks from 24/24 to 12/24 measured
+samples each, and broke the matching CH3 length test. Retain the
+early-length behavior and the raw Blargg score; do not make an
+incompatible change to satisfy a shared expectation.
+
+SameSuite's 70-ROM APU set is a raw comparison. The model-filtered
+row excludes explicitly wrong revision suffixes (such as
+`-cgb0B`, `-cgb0BC` or `-cgbDE`); the remaining generic tests may
+still have expectations for a particular model. The pinned upstream
+README documents that early CGB PCM readout glitches cause many
+generic pulse/noise tests to fail on physical CGB-C and earlier,
+and that NRx2 glitches differ between models. Consequently, even
+the suffix-filtered denominator is **not** a model-specific
+hardware-accuracy percentage. Keep original outcomes, trace
+revision differences and compare with physical hardware where
+possible. CGB-D/E also have remaining generic SameSuite mismatches.
+
+#### CH1 duty timing regression coverage
+
+The alternate cold-start aperture acquires a pending duty edge before
+the frequency reload, independently of whether frequency bit 10 falls.
+The existing speed-domain and revision-specific reload paths are kept
+separate. NR11 changes the duty decoder input; the PWM latch retains
+its previous sample until an actual duty edge. An NR12 volume write
+does not by itself re-sample the duty decoder. This applies to the
+implemented CGB path without changing the DMG scheduler or APU.
+
+The three previously investigated CH1 duty cases
+(`ch1_duty0_pos6_to_pos7_timing_ds_6` and the two
+`ch1_duty0_to_duty3_pos3` variants) pass their recorded CGB-04C
+hardware expectations in both GoodBoy CGB-C and Gambatte. The
+12-ROM neighboring duty family also agrees with Gambatte; 11 of those
+ROMs carry an explicit CGB-04C expectation and all 11 pass. Differences
+against another emulator alone are not remaining GoodBoy defects.
+Gambatte and GoodBoy CGB-C each pass the complete 95-ROM audio set.
+
+The pending-edge condition was generalized after a diagnostic sweep
+varied the initial frequency, the destination frequency bank and the
+double-speed trigger timing. Removing the incoming bit-10 restriction
+improved agreement with Gambatte from 273/294 to **294/294** without
+changing the existing audio results. The 210 additional diagnostic
+configurations on the other five CGB revisions were also re-executed
+against the experimental results. These generated tests are
+differential regressions, not new physical hardware captures.
+
+The integrated correction retained all 1,278 recorded Gambatte audio,
+speed-switch, SameSuite and Blargg CGB sound results across six models.
+For the 786 Gambatte audio and speed-switch configurations, a separate
+paired execution also matched every recorded state field, PCM hash and
+partial-sample signature against the pre-correction build. The full
+28-table regression matched **31,300/31,300** configurations; the
+3,430 supplemental configurations and 95 Wilbertpol DMG cases matched
+as well. All 2,567 general DMG comparisons retained their verdicts,
+framebuffer hashes and state/PCM signatures.
+
+The raw cross-revision audio scores remain visible above. CGB-C has
+95/95 Gambatte audio cases; CGB-A/B also match all 95. CGB-0 has nine
+audio-activity discrepancies (two CH1 initial sweep-counter cases,
+five CH2 initial/reset envelope-counter cases, and two CH2 initial
+length-counter cases). Four more CGB-0 APU cases appear in the LCD
+numeric suite. CGB-D/E have 21 identical CH1 audio-activity
+discrepancies each, involving duty pattern, pending duty transitions
+and initial channel position. The 18/36 speed-switch activity
+score on D/E is an overlapping subset, not 18 additional failures.
+Revision-specific waveform/PCM and boot-state behavior require
+matching silicon evidence; these scores are not physical accuracy
+percentages. No expectation was changed to obtain a pass.
+
+### Remaining CGB follow-up
+
+The raw numeric matrix has 86 disagreements against the common
+references. Many now have evidence of a firmware or hardware-model
+difference rather than an identified emulator defect. The following
+table reconciles every numeric mismatch, without double counting
+the OAM DMA subset.
+
+| Disagreement group | CGB-0 | CGB-A | CGB-B | CGB-C | CGB-D | CGB-E | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Boot DIV / TIMA (single-value) | 3 | 0 | 0 | 0 | 0 | 0 | 3 |
+| LCD startup and LY/STAT (single-value) | 0 | 0 | 0 | 0 | 5 | 6 | 11 |
+| OAM read aperture (single-value) | 0 | 0 | 0 | 0 | 2 | 2 | 4 |
+| Speed-switch TIMA (single-value) | 0 | 0 | 0 | 0 | 0 | 8 | 8 |
+| Early WRAM/OAM DMA contention (LCD-numeric) | 10 | 10 | 10 | 0 | 0 | 0 | 30 |
+| Auxiliary OAM/DMA (LCD-numeric) | 0 | 0 | 0 | 0 | 0 | 26 | 26 |
+| Initial APU timing (LCD-numeric) | 4 | 0 | 0 | 0 | 0 | 0 | 4 |
+| **Total** | **17** | **10** | **10** | **0** | **7** | **42** | **86** |
+
+#### CGB-0 boot DIV and TIMA
+
+Earlier post-boot diagnostics corrected the title/licensee palette
+selection timing, native/compatibility handoff, CPU register state
+and absolute raster phase. The original `whichboot.gb` v1.1 on
+the CGB-C configuration reported GBC for its heuristic, exact CPU
+register and timing matches after these corrections, with
+AF=1180, BC=0000, DE=FF56, HL=000D and SP=FFFE. The reported timing
+fingerprint was LY=90, DIV=1E.28. This is a prior diagnostic, not a
+new result from the final headless matrix. The title/licensee
+branches affect the boot handoff rather than the rate of the
+running divider or LCD.
+
+The three ROMs below do not reset DIV before measuring it. GoodBoy's
+CGB-C native starting divider for their header is 0x1E9E; the CGB-0
+firmware takes 524 additional T-cycles, so GoodBoy starts at 0x20AA.
+The title/licensee-dependent boot projection is retained; this is
+not an unconditional initial DIV value for all cartridges.
+
+| ROM (CGB-04C expectation) | Raw expected | GoodBoy CGB-0 | Gambatte with CGB-0 boot | SameBoy with CGB-0 boot |
+| --- | ---: | ---: | ---: | ---: |
+| `div/start_inc_1_cgb04c_out1E.gbc` | 1E | 21 | 21 | 21 |
+| `div/start_inc_2_cgb04c_out1F.gbc` | 1F | 21 | 21 | 21 |
+| `tima/tc00_start_2_cgb04c_outF1.gbc` | F1 | F0 | F0 | F0 |
+
+Both references executed a separately supplied original CGB-0 boot
+ROM, not a skip-boot approximation. Gambatte without firmware
+reproduces the published 1E/1F/F1 results. Running the CGB-0 boot ROM
+in SameBoy's CGB-C model also reproduces 21/21/F0, isolating the
+firmware timing effect. The TIMA ROM selects divider bit 9: on
+CGB-C the falling edge at 0x2000 occurs before the read; on CGB-0
+the next falling edge is 0x2400, after that read. In GoodBoy the
+CGB-C increment occurs at T=354 and the read at T=356. Internal
+counter snapshots of the three cores are taken at different
+sub-cycle sampling points; compare the externally observable
+transition rather than assuming raw counter snapshots are identical.
+
+Eight generated ROM variants shifted the relevant read by complete
+NOPs (4T), with the original cartridge header and code structure
+otherwise retained. The results match across all three cores with
+the CGB-0 firmware represented:
+
+| Read | NOP counts | GoodBoy, Gambatte and SameBoy |
+| --- | --- | --- |
+| DIV | 9, 10, 11, 12 | 20, 20, 21, 21 |
+| TIMA | 163, 164, 165, 166 | F0, F0, F1, F1 |
+
+In a separate counterfactual build, removing the 524T correction
+made all three shared CGB-C expectations pass on CGB-0, but
+`misc/boot_div-cgb0` failed (the terminal BC/DE/HL signature was
+4841/06FC/FF40 instead of 0305/080D/1522). The unmodified build
+passes that Mooneye test. Retain the correction and the original
+2552/2555 raw single-value score. This is strong independent
+firmware-execution evidence, not a new physical-board trace.
+
+#### CGB-0/A/B WRAM DMA contention and CGB-E auxiliary OAM
+
+The ten early-model LCD-numeric mismatches per model involve a CPU
+stack write during WRAM-sourced OAM DMA. The requested WRAM address
+remains blocked. GoodBoy uses CPU data at the current OAM DMA
+destination for CGB-0/A, a low-dominant AND of DMA and CPU data for
+B, and the retained DMA data for C/D/E. which.gb v0.4 distinguishes
+the early A/B behavior but does not establish the entire contention
+truth table; the CGB-0 extension and B AND rule remain provisional,
+not measured results on those chips.
+
+For example, the CGB-C-labelled `oamdma_srcDF00_busypushC001` test's
+expected output is 6576AA34; the CGB-0/A model returns 5576AA34 and
+CGB-B returns 4576AA34. On CGB-C, GoodBoy and Gambatte both return
+6576AA34. Generated exhaustive emulator probes of all 65,536
+ordered CPU/DMA byte pairs distinguish CPU-wins, AND and DMA-wins
+rules, in WRAM at normal and double speed. They verify the
+implementation, not a physical CGB-B truth table. A physical
+CPU-revision-labelled run is still needed before treating every
+early-model difference as confirmed correct.
+
+CGB-E's 26 other OAM DMA LCD-numeric differences concern the
+auxiliary FEA0–FEFF row decoder and readback. CGB-0/A/B/C mirror
+selected address bits; CGB-D has its own decoder; CGB-E has no
+writable auxiliary cell and reads back the repeated high address
+nibble. The 26 CGB-E outputs agree with previously verified
+SameBoy 1.0.2 CGB-E results and are not new physical measurements.
+The raw OAM DMA subset is 377/387 on 0/A/B, 387/387 on C/D and
+361/387 on E.
+
+#### CGB-D/E LCD and OAM read boundaries
+
+Five shared LCD/LY/STAT cases differ on D and six on E:
+
+| ROM (short name) | CGB-C expected | CGB-D | CGB-E |
+| --- | ---: | ---: | ---: |
+| `frame1_ly_count_2_dmg08_cgb04c_out9A.gbc` | 9A | 00 | 00 |
+| `frame1_m2stat_count_1_dmg08_cgb04c_out91.gbc` | 91 | 00 | 00 |
+| `offset2_lyc98int_ly_count_2_cgb04c_out9A.gbc` | 9A | 9A | 02 |
+| `offset3_lyc99int_m2stat_count_2_cgb04c_out90.gbc` | 90 | 00 | 00 |
+| `lycint152_ly0stat_2_dmg08_cgb04c_outC0.gbc` | C0 | C1 | C1 |
+| `lycint152_ly153_3_dmg08_cgb04c_out00.gbc` | 00 | 99 | 99 |
+
+The CGB-D/E normal-speed STAT read driver retains the preceding
+VBlank mode at the first line-0 read aperture, and LY can retain
+153 at dot 4 on the final VBlank line. Normal-speed LY readout
+after speed selection also retains the old value at a specific
+LCD phase (an additional phase on E). The raw mode edges,
+raster and comparator are not rephased. Gambatte's CGB-C model
+matches the shared expected values. Forcing those read apertures
+on late GoodBoy models restores the raw scores but breaks CGB-E
+AGE cases for LCD alignment, LY (native and compatibility) and
+STAT mode (native and compatibility). Keep the independently
+model-labelled behavior. Direct D/E silicon traces would further
+constrain the precise apertures.
+
+The two OAM read ROMs below return 03 on D/E rather than 00 on
+CGB-C. Both differences on each late model are reproduced by
+SameBoy 1.0.2 configured for that model; Gambatte CGB-C returns 00.
+The D/E normal-speed CPU OAM read driver retains the Mode 3
+release dot independently of the already available write path.
+Forcing the earlier read gate breaks AGE `oam-read-cgbE` and
+`oam-read-ncmE`; the normal and compatibility OAM write tests
+remain passing.
+
+| ROM | CGB-C | GoodBoy D/E | SameBoy D/E |
+| --- | ---: | ---: | ---: |
+| `10spritesprline_postread_2_dmg08_cgb04c_out0.gbc` | 00 | 03 | 03 |
+| `postread_scx3_2_dmg08_xout1_cgb04c_out0.gbc` | 00 | 03 | 03 |
+
+#### CGB-E speed-switch TIMA
+
+Eight ROMs in the `speedchange` directory differ only on E.
+Each of the four suffixes below occurs in both `speedchange_`
+and `speedchange2_` variants:
+
+| Suffix | CGB-C expected | CGB-E |
+| --- | ---: | ---: |
+| `tima02_2a` | 03 | 02 |
+| `tima02_2b` | 04 | 03 |
+| `tima03_2a` | 01 | 00 |
+| `tima03_2b` | 02 | 01 |
+
+For the timer's speed-switch reset capture, CGB-E narrows the
+effective aperture on DIV bits 5 and 7 from 8T to 4T; bit 3 retains
+its 4T capture. These are effective T-clock sample offsets, not
+measured gate propagation delays. This is local to the timer
+input; the divider reset, CPU hold and APU capture remain separate.
+Gambatte reproduces the CGB-C reference. SameBoy reproduces the
+lower values on both C and E but fails the examined model-labelled
+AGE speed-switch TIMA cases. Forcing the CGB-C aperture on GoodBoy E
+makes the eight shared tests pass but breaks `spsw-tima-cgbE`.
+The unmodified B/C/E model-labelled AGE tests pass on their
+corresponding model. The shared-reference differences are therefore
+retained.
+
+#### Other remaining reference differences
+
+- **Four CGB-0 LCD-numeric APU cases:** one CH1 initial reset sweep
+  counter (`ch1_init_reset_sweep_counter_timing_nr52_3`) and three
+  CH2 initial reset length counter NR52 tests (variants 1, 2 and 4).
+  Keep these separate from the nine raw audio-activity differences
+  discussed above. Original CGB-0 firmware shifts the initial timer
+  phase, but the DIV/TIMA experiment alone does not establish the
+  correct channel phase in every APU case. Matching hardware samples
+  are needed to resolve these.
+- **Native RGB images:** the three common OBJ-palette-dependent
+  failures are explained by the boot experiments above. The other
+  25 CGB-D/E image differences per model require corresponding
+  hardware references; the CGB-D Acid Hell mismatch is separately
+  reproduced by the model-specific SameBoy comparison. No image
+  post-processing is used to turn these into passes.
+- **SameSuite:** explicit revision suffixes are filtered only in
+  the separate reported row. Generic PCM, envelope, sweep and
+  volume tests can still encode revision-dependent behavior. Early
+  CGB PCM readout glitches and NRx2 write differences are known;
+  the six remaining generic late-model failures involve CH1/CH2
+  STOP DIV, CH1 sweep/sweep restart and CH1/CH2 volume DIV.
+  Treat them as candidates for new silicon measurements, not as
+  a reason to alter already constrained behavior.
+- **Blargg 03-trigger:** the early-length counterfactual above
+  shows why passing a shared expectation at the cost of matching
+  early-model length tests would be a regression.
+- **Mealybug:** all available model-labelled C/D captures pass.
+  Unmatched SameBoy comparisons, especially cases without hardware
+  references, remain differential observations.
+
+The original CGB-0 and late-model boot/timer, IRQ/DMA and PPU findings
+are represented by the model-specific paths, not by per-ROM exceptions.
+No further speculative correction is warranted solely to improve the
+shared-reference score. Physical revision-labelled measurements of
+WRAM/OAM contention, late LCD/PCM timing and power-up state, plus
+broader gameplay and integration testing, are the appropriate
+remaining work.
+
+### Regression comparison and interpretation
+
+| Regression selection | Unchanged |
+| --- | ---: |
+| Established 28-table regression (includes 15,330 CGB numeric and 2,567 DMG executions) | 31,300/31,300 |
+| Supplemental numeric, Mooneye, AGE and acid-image configurations | 3,430/3,430 |
+| Wilbertpol DMG tests | 95/95 |
+| Separate paired PCM/state comparisons | 786/786 |
+| **Total comparisons (including overlapping selections)** | **35,611/35,611** |
+
+The final CGB-0 investigation re-executed the unchanged production
+binary against the preceding integrated CGB-E timer snapshot. Every
+recorded result matched across all 28 main comparison tables and
+both supplemental selections. In particular, all 2,567 DMG cases
+retained verdicts, framebuffer, state and PCM hashes. The 786
+separate paired comparisons retained all recorded state fields,
+PCM hashes and partial-sample signatures. The aggregate 35,611
+includes overlapping test configurations and known mismatches; it
+is a regression-stability count, not unique passing ROMs or proof
+of perfect hardware emulation.
+
+Earlier results (for example 54 supplemental improvements during
+IRQ/HDMA arbitration and six more during the VRAM write-aperture
+correction) are development milestones, not additional final
+passes. The final raw CGB scores supersede earlier tables.
+The prior 2,594-run DMG audit included debug-rendering repeats and
+RTC pages; the updated table uses the final re-executed selections.
+See [README.md](README.md#test-suite-results) for the concise project
+summary. Neither the ROMs nor regression harnesses, raw comparisons,
+original firmware images or private traces are part of the
+source-only repository.
 
 ## Integration tests
 
@@ -345,7 +968,20 @@ dropping guest hardware ticks.
 
 Test serial with no transport connected first: transfer start/restart,
 internal/external clock selection, eight shifted bits, DIV-induced edges,
-SB/SC readback and the serial interrupt.
+SB/SC readback and the serial interrupt. On native CGB also exercise
+both SC bit 1 selections, KEY1/STOP in both directions, and SC/SB
+accesses around the final bit and interrupt. The nominal bit rates are:
+
+| Master CPU speed | Slow serial | Fast CGB serial |
+| --- | ---: | ---: |
+| Normal | 8,192 bit/s | 262,144 bit/s |
+| Double | 16,384 bit/s | 524,288 bit/s |
+
+A passive receiver must use the master's bit period even if its own CPU
+speed or SC speed selection differs. Network transport should never
+invent guest bit edges. The BGB wire timestamp frequency is 2,097,152 Hz
+in both CPU speeds (base LCD dots divided by two); a CPU T-cycle/2
+conversion would be wrong in double speed.
 
 Then test GoodBoy-to-GoodBoy and GoodBoy-to-BGB via the BGB protocol.
 Use two separate terminals with disposable cartridge copies and separate
@@ -375,6 +1011,77 @@ Prior headless GoodBoy/GoodBoy protocol tests verified four old/new peer
 combinations with 64 bytes and 64 serial IRQs per peer. That does not
 replace a live Windows SDL audio or BGB interoperability run.
 
+#### Recorded serial network verification
+
+These are recent integration observations on the CGB networking/infrared
+code, separate from the disconnected ROM matrix. The live BGB traces
+were provided by a tester; they were analyzed for byte values, packet
+control flags and timestamps. They are not a full BGB conformance suite.
+
+| Test | Result |
+| --- | --- |
+| Real localhost GoodBoy ↔ GoodBoy (five probe pairs) | 600/600 byte exchanges; normal/fast/double-speed sweep, 512-second offset, artificial 100 ms stall, tight double-fast, and DMG ↔ DMG. |
+| Additional GoodBoy ↔ GoodBoy spacing probes | 720/720 bytes across six sessions. |
+| BGB internal-clock master → GoodBoy external-clock slave | 120/120 bytes in speed sweep, including deferred passive requests. |
+| GoodBoy internal-clock master → BGB external-clock slave | 720/720 bytes in six spaced runs; all data values correct and no inactive replies. |
+| Earlier tight GoodBoy → BGB speed sweep | 26/27 replies active; third fast byte explicitly rejected (INACTIVE); connection remained alive. |
+
+The successful live BGB slave sessions included a spaced four-mode
+sweep, three normal-speed fast-serial gaps, and double-fast transfers
+to normal- and double-speed receivers. The shortest successful
+tested fixed guest request interval was 1,452 base dots (346.18 µs);
+the earlier failed mixed sweep used 632 dots (150.68 µs). Several
+successful packets arrived faster in wall-clock time than the rejected
+packet. This points toward guest receiver turnaround rather than
+network latency, but the exact threshold and whether the preceding
+slow-to-fast transition contributed are not established.
+
+The double-speed tests indicate the peer timestamp retains the base-dot
+rate. Observe both continuous clock reports and serial-event timestamps,
+modular rollover and reference acquisition. TCP listener/client roles
+remain independent of guest serial master/slave roles. Do not introduce
+extra guest clocks or guaranteed artificial inter-byte delays merely to
+work around another emulator's passive scheduling.
+
+### CGB infrared (RP)
+
+Exercise RP (`FF56`) with CGB-native hardware revisions, not just a
+cartridge whose header advertises Color support. Test all write values,
+bits 7/6 read-enable gating, active-low input bit 1, LED output bit 0,
+warm and cold reception, recovery in darkness, sustained illumination,
+short pulses and normal/double-speed transitions.
+
+On CGB-0 through D, the disconnected dark/reset readback is 3Eh; CGB-E
+uses 2Eh in the model. In DMG and CGB compatibility mode the register
+readback is FFh and the optical receiver is inaccessible. Register
+semantics, output hooks and lazily settled receiver state can be
+tested with core instrumentation, without a network or GUI. External
+light events must be applied on the emulation worker at an appropriate
+master-clock boundary. There is no IR transport over BGB.
+
+The nominal envelope uses 8,388,608 Hz master periods. Test the
+20,140-period cold rise, 240-period warmed rise and 31,500-period
+detection window under sustained illumination (approximately 2.401 ms,
+28.61 µs and 3.755 ms). These durations are model parameters, not
+validated measurements for each physical revision.
+
+Recorded integration results on the infrared revision:
+
+- 3,072/3,072 RP-mask observations matched SameBoy 1.0.2 (all 256 write
+  values at both speeds across all six revisions).
+- 3,396/3,420 total observations matched; the 24 differences are
+  intentional sustained-light fade differences. The older SameBoy
+  model caps its charge below its fade threshold; GoodBoy allows
+  fading and recovery. No physical-hardware precision is implied.
+- The guest IR probe completed in all six revisions, with matching
+  warmed-rise polls (3 at normal speed and 5 at double speed) and
+  GoodBoy fade after 262 and 525 polls respectively.
+- 60,000 randomized lazy/scalar comparisons and eight exact edge/
+  long-gap checks passed. Receiver state is not advanced per clock
+  unnecessarily, and the DMG scheduler receives no IR polling.
+- Native SDL3 Release build and the model/compatibility parsing and
+  reset checks passed. This is not a physical infrared accessory test.
+
 ## Before submitting a change
 
 1. Keep a known-good baseline and build the candidate with equivalent
@@ -396,10 +1103,16 @@ replace a live Windows SDL audio or BGB interoperability run.
    or frontend behavior is affected.
 7. Record newly passing tests and any lost pass, output change, new timeout
    or crash. Do not knowingly accept an unexplained regression. If a
-   previously accepted result is shown to be wrong for DMG-B, document the
-   independent evidence and the changed oracle separately.
+   previously accepted result is shown to be wrong for DMG-B or a
+   particular CGB revision, document independent evidence and changed
+   oracles separately.
+8. For CGB changes, test affected revisions with both native and
+   compatibility-mode ROMs as applicable, both CPU speeds, and transitions
+   between them. Preserve the established DMG suite and compare actual
+   outputs, not just aggregate scores.
 
-Use a physical DMG-CPU B console where possible, or consult
+Use a physical DMG-CPU B or the corresponding CGB revision where
+possible. For DMG, also consult
 [the reverse-engineered DMG schematics](https://github.com/msinger/dmg-schematics)
 and the gate-level model. Another emulator is useful for differential
 testing, but is not the final authority; in particular, avoid per-test

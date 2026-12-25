@@ -1,40 +1,57 @@
 # GoodBoy
 
-GoodBoy is a Game Boy emulator written in C++ with an SDL3 desktop frontend.
-This project is maintained by oppernerd as a fork of the original
+GoodBoy is a Game Boy and Game Boy Color emulator written in C++20 with an
+SDL3 desktop frontend. Maintained by oppernerd, it is a fork of the original
 [GoodBoy by TheDrudgerist](https://github.com/TheDrudgerist/GoodBoy).
-It focuses on accurate emulation of the original monochrome Game Boy (DMG),
-with the DMG-CPU B hardware revision as its reference for timing-sensitive
-behavior.
 
-The goal is to reproduce how the hardware works, not simply how it appears to
-work from the perspective of a game. GoodBoy combines an explicit clock-phase
-architecture, hardware behavior informed by DMG netlists, and optimizations
-that preserve the underlying timing model. It is designed to be both a
-practical emulator for playing games and a useful platform for researching
-Game Boy hardware.
+The project aims to reproduce how the hardware works, not merely how it
+appears to work from a game's perspective. It combines an explicit
+clock-phase architecture, hardware research informed by netlists and
+reference tests, and optimizations that preserve the timing model.
+
+GoodBoy targets the original monochrome Game Boy (DMG-CPU B) as well as
+all six CPU-CGB revisions (0, A, B, C, D and E). CGB-C is the default
+Color model. Support includes native Color mode and the CGB's monochrome
+compatibility mode. The physical hardware revision and the cartridge's
+operating mode are separate choices.
 
 ## Features
 
 | Subsystem | Support |
 | --- | --- |
-| CPU | SM83 instruction set, interrupts, HALT and STOP behavior, instruction-level and intra-cycle bus timing |
-| PPU | 160 × 144 monochrome display, background, window, sprites, pixel FIFO timing, variable mode lengths, STAT behavior and OAM corruption modeling |
-| APU | Both pulse channels, wave channel, noise channel, frame sequencer, sweep, envelopes, length counters, wave RAM behavior, stereo mixing and filtering |
-| Memory | DMG memory map, bank switching, VRAM and OAM access restrictions, bus behavior and OAM DMA |
+| Hardware | DMG-CPU B reference; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
+| CPU | SM83 instruction set, interrupts, HALT and STOP, intra-cycle bus timing, CGB KEY1 speed switching and held CPU states |
+| PPU | 160 × 144 LCD, background/window/sprites, pixel FIFO, variable mode lengths, STAT/LY/LYC phases; CGB 15-bit RGB, 8 BG + 8 OBJ palettes, tile attributes, priority, flips and VRAM banking |
+| APU | Two pulse channels, wave and noise, frame sequencer, sweep, envelopes, wave RAM, stereo mixing and filtering; CGB PCM12/PCM34, speed-domain timing and revision-dependent channel behavior |
+| Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
+| Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
 | Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3 and MBC5 |
 | Persistence | Battery-backed cartridge RAM, MBC3 real-time clock with persistent RTC state |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
-| Timer | DIV/TIMA/TMA/TAC, divider-edge behavior, delayed timer reload and interrupt timing |
-| Serial | Internal and external clock transfers, serial interrupts and networked link-cable emulation using the BGB link protocol |
+| Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol |
+| Infrared | Native CGB RP register, LED, receiver envelope, self-reception and core hooks for optical input/output |
 | Audio output | 48 kHz stereo output, adaptive pitch-preserving playback and crossfaded catch-up recovery |
-| Input | Keyboard, SDL-compatible gamepads, configurable bindings |
+| Input | Keyboard, SDL-compatible gamepads and configurable bindings |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
-GoodBoy currently targets **DMG mode**, not native Game Boy Color hardware.
-DMG-compatible dual-mode cartridges can be used in their monochrome mode;
-CGB-only games and cartridge controllers outside the list above are not
-supported targets. The ROM extension alone does not determine compatibility.
+### Scope and limitations
+
+- CGB support is feature-complete for the implemented hardware scope and
+  extensively regression-tested. This does not establish perfect emulation:
+  revision-specific bus, LCD and APU behavior still needs physical
+  hardware measurements, and palette power-up contents are unspecified.
+  See [test results](#test-suite-results) and [TESTING.md](TESTING.md).
+- CGB compatibility mode uses the Color hardware's timing and monochrome
+  mixer behavior, but the desktop currently presents the four-shade DMG
+  palette rather than reproducing the boot firmware's automatic BG/OBJ
+  colorization.
+- Infrared receiver timings are a deterministic nominal envelope, not a
+  calibrated analog optical simulation. The core exposes optical input
+  and output hooks; there is no IR network transport or user-facing IR
+  device setting. BGB networking carries the serial link, not infrared.
+- Cartridge controllers beyond the supported list, including MBC30,
+  MBC6/7 and HuC1/HuC3, are not implemented. SGB enhancements and GBA
+  hardware/timing are not supported targets.
 
 ## Getting started
 
@@ -98,20 +115,73 @@ build.
 
 #### Linux
 
-Install a C/C++ toolchain, CMake and your distribution's development
-packages for the SDL desktop and audio backends. For example, on a
-recent Debian or Ubuntu system, the basic build tools can be installed with:
+On a fresh Ubuntu or Debian installation, install the build tools first.
+The commands below are suitable for Ubuntu 24.04 LTS and newer, including
+Ubuntu running under WSL2. Adjust package names for other distributions.
 
 ```sh
-sudo apt install build-essential cmake pkg-config
+sudo apt update
+sudo apt install build-essential cmake git pkg-config ninja-build ca-certificates
 ```
 
-If SDL3 is built from source, ensure the desktop and audio development
-libraries are available too (for example X11 or Wayland, ALSA or
-PulseAudio, and the relevant OpenGL libraries). SDL's own Linux build documentation, included in its source release,
-lists distribution-specific development dependencies. SDL's CMake
-configuration reports which backends are enabled.
-CMake does not install system packages automatically.
+**Option 1: Use the distribution's SDL3 packages (where available).**
+
+Look for the SDL3 runtime (`libsdl3`, packaged as `libsdl3-0` on
+Debian/Ubuntu) and development package (`libsdl3-dev`):
+
+```sh
+apt-cache policy libsdl3-0 libsdl3-dev
+```
+
+If compatible SDL3 3.2 or newer packages are available from your
+distribution's repositories, install them with:
+
+```sh
+sudo apt install libsdl3-0 libsdl3-dev
+```
+
+The development package also pulls in its runtime dependency. CMake will
+then use the installed SDL3 package rather than downloading a copy.
+Package availability depends on the distribution and release; Ubuntu
+24.04 LTS does not normally provide SDL3 in its standard repositories.
+If the packages are unavailable or too old, use Option 2 below. Do not
+substitute SDL2 packages.
+
+**Option 2: Let CMake build SDL3 automatically.**
+
+Install the system development libraries that enable SDL3's graphics,
+audio, input and desktop integration. The following is a practical
+dependency set for a fresh Ubuntu installation, covering both X11 and
+Wayland as well as common audio backends:
+
+```sh
+sudo apt install \
+    libasound2-dev libpulse-dev libpipewire-0.3-dev \
+    libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+    libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+    libwayland-dev wayland-protocols libdecor-0-dev \
+    libgl-dev libegl-dev libgles-dev libdrm-dev libgbm-dev \
+    libdbus-1-dev libudev-dev libibus-1.0-dev libusb-1.0-0-dev
+```
+
+CMake will download and build the pinned SDL3 release during the first
+configuration and build. No separate SDL3 SDK installation is required.
+The available backends are reported by SDL3's CMake configuration;
+not every library above is required for every desktop configuration.
+See [SDL3's Linux build documentation](https://wiki.libsdl.org/SDL3/README-linux)
+for additional backend dependencies and other distributions.
+
+For native file selection, either SDL3 route needs a working desktop
+dialog backend. Installing Zenity provides a useful fallback, particularly
+on minimal installations and WSL2 with WSLg:
+
+```sh
+sudo apt install zenity
+```
+
+CMake does not install system packages automatically. If you install
+missing backend development packages after configuring SDL3, reconfigure
+in a fresh build directory so SDL3 can detect them.
 
 From the repository root:
 
@@ -216,9 +286,41 @@ root after the CMake Release build:
 For the remaining examples, substitute the appropriate path to your built
 executable for `./GoodBoy`. Close the emulator normally to persist
 battery-backed cartridge data. Both startup paths load the ROM before
-starting the emulation worker. The desktop application starts from an
-initialized DMG post-boot state; a separate Nintendo boot ROM is not
-required.
+starting the emulation worker. The desktop application starts from an initialized post-boot state for
+the selected model; no separate Nintendo boot ROM is required. The CGB
+initialization models cartridge-header-dependent handoff timing and
+register state, not the boot animation or user-selected boot palettes.
+
+#### Choosing the hardware model
+
+When no model is specified, GoodBoy reads the cartridge header (byte
+`0x0143`). A cartridge advertising CGB support normally starts in native
+CGB-C mode; a DMG cartridge starts on DMG hardware. The extension
+`.gb` or `.gbc` does not determine the model.
+
+Examples:
+
+```sh
+./GoodBoy -rom "game.gbc"                     # Automatic model
+./GoodBoy -rom "game.gb" -model cgb           # CGB-C, compatibility mode for a DMG ROM
+./GoodBoy -rom "game.gbc" -model cgb-e        # Later native CGB revision
+./GoodBoy -rom "dual-mode.gbc" -model dmg     # Original Game Boy hardware
+./GoodBoy -rom "dual-mode.gbc" -model cgb -compat force
+./GoodBoy -rom "dual-mode.gbc" -model cgb -compat dmg
+```
+
+For a dual-mode cartridge, `-model dmg` selects genuine DMG emulation.
+The two compatibility overrides retain CGB hardware but disable native
+CGB operation. `force` preserves the usual CGB boot identity (`A=0x11`);
+`dmg` sets the cartridge-entry accumulator to `0x01` so software that
+checks it can select its DMG code path. They do not change the remaining
+CGB post-boot state to that of a DMG. For ordinary cartridges, leave
+`-compat auto` selected.
+
+CGB-only games may fail when forced to run in compatibility mode or on
+DMG hardware. A dual-mode game can also choose CGB-specific code based on
+the boot identity even if the native hardware features are disabled;
+`-compat dmg` is useful when that happens.
 
 Use ROMs you are entitled to use. Games are not included with the emulator.
 
@@ -281,13 +383,13 @@ Invalid or conflicting configurations fall back to the default bindings.
 
 ## Architecture
 
-### One hardware timeline, explicit clock phases
+### Explicit clock phases and hardware clock domains
 
 The DMG runs at 4,194,304 T-clocks per second. A complete LCD frame spans
 70,224 T-clocks, giving a nominal refresh rate of approximately 59.73 Hz.
 
-GoodBoy uses the T-clock as its fundamental guest time unit, but a T-clock
-does not have to be an indivisible operation. The shared clock model
+In the DMG scheduler, the T-clock is the fundamental guest time unit,
+but a T-clock does not have to be an indivisible operation. The shared clock model
 ([src/clock_phase.h](src/clock_phase.h)) defines named observation points:
 
 ```text
@@ -322,6 +424,41 @@ timing-sensitive internal observations also makes it possible to optimize
 the common case without changing the hardware model. See
 [Performance](#performance) for details.
 
+### CGB clock domains
+
+CGB hardware adds a separate 8,388,608 Hz master oscillator coordinate.
+The CPU runs at 4,194,304 Hz in normal speed and 8,388,608 Hz in double
+speed. The LCD continues at 4,194,304 dots per second, independently of
+CPU speed; a normal frame is still 70,224 dots (140,448 master periods).
+
+| Domain | Normal speed | Double speed |
+| --- | ---: | ---: |
+| Master oscillator | 8,388,608 Hz | 8,388,608 Hz |
+| CPU/TIMA divider and internal serial clock source | 4,194,304 Hz | 8,388,608 Hz |
+| PPU dot clock | 4,194,304 Hz | 4,194,304 Hz |
+| APU base timing | 4,194,304 Hz | 4,194,304 Hz |
+
+The CGB scheduler ([src/cgb_peripheral_clock.h](src/cgb_peripheral_clock.h))
+uses distinct CPU and dot edges while preserving phase-specific
+observations. KEY1/STOP changes the CPU clock domain, with a settling
+aperture, divider reset and CPU hold; it does not double the display or
+audio rate. CGB-specific bus arbitration handles the interaction of
+VRAM DMA, OAM DMA and CPU access. CGB register latches, timing and APU
+revision branches are separate where the hardware differs.
+
+The mature DMG quiet-window scheduler remains the DMG execution path.
+Model selection occurs at existing CPU windows/observations and does not
+introduce a CGB master-oscillator loop into DMG emulation. The current
+CGB cross-domain scheduler is a detailed scalar path; CGB-wide
+quiet-interval coalescing is an opportunity for further optimization,
+not a completed feature. Existing subsystem optimizations are reused
+where their timing assumptions remain valid.
+
+The infrared receiver illustrates the same approach: it has no
+autonomous interrupt or DMA output, so its envelope is settled lazily
+on RP access or light changes using elapsed master periods. It need not
+be polled on every CPU clock, and double speed does not alter its timing.
+
 ### Host pacing and audio
 
 Guest hardware timing is separate from the speed at which the host delivers
@@ -352,6 +489,14 @@ GoodBoy implements the Game Boy serial hardware and a TCP transport
 compatible with the BGB link protocol. Two GoodBoy instances can communicate
 directly, or a GoodBoy instance can connect to BGB.
 
+CGB-native transfers support both normal and fast serial rates at
+either CPU speed. The network control field carries fast-clock and
+double-speed flags; the passive receiver uses the master's bit period,
+not its own CPU speed. The BGB wire timestamp remains based on LCD-dot
+time divided by two (2,097,152 ticks per second), not the raw
+double-speed CPU counter. The wire clock rate therefore stays the same
+when KEY1 changes.
+
 The transport distinguishes continuous peer-clock reports from
 serial-event timestamps. Relative clock references (including timestamp
 rollover handling and serial-synchronized reference acquisition) allow
@@ -380,8 +525,13 @@ guarantee that two instances will remain within that exact distance under
 all transport conditions. Real-time multiplayer performance depends on
 both peers and the connection.
 
-See the companion [BGB-protocol.md](BGB-protocol.md) for the detailed protocol
-investigation, rollover behavior, synchronization policy and network tests.
+See the companion [BGB-protocol.md](BGB-protocol.md) for the detailed
+protocol investigation, rollover behavior, synchronization policy and
+network tests. The CGB serial tests include live BGB interoperability:
+the six spaced master-to-BGB-slave diagnostics passed 720/720 bytes.
+Very tightly spaced transfers can still be rejected by BGB when it is
+the external-clock peer; GoodBoy does not slow down the guest serial
+hardware to mask this limitation. See [TESTING.md](TESTING.md) for details.
 
 ## Performance
 
@@ -421,7 +571,7 @@ parts of the machine are actively working. For example:
 | Memory bus | Reuse derived ROM and external RAM mappings. | Bank changes, RAM enables, RTC selection and hardware access restrictions. |
 | DMA and serial | Avoid unnecessary per-clock dispatch when the respective paths are inactive or quiet. | DMA ownership and transfers, serial clock edges, and scheduled link events. |
 
-The peripheral scheduler
+The DMG peripheral scheduler
 ([src/peripheral_clock.h](src/peripheral_clock.h)) coordinates these
 optimizations between existing CPU observation points. Its fast paths are
 conditional on the participating domains being safe to advance. If a
@@ -433,42 +583,43 @@ This is why the phase architecture and performance optimizations
 complement each other: precise event boundaries make it possible to
 identify where detailed work is required and where it is redundant.
 There is no need to choose a separate, less accurate emulation mode for
-ordinary games.
+ordinary games. The 48 kHz APU output includes the analytical
+high-pass stage and quiet control spans; the PPU also uses a
+refill-aware fused drawing path and cached palette/priority state.
+The detailed CGB scheduler retains model-specific phases rather than
+assuming every DMG bulk-advance opportunity is safe.
 
 ### Measured performance
 
-As an example of the impact of these optimizations, a headless benchmark
-of seven commercial DMG games compared GoodBoy revisions `3f935a6` and
-`d207260` on 22 December 2026. All tests ran on one pinned CPU
-(AMD EPYC 9V74, GCC 14.2, release optimization), with the production guest
-scheduler, PPU and APU active, but without native GPU presentation or
-audio-device overhead.
+A headless benchmark of seven commercial DMG games on 24 December 2026
+measured the earlier official refill-aware PPU revision, including the
+analytical APU high-pass and quiet-interval work. It ran on one pinned
+AMD EPYC 9V74 CPU, GCC 14.2 Release, with the production guest scheduler,
+PPU and APU active, but without native presentation or audio-device
+overhead.
 
-| Gameplay comparison | Paired throughput |
-| --- | ---: |
-| GoodBoy `d207260` vs. earlier `3f935a6` | 114% |
-| GoodBoy `d207260` vs. SameBoy 1.0.2 | 97% |
-| GoodBoy `d207260` vs. Gambatte (libretro core) | 70% |
+| Audio delivery rate | GoodBoy vs. SameBoy 1.0.2 | GoodBoy vs. Gambatte (libretro) |
+| --- | ---: | ---: |
+| 48,000 Hz | 122.9% | 84.4% |
+| 32,768 Hz | 124.5% | 89.9% |
 
-These are geometric means across the seven games of the per-game median
-paired ratios. The revision comparison used five rounds; the cross-core
-comparisons used three. GoodBoy retained its 48 kHz stereo output;
-Gambatte used its native 32,768 Hz output path. A separate rate-matched
-experiment did not establish a reliable overall speed gain from reducing
-GoodBoy's output rate.
+The ratios are geometric means across seven games of median paired
+throughputs (five randomized rounds per game). At 48 kHz, Gambatte's
+native 32,768 Hz output was converted to 48 kHz using SDL3; SameBoy and
+GoodBoy synthesized at the requested rate. At 32,768 Hz all three used
+that rate directly. The rate-matched GoodBoy build changed only the
+compile-time output-rate constant; the shipped build remains 48 kHz.
+A focused confirmation run at 32,768 Hz gave 85.1% of Gambatte;
+pooling both runs yielded 89.2%, illustrating the variability of the
+shared test host. The benchmark is not evidence that reducing GoodBoy's
+sample rate reliably improves throughput.
 
-The revision comparison also checked startup and gameplay traces:
-14 of 14 compared signature sets matched, including guest clock counts,
-CPU and memory state, framebuffer hashes, raw digital audio and submitted
-PCM. This is evidence that the measured optimizations preserved behavior
-in the tested workloads, not a proof of equivalence for every possible
-hardware state.
-
-These results describe the specified earlier revisions and test
-environment, not a fresh benchmark of the current desktop executable.
-The comparators have different audio and hardware models, and shared-host
-variability affects the measured ratios; the figures do not isolate the
-cost of the phase architecture alone.
+These are historical DMG measurements, not a fresh benchmark of the CGB
+branch or the current desktop executable. The clock-domain foundation
+preserves the DMG scheduler, but CGB adds workload and has not been
+benchmarked here against competing CGB cores. Hardware and audio models
+differ between emulators; the ratios do not isolate the cost of the
+phase architecture alone.
 
 For performance testing, use Release builds, disable debug rendering
 and tracing, and measure representative gameplay rather than relying
@@ -587,7 +738,31 @@ No environment configuration is needed for normal use.
 | Switch | Default | Description |
 | --- | --- | --- |
 | `-rom PATH` | File chooser | Open a ROM directly, quoting paths with spaces. |
+| `-model MODEL` | `auto` | Physical hardware: `auto`, `dmg`, `cgb` (alias of `cgb-c`), `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d`, `cgb-e`. |
+| `-compat MODE` | `auto` | CGB mode selection: `auto`, `force` (A=11h), `dmg` (A=01h). |
 | `-help` | Off | Print the list of switches and exit. |
+
+### Model and compatibility selection
+
+| Physical model request | ROM advertises CGB support | ROM does not advertise CGB support |
+| --- | --- | --- |
+| `-model auto -compat auto` | CGB-C, native | DMG |
+| `-model dmg -compat auto` | DMG (CGB-only games may not run) | DMG |
+| Explicit CGB model with `-compat auto` | Selected CGB, native | Selected CGB, compatibility |
+| `-model auto -compat force` or `dmg` | CGB-C, compatibility | CGB-C, compatibility |
+| Explicit CGB model with `-compat force` or `dmg` | Selected CGB, compatibility | Selected CGB, compatibility |
+
+CGB-C is selected by the unqualified `cgb` alias. `-compat force` and
+`-compat dmg` cannot be combined with `-model dmg`. The two overrides
+differ only in the boot accumulator value, not physical hardware timing.
+All native-CGB-only registers remain subject to compatibility-mode
+access rules. GoodBoy reports the selected hardware and compatibility
+override at startup.
+
+See [Choosing the hardware model](#choosing-the-hardware-model) for
+examples. Options are case-sensitive; select the model before loading
+the ROM. There is no runtime hardware revision switch while a game is
+running.
 
 ### General host pacing
 
@@ -693,11 +868,13 @@ there updates the generated project; keep standalone test programs outside
 | Source | Responsibility |
 | --- | --- |
 | [src/cpu.cpp](src/cpu.cpp), [src/cpu_instructions.cpp](src/cpu_instructions.cpp) | CPU execution, instruction timing and bus operations |
-| [src/clock_phase.h](src/clock_phase.h), [src/peripheral_clock.h](src/peripheral_clock.h) | Clock positions, event ordering and peripheral dispatch |
-| [src/ppu.cpp](src/ppu.cpp) | LCD pipeline, pixel generation and OAM behavior |
+| [src/clock_phase.h](src/clock_phase.h), [src/peripheral_clock.h](src/peripheral_clock.h) | Clock positions, event ordering and DMG peripheral dispatch |
+| [src/hardware_model.h](src/hardware_model.h), [src/cgb_clock.h](src/cgb_clock.h), [src/cgb_peripheral_clock.h](src/cgb_peripheral_clock.h), [src/cgb_boot.h](src/cgb_boot.h) | Model selection, CGB CPU/dot domains, speed switching and boot handoff |
+| [src/ppu.cpp](src/ppu.cpp) | LCD pipeline, RGB555 output, pixel generation and OAM behavior |
 | [src/apu.cpp](src/apu.cpp), [src/apu_clock.h](src/apu_clock.h) | Audio channels, timing, mixing and PCM output |
 | [src/memory_bus.cpp](src/memory_bus.cpp), [src/cart.cpp](src/cart.cpp) | Memory map, cartridge banking and battery-backed RAM |
-| [src/timer.cpp](src/timer.cpp), [src/dma.cpp](src/dma.cpp), [src/rtc.cpp](src/rtc.cpp) | Timer, OAM DMA and RTC |
+| [src/timer.cpp](src/timer.cpp), [src/dma.cpp](src/dma.cpp), [src/rtc.cpp](src/rtc.cpp) | Timer, OAM/VRAM DMA and RTC |
+| [src/cgb_infrared.h](src/cgb_infrared.h) | CGB RP optical envelope and lazy timing |
 | [src/serial.cpp](src/serial.cpp), [src/link_bgb.cpp](src/link_bgb.cpp) | Guest serial hardware and BGB-compatible network transport |
 | [src/host_pacing.h](src/host_pacing.h), [src/host_audio_pacing.h](src/host_audio_pacing.h), [src/host_audio_stretch.h](src/host_audio_stretch.h) | Host frame pacing and adaptive audio |
 | [src/emulator_core.cpp](src/emulator_core.cpp), [src/main.cpp](src/main.cpp) | Core integration, input, worker and SDL application lifecycle |
@@ -715,7 +892,7 @@ normal gameplay performance.
 
 GoodBoy is developed and regression-tested against hardware-oriented test
 ROMs and targeted diagnostic cases, including Blargg, Mooneye, GBMicrotest,
-Mealybug, Gambatte's DMG tests, SameSuite, AGE and RTC3test. Hardware traces,
+Mealybug, Gambatte's DMG and CGB tests, SameSuite, AGE and RTC3test. Hardware traces,
 reference screenshots and DMG netlist investigations help distinguish
 hardware behavior from assumptions made by a test or another emulator.
 
@@ -728,55 +905,162 @@ defective.
 
 ### Test suite results
 
-The following results summarize the selected DMG test coverage. The main
-rows are from the headless regression of the continuous-clock reply-wait
-revision (23 December 2026); results marked *earlier reference audit* are
-preserved from the reference results documented in TESTING.md.
+The following core results were rechecked on 25 December 2026 on the
+locally audited CGB revision after the final revision-specific LCD, OAM
+and timer investigations. The tests run the guest core headless with
+explicit model selection. Earlier RTC, host/link and infrared
+integration results are identified separately in [TESTING.md](TESTING.md).
+The final CGB-0 boot-divider investigation required no production change.
+
+#### DMG-CPU B
 
 | Test suite | Result | Coverage and notes |
 | --- | ---: | --- |
-| Blargg | **43/44** | CPU, instruction and memory timing, HALT, sound and OAM corruption; one incomplete standalone OAM test, covered by the passing combined ROM. |
-| Mooneye | **94/94** | Selected DMG acceptance and cartridge tests; nine other-model entries excluded in the reference selection. |
-| Mooneye (wilbertpol) | **95/95** | Earlier reference audit; 11 excluded entries. |
-| GBMicrotest (rebuilt) | **481/483** | 99.6% of automatically scored cases; two original test-oracle mismatches and 30 additional manual cases. |
-| Gambatte DMG hardware tests | **1,873/1,873** | 1,651 numeric, 133 image and 89 audio cases matched their expected results. Includes undefined-opcode CPU lockup tests scored by their numeric output. |
-| Mealybug Tearoom | **24/24** | Exact pixel matches against two DMG-CPU B and 22 DMG-blob references; also 24/24 with debug rendering enabled. |
-| SameSuite | **5/5** | Selected DMG cases; 73 other entries excluded by the reference DMG selection. |
-| AGE register tests | **10/11** | One mismatch against the DMG-CPU C OAM test, a different hardware revision. |
-| AGE visual tests | **2/3** | One differing image in the DMG-C palette-write test. |
-| dmg-acid2 | **Pass** | Exact reference image in an earlier reference audit. |
-| RTC3test | **3/3 pages matched** | Basic, range and sub-second-write result screens matched the previous regression; this is a differential check, not an independent hardware-oracle score. |
+| Blargg | **43/44** | One incomplete standalone OAM test; passing combined OAM ROM. |
+| Mooneye | **94/94** | Selected acceptance and cartridge tests. |
+| Mooneye (wilbertpol) | **95/95** | Selected DMG cases; re-executed with the suite's terminal marker. |
+| GBMicrotest (rebuilt) | **481/483** | Two original oracle mismatches, independently confirmed against dmg-sim; 30 manual cases not scored. |
+| Gambatte DMG hardware tests | **1,873/1,873** | 1,651 numeric, 133 image, 89 audio. |
+| Mealybug Tearoom | **24/24** | Exact shade matches against two DMG-B and 22 DMG-blob references. |
+| SameSuite | **5/5** | Selected DMG-compatible cases. |
+| AGE register tests | **10/11** | Remaining mismatch against a DMG-C OAM reference. |
+| AGE visual tests | **2/3** | Remaining difference against a DMG-C palette-write image. |
+| dmg-acid2 | **Pass** | All 23,040 pixels match. |
+| RTC3test | **3/3 pages matched** | Earlier OAM DMA revision: basic, range and sub-second-write pages matched the prior baseline; differential result, not a new hardware-oracle score. |
 
-The two source-built GBMicrotest discrepancies are
-`halt_op_dupe_delay` and `stat_write_glitch_l154_d`. Both unexpected
-readbacks were independently reproduced in the DMG-CPU B gate-level
-model (dmg-sim). A separate diagnostic run with corrected expected values
-passes 483/483 scored cases, but the original suite result remains
-481/483. The 30 manual cases are not counted as passes or failures.
+The full selected 2,567-case DMG regression reproduced the pre-CGB
+baseline's verdicts, framebuffer, state and PCM hashes without a
+difference. The two GBMicrotest discrepancies remain
+`halt_op_dupe_delay` and `stat_write_glitch_l154_d`; corrected-expectation
+diagnostics pass 483/483, but the original result remains 481/483.
 
-The continuous-clock reply-wait revision was regression-tested with
-**2,594 ROM executions**, including debug-rendering repeats and RTC pages.
-All recorded result sets matched the preceding revision. Separate socket,
-serial timing, host recovery and two-instance gameplay tests covered the
-network path. These are historical regression results, not a newly executed
-suite on the cleaned source-only checkout.
+#### Game Boy Color
 
-These results apply to the selected test ROMs and their specific hardware
-oracles. Suites contain differing numbers of tests, different target
-revisions and sometimes overlapping coverage; their results should not
-be combined into a single hardware-accuracy percentage. They are not a
-claim of complete hardware accuracy or validation of every Windows/BGB
-combination. See [TESTING.md](TESTING.md) for suite sources, result
-conventions, known discrepancies and reproduction guidance.
+| Suite / reference | CGB-0 | CGB-A | CGB-B | CGB-C (default) | CGB-D | CGB-E |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gambatte single-value numeric (raw CGB-04C) | 2,552/2,555 | 2,555/2,555 | 2,555/2,555 | 2,555/2,555 | 2,548/2,555 | 2,539/2,555 |
+| Gambatte additional LCD-numeric (raw CGB-04C) | 451/465 | 455/465 | 455/465 | 465/465 | 465/465 | 439/465 |
+| Gambatte combined numeric (raw CGB-04C) | 3,003/3,020 | 3,010/3,020 | 3,010/3,020 | 3,020/3,020 | 3,013/3,020 | 2,978/3,020 |
+| OAM DMA LCD-numeric subset (raw CGB-04C) | 377/387 | 377/387 | 377/387 | 387/387 | 387/387 | 361/387 |
+| Gambatte native RGB images (raw CGB-04C) | 195/198 | 195/198 | 195/198 | 195/198 | 170/198 | 170/198 |
+| Mooneye (CGB-compatible selection) | 86/86 | 86/86 | 86/86 | 86/86 | 86/86 | 86/86 |
+| AGE register (B/C/E oracles) | — | — | 27/27 | 27/27 | — | 27/27 |
+| AGE caution speed-switch tests | — | — | 1/1 | 1/1 | — | 1/1 |
+| AGE images (native RGB / normalized compatibility shades) | — | — | 7/7 | 7/7 | — | 7/7 |
+| Mealybug (model-labelled shade references) | — | — | — | 27/27 | 20/20 | — |
+| Mealybug vs. SameBoy 1.0.2 (shade comparison) | — | — | — | 21/31 | 21/31 | 21/31 |
+| cgb-acid2 (exact RGB image) | Pass | Pass | Pass | Pass | Pass | Pass |
+| cgb-acid-hell (shared RGB reference) | Pass | Pass | Pass | Pass | 22864/23040 px | Pass |
+| dmg-acid2 (CGB compatibility, normalized shades) | Pass | Pass | Pass | Pass | Pass | Pass |
+| Gambatte audio activity (raw CGB-04C) | 86/95 | 95/95 | 95/95 | 95/95 | 74/95 | 74/95 |
+| Gambatte speed-switch audio subset (overlaps above) | 36/36 | 36/36 | 36/36 | 36/36 | 18/36 | 18/36 |
+| Blargg CGB sound singles | 11/12 | 11/12 | 11/12 | 12/12 | 12/12 | 12/12 |
+| SameSuite APU (raw 70-ROM comparison) | 43/70 | 57/70 | 43/70 | 39/70 | 57/70 | 57/70 |
+| SameSuite APU (explicit revision suffix filter) | 43/67 | 53/63 | 43/67 | 39/63 | 57/63 | 57/63 |
 
-When changing the emulator, preserve guest timing and compare hardware
-test results before and after the change. Test ordinary games as well:
-accuracy, runtime performance, presentation, host audio and link recovery
-are distinct properties that need their own verification.
+A dash means no model-labelled comparison was scored, not a pass.
+The raw CGB-04C Gambatte expectations are shared comparison oracles;
+a mismatch on another revision may be a genuine hardware difference.
+The additional 465 LCD-numeric cases are disjoint from the 2,555
+single-value tests. The OAM DMA row is a subset of the 465, and the
+speed-switch audio row is a subset of the 95 audio tests.
+
+**CGB-C passes all 3,020 numeric cases and all 95 audio-activity cases.**
+Across the six revisions, 15,304/15,330 single-value and 18,034/18,120
+combined numeric comparisons match the raw expectations. All six
+models pass their selected 86 Mooneye ROMs. All available model-labelled
+AGE register, caution and image tests and Mealybug shade references
+pass; cgb-acid2 and compatibility-mode dmg-acid2 pass on every CGB
+model. Compatibility shade matches do not establish boot-color fidelity.
+
+The remaining raw differences are best interpreted by hardware revision:
+
+- **CGB-0:** three DIV/TIMA results are explained by the original CGB-0
+  firmware's additional 524 T-cycles. Gambatte and SameBoy executing that
+  firmware reproduce all three results; removing the correction breaks
+  Mooneye's CGB-0 boot-divider test. Four additional LCD-numeric APU
+  cases and nine audio-activity cases concern post-boot channel timing;
+  independent CGB-0 measurements are still useful.
+- **CGB-0/A/B:** ten OAM DMA LCD-numeric differences per model reflect
+  the early WRAM contention model. CGB-0/A use CPU-write data at the DMA
+  destination; B uses a provisional low-dominant AND model. The exact
+  CGB-0/B contention rules need silicon verification.
+- **CGB-D/E:** five/six LCD/LY/STAT differences and two OAM read-boundary
+  differences per model remain against CGB-C. Matching-model AGE tests
+  constrain the retained read apertures; forcing the CGB-C behavior
+  breaks CGB-E tests. SameBoy reproduces the four OAM read differences.
+  CGB-E also has eight speed-switch TIMA differences; its narrower
+  capture aperture is required by the CGB-E AGE timer test.
+- **CGB-E:** 26 additional LCD-numeric OAM DMA cases use revision-specific
+  auxiliary OAM behavior. Their exact outputs agree with previously
+  verified SameBoy CGB-E results, not new hardware captures.
+- **APU:** CGB-D/E each have 21 CH1 audio-activity differences against
+  CGB-C. The early-chip Blargg trigger and generic SameSuite results
+  also retain model-dependent discrepancies. The filtered SameSuite
+  counts exclude explicit wrong-model suffixes, but generic tests
+  may still assume particular revisions.
+
+**Native CGB images:** three ROMs differ by eight pixels each because
+they leave OBJ palette 0 color 2 unwritten. Experiments with original
+CGB-0, CGB and CGB-E firmware in SameBoy show that the boot programs
+leave that entry untouched in native mode. Setting the initial value
+to RGB555 0x4261 reproduces the references, but no universal physical
+power-up pattern has been established. CGB-D/E have another 25
+differences each against the shared CGB-C image references. The
+CGB-D cgb-acid-hell result differs by 176 pixels from the shared image;
+the earlier model-specific SameBoy CGB-D comparison matched exactly.
+
+See [TESTING.md](TESTING.md#remaining-cgb-follow-up) for the individual
+numeric cases, the revision-aware evidence, counterfactual tests and
+remaining measurement priorities. Raw failures are not silently
+converted into passes. In particular, the aggregate raw numeric score
+is not a physical hardware-accuracy percentage.
+
+| Regression selection | Unchanged |
+| --- | ---: |
+| Established 28-table regression (includes 15,330 CGB numeric and 2,567 DMG executions) | 31,300/31,300 |
+| Supplemental numeric, Mooneye, AGE and acid-image configurations | 3,430/3,430 |
+| Wilbertpol DMG tests | 95/95 |
+| Separate paired PCM/state comparisons | 786/786 |
+| **Total comparisons (including overlapping selections)** | **35,611/35,611** |
+
+All comparisons were freshly re-executed on the unchanged core after
+the last investigation. The general DMG regression retains both
+framebuffer and state/PCM hashes. Zero changed comparisons is a
+stability result, not a claim that every reference oracle passed.
+
+#### Link and infrared verification
+
+Previously recorded integration results (before the final CGB timing
+corrections; not rerun as part of the final headless regression):
+
+- GoodBoy-to-GoodBoy: five localhost serial sessions covering mixed
+  speeds, artificial stalls, offset/rollover and DMG-to-DMG
+  communication, with 600/600 verified byte exchanges; another six
+  spacing-probe sessions verified 720/720 bytes.
+- Live BGB serial: BGB as master successfully completed the 120-byte
+  speed sweep. In the reverse direction, all six spaced tests passed
+  720/720, including normal/fast serial and mixed/double CPU speeds.
+  A previous unspaced sweep received an explicit inactive reply at its
+  third fast byte. This is a remaining interoperability limitation,
+  not a reason to alter the emulated serial clock.
+- Infrared: 3,396/3,420 observations agree with SameBoy 1.0.2, including
+  all 3,072 RP register-mask samples. The 24 intentional differences
+  arise from GoodBoy allowing the receiver to fade under prolonged
+  illumination. 60,000 randomized lazy/scalar comparisons and eight
+  edge/long-gap checks passed. These are deterministic model checks,
+  not optical measurements on each physical CGB revision.
+
+See [TESTING.md](TESTING.md) for pinned inputs, completion conditions,
+known discrepancies, integration checks and the distinction between
+oracle scoring and differential regression. No suites are bundled with
+the emulator, and different suites must not be added into one overall
+accuracy percentage.
 
 ## Project
 
 GoodBoy development builds on the original
-[GoodBoy repository](https://github.com/TheDrudgerist/GoodBoy) This README describes
-the extended, clock-phase-based fork with the current host pacing and serial
-link implementation.
+[GoodBoy repository](https://github.com/TheDrudgerist/GoodBoy) and its
+[oppernerd fork](https://github.com/oppernerd/GoodBoy). This README describes
+the extended, clock-phase-based fork with DMG and Game Boy Color
+emulation, host pacing and serial link implementation.
