@@ -4,8 +4,8 @@
 #include "host_codegen.h"
 #include "interrupts.h"
 
-// Scalar reference path: new cross-domain quiet certificates are future
-// work. Coincident edge order is provisional; CPU observations remain
+// Scalar reference path for observation and cross-domain event boundaries.
+// CPU observations remain
 // CPU-relative even when a dot boundary precedes the closing CPU edge.
 template<typename Ppu, typename Observe>
 inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
@@ -50,9 +50,68 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
     return dots;
 }
 
+// The whole CPU-domain interval must have no observable edge. Timer and
+// serial share DIV but fast serial uses a shorter period. Exclude live DMA
+// and pending edges, ACK release, STOP/speed transitions and active transports.
+inline bool cgb_cpu_window_quiet(bool active, uint8_t clocks)
+{
+    return active && clocks >= 2 && cgb_clock.stage == cgb_speed_stage::running &&
+        !link_bgb_connected && !interrupt_cgb_ack_release_edge &&
+        !cgb_vram_dma_running && !cgb_vram_dma_pending_edge && dma_clock_idle() &&
+        clocks <= uint16_t(timer_quiet_through - timer_internal_sysclk) &&
+        serial_cgb_clock_quiet(timer_internal_sysclk, clocks);
+}
+
+// Independent dot-domain work can be compressed only under its own
+// certificate. A live dot receives its original master, CPU and DIV
+// coordinates, including when a normal-speed dot precedes the CPU edge.
+// Newly asserted HDMA pins still retire at that very dot. The CPU must
+// subsequently acknowledge a request before any transfer can observe APU.
+// The two isolated local domains can therefore advance quiet prefixes
+// independently; after_dot may only account time, never inspect guest state.
+template<typename Ppu, typename AfterDot>
+inline uint8_t cgb_advance_quiet_window(uint8_t clocks, Ppu ppu, AfterDot after_dot)
+{
+    const unsigned cpu_shift = cgb_clock.double_speed ? 0 : 1;
+    const unsigned phase = cgb_clock.dot_phase;
+    const unsigned master_count = unsigned(clocks) << cpu_shift;
+    const unsigned dots = (phase + master_count) / 2;
+    const auto master = cgb_clock.master_ticks;
+    const auto cpu = cgb_clock.cpu_edges;
+    const auto dot = cgb_clock.dot_edges;
+    const auto divider = timer_internal_sysclk;
+    const bool ppu_quiet = ppu_try_advance_cgb_quiet_clocks(uint8_t(dots));
+    const unsigned apu_prefix = apu_try_advance_quiet_clocks<true>(uint8_t(dots));
+    unsigned i = 0;
+    if (ppu_quiet)
+        for (; i < apu_prefix; ++i) after_dot();
+    for (; i < dots; ++i)
+    {
+        const unsigned offset = 2 * (i + 1) - phase;
+        const unsigned cpu_offset = offset >> cpu_shift;
+        cgb_clock.master_ticks = master + offset;
+        cgb_clock.dot_phase = 0;
+        cgb_clock.dot_edges = dot + i + 1;
+        cgb_clock.cpu_edges = cpu + cpu_offset;
+        timer_internal_sysclk = uint16_t(divider + cpu_offset);
+        if (!ppu_quiet) ppu();
+        if (i >= apu_prefix) apu_cgb_clock_tick();
+        if (cgb_vram_dma_pending_edge) cgb_vram_dma_dot();
+        after_dot();
+    }
+    cgb_clock.master_ticks = master + master_count;
+    cgb_clock.dot_phase = uint8_t((phase + master_count) & 1);
+    cgb_clock.dot_edges = dot + dots;
+    cgb_clock.cpu_edges = cpu + clocks;
+    timer_internal_sysclk = uint16_t(divider + clocks);
+    return uint8_t(dots);
+}
+
 template<typename Ppu, typename AfterDot>
 GOODBOY_NOINLINE uint8_t cgb_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterDot after_dot)
 {
+    if (cgb_cpu_window_quiet(active, clocks))
+        return cgb_advance_quiet_window(clocks, ppu, after_dot);
     unsigned dots = 0;
     for (unsigned i = 0; i < clocks; ++i)
     {

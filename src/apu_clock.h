@@ -167,7 +167,8 @@ inline void apu_cgb_clock_tick() { apu_clock_tick_model<true>(); }
 // A prefix of a timer/LCD-quiet window may omit APU calls only if
 // no local control, wave, noise or uncertified raw-sample boundary is
 // reached. A certified constant raw sample is just a resampler-coordinate
-// increment. Return zero without modifying state for spans under two T.
+// increment. Return zero without modifying state for spans under two local ticks.
+template<bool Cgb = false>
 inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 {
 	using namespace apu_clock_detail;
@@ -179,6 +180,18 @@ inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 	if (APU_POWER_STATUS)
 	{
 		if (!apu_control_quiet.armed()) return 0;
+        if constexpr (Cgb)
+        {
+            // The CGB prescaler counts dots, not CPU edges. Its terminal
+            // reload observes the absolute dot coordinate and may change LFSR.
+            if (APU_STATUS_NOISE && cgb_noise_countdown)
+            {
+                if (cgb_noise_countdown <= 2) return 0;
+                if (span >= cgb_noise_countdown) span = cgb_noise_countdown - 1;
+            }
+        }
+        else
+        {
 		// Duplicate the eight-bit mask to include a wrapped phase.
 		const unsigned live = (unsigned(noise_live_phases) |
 			(unsigned(noise_live_phases) << 8)) >> (apu_phase + 1);
@@ -189,6 +202,7 @@ inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 			if (span > quiet) span = quiet;
 		}
 
+        }
 		if (wave_counter_quiet)
 		{
 			if (wave_freq_counter <= 2) return 0;
@@ -198,6 +212,9 @@ inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 		else if (wave_clock_pending)
 			return 0;
 
+        if constexpr (Cgb)
+            if (APU_STATUS_NOISE && cgb_noise_countdown)
+                cgb_noise_countdown -= span;
 		apu_phase = (apu_phase + span) & 7;
 	}
 

@@ -2137,6 +2137,31 @@ static void ppu_advance_mode_signals()
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
 static bool ppu_try_advance_drawing_span(uint8_t clocks);
 #endif
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+static inline void ppu_advance_quiet_scan_blank(uint8_t clocks)
+{
+    ppu_total_clocks += clocks;
+    // The scheduler has excluded DMA, serial and CPU observations
+    // inside this window. Sample each odd-dot OAM entry in order,
+    // using the original parser/data-latch path. Once ten entries
+    // have been selected the original parser is already gated off.
+    if (ppu_scanline_dot < ppu_quiet_scan_end && ppu_oam_buffer_count < 10)
+    {
+        const unsigned end = ppu_scanline_dot + clocks;
+        for (ppu_scanline_dot |= 1;
+             ppu_scanline_dot < end && ppu_oam_buffer_count < 10;
+             ppu_scanline_dot += 2)
+            ppu_oam_search_tick();
+        ppu_scanline_dot = end;
+    }
+    else
+        ppu_scanline_dot += clocks;
+#if CORE_TIMING_DEBUG
+    timing_debug.ppu_clocks += clocks;
+    timing_debug.ppu_active_clocks += clocks;
+#endif
+}
+#endif
 bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
@@ -2147,25 +2172,32 @@ bool ppu_try_advance_quiet_clocks(uint8_t clocks)
         // an external observer, a mode change or a new raster event.
         if (ppu_quiet_drawing)
             return ppu_try_advance_drawing_span(clocks);
-        ppu_total_clocks += clocks;
-        // The scheduler has excluded DMA, serial and CPU observations
-        // inside this window. Sample each odd-dot OAM entry in order,
-        // using the original parser/data-latch path. Once ten entries
-        // have been selected the original parser is already gated off.
-        if (ppu_scanline_dot < ppu_quiet_scan_end && ppu_oam_buffer_count < 10)
-        {
-            const unsigned end = ppu_scanline_dot + clocks;
-            for (ppu_scanline_dot |= 1;
-                 ppu_scanline_dot < end && ppu_oam_buffer_count < 10;
-                 ppu_scanline_dot += 2)
-                ppu_oam_search_tick();
-            ppu_scanline_dot = end;
-        }
-        else
-            ppu_scanline_dot += clocks;
+        ppu_advance_quiet_scan_blank(clocks);
+        return true;
+    }
+#endif
+    return false;
+}
+
+// CGB scan and blanking certificates already exclude all raster events.
+// Drawing has master-coordinate-dependent fetch apertures, so do not
+// enter the DMG fused drawing path even in CGB compatibility mode.
+bool ppu_try_advance_cgb_quiet_clocks(uint8_t clocks)
+{
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+    if (!ppu_quiet_drawing && ppu_quiet_span.covers(ppu_scanline_dot, clocks))
+    {
+        ppu_advance_quiet_scan_blank(clocks);
+        return true;
+    }
+    if (!LCDC_ENABLE_LCD && !ppu_pending_window_shift.pending() &&
+        !ppu_quiet_span.quiet(ppu_scanline_dot))
+    {
+        ppu_quiet_span.invalidate();
+        ppu_wx_changed = clocks == 1 && ppu_lcd_registers->wx != ppu_previous_wx;
+        ppu_previous_wx = ppu_lcd_registers->wx;
 #if CORE_TIMING_DEBUG
         timing_debug.ppu_clocks += clocks;
-        timing_debug.ppu_active_clocks += clocks;
 #endif
         return true;
     }
@@ -4687,7 +4719,7 @@ static inline void ppu_retire_shifter_edge(bool write_aperture)
 // SCX/SCY/LCDC and VRAM cannot change within the certified window.
 static inline void ppu_fetcher_advance_bg_nonempty(unsigned clocks)
 {
-    // The CGB scheduler is scalar; no CGB fetch aperture can be pending here.
+    // CGB drawing stays scalar; no CGB fetch aperture can be pending here.
     const unsigned begin = ppu_fetcher_internal_clock;
     if (begin >= 6) return;
     const unsigned end = std::min(begin + clocks, 6u);

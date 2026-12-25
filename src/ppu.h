@@ -86,6 +86,8 @@ void ppu_reset();
 void ppu_advance_clocks();
 // False leaves all state untouched; true advances an entire quiet span.
 bool ppu_try_advance_quiet_clocks(uint8_t clocks);
+// CGB bulk PPU spans exclude the DMG fused drawing path.
+bool ppu_try_advance_cgb_quiet_clocks(uint8_t clocks);
 
 struct cpu_bus_write_plan;
 bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,

@@ -13,6 +13,13 @@ inline bool serial_clock_quiet(uint16_t divider, uint8_t clocks)
     constexpr unsigned period = 1u << serial_divider_bits;
     return unsigned(divider & (period - 1)) + clocks < period;
 }
+// CGB selects a shorter free-running period even when no byte is active.
+extern unsigned serial_cgb_period;
+inline bool serial_cgb_clock_quiet(uint16_t divider, uint8_t clocks)
+{
+    const unsigned period = serial_cgb_period;
+    return unsigned(divider & (period - 1)) + clocks < period;
+}
 // An explicit divider reset can cause a serial edge without a T-clock.
 void serial_on_div_reset(uint16_t previous);
 // Read-only hint: 1..512 T-clocks to the next internal edge, or 0
