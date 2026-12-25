@@ -524,7 +524,9 @@ enum class ppu_debug_source : uint8_t;
 
 // Arbitration metadata (sprite X and OAM index) belongs to the OBJ FIFO,
 // not the LCD output stages. Both stages carry the same compact signals;
-// the enable pins and debug source are sampled only at the second stage.
+// DMG/compatibility enable pins and the debug source are sampled at the
+// second stage. Native CGB captures both mixer-enable pins at the shifter;
+// later LCDC writes must not change the priority of in-flight pixels.
 struct ppu_output_latch_data
 {
 	uint16_t screen_index;
@@ -1002,8 +1004,9 @@ static inline void ppu_resolve_cgb_pixel(const ppu_output_latch_data& pixel)
     const unsigned screen = pixel.screen_index & (ppu_first_pixel_bit - 1);
     const unsigned bg = pixel.signals & 3;
     const unsigned obj = (pixel.signals >> 2) & 3;
-    const bool bg_priority_enabled = (ppu_lcd_registers->control & 1) != 0;
-    const bool obj_enabled = LCDC_SPRITE_ENABLE;
+    // Carry the native mixer inputs from the pixel's own shifter aperture.
+    const bool bg_priority_enabled = (pixel.signals & 0x40) != 0;
+    const bool obj_enabled = (pixel.signals & 0x80) != 0;
     // LCDC.0 is a master PRIORITY gate in native CGB, not a BG blanking gate.
     const bool bg_wins = bg_priority_enabled && bg &&
         ((pixel.attributes & 8) || (pixel.signals & 0x20));
@@ -1092,8 +1095,10 @@ static void ppu_output_latch_tick()
     ppu_output_latch_data pixel;
     if (!ppu_output_latch.take(pixel))
         return;
-    pixel.signals = uint8_t((pixel.signals & 0x3F) |
-        ((ppu_lcd_registers->control & 3) << 6));
+    // Native CGB already sampled these pins at the shifter.
+    if (!cgb_clock.native_mode)
+        pixel.signals = uint8_t((pixel.signals & 0x3F) |
+            ((ppu_lcd_registers->control & 3) << 6));
 #if CORE_RENDER_PPU_DEBUG
     pixel.source = ppu_debug_latch_source;
 #endif
@@ -4260,7 +4265,8 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 		}
 	}
 
-	// Queue a visible pixel without resolving LCDC or palettes yet.
+	// Queue a visible pixel. Native CGB captures the mixer-enable pins here;
+	// palette data is still resolved at the final LCD aperture.
 	if (ppu_shifter_pixel_x == -8)
 		ppu_trace("SHIFT_START");
 
@@ -4274,9 +4280,10 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 		const auto& obj = ppu_sprite_fifo[ppu_pixel_fifo_cursor];
 		ppu_output_latch.capture({
 			ppu_output_screen_index(ppu_lcd_registers->ly, ppu_shifter_pixel_x),
-            background_only ? uint8_t(ppu_pixel_fifo[ppu_pixel_fifo_cursor].color & 3) :
+            uint8_t((background_only ? ppu_pixel_fifo[ppu_pixel_fifo_cursor].color & 3 :
                 ppu_pack_pixel_signals(ppu_pixel_fifo[ppu_pixel_fifo_cursor].color,
-                    obj.color, obj.palette, obj.bg_priority),
+                    obj.color, obj.palette, obj.bg_priority)) |
+                (cgb_clock.native_mode ? (ppu_lcd_registers->control & 3) << 6 : 0)),
             uint8_t((ppu_pixel_fifo[ppu_pixel_fifo_cursor].color >> 2) |
                 (background_only ? 0 : (obj.palette << 4)))
 #if CORE_RENDER_PPU_DEBUG
@@ -4512,7 +4519,8 @@ static inline void ppu_advance_fused_drawing()
     ppu_output_latch_data previous;
     if (ppu_output_latch.take(previous))
     {
-        previous.signals = uint8_t((previous.signals & 0x3f) | enables);
+        if (!cgb_clock.native_mode)
+            previous.signals = uint8_t((previous.signals & 0x3f) | enables);
         ppu_resolve_palette_pixel<true>(previous);
     }
 
@@ -4574,7 +4582,8 @@ static inline void ppu_advance_fused_drawing()
     lcd_palette_sample.capture({uint16_t(screen + Clocks - 2),
         uint8_t((penultimate & 3) | enables), uint8_t(penultimate >> 2)});
     ppu_output_latch.capture({uint16_t(screen + Clocks - 1),
-        uint8_t(final & 3), uint8_t(final >> 2)});
+        uint8_t((final & 3) | (cgb_clock.native_mode ? enables : 0)),
+        uint8_t(final >> 2)});
 
     // Ordinary H edges before XANO's first decode at 167. The span
     // excludes deferred CPU write apertures; each edge samples false.
