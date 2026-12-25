@@ -318,6 +318,13 @@ static uint64_t cgb_palette_release_at = 0;
 static bool cgb_lcd_started_double_speed = false;
 static uint64_t cgb_render_cpu_hold_until = 0;
 static bool cgb_mode0_irq_ready = false;
+// CPU STAT readout and IRQ-source decodes are distinct from the
+// raster counter, OAM parser and renderer. These phases are relative
+// to the oscillator reset on LCDC enable, including across KEY1.
+static bool cgb_mode2_irq_lead = false;
+static uint8_t cgb_stat_line_tail = 0;
+static uint8_t cgb_startup_scx_old = 0;
+static uint64_t cgb_startup_scx_until = 0;
 
 static inline bool cgb_render_cpu_hold()
 {
@@ -1146,6 +1153,9 @@ void ppu_reset()
     cgb_lcd_started_double_speed = false; // boot finishes at normal speed
     cgb_render_cpu_hold_until = 0;
     cgb_mode0_irq_ready = false;
+    cgb_mode2_irq_lead = false;
+    cgb_stat_line_tail = 0;
+    cgb_startup_scx_until = 0;
     dmg_modes.vbl = cgb_boot; // CGB starts on physical scanline 144
     ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
@@ -1269,8 +1279,50 @@ static void ppu_begin_ly_compare()
 	ppu_set_ly_compare_input(ppu_lcd_registers->ly);
 }
 
+// The two raster origins and their raw Mode 3 ownership decodes.
+static constexpr unsigned ppu_startup_line_dots = 452;
+static constexpr unsigned ppu_normal_line_dots = 456;
+static constexpr unsigned ppu_startup_mode3_dot = 78;
+static constexpr unsigned ppu_normal_mode3_dot = 80;
+static unsigned ppu_mode_line_end();
+
+static bool ppu_cgb_terminal_stat_aperture()
+{
+    // At normal speed on an LCD started in double speed, the CPU
+    // mode readout can release on the penultimate pixel's aperture.
+    // Do not release while OBJ/window work can still hold CLKPIPE.
+    if (!dmg_modes.mode3 || ppu_shifter_pixel_x < LCD_PIXELS_WIDTH - 2 ||
+        ppu_fetcher_sprite_active || cgb_window_refill ||
+        ppu_window_select_request.pending() ||
+        (ppu_window_previous_match && LCDC_WINDOW_ENABLE))
+        return false;
+    if (ppu_obj_x_candidates.next_at_or_after(ppu_horizontal.count) <= LCD_PIXELS_WIDTH + 7)
+        for (unsigned i = 0; i < ppu_oam_buffer_count; ++i)
+            if (!ppu_oam_buffer[i].drawn && ppu_oam_buffer[i].x >= ppu_horizontal.count &&
+                ppu_oam_buffer[i].x <= LCD_PIXELS_WIDTH + 7)
+                return false;
+    return true;
+}
+
 uint8_t ppu_read_stat()
 {
+    if (cgb_lcd_started_double_speed && LCDC_ENABLE_LCD)
+    {
+        if (cgb_clock.double_speed)
+        {
+            // The T2-T4 precharge aperture can straddle the raster
+            // boundary. The last line's mode/coincidence readout is
+            // still driven through that aperture, independent of the
+            // comparator used for IRQ generation and the OAM mux.
+            const unsigned end = ppu_mode_line_end();
+            const bool initial_line = end == ppu_startup_line_dots;
+            if (ppu_scanline_dot == end - 1 ||
+                (ppu_scanline_dot == 0 && !initial_line))
+                return (ppu_lcd_registers->status & 0xF8) | 0x80 | cgb_stat_line_tail;
+        }
+        else if (ppu_cgb_terminal_stat_aperture())
+            return (ppu_lcd_registers->status & 0xFC) | 0x80;
+    }
     if (!dmg_modes.mode3 && cgb_render_cpu_hold())
         return (ppu_lcd_registers->status & 0xFC) | 0x83;
     return (ppu_lcd_registers->status & 0xFC) | dmg_modes.read_mode() | 0x80;
@@ -1305,13 +1357,30 @@ static inline ppu_bus_gates ppu_decode_bus_gates()
     const bool vram_write_block = render_owner && ppu_clocks.bus.render_before_dot;
     const bool oam_scan_write_block = dmg_modes.oam_parsing &&
         ppu_clocks.bus.scan_two_dots_ago;
-
-    return {
+    ppu_bus_gates gates{
         render_owner,
         vram_write_block,
         scan_owner || render_owner || dma_active,
         oam_scan_write_block || vram_write_block
     };
+
+    // The first line has no OAM scan, but its CPU read and write
+    // strobes close at different phases. A coincident read still sees
+    // the old OAM driver while a write is already inhibited. The
+    // normal-speed startup VRAM write aperture is open two dots
+    // after the initial raw render pin. DMA ownership still wins.
+    if (ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0 &&
+        !ppu_final_vblank_line && hardware_is_cgb())
+    {
+        if (cgb_clock.double_speed && ppu_scanline_dot == ppu_startup_mode3_dot)
+        {
+            gates.oam_read = dma_active;
+            gates.oam_write = true;
+        }
+        else if (!cgb_clock.double_speed && ppu_scanline_dot == ppu_normal_mode3_dot)
+            gates.vram_write = false;
+    }
+    return gates;
 }
 
 bool ppu_vram_read_blocked()
@@ -1454,10 +1523,6 @@ bool ppu_oam_read_blocked() { return ppu_decode_bus_gates().oam_read; }
 
 // Derived from the same horizontal and vertical ripple-counter edges
 // that schedule VCLK and HRESET in ppu_advance_mode_signals().
-static constexpr unsigned ppu_startup_line_dots = 452;
-static constexpr unsigned ppu_normal_line_dots = 456;
-static constexpr unsigned ppu_startup_mode3_dot = 78;
-static constexpr unsigned ppu_normal_mode3_dot = 80;
 static constexpr unsigned ppu_final_vblank_clear_dot = 5;
 // CGB's retained vertical window enable is sampled at these raster
 // apertures. Use the actual line length on the shortened startup line.
@@ -1476,7 +1541,8 @@ enum ppu_dot_decode : uint8_t
 {
     ppu_dot_mode_edge = 1,
     ppu_dot_vertical_input = 2,
-    ppu_dot_cgb_wy = 4
+    ppu_dot_cgb_wy = 4,
+    ppu_dot_cgb_m2_lead = 8
 };
 
 struct ppu_dot_decode_table
@@ -1489,6 +1555,8 @@ struct ppu_dot_decode_table
         flags[ppu_normal_mode3_dot - 1] |= ppu_dot_mode_edge;
         flags[ppu_startup_line_dots - 3] |= ppu_dot_mode_edge;
         flags[ppu_normal_line_dots - 3] |= ppu_dot_mode_edge;
+        flags[ppu_startup_line_dots - 5] |= ppu_dot_cgb_m2_lead;
+        flags[ppu_normal_line_dots - 5] |= ppu_dot_cgb_m2_lead;
         flags[ppu_startup_line_dots - 2] |= ppu_dot_vertical_input;
         flags[ppu_normal_line_dots - 2] |= ppu_dot_vertical_input;
         flags[ppu_cgb_wy_frame_start_dot] |= ppu_dot_cgb_wy;
@@ -1799,8 +1867,20 @@ static void ppu_advance_mode_signals()
         // render forces address bit 1 high (tile/attribute pair).
         ppu_clocks.bus.render_pair = 0x9E;
     }
+    // After switching a running double-speed-started LCD to normal
+    // speed, the M2 IRQ source leads the raw VCLK edge by two dots.
+    // Hold that source through VCLK; never rephase the actual raster.
+    if (cgb_lcd_started_double_speed && !cgb_clock.double_speed &&
+        !dmg_modes.mode1 && dot == line_end - 4)
+    {
+        cgb_mode2_irq_lead = true;
+        changed = true;
+    }
     if (dot == line_end - 2)
     {
+        if (cgb_lcd_started_double_speed)
+            cgb_stat_line_tail = (ppu_lcd_registers->status & 4) | uint8_t(dmg_modes.mode1);
+        cgb_mode2_irq_lead = false;
         // VCLK clocks the vertical ripple chain. XYVO decodes v4 & v7.
         // LY's CPU-visible wrap and this raw counter have different phases.
         const uint8_t next_vertical = ppu_mode_next_vertical();
@@ -2031,7 +2111,8 @@ void ppu_advance_clocks()
     // The local mode pins can change on a queued edge or one of
     // these horizontal decodes. Between them there is no event-bank
     // countdown or VCLK/HRESET/XYMU transition to process.
-    if (dmg_modes.events.any_pending() || (dot_decode & ppu_dot_mode_edge))
+    if (dmg_modes.events.any_pending() || (dot_decode & ppu_dot_mode_edge) ||
+        ((dot_decode & ppu_dot_cgb_m2_lead) && cgb_lcd_started_double_speed && !cgb_clock.double_speed))
         ppu_advance_mode_signals();
 
     // The gated horizontal comparison observes the previously
@@ -2086,7 +2167,15 @@ void ppu_advance_clocks()
 		}
 	}
 	else if (ppu_mode == LCDS_MODE_3_DRAWING)
-	{
+    {
+        // CGB's shortened first line can observe the zero fine-scroll
+        // match before the initial FIFO fill. Retain the match (not
+        // the complete SCX register); an unmatched counter continues
+        // to observe live SCX during the ordinary discard sequence.
+        if (ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0 &&
+            ppu_scanline_dot == ppu_normal_mode3_dot + 1 &&
+            hardware_is_cgb() && (ppu_lcd_registers->scx & 7) == 0)
+            ppu_scx_discard_pending = false;
 		ppu_fetcher_tick();
 		ppu_shifter_tick();
 
@@ -2272,6 +2361,9 @@ void ppu_advance_clocks()
             ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0 &&
             hardware_is_cgb())
             quiet_end = startup_wy_dot;
+        if (!quiet_scan && cgb_lcd_started_double_speed && !cgb_clock.double_speed &&
+            ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0)
+            quiet_end = std::min(quiet_end, ppu_startup_line_dots - 5);
         ppu_quiet_span.arm(quiet_end);
         // H resets, bus changes and register writes are handled by the
         // existing outer certificate. Never retain an inner certificate
@@ -2317,7 +2409,7 @@ void ppu_check_stat_signal()
             dmg_modes.events.cancel(ppu_mode_event::cgb_mode0_irq);
     }
     if (dmg_modes.mode1) sources |= 0x10;
-    if (dmg_modes.oam_irq_pin()) sources |= 0x20;
+    if (dmg_modes.oam_irq_pin() || cgb_mode2_irq_lead) sources |= 0x20;
 
 	if (ppu_lyc_irq_source() || cgb_lyc_irq.retains_high())
 		sources |= 0x40;
@@ -2571,6 +2663,20 @@ static void ppu_cgb_observe_stat_irq_enable(uint8_t value)
     }
 }
 
+// First-line low SCX data reaches the fine comparator after storage.
+// Retain the preceding input briefly; the late post-increment
+// comparator below still observes the newly stored bits.
+static void ppu_cgb_observe_startup_scx(uint8_t value)
+{
+    if ((value ^ ppu_lcd_registers->scx) & 7)
+    {
+        cgb_startup_scx_old = ppu_lcd_registers->scx & 7;
+        // Observed before the committing PPU step: retain through
+        // that step and the next two local oscillator edges.
+        cgb_startup_scx_until = ppu_total_clocks + 3;
+    }
+}
+
 // LCD register sampling policy. The CPU executes the returned events;
 // it does not need to know why the PPU observes these phases.
 bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
@@ -2619,6 +2725,16 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 		addr != 0xFF4A && addr != 0xFF4B)
 		return false;
     const uint8_t lcdc_change = ppu_lcd_registers->control ^ value;
+    if (addr == 0xFF43 && ppu_first_frame_after_lcd_enable &&
+        ppu_lcd_registers->ly == 0 && !ppu_final_vblank_line &&
+        LCDC_ENABLE_LCD && hardware_is_cgb())
+    {
+        plan = cpu_bus_write_plan::transition(
+            cpu_bus_write_event::at({ 3, clock_phase::after_timer },
+                { value, ppu_cgb_observe_startup_scx }),
+            cpu_bus_write_event::at({ 3 }, value));
+        return true;
+    }
     // DMG XOFO enables the sampled PYCO/NUNU match before NOPA's next
     // evaluation. CGB retains the ordinary T3 write aperture, so a late
     // rising enable cannot retroactively qualify the preceding H edge.
@@ -2804,6 +2920,9 @@ void ppu_on_lcd_control_write(const uint8_t value)
     cgb_palette_release_at = 0;
     cgb_render_cpu_hold_until = 0;
     cgb_mode0_irq_ready = false;
+    cgb_mode2_irq_lead = false;
+    cgb_stat_line_tail = 0;
+    cgb_startup_scx_until = 0;
     cgb_lcd_started_double_speed = false;
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
@@ -3767,7 +3886,11 @@ static void ppu_shifter_tick_impl(bool write_aperture)
     if (!background_only && ppu_scx_discard_pending &&
         (!ppu_fetcher_window_pixels || ppu_window_terminal_latch))
     {
-        if (ppu_fine_count == (ppu_lcd_registers->scx & 7))
+        unsigned early_scx = ppu_lcd_registers->scx & 7;
+        if (cgb_startup_scx_until && cgb_startup_scx_until >= ppu_total_clocks &&
+            ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0) [[unlikely]]
+            early_scx = cgb_startup_scx_old;
+        if (ppu_fine_count == early_scx)
         {
             // The match opens the horizontal clock gate.
             ppu_scx_discard_pending = false;
