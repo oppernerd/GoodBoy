@@ -55,6 +55,9 @@ namespace apu_clock_detail
 	extern bool wave_counter_quiet;
 
 	void apu_tick_control_transition(uint16_t divider_key);
+	void apu_tick_cgb_control_transition(uint16_t divider_key);
+	void apu_tick_cgb_noise();
+	extern uint8_t cgb_noise_countdown;
 	void apu_tick_raw_sample();
 	inline void apu_advance_raw_quiet(unsigned samples)
 	{
@@ -89,6 +92,7 @@ namespace apu_clock_detail
 			apu_tick_noise_live(old_restart);
 	}
 
+	template<bool Cgb = false>
 	inline void apu_tick_channels(bool old_noise_restart)
 	{
 		if (wave_counter_quiet)
@@ -102,11 +106,17 @@ namespace apu_clock_detail
 		else if (wave_clock_pending)
 			apu_tick_wave_ram();
 
-		apu_tick_noise(old_noise_restart);
+		if constexpr (Cgb)
+		{
+			if (APU_STATUS_NOISE && cgb_noise_countdown && !--cgb_noise_countdown)
+				apu_tick_cgb_noise();
+		}
+		else apu_tick_noise(old_noise_restart);
 	}
 }
 
-inline void apu_clock_tick()
+template<bool Cgb>
+inline void apu_clock_tick_model()
 {
 	using namespace apu_clock_detail;
 #if CORE_TIMING_DEBUG
@@ -124,8 +134,10 @@ inline void apu_clock_tick()
 		{
 			apu_phase = apu_counter3::next(apu_phase);
 			// All restart FFs are low while the certificate holds.
-			apu_tick_channels(false);
+			apu_tick_channels<Cgb>(false);
 		}
+		else if constexpr (Cgb)
+            apu_tick_cgb_control_transition(uint16_t((timer_internal_sysclk & cgb_clock.apu_div_mask() ? 0x1000 : 0) | 1));
 		else
             apu_tick_control_transition(uint16_t((timer_internal_sysclk & cgb_clock.apu_div_mask() ? 0x1000 : 0) | 1));
 	}
@@ -141,6 +153,9 @@ inline void apu_clock_tick()
 			apu_tick_raw_sample();
 	}
 }
+
+inline void apu_clock_tick() { apu_clock_tick_model<false>(); }
+inline void apu_cgb_clock_tick() { apu_clock_tick_model<true>(); }
 
 // A prefix of a timer/LCD-quiet window may omit APU calls only if
 // no local control, wave, noise or uncertified raw-sample boundary is

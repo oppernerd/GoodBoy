@@ -17,7 +17,7 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
         if (cgb_clock.master_edge())
         {
             ++dots;
-            if (active) { ppu(); apu_clock_tick(); if (cgb_vram_dma_running || cgb_vram_dma_pending_edge) cgb_vram_dma_dot(); }
+            if (active) { ppu(); apu_cgb_clock_tick(); if (cgb_vram_dma_running || cgb_vram_dma_pending_edge) cgb_vram_dma_dot(); }
             if (active && link_bgb_connected) link_bgb_tick();
         }
 
@@ -35,7 +35,7 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
     observe(clock_phase::after_timer);
     if (active && dot) ppu();
     observe(clock_phase::after_ppu);
-    if (active && dot) apu_clock_tick();
+    if (active && dot) apu_cgb_clock_tick();
     observe(clock_phase::after_apu);
     const bool overlapping_dma = dma_active && cgb_vram_dma_running;
     if (cpu_enabled) dma_advance_clocks();

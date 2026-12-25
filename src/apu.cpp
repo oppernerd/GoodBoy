@@ -313,6 +313,11 @@ uint8_t wave_table[16] = {
 
 noise_clock_pipeline apu_clock_detail::noise_clock;
 uint8_t noise_length_counter = 0;
+uint8_t apu_clock_detail::cgb_noise_countdown = 0;
+static uint8_t cgb_noise_reload_extra = 0;
+static uint16_t cgb_noise_ripple = 0;
+static bool cgb_noise_just_reloaded = false;
+static uint64_t cgb_noise_reload_dot = 0;
 uint16_t noise_prng = 0; // non-inverted DMG storage (HEZU is bit 0)
 uint8_t noise_env_volume = 0;
 uint8_t noise_env_counter = 0;
@@ -453,6 +458,8 @@ void apu_reset()
 	sq1_sweep_frequency = 0;
 	sq1_sweep_enabled = false;
 	noise_prng = 0;
+    cgb_noise_countdown = cgb_noise_reload_extra = cgb_noise_ripple = 0;
+    cgb_noise_just_reloaded = false;
 	prev_sampleL = prev_sampleR = 0.f;
 	hpf_capacitorL = hpf_capacitorR = 0.0;
 	memset(apu_dacs, 0, sizeof(apu_dacs));
@@ -581,7 +588,98 @@ static inline analog_run_end apu_flush_analog_run()
 	return {};
 }
 
-// Low-pass filter to attenuate high frequencies.
+// CGB CH4 separates the base divisor from the selected ripple tap.
+// The dot clock, not the CPU clock or the resettable DIV, advances it.
+// This is the CGB-E-like digital timing model. The older CGB
+// PCM readback and NR43 ripple glitches are separate silicon variations.
+static unsigned cgb_noise_period(uint8_t nr43)
+{
+    const unsigned divisor = nr43 & 7;
+    return divisor ? divisor * 8 : 4;
+}
+
+static void cgb_noise_shift(uint8_t nr43)
+{
+    const unsigned feedback = 1 ^ ((noise_prng ^ (noise_prng >> 1)) & 1);
+    noise_prng = (noise_prng >> 1) | (feedback << 14);
+    if (nr43 & 8)
+        noise_prng = (noise_prng & ~(1u << 6)) | (feedback << 6);
+    if (APU_STATUS_NOISE && noise_env_volume)
+        apu_raw_quiet_samples = 0;
+}
+
+void apu_clock_detail::apu_tick_cgb_noise()
+{
+    const uint8_t nr43 = audio_registers->nr4[3];
+    const unsigned old = cgb_noise_ripple;
+    cgb_noise_ripple = (old + 1) & 0x3fff;
+    cgb_noise_countdown = cgb_noise_period(nr43) + cgb_noise_reload_extra;
+    cgb_noise_reload_extra = 0;
+    cgb_noise_just_reloaded = true;
+    cgb_noise_reload_dot = cgb_clock.dot_edges;
+    if (((~old & cgb_noise_ripple) >> (nr43 >> 4)) & 1)
+        cgb_noise_shift(nr43);
+}
+
+// The prescaler reload aperture repeats every four 2 MHz edges.
+static unsigned cgb_noise_alignment()
+{
+    return ((apu_phase + 1) >> 1) & 3;
+}
+
+static void cgb_noise_restart()
+{
+    const unsigned code = NOISE_DIVISOR_CODE;
+    const unsigned align = cgb_noise_alignment();
+    // A restart resets the LFSR, not the ripple-divider residue.
+    // Wait the trigger propagation interval, then align the initial
+    // prescaler load to the local 2 MHz / 1 MHz clock phases.
+    unsigned dots = cgb_noise_period(code) + 8;
+    cgb_noise_reload_extra = 0;
+    if (!code)
+        dots += 2 * (align & 1);
+    else
+    {
+        dots += 2 * ((2 - align) & 3);
+        if (align == 0 || align == 3)
+        {
+            // The divisor-one reload spans two half-period apertures.
+            dots -= code == 1 ? 4 : 8;
+            if (code == 1) cgb_noise_reload_extra = 4;
+        }
+    }
+    // Project the bus-write aperture onto the dot clock. In double
+    // speed the NRx4 strobe requires the following 2 MHz edge.
+    cgb_noise_countdown = dots - (apu_phase & 1) + (cgb_clock.double_speed ? 2 : 0);
+    cgb_noise_just_reloaded = false;
+    noise_prng = 0;
+}
+
+static void cgb_noise_write_polynomial(uint8_t value)
+{
+    const unsigned old = audio_registers->nr4[3] >> 4;
+    const unsigned next = value >> 4;
+    // Later CGB revisions have transient tap coupling at NR43 writes;
+    // it does not alter the retained divider bits themselves.
+    unsigned tap = cgb_noise_ripple;
+    if (tap & (value & 8 ? 0x40 : 0x80))
+        tap |= 0xff;
+    if (tap & 0x1000) tap |= 0x10;
+    audio_registers->nr4[3] = value;
+    // A write in the reload aperture still changes the newly loaded
+    // prescaler period. Outside it, preserve the outstanding countdown.
+    if (cgb_noise_just_reloaded && cgb_clock.dot_edges - cgb_noise_reload_dot < 2)
+    {
+        cgb_noise_countdown = cgb_noise_period(value);
+        if (value & 7)
+            cgb_noise_countdown += 2 * ((2 - cgb_noise_alignment()) & 3);
+        cgb_noise_reload_extra = 0;
+    }
+    // Only a rising selected clock changes the LFSR.
+    if (((tap >> next) & 1) && !((tap >> old) & 1))
+        cgb_noise_shift(value);
+}
+
 static void apu_drive_noise_tap(uint8_t nr43, bool reset)
 {
 	// FEME selects one ripple stage; the two unconnected selections
@@ -1192,16 +1290,20 @@ void apu_on_div12_transition(bool falling)
 }
 
 // Materialize pending channel state before sampling new control inputs.
-GOODBOY_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t divider_key)
+template<bool Cgb>
+static inline void apu_control_transition(uint16_t divider_key)
 {
 	apu_raw_quiet_samples = 0;
-	apu_materialize_silent_noise();
+	if constexpr (!Cgb) apu_materialize_silent_noise();
 	const bool old_noise_restart = (apu_restart_high & 8) != 0;
 	apu_flush_square_clocks(apu_sample_clock);
 	apu_control_quiet.invalidate();
 	// Materialize against the old phase before the control path advances it.
-	apu_materialize_noise_clock();
-	noise_live_phases = 0xff;
+	if constexpr (!Cgb)
+	{
+		apu_materialize_noise_clock();
+		noise_live_phases = 0xff;
+	}
 	wave_counter_quiet = false;
 	apu_tick_trigger_latches();
 	apu_tick_period_latches();
@@ -1210,12 +1312,22 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t div
 		!apu_trigger_sr.pending() && !wave_clock.gyta &&
 		apu_div_latched == !(divider_key & 0x1000))
 		apu_control_quiet.arm(divider_key);
-	apu_tick_channels(old_noise_restart);
+	apu_tick_channels<Cgb>(old_noise_restart);
+}
+
+GOODBOY_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t key)
+{
+    apu_control_transition<false>(key);
+}
+GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_control_transition(uint16_t key)
+{
+    apu_control_transition<true>(key);
 }
 
 void apu_tick()
 {
-	apu_clock_tick();
+	if (hardware_is_cgb()) apu_cgb_clock_tick();
+	else apu_clock_tick();
 }
 
 void apu_shutdown()
@@ -2177,6 +2289,15 @@ static void apu_write_control(unsigned ch, uint8_t value)
 		case 3: apu_clock_noise_length(); break;
 		}
 	}
+	if (ch == 3 && hardware_is_cgb())
+	{
+		if (value & 0x80)
+		{
+			apu_restart_noise();
+			cgb_noise_restart();
+		}
+		return;
+	}
 	const uint8_t mask = uint8_t(1u << ch);
 	// The D7 latch is transparent during the CPU write and reset by start.
 	apu_trigger_write.sample(mask, (value & 0x80) != 0);
@@ -2402,10 +2523,10 @@ void apu_write(uint16_t addr, uint8_t value)
 	{
 		const bool restart = (apu_restart_high & 8) != 0;
 		// GOKO sees the precharged-high CPU bus before the data settles.
-		apu_drive_noise_dac(true);
+		if (!hardware_is_cgb()) apu_drive_noise_dac(true);
 		apu_envelope_write(env4_latch, audio_registers->nr4[2], value,
 			noise_env_counter, noise_env_volume, restart);
-		apu_drive_noise_dac(NOISE_DAC_POWER);
+		if (!hardware_is_cgb()) apu_drive_noise_dac(NOISE_DAC_POWER);
 		if (!NOISE_DAC_POWER)
 			SET_APU_STATUS_NOISE(0);
 		else if (restart && (!NOISE_LENGTH_ENABLE || noise_length_counter))
@@ -2416,9 +2537,14 @@ void apu_write(uint16_t addr, uint8_t value)
 		// GETU opens the NR43 latches while the CPU bus is still
 		// precharged high. The disconnected tap can lower FEME
 		// before the final clock selection becomes visible.
-		apu_drive_noise_register(0xff);
-		audio_registers->nr4[3] = value;
-		apu_drive_noise_register(value);
+		if (hardware_is_cgb())
+            cgb_noise_write_polynomial(value);
+        else
+        {
+            apu_drive_noise_register(0xff);
+            audio_registers->nr4[3] = value;
+            apu_drive_noise_register(value);
+        }
 	}
 	else if (addr == 0xFF23)
 	{
@@ -2481,6 +2607,8 @@ void apu_write(uint16_t addr, uint8_t value)
 			noise_clock = {};
 			noise_clock.prescaler = prescaler;
 			noise_prng = 0;
+            cgb_noise_countdown = cgb_noise_reload_extra = cgb_noise_ripple = 0;
+            cgb_noise_just_reloaded = false;
 
 		}
 		else if (!prev_power_status && new_power_status)
