@@ -224,12 +224,40 @@ struct ppu_clock_latches
 };
 
 static ppu_clock_latches ppu_clocks;
-// CGB's falling LYC IRQ source can outlive the CPU-visible coincidence
-// flag after a normal-speed FF45 write. The release aperture is five
-// LCD dots (ten master-clock ticks), independent of the enabled modes.
-// Zero means no pending release.
-static constexpr uint64_t cgb_lyc_irq_retention_ticks = 10;
-static uint64_t cgb_lyc_irq_release_at = 0;
+// CGB's comparator, CPU-visible ROPO flag and STAT IRQ input have
+// independent apertures. The retained input owns its pending edge;
+// a rising write and a falling write cannot have concurrent deadlines.
+struct ppu_cgb_lyc_irq_latch
+{
+    static constexpr uint64_t write_delay_ticks = 10;
+    static constexpr unsigned write_lookahead_dots = 5;
+    static constexpr unsigned terminal_capture_dots = 1;
+
+    bool source = false;
+    bool target = false;
+    bool captured_match = false;
+    int16_t comparison = 0;
+    uint64_t deadline = 0;
+    bool pending_rise = false;
+
+    bool retains_high() const { return deadline && !pending_rise; }
+    bool awaits_rise() const { return deadline && pending_rise; }
+    void cancel() { deadline = 0; pending_rise = false; }
+    void schedule(uint64_t at, bool rise) { deadline = at; pending_rise = rise; }
+    void reset(bool level, int16_t compare)
+    {
+        source = target = level;
+        captured_match = false;
+        comparison = compare;
+        cancel();
+    }
+};
+static ppu_cgb_lyc_irq_latch cgb_lyc_irq;
+
+static inline bool ppu_lyc_irq_source()
+{
+    return hardware_is_cgb() ? cgb_lyc_irq.source : ppu_clocks.lyc_source;
+}
 
 // CGB's IRQ enable aperture precedes the visible STAT storage latch.
 // The temporary enable bank is valid only between the two T4 events.
@@ -1186,10 +1214,10 @@ void ppu_reset()
 
 	interrupt_drive_stat(false);
 	ppu_clocks.source_pins = 0;
-    cgb_lyc_irq_release_at = 0;
 	ppu_ly_compare_input = ppu_lcd_registers->ly;
 	ppu_clocks.lyc_source = !cgb_boot;
 	ppu_clocks.lyc_comparator = !cgb_boot;
+    cgb_lyc_irq.reset(!cgb_boot, ppu_ly_compare_input);
 	ppu_clocks.comparator_valid = true;
 	ppu_clocks.hclk_reset_phase = ppu_hclk_phase();
 
@@ -1837,14 +1865,16 @@ bool ppu_try_advance_quiet_clocks(uint8_t clocks)
     return false;
 }
 
-// Retire the retained IRQ source after this dot's raw mode edges.
-// A same-dot handover cannot clock a second STAT interrupt. Also call
-// this at line-end exits so no deadline is carried into the next dot.
-static inline void ppu_cgb_retire_lyc_irq_release()
+// Retire the pending IRQ-input edge after this dot's raw mode edges.
+// A coincident handover must observe the combined STAT wire in order;
+// keep the ordinary control path until the deadline has been consumed.
+static inline void ppu_cgb_retire_lyc_irq_edge()
 {
-    if (cgb_lyc_irq_release_at && cgb_clock.master_ticks >= cgb_lyc_irq_release_at) [[unlikely]]
+    if (cgb_lyc_irq.deadline && cgb_clock.master_ticks >= cgb_lyc_irq.deadline) [[unlikely]]
     {
-        cgb_lyc_irq_release_at = 0;
+        if (cgb_lyc_irq.awaits_rise())
+            cgb_lyc_irq.source = cgb_lyc_irq.target;
+        cgb_lyc_irq.cancel();
         ppu_check_stat_signal();
     }
 }
@@ -1957,10 +1987,27 @@ void ppu_advance_clocks()
         // DMG PALO gates the raw V-counter comparison with LCDC.5.
         // SARY uses the same HCLK edge as ROPO, not visible LY.
         // CGB has a separate vertical window-enable sampling aperture.
-        ppu_wy_sample = !hardware_is_cgb() && LCDC_WINDOW_ENABLE &&
+        const bool cgb = hardware_is_cgb();
+        ppu_wy_sample = !cgb && LCDC_WINDOW_ENABLE &&
             ppu_ly_compare_input == ppu_lcd_registers->wy;
 		if (ppu_clocks.comparator_valid)
 		{
+            if (cgb)
+            {
+                if (cgb_lyc_irq.comparison != ppu_ly_compare_input)
+                {
+                    // A natural vertical transition samples the live
+                    // input, including a match captured before FF45
+                    // was overwritten in the terminal aperture.
+                    cgb_lyc_irq.comparison = ppu_ly_compare_input;
+                    cgb_lyc_irq.target = ppu_clocks.lyc_comparator;
+                    cgb_lyc_irq.source = !cgb_lyc_irq.awaits_rise() &&
+                        (cgb_lyc_irq.target || cgb_lyc_irq.captured_match);
+                    cgb_lyc_irq.captured_match = false;
+                }
+                else if (!cgb_lyc_irq.awaits_rise())
+                    cgb_lyc_irq.source = cgb_lyc_irq.target;
+            }
 			ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
             CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
             // ROPO still samples on every HCLK edge. The other STAT
@@ -1971,7 +2018,7 @@ void ppu_advance_clocks()
 #if CORE_RENDER_PPU_DEBUG
             ppu_check_stat_signal();
 #else
-            if (bool(ppu_clocks.source_pins & 0x40) != ppu_clocks.lyc_source ||
+            if (bool(ppu_clocks.source_pins & 0x40) != (cgb ? cgb_lyc_irq.source : ppu_clocks.lyc_source) ||
                 bool(ppu_clocks.source_pins & ppu_stat_irq_enable_pins()) != interrupt_stat_signal)
                 ppu_check_stat_signal();
 #endif
@@ -2079,7 +2126,7 @@ void ppu_advance_clocks()
 
 				ppu_fetcher_window_pixels = false;
 
-				ppu_cgb_retire_lyc_irq_release();
+				ppu_cgb_retire_lyc_irq_edge();
 				return;
 			}
 		}
@@ -2103,7 +2150,7 @@ void ppu_advance_clocks()
 				ppu_fetcher_window_pixels = false;
 			}
 
-			ppu_cgb_retire_lyc_irq_release();
+			ppu_cgb_retire_lyc_irq_edge();
 			return;
 		}
 	}
@@ -2174,12 +2221,12 @@ void ppu_advance_clocks()
 				ppu_begin_ly_compare();
 			}
 
-			ppu_cgb_retire_lyc_irq_release();
+			ppu_cgb_retire_lyc_irq_edge();
 			return;
 		}
 	}
 
-    ppu_cgb_retire_lyc_irq_release();
+    ppu_cgb_retire_lyc_irq_edge();
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
     // Certify only after the actual HCLK sampling edge. Raw bus and
     // mode control stages must be settled. Mode 2 retains its own data
@@ -2200,7 +2247,7 @@ void ppu_advance_clocks()
         !dmg_modes.mode1 && !dmg_modes.oam_parsing;
     // A pending coincidence release is itself a scheduled STAT edge.
     // Keep the ordinary control path until that aperture closes.
-    if (!cgb_lyc_irq_release_at && (quiet_scan || quiet_blank || quiet_draw) &&
+    if (!cgb_lyc_irq.deadline && (quiet_scan || quiet_blank || quiet_draw) &&
         ppu_hclk_phase() == ppu_clocks.hclk_reset_phase &&
         !dmg_modes.events.any_pending() && dmg_modes.mode3 == quiet_draw &&
         ppu_clocks.bus.render_before_dot == quiet_draw &&
@@ -2215,7 +2262,7 @@ void ppu_advance_clocks()
         ppu_wy_before_hclk == ppu_window_y_triggered &&
         ppu_clocks.comparator_valid &&
         ppu_clocks.lyc_source == ppu_clocks.lyc_comparator &&
-        bool(ppu_clocks.source_pins & 0x40) == ppu_clocks.lyc_source &&
+        bool(ppu_clocks.source_pins & 0x40) == ppu_lyc_irq_source() &&
         bool(ppu_clocks.source_pins & ppu_lcd_registers->status) == interrupt_stat_signal)
     {
         ppu_quiet_drawing = quiet_draw;
@@ -2272,7 +2319,7 @@ void ppu_check_stat_signal()
     if (dmg_modes.mode1) sources |= 0x10;
     if (dmg_modes.oam_irq_pin()) sources |= 0x20;
 
-	if (ppu_clocks.lyc_source || cgb_lyc_irq_release_at)
+	if (ppu_lyc_irq_source() || cgb_lyc_irq.retains_high())
 		sources |= 0x40;
 
 	// suko: four independently produced source pins ANDed with their
@@ -2301,17 +2348,87 @@ void ppu_check_stat_signal()
 	interrupt_drive_stat(current);
 }
 
+// Project the IRQ comparator input across the write aperture, not
+// CPU-visible LY/STAT. The last VBlank line has its short 153->0
+// compare interval and then retains zero through the next line.
+static void ppu_cgb_lyc_write_irq(uint8_t value)
+{
+    const int old = ppu_lcd_registers->lyc;
+    const int current = cgb_lyc_irq.comparison;
+    unsigned distance = ppu_normal_line_dots;
+    int next = current;
+    if (ppu_final_vblank_line)
+    {
+        constexpr unsigned zero_compare_sample = 8;
+        if (ppu_scanline_dot < zero_compare_sample)
+        {
+            distance = zero_compare_sample - ppu_scanline_dot;
+            next = 0;
+        }
+    }
+    else
+    {
+        const unsigned end = ppu_mode_line_end();
+        distance = end - ppu_scanline_dot;
+        next = uint8_t(ppu_lcd_registers->ly + 1);
+    }
+    const bool transition = next != current &&
+        distance <= ppu_cgb_lyc_irq_latch::write_lookahead_dots;
+    const bool terminal = transition &&
+        distance <= ppu_cgb_lyc_irq_latch::terminal_capture_dots;
+    const bool old_match = old == current;
+    const bool match = value == (transition ? next : current);
+
+    // In the last part of the comparator aperture an already selected
+    // incoming match cannot be withdrawn by the register write.
+    if (terminal && old == next)
+        cgb_lyc_irq.captured_match = true;
+
+    // Earlier simultaneous increments of LY and LYC hold the source
+    // across the HCLK transition; the register readback still changes.
+    if (transition && !terminal && old_match && value == next)
+    {
+        cgb_lyc_irq.target = true;
+        if (cgb_lyc_irq.awaits_rise()) cgb_lyc_irq.cancel();
+        return;
+    }
+
+    // M1 can already own the combined line. Only its terminal release
+    // permits a fresh write pulse while the old mode source is high.
+    const bool vblank_release = ppu_final_vblank_line &&
+        ppu_scanline_dot == ppu_normal_line_dots - 1;
+    const bool m1_owns = (ppu_stat_irq_enable_pins() & 0x10) &&
+        dmg_modes.mode1 && !vblank_release;
+    const bool write_rise = match && (!old_match || terminal) && !m1_owns;
+
+    cgb_lyc_irq.target = match;
+    if (cgb_lyc_irq.awaits_rise()) cgb_lyc_irq.cancel();
+    if (match)
+    {
+        cgb_lyc_irq.cancel();
+        if (write_rise)
+        {
+            if (terminal)
+                cgb_lyc_irq.source = false;
+
+            // At NS, FF45-induced assertion has its own five-dot
+            // propagation window. DS ordinarily samples on HCLK,
+            // but terminal/mode handoffs retire after the raw pins.
+            if (!cgb_clock.double_speed || terminal || vblank_release)
+                cgb_lyc_irq.schedule(cgb_clock.master_ticks +
+                    (cgb_clock.double_speed ? 2 : ppu_cgb_lyc_irq_latch::write_delay_ticks), true);
+        }
+    }
+    else if (!cgb_clock.double_speed && cgb_lyc_irq.source && old_match)
+        cgb_lyc_irq.schedule(cgb_clock.master_ticks +
+            ppu_cgb_lyc_irq_latch::write_delay_ticks, false);
+}
+
 void ppu_on_lyc_write(const uint8_t value)
 {
-    if (hardware_is_cgb() && !cgb_clock.double_speed && LCDC_ENABLE_LCD)
-    {
-        // Only a write breaking an asserted comparison starts the
-        // retention interval. A restored match cancels the release.
-        if (value == ppu_ly_compare_input)
-            cgb_lyc_irq_release_at = 0;
-        else if (ppu_clocks.lyc_source && ppu_clocks.lyc_comparator)
-            cgb_lyc_irq_release_at = cgb_clock.master_ticks + cgb_lyc_irq_retention_ticks;
-    }
+    if (hardware_is_cgb() && LCDC_ENABLE_LCD && value != ppu_lcd_registers->lyc)
+        ppu_cgb_lyc_write_irq(value);
+
 	ppu_lcd_registers->lyc = value;
 
 	if (LCDC_ENABLE_LCD)
@@ -2683,7 +2800,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	dmg_modes = {};
 	ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
-    cgb_lyc_irq_release_at = 0;
+    cgb_lyc_irq.reset(ppu_clocks.lyc_source, ppu_ly_compare_input);
     cgb_palette_release_at = 0;
     cgb_render_cpu_hold_until = 0;
     cgb_mode0_irq_ready = false;
@@ -2730,6 +2847,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
         ppu_window_y_triggered = LCDC_WINDOW_ENABLE && ppu_lcd_registers->wy == 0;
     // Initial hclk edge is coincident with the quantized LCD enable boundary.
     ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
+    cgb_lyc_irq.reset(ppu_clocks.lyc_comparator, ppu_ly_compare_input);
     CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
     ppu_check_stat_signal();
 }
