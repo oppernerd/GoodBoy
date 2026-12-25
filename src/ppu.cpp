@@ -324,8 +324,11 @@ static bool cgb_mode0_irq_ready = false;
 // to the oscillator reset on LCDC enable, including across KEY1.
 static bool cgb_mode2_irq_lead = false;
 static uint8_t cgb_stat_line_tail = 0;
-static uint8_t cgb_startup_scx_old = 0;
-static uint64_t cgb_startup_scx_until = 0;
+// A short-lived fine-comparator input, independent of SCX storage
+// and of the tile-map address input. The first-line retention and
+// double-speed write forwarding use the same local-clock aperture.
+static uint8_t cgb_fine_scx_value = 0;
+static uint64_t cgb_fine_scx_until = 0;
 
 static inline bool cgb_render_cpu_hold()
 {
@@ -1161,7 +1164,7 @@ void ppu_reset()
     cgb_mode0_irq_ready = false;
     cgb_mode2_irq_lead = false;
     cgb_stat_line_tail = 0;
-    cgb_startup_scx_until = 0;
+    cgb_fine_scx_until = 0;
     dmg_modes.vbl = cgb_boot; // CGB starts on physical scanline 144
     ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
@@ -2740,11 +2743,19 @@ static void ppu_cgb_observe_startup_scx(uint8_t value)
 {
     if ((value ^ ppu_lcd_registers->scx) & 7)
     {
-        cgb_startup_scx_old = ppu_lcd_registers->scx & 7;
+        cgb_fine_scx_value = ppu_lcd_registers->scx & 7;
         // Observed before the committing PPU step: retain through
         // that step and the next two local oscillator edges.
-        cgb_startup_scx_until = ppu_total_clocks + 3;
+        cgb_fine_scx_until = ppu_total_clocks + 3;
     }
+}
+
+// Double-speed CPU write bus low SCX bits can be visible at the
+// fine-match aperture before the full register storage commit.
+static void ppu_cgb_observe_fine_scx(uint8_t value)
+{
+    cgb_fine_scx_value = value & 7;
+    cgb_fine_scx_until = ppu_total_clocks + 1;
 }
 
 // LCD register sampling policy. The CPU executes the returned events;
@@ -2802,6 +2813,15 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
         plan = cpu_bus_write_plan::transition(
             cpu_bus_write_event::at({ 3, clock_phase::after_timer },
                 { value, ppu_cgb_observe_startup_scx }),
+            cpu_bus_write_event::at({ 3 }, value));
+        return true;
+    }
+    if (addr == 0xFF43 && cgb_clock.double_speed && hardware_is_cgb() &&
+        LCDC_ENABLE_LCD && LCDS_PPU_MODE == LCDS_MODE_3_DRAWING && ppu_scx_discard_pending)
+    {
+        plan = cpu_bus_write_plan::transition(
+            cpu_bus_write_event::at({ 2, clock_phase::after_timer },
+                { value, ppu_cgb_observe_fine_scx }),
             cpu_bus_write_event::at({ 3 }, value));
         return true;
     }
@@ -2992,7 +3012,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
     cgb_mode0_irq_ready = false;
     cgb_mode2_irq_lead = false;
     cgb_stat_line_tail = 0;
-    cgb_startup_scx_until = 0;
+    cgb_fine_scx_until = 0;
     cgb_lcd_started_double_speed = false;
     dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;
     ppu_scanline_dot = 0;
@@ -3958,9 +3978,8 @@ static void ppu_shifter_tick_impl(bool write_aperture)
         (!ppu_fetcher_window_pixels || ppu_window_terminal_latch))
     {
         unsigned early_scx = ppu_lcd_registers->scx & 7;
-        if (cgb_startup_scx_until && cgb_startup_scx_until >= ppu_total_clocks &&
-            ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0) [[unlikely]]
-            early_scx = cgb_startup_scx_old;
+        if (cgb_fine_scx_until && cgb_fine_scx_until >= ppu_total_clocks) [[unlikely]]
+            early_scx = cgb_fine_scx_value;
         if (ppu_fine_count == early_scx)
         {
             // The match opens the horizontal clock gate.
