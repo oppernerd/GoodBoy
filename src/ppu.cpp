@@ -1524,6 +1524,26 @@ static inline ppu_bus_gates ppu_decode_bus_gates()
         }
         if (render_owner && ppu_clocks.bus.scan_before_dot)
             gates.oam_write = true;
+
+        // With a double-speed-started LCD, early CGB revisions enable OAM
+        // read driver through the first line-boundary sample. Writes
+        // remain isolated independently. Later revisions close it
+        // before that sample.
+        if (cgb_clock.double_speed && cgb_lcd_started_double_speed &&
+            current_hardware_model <= hardware_model::cgb_c &&
+            dmg_modes.oam_parsing && ppu_scanline_dot == 0)
+            gates.oam_read = render_owner || dma_active;
+
+        // The CPU's OAM strobes observe the retained Mode 3 aperture
+        // even after the renderer has released its raw ownership.
+        // On D/E the read driver also retains the normal-speed release
+        // dot, independently of the already available write driver.
+        if (cgb_render_cpu_hold())
+            gates.oam_read = gates.oam_write = true;
+        else if (!cgb_clock.double_speed &&
+            current_hardware_model >= hardware_model::cgb_d &&
+            ppu_clocks.bus.release_read_latched)
+            gates.oam_read = true;
     }
 
     // At normal CGB speed the VRAM write strobe spans the renderer's

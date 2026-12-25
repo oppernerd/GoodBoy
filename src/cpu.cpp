@@ -181,8 +181,9 @@ static inline uint8_t cpu_execute_read_mcycle(
     // access. Retain that observation through T4. At normal speed the
     // aperture opens at T2; at double speed it opens on the final T-clock.
     // The final sample still handles opening gates and bus conflicts.
+    // Compatibility mode uses the same physical CGB VRAM read driver.
     if (kind == cpu_bus_read_kind::data && addr >= 0x8000 && addr < 0xA000 &&
-        cgb_clock.native_mode) [[unlikely]]
+        hardware_is_cgb()) [[unlikely]]
     {
         bool early_available = false;
         uint8_t early = 0;
