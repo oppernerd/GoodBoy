@@ -10,6 +10,11 @@
 #include "timer.h"
 #include "interrupts.h"
 #include "debug_log.h"
+#include "dma.h"
+#include "serial.h"
+#include "link_bgb.h"
+#include "host_codegen.h"
+#include <algorithm>
 
 #include <stdio.h>
 #include <assert.h>
@@ -473,7 +478,42 @@ static void cpu_finish_instruction()
     cpu_dma_retiring_prefetch = false;
 }
 
-void cpu_tick()
+// The CPU has no bus observations once YNKW is asserted. Only the
+// M-clock wake sample remains. If the enabled IF pins cannot change,
+// all complete M-cycles in this prefix are indistinguishable as CPU
+// operations. The ordinary peripheral scheduler still clocks each live
+// local event and retains the original clock-domain coordinates.
+static GOODBOY_NOINLINE bool cpu_try_halt_quiet(uint32_t dot_budget)
+{
+    if (dot_budget <= 4 || cpu_pending_interrupt_pins() ||
+        link_bgb_connected || !dma_clock_idle())
+        return false;
+
+    const bool cgb = hardware_is_cgb();
+    if (cgb && (cgb_clock.cpu_held() || interrupt_cgb_ack_release_edge ||
+        cgb_vram_dma_request || cgb_vram_dma_running || cgb_vram_dma_pending_edge))
+        return false;
+
+    const unsigned shift = unsigned(cgb && cgb_clock.double_speed);
+    // Observe the next host/input/test boundary in the original M-cycle.
+    // In particular a joypad edge delivered by core_on_frame may wake DMG
+    // at its T4 sample, so never include the boundary in a quiet span.
+    unsigned span = std::min(dot_budget - 1, 252u) << shift;
+    const unsigned ppu_dots = ppu_halt_quiet_dots();
+    span = std::min(span, ppu_dots << shift);
+    const uint16_t div = timer_internal_sysclk;
+    span = std::min(span, unsigned(uint16_t(timer_quiet_through - div)));
+    const unsigned period = cgb ? serial_cgb_period : (1u << serial_divider_bits);
+    // Even an inactive serial port has a physical divider latch.
+    span = std::min(span, period - 1 - unsigned(div & (period - 1)));
+    // The existing window ABI is eight-bit; always return on an M edge.
+    span = std::min(span, 252u) & ~3u;
+    if (span < (cgb ? 4u : 8u)) return false;
+    core_advance_cpu_clocks(uint8_t(span));
+    return true;
+}
+
+void cpu_tick(uint32_t halt_dot_budget)
 {
     if (cgb_vram_dma_pending_edge && cpu_halt_count == 0) [[unlikely]]
         cgb_vram_dma_capture_request();
@@ -505,7 +545,11 @@ void cpu_tick()
             wake = early_request;
         }
         else
+        {
+            if (halt_dot_budget && cpu_try_halt_quiet(halt_dot_budget))
+                return;
             wake = cpu_sample_halt_wake(cpu_machine_cycle_clocks);
+        }
         cpu_halt_decode_pending.clear();
         if (wake)
         {

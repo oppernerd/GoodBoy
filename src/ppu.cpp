@@ -2162,6 +2162,15 @@ static inline void ppu_advance_quiet_scan_blank(uint8_t clocks)
 #endif
 }
 #endif
+uint16_t ppu_halt_quiet_dots()
+{
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+    if (!ppu_quiet_drawing)
+        return ppu_quiet_span.remaining(ppu_scanline_dot);
+#endif
+    return 0;
+}
+
 bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE

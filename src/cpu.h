@@ -69,7 +69,9 @@ extern gb_cpu_registers cpu_registers;
 
 void cpu_start_debug();
 void cpu_reset();
-void cpu_tick();
+// A nonzero budget is the distance (in LCD dots) to the next caller
+// observation. HALT may batch complete M-cycles strictly before it.
+void cpu_tick(uint32_t halt_dot_budget = 0);
 bool cpu_fetch();
 bool cpu_execute();
 void cpu_wake_from_stop();

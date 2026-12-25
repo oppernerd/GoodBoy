@@ -718,7 +718,7 @@ bool core_iterate()
                 break;
             continue;
         }
-        cpu_tick();
+        cpu_tick(uint32_t(host_frame_pacer::clocks_per_frame - frame_clock_counter));
     }
     return !core_quitting();
 }

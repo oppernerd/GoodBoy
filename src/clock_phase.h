@@ -414,6 +414,7 @@ public:
     {
         return now < end && count <= end - now;
     }
+    Clock remaining(Clock now) const { return now < end ? Clock(end - now) : Clock(0); }
     void arm(Clock exclusive_end) { end = exclusive_end; }
     void invalidate() { end = 0; }
 };
