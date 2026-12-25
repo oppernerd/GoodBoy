@@ -121,7 +121,7 @@ static inline void timer_drive_input(bool previous, bool current)
 		timer_tick_tima();
 }
 
-void timer_check_clock_edges(const uint16_t prev_sysclk)
+void timer_check_clock_edges(const uint16_t prev_sysclk, bool natural = false)
 {
 	// Expose the upper eight bits of the internal divider.
 	timer_registers->timer_div = timer_internal_sysclk >> 8;
@@ -129,7 +129,7 @@ void timer_check_clock_edges(const uint16_t prev_sysclk)
 	// Both polarities of DIV12 feed BARA; its own APU phase
 	// determines when the new level is actually sampled.
 	if ((prev_sysclk ^ timer_internal_sysclk) & cgb_clock.apu_div_mask())
-        apu_on_div12_transition((prev_sysclk & cgb_clock.apu_div_mask()) != 0);
+        apu_on_div12_transition((prev_sysclk & cgb_clock.apu_div_mask()) != 0, natural);
 
 	const uint8_t tac = timer_registers->timer_tac;
 	timer_drive_input(timer_get_input_signal(prev_sysclk, tac),
@@ -153,7 +153,7 @@ static inline void timer_tick()
     timer_internal_sysclk = clock_ripple_counter<16>::next(prev_sysclk);
 
     if (!(timer_internal_sysclk & timer_fastest_divider::mask))
-        timer_check_clock_edges(prev_sysclk);
+        timer_check_clock_edges(prev_sysclk, true);
 
     timer_rearm_deadline();
 }
@@ -186,6 +186,13 @@ void timer_on_cgb_speed_switch_reset()
     const uint16_t prev_sysclk = timer_internal_sysclk;
     timer_internal_sysclk &= 3;
     timer_check_clock_edges(prev_sysclk);
+
+    // Capture the old-speed APU tap across the observed two-T reset
+    // aperture. This is a local input projection, not a change to DIV,
+    // the CPU hold, or the timer/serial clock domains.
+    const uint16_t apu_mask = cgb_clock.apu_div_mask();
+    apu_on_cgb_speed_switch_div_reset((prev_sysclk | uint16_t(prev_sysclk + 2)) & apu_mask);
+
 
     // The ordinary reset already counted a previously high enabled tap.
     // Count only a rising boundary captured within the wider aperture.

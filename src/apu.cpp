@@ -50,6 +50,9 @@ static uint8_t apu_restart_high = 0;
 // BARA samples inverted DIV12. CARU, BYLU and the envelope clock FFs
 // constitute the three-bit low-frequency ripple clock.
 static bool apu_div_latched = false;
+// On a coincident CGB double-speed divider/BARA edge, the newly
+// falling input settles after BARA has sampled the old high level.
+static bool cgb_apu_div_sample_hold = false;
 static uint8_t apu_frame_ripple = 0;
 struct apu_envelope_latch
 {
@@ -129,6 +132,7 @@ static void apu_reset_trigger_latches()
 	apu_control_quiet.invalidate();
 	apu_phase = 0;
 	apu_div_latched = false;
+    cgb_apu_div_sample_hold = false;
 	apu_frame_ripple = 0;
 	env1_latch = env2_latch = env4_latch = {};
 	sweep_tick_latch = false;
@@ -1348,20 +1352,44 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_raw_sample()
     apu_tick_raw_sample_model<true>();
 }
 
-void apu_on_div12_transition(bool falling)
+void apu_on_div12_transition(bool falling, bool natural)
 {
     // At CGB double speed a DIV tap can rise and be reset by a CPU
     // write between two BARA samples. Retain the observed falling
     // edge for the next local frame-sequencer sample, even when the
     // previous sampled level was already low. The DMG path is unchanged.
     if (falling && cgb_clock.double_speed && APU_POWER_STATUS)
+    {
         apu_div_latched = false;
+        // The timer is evaluated before the APU at a coincident dot.
+        // On a natural fall, BARA still observes the old inverted level
+        // if that dot closes its sampling aperture. A CPU DIV write can
+        // instead retain a pulse between samples; do not defer that path.
+        if (natural && !cgb_clock.dot_phase && (apu_phase & 1))
+            cgb_apu_div_sample_hold = true;
+    }
 
 	// The frame ripple still clocks at its local sampling edge.
 	// On DMG, an odd APU phase retains the old divider sample until
 	// the following even phase.
 	apu_raw_quiet_samples = 0;
 	apu_control_quiet.invalidate();
+}
+
+void apu_on_div12_transition(bool falling)
+{
+    apu_on_div12_transition(falling, false);
+}
+
+void apu_on_cgb_speed_switch_div_reset(bool falling)
+{
+    // Retain the old-speed divider edge until the local sample observes
+    // the reset level. The clock selector must not discard this pulse.
+    if (falling && APU_POWER_STATUS)
+        apu_div_latched = false;
+    cgb_apu_div_sample_hold = false;
+    apu_raw_quiet_samples = 0;
+    apu_control_quiet.invalidate();
 }
 
 // Materialize pending channel state before sampling new control inputs.
@@ -2001,7 +2029,18 @@ static void apu_tick_period_latches()
 	// BARA and BEXA use opposite phases of the local 2 MHz clock.
 	if (!(apu_phase & 1))
 	{
-		const bool div_latched = !(timer_internal_sysclk & cgb_clock.apu_div_mask());
+		bool div_latched = !(timer_internal_sysclk & cgb_clock.apu_div_mask());
+        if constexpr (Cgb)
+        {
+            if (cgb_apu_div_sample_hold)
+            {
+                cgb_apu_div_sample_hold = false;
+                // Keep the frame stage and its dependent length/sweep/
+                // envelope gates together. The next sample sees the reset
+                // input; the quiet certificate cannot rearm before then.
+                div_latched = apu_div_latched;
+            }
+        }
 		bure_rising = div_latched && !apu_div_latched;
 		horu_rising = !div_latched && apu_div_latched;
 		apu_div_latched = div_latched;
