@@ -129,7 +129,7 @@ void timer_check_clock_edges(const uint16_t prev_sysclk)
 	// Both polarities of DIV12 feed BARA; its own APU phase
 	// determines when the new level is actually sampled.
 	if ((prev_sysclk ^ timer_internal_sysclk) & cgb_clock.apu_div_mask())
-		apu_on_div12_transition();
+        apu_on_div12_transition((prev_sysclk & cgb_clock.apu_div_mask()) != 0);
 
 	const uint8_t tac = timer_registers->timer_tac;
 	timer_drive_input(timer_get_input_signal(prev_sysclk, tac),

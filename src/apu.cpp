@@ -421,6 +421,13 @@ void apu_reset()
 	// NR52 power-on, leaving CARU/BYLU/envelope divider at binary 010.
 	apu_div_latched = true;
 	apu_frame_ripple = 2;
+    if (cgb_clock.native_mode)
+    {
+        // CGB firmware hands off in a different divider-sequencer
+        // phase. Sample the live DIV tap instead of the DMG snapshot.
+        apu_frame_ripple = 1;
+        apu_div_latched = (timer_internal_sysclk & cgb_clock.apu_div_mask()) == 0;
+    }
 	env1_latch.stopped = true;
 
 	apu_sample_clock = 0;
@@ -471,6 +478,15 @@ void apu_reset()
 	sq1_phase = 2;
 	sq1_pwm_latch = 0;
 	sq1_freq_counter = 27;
+    if (cgb_clock.native_mode)
+    {
+        // CGB firmware leaves a different CH1 duty phase. The eight
+        // CGB04C init-position probes constrain the next PWM sample
+        // to 149..152 dots for this native boot projection.
+        sq1_phase = 6;
+        sq1_pwm_latch = 1;
+        sq1_freq_counter = 150;
+    }
 	// The full boot write timeline (without compressing the low-frequency
 	// clocks) leaves the period counters at these complemented-counter
 	// residues. The envelope has reached zero and its stop latch is set.
@@ -1159,10 +1175,17 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
 	apu_certify_raw_quiet();
 }
 
-void apu_on_div12_transition()
+void apu_on_div12_transition(bool falling)
 {
-	// Do not clock BARA or the frame ripple here. In particular,
-	// an odd APU phase must retain the old divider sample until
+    // At CGB double speed a DIV tap can rise and be reset by a CPU
+    // write between two BARA samples. Retain the observed falling
+    // edge for the next local frame-sequencer sample, even when the
+    // previous sampled level was already low. The DMG path is unchanged.
+    if (falling && cgb_clock.double_speed && APU_POWER_STATUS)
+        apu_div_latched = false;
+
+	// The frame ripple still clocks at its local sampling edge.
+	// On DMG, an odd APU phase retains the old divider sample until
 	// the following even phase.
 	apu_raw_quiet_samples = 0;
 	apu_control_quiet.invalidate();
@@ -1794,6 +1817,40 @@ static void apu_tick_period_latches()
 		apu_tick_sweep_shifter(sweep_ripple);
 }
 
+// CGB PCM pins are digital channel levels, before the DAC, NR50/NR51,
+// high-pass filter and resampler. Observe the deferred oscillator state
+// without moving its checkpoint or invalidating the mixer certificate.
+static uint8_t apu_square_pcm(uint16_t counter, uint8_t phase, uint8_t pwm,
+    const uint8_t* regs, bool running, bool active, uint8_t volume)
+{
+    if (!active || !volume) return 0;
+    const unsigned raw_elapsed =
+        (apu_out_accumulator - square_clock_raw_checkpoint) / APU_SAMPLE_RATE;
+    const unsigned elapsed = 4 * raw_elapsed + apu_sample_clock - square_clock_checkpoint;
+    if (running && elapsed)
+        apu_advance_square_clock(counter, phase, pwm, regs, elapsed);
+    return pwm * volume;
+}
+
+uint8_t apu_read_pcm(uint16_t addr)
+{
+    if (!APU_POWER_STATUS) return 0;
+    if (addr == 0xFF76)
+    {
+        const uint8_t ch1 = apu_square_pcm(sq1_freq_counter, sq1_phase, sq1_pwm_latch,
+            audio_registers->nr1, sq1_clock_enabled, APU_STATUS_SQ1, sq1_env_volume);
+        const uint8_t ch2 = apu_square_pcm(sq2_freq_counter, sq2_phase, sq2_pwm_latch,
+            audio_registers->nr2, sq2_clock_enabled, APU_STATUS_SQ2, sq2_env_volume);
+        return ch1 | (ch2 << 4);
+    }
+    const uint8_t ch3 = APU_STATUS_WAVE && WAVE_DAC_POWER
+        ? ((wave_position & 1 ? wave_sample_latch & 15 : wave_sample_latch >> 4)
+            >> wave_volume_shifts[WAVE_VOLUME_CODE]) : 0;
+    // The silent-noise certificate can only be armed when this output is zero.
+    const uint8_t ch4 = APU_STATUS_NOISE && (noise_prng & 1) ? noise_env_volume : 0;
+    return ch3 | (ch4 << 4);
+}
+
 uint8_t apu_read(uint16_t addr)
 {
 	if (addr >= 0xFF10 && addr <= 0xFF14)
@@ -1825,6 +1882,10 @@ uint8_t apu_read(uint16_t addr)
 	{
 		if (APU_STATUS_WAVE)
 		{
+			// On physical CGB hardware, playback owns the wave RAM's
+			// address port continuously, not just during a DMG fetch pulse.
+			// The CPU read aperture sees the completed playback address.
+			if (hardware_is_cgb()) return wave_table[wave_position >> 1];
 			if (!wave_fetch.data_latch && !wave_fetch.access_tail)
 				return 0xFF;
 
@@ -1953,7 +2014,7 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_wave_ram()
 // a change within row zero couples only the selected byte to col 0.
 static void apu_restart_wave_ram()
 {
-	if (APU_STATUS_WAVE && wave_fetch.wordline.pending())
+	if (APU_STATUS_WAVE && wave_fetch.wordline.pending() && !hardware_is_cgb())
 	{
 		const uint8_t selected = wave_fetch.position >> 1;
 		if (selected < 4)
@@ -2132,6 +2193,13 @@ static void apu_tick_trigger_latches()
 			apu_trigger_start = apu_trigger_write.take();
 			apu_trigger_sr.set(apu_trigger_start);
 		}
+        else if ((apu_trigger_write.pending() & 4) &&
+                 cgb_clock.double_speed && cpu_data_clock_running())
+        {
+            // A double-speed CPU M-cycle can close on either 2 MHz
+            // phase of the wave trigger receiver.
+            apu_trigger_sr.set(apu_trigger_write.take(4));
+        }
 		// No channel restart FF samples on an even phase. Preserve
 		// the SR requests and restart levels until their own edge.
 		return;
@@ -2188,7 +2256,11 @@ void apu_write(uint16_t addr, uint8_t value)
 		{
 			// BYZA opens during T3, ahead of the AZUS data latch.
 			// Charge the selected column before the next fetch captures it.
-			if (wave_fetch.data.pending())
+			// CGB writes can reach the newly selected word line before
+			// the playback data/position latch closes.
+			if (hardware_is_cgb())
+				wave_table[wave_fetch.position >> 1] = value;
+			else if (wave_fetch.data.pending())
 				wave_table[wave_fetch.data.peek() >> 1] = value;
 		}
 		else
@@ -2207,7 +2279,8 @@ void apu_write(uint16_t addr, uint8_t value)
 
 	if (!APU_POWER_STATUS && addr != 0xFF26)
 	{
-		// DMG length counters remain writable while powered off.
+		// DMG length counters remain writable while powered off; CGB ignores writes.
+		if (hardware_is_cgb()) return;
 		if (addr == 0xFF11) sq1_length_counter = 64 - (value & 0x3F);
 		if (addr == 0xFF16) sq2_length_counter = 64 - (value & 0x3F);
 		if (addr == 0xFF1B) wave_length_counter = 256 - value;
@@ -2382,7 +2455,12 @@ void apu_write(uint16_t addr, uint8_t value)
 			apu_envelope_power_off(env4_latch, audio_registers->nr4[2],
 				noise_env_volume, noise_env_counter, apu_restart_high & 8, 2);
 			apu_reset_trigger_latches();
-			sq1_phase = sq2_phase = 0;
+            if (hardware_is_cgb())
+            {
+                sq1_length_counter = sq2_length_counter = noise_length_counter = 0;
+                wave_length_counter = 0;
+            }
+            sq1_phase = sq2_phase = 0;
 			sq1_sweep_counter = 0;
 			sq1_sweep_enabled = false;
 			memset(audio_registers->nr1, 0, sizeof(audio_registers->nr1));

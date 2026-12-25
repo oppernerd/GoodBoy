@@ -16,7 +16,7 @@ extern uint16_t wave_freq_counter;
 
 // DIV12 changes the input to BARA, not its sampling clock. The timer
 // revokes the quiet certificate; the next APU phase resolves the input.
-void apu_on_div12_transition();
+void apu_on_div12_transition(bool falling = false);
 
 namespace apu_clock_detail
 {

@@ -424,6 +424,8 @@ uint8_t memory_bus_read(
             return hardware_is_cgb() ? memory[addr] : 0xFF;
         case 0xFF74:
             return cgb_clock.native_mode ? memory[addr] : 0xFF;
+        case 0xFF76: case 0xFF77:
+            return hardware_is_cgb() ? apu_read_pcm(addr) : 0xFF;
         case 0xFF75:
             return hardware_is_cgb() ? uint8_t(0x8F | (memory[addr] & 0x70)) : 0xFF;
         case 0xFF68: case 0xFF69: case 0xFF6A: case 0xFF6B: case 0xFF6C:
@@ -611,6 +613,9 @@ void memory_bus_write(uint16_t addr,
             return;
         case 0xFF72: case 0xFF73: case 0xFF74:
             memory[addr] = value;
+            return;
+        case 0xFF76: case 0xFF77:
+            if (!hardware_is_cgb()) memory[addr] = value;
             return;
         case 0xFF75:
             memory[addr] = hardware_is_cgb() ? uint8_t(value & 0x70) : value;

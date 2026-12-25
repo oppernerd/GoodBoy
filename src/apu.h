@@ -114,4 +114,5 @@ void apu_on_frame_end();
 void apu_open_wave_cpu_read(uint16_t addr);
 void apu_close_wave_cpu_read();
 uint8_t apu_read(uint16_t addr);
+uint8_t apu_read_pcm(uint16_t addr);
 void apu_write(uint16_t addr, uint8_t value);
