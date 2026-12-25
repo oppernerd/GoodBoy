@@ -2197,7 +2197,7 @@ void ppu_advance_clocks()
                     cgb_lyc_irq.source = cgb_lyc_irq.target;
             }
 			ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
-            CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
+            CHANGE_BIT(ppu_lcd_registers->status, (ppu_clocks.lyc_source ? 1 : 0), 2);
             // ROPO still samples on every HCLK edge. The other STAT
             // sources are driven at their own transitions and writes.
             // If the sampled source and combined wire are unchanged,
@@ -3164,7 +3164,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
     // Initial hclk edge is coincident with the quantized LCD enable boundary.
     ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
     cgb_lyc_irq.reset(ppu_clocks.lyc_comparator, ppu_ly_compare_input);
-    CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
+    CHANGE_BIT(ppu_lcd_registers->status, (ppu_clocks.lyc_source ? 1 : 0), 2);
     ppu_check_stat_signal();
 }
 

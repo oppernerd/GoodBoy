@@ -20,7 +20,7 @@ struct cgb_clock_domains
 
     void reset(bool native) { *this = {}; native_mode = native; }
     uint8_t key1() const
-    { return native_mode ? uint8_t(0x7e | (double_speed ? 0x80 : 0) | armed) : 0xff; }
+    { return native_mode ? uint8_t(0x7e | (double_speed ? 0x80 : 0) | (armed ? 1 : 0)) : 0xff; }
     void write_key1(uint8_t v)
     { if (native_mode && stage == cgb_speed_stage::running) armed = (v & 1) != 0; }
     unsigned cpu_period() const { return double_speed ? 1 : 2; }
