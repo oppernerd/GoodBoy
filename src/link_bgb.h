@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <chrono>
 
-// Optional DMG TCP link endpoint. All calls belong on the emulation thread.
+// Optional DMG/CGB TCP link endpoint. All calls belong on the emulation thread.
 // Attach AFTER serial_init(); close BEFORE resetting the serial hardware.
 // Numeric IPv4 endpoints only. No listener is opened by default.
 enum class link_bgb_state { disconnected, listening, connecting, handshaking, connected };
@@ -63,7 +63,9 @@ using link_bgb_wait_callback = bool (*)(void* context);
 void link_bgb_set_wait_callback(link_bgb_wait_callback callback, void* context = nullptr);
 
 
-// Tick once per emulated T-clock, after serial_advance_clocks().
+// Tick once per active LCD-dot period (DMG T-clock), after the local
+// serial phase. On CGB the CPU may have two T-clocks per dot; never
+// tick the wire clock twice. The oscillator continues during speed hold.
 extern bool link_bgb_connected;
 void link_bgb_tick();
 

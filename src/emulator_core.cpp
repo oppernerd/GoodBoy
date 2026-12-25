@@ -670,7 +670,7 @@ void core_start()
     memory[ADDR_IO_IF] = 0x01;
     cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
     if (hardware_is_cgb() && cgb_clock.native_mode)
-        std::fprintf(stderr, "[CGB] native RGB555 rendering, VRAM/WRAM banking and VRAM DMA; DMA edge cases and BGB link remain incomplete\n");
+        std::fprintf(stderr, "[CGB] native RGB555 rendering, VRAM/WRAM banking and VRAM DMA; DMA edge cases remain incomplete; CGB BGB link is experimental\n");
     joypad_init();
     serial_init();
     dma_init();
@@ -682,8 +682,7 @@ void core_start()
 	ppu_reset();
 	apu_reset();
 	link_bgb_set_host_frame_pacing(true);
-    if (!hardware_is_cgb())
-        link_bgb_open_from_options();
+    link_bgb_open_from_options();
 	link_bgb_set_wait_callback(core_link_wait_events);
     core_previous_linked = link_bgb_connected;
     link_bgb_take_host_wait();

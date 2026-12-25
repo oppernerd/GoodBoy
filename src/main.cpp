@@ -58,12 +58,6 @@ namespace
         if (const char* value = options::get("compat"))
             if (!parse_compatibility_request(value, compatibility)) return false;
         if (!cart_load(path, request, compatibility)) return false;
-        if (hardware_is_cgb() && (options::get("bgb-listen") || options::get("bgb-connect")))
-        {
-            std::fprintf(stderr, "BGB networking on CGB hardware is not implemented yet; use -model dmg for a DMG session.\n");
-            cart_close();
-            return false;
-        }
         std::fprintf(stderr, "[Hardware] %s%s (%s selection)\n",
             hardware_model_name(current_hardware_model),
             hardware_is_cgb() && !hardware_native_cgb(cartridge_header->cgb_flag) ? " compatibility mode" : "",

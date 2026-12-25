@@ -1,6 +1,7 @@
 #include "options.h"
 #include "link_bgb.h"
 #include "serial.h"
+#include "cgb_clock.h"
 #include <array>
 #include <algorithm>
 #include <chrono>
@@ -57,8 +58,9 @@ unsigned stall_progress_timeout_ms = 250;
 constexpr uint64_t frame_clocks = 70224;
 constexpr uint32_t timestamp_mask = 0x7FFFFFFFu;
 constexpr int64_t stamp_frequency = 2097152;
-// BGB timestamps advance once per two T-clocks. Catch-up credit and
-// discretionary peer stalling are deliberately independent policies.
+// The wire clock is always 2^21 Hz, independent of CPU speed. clocks
+// counts LCD dots (DMG T-clocks, two CGB master-clock periods),
+// not CGB CPU edges. Catch-up and peer gates retain the same units.
 constexpr int64_t frame_stamp_ticks = static_cast<int64_t>(frame_clocks / 2);
 constexpr int64_t default_catchup_lead_ticks = 2 * frame_stamp_ticks;
 constexpr int64_t default_stall_lead_ticks = 6 * frame_stamp_ticks;
@@ -649,6 +651,30 @@ constexpr unsigned max_reply_slice_ms = 2;
 uint8_t master_reply = 0xFF, master_bits = 0;
 uint8_t slave_byte = 0, slave_bits = 0;
 uint64_t slave_edge = 0;
+// The external wire is driven by the *master*, regardless of local CPU
+// speed or SC bit 1. Capture its bit period when accepting a byte.
+constexpr unsigned bgb_serial_bit_dots(uint8_t control)
+{
+    const unsigned cpu_clocks = (control & 2) ? 16 : 512;
+    return cpu_clocks >> unsigned((control & 4) != 0);
+}
+constexpr bool valid_master_control(uint8_t control)
+{
+    return (control & 0xF9) == 0x81;
+}
+uint8_t master_wire_control(uint8_t control)
+{
+    // SC readback masks set reserved bits; in DMG bit 1 reads high.
+    // Only native CGB SC bit 1 is the fast-clock selection.
+    return uint8_t(0x81 | (cgb_clock.native_mode ?
+        ((control & 2) | (cgb_clock.double_speed ? 4 : 0)) : 0));
+}
+unsigned slave_period_dots = 512;
+// Native/physical CGB high-speed bytes can complete between transport
+// polls, before the guest's serial ISR has re-armed SC. Retain the same
+// bounded turnaround opportunity just after a completed passive byte.
+// This is an eligibility deadline only, never a serial clock edge.
+uint64_t slave_rearm_until = 0;
 // BGB can finish an already answered master byte while the local guest
 // is still frozen at a host frame boundary. Keep one unresolved SYNC1
 // until the local byte finishes and the guest actually re-arms SC.
@@ -1104,7 +1130,7 @@ void reset_state()
 {
     clocks = 0; next_sync = frame_clocks;
     master_active = master_waiting = master_deadline_valid = false; master_bits = 0; master_reply = 0xFF;
-    slave_bits = 0; slave_edge = 0;
+    slave_bits = 0; slave_edge = 0; slave_period_dots = 512; slave_rearm_until = 0;
     deferred_passive = {};
     next_passive_id = 0;
     remote_running = remote_paused = false;
@@ -1255,7 +1281,9 @@ bool accept_passive(const packet& p, uint8_t outgoing, bool fresh_stamp)
     accepted_serial_exchange(true, fresh_stamp);
     slave_byte = p[1];
     slave_bits = 8;
-    slave_edge = clocks + 512;
+    slave_rearm_until = 0;
+    slave_period_dots = bgb_serial_bit_dots(p[2]);
+    slave_edge = clocks + slave_period_dots;
     return true;
 }
 bool decline_deferred_passive(const char* reason)
@@ -1267,16 +1295,23 @@ bool decline_deferred_passive(const char* reason)
 }
 void defer_passive(const packet& p)
 {
-    // Called only during a genuine in-flight local passive byte. The
-    // guest deadline includes the remaining real edges plus a bounded
-    // opportunity for its CPU to handle the IRQ and re-arm external SC.
+    // Called during an actual in-flight local passive byte, or (CGB
+    // only) its bounded post-completion re-arm interval. The deadline
+    // includes remaining real edges and a bounded ISR re-arm opportunity.
     const auto now = clock_type::now();
     deferred_passive.pending = true;
     deferred_passive.request = p;
     deferred_passive.id = ++next_passive_id;
-    deferred_passive.guest_deadline = slave_edge + uint64_t(slave_bits - 1) * 512 + passive_rearm_clocks;
+    deferred_passive.guest_deadline = slave_bits ?
+        slave_edge + uint64_t(slave_bits - 1) * slave_period_dots + passive_rearm_clocks : slave_rearm_until;
     deferred_passive.arrival = now;
-    deferred_passive.deadline = now + passive_deferral_window;
+    // Fast CGB traffic regularly crosses a host-frame delivery boundary.
+    // Use the existing mandatory reply timeout rather than aborting a
+    // real pending byte after only 50 ms of host scheduling delay. The
+    // guest deadline and the six-frame/turnaround limits are unchanged;
+    // the original DMG host deferral is unchanged as well.
+    deferred_passive.deadline = now + (hardware_is_cgb() ?
+        milliseconds(reply_timeout_ms) : passive_deferral_window);
     if (trace_level)
     {
         ++diag.passive_deferred;
@@ -1332,6 +1367,7 @@ void handle(const packet& p)
             // A request from the old peer-clock epoch must not arm a
             // byte after pause, reset or resume. It still needs a reply.
             if (!decline_deferred_passive("deferred peer status changed")) break;
+            slave_rearm_until = 0;
             invalidate_peer_reference();
         }
         if (trace_level)
@@ -1355,9 +1391,9 @@ void handle(const packet& p)
                 decline_passive("pipelined SYNC1 while passive reply pending");
             break;
         }
-        if (p[2] != 0x81 || master_active)
+        if (!valid_master_control(p[2]) || master_active)
         {
-            decline_passive(p[2] != 0x81 ? "unsupported speed/control" : "local master active");
+            decline_passive(!valid_master_control(p[2]) ? "unsupported speed/control" : "local master active");
             break;
         }
         if (slave_bits)
@@ -1368,7 +1404,14 @@ void handle(const packet& p)
         uint8_t outgoing = 0xFF;
         if (!serial_get_external_byte(&outgoing))
         {
-            decline_passive("external port not armed");
+            // A new link byte can arrive after the eighth edge but
+            // before the receiving SC write. On CGB, reuse the existing
+            // deferred request machinery rather than returning FF during
+            // that tiny transport-induced hole. No pending/old byte is
+            // needed after the bounded post-completion interval expires.
+            if (hardware_is_cgb() && clocks < slave_rearm_until)
+                defer_passive(p);
+            else decline_passive("external port not armed");
             break;
         }
         accept_passive(p, outgoing, fresh);
@@ -1458,6 +1501,7 @@ void on_control(uint8_t control, uint8_t outgoing, void*)
         (slave_bits || (control & 0x81) != 0x80))
         if (!decline_deferred_passive("deferred SC aborted or changed mode")) return;
     slave_bits = 0;
+    slave_rearm_until = 0; // explicit SC write consumes/cancels prior eligibility
     master_active = (control & 0x81) == 0x81;
     master_bits = 0;
     master_reply = 0xFF;
@@ -1470,7 +1514,7 @@ void on_control(uint8_t control, uint8_t outgoing, void*)
             ++diag.master_requests;
             diag.request_start = clock_type::now();
         }
-        send(make_packet(sync1, outgoing, 0x81, stamp()));
+        send(make_packet(sync1, outgoing, master_wire_control(control), stamp()));
     }
     else if (deferred_passive.pending)
         service_deferred_passive();
@@ -1827,8 +1871,9 @@ void link_bgb_tick()
         if (serial_external_clock_pulse((slave_byte & 0x80) != 0))
         {
             slave_byte <<= 1;
-            --slave_bits;
-            slave_edge += 512;
+            if (!--slave_bits && hardware_is_cgb())
+                slave_rearm_until = clocks + passive_rearm_clocks;
+            slave_edge += slave_period_dots;
         }
         else slave_bits = 0;
     }
