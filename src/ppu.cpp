@@ -3877,8 +3877,12 @@ static void ppu_fetcher_push_obj()
 // FIFO aperture, where the coordinate can be ahead of the current X.
 static inline bool ppu_fetcher_blank_at(int x)
 {
+    // The disabled-window blank insertion belongs to the DMG fetch
+    // path. CGB continues the completed BG row when WX matches with
+    // LCDC.5 clear, even if WY was latched earlier in the frame.
     return ppu_window_y_triggered && !LCDC_WINDOW_ENABLE &&
-        !ppu_window_blank_suppressed && x == int(ppu_lcd_registers->wx) - 7;
+        !ppu_window_blank_suppressed && x == int(ppu_lcd_registers->wx) - 7 &&
+        !hardware_is_cgb();
 }
 
 static void ppu_fetcher_push_bg_row(unsigned cursor);
