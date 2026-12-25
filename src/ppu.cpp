@@ -896,6 +896,11 @@ static clock_pulse_bank lcd_palette_line_writes;
 // row/address path directly. Its receiving aperture can observe the
 // transparent write before the other LCDC consumers on this dot.
 static clock_retained_latch<bool> ppu_obj_size_pin;
+// CGB's OAM Y comparator accepts the large-height input from either
+// observation in a two-dot entry. Represent only the outstanding
+// falling-edge retention, leaving ordinary scans on the odd-dot path.
+static constexpr uint8_t cgb_obj_scan_no_retention = 0xFF;
+static uint8_t cgb_obj_scan_large_dot = cgb_obj_scan_no_retention;
 
 // The OBJ transfer gate and LCD output mixer are distinct. On DMG
 // AROR follows LCDC.1 at its local aperture. Physical CGB continues
@@ -1186,6 +1191,7 @@ void ppu_reset()
 
 	ppu_lcd_registers->control = 0x91;
     ppu_sample_obj_pins(ppu_lcd_registers->control);
+    cgb_obj_scan_large_dot = cgb_obj_scan_no_retention;
 	ppu_lcd_registers->status = cgb_boot ? 0x81 : 0x85;
 	ppu_lcd_registers->ly = cgb_boot ? 144 : 0;
 	ppu_lcd_registers->lyc = 0;
@@ -2585,6 +2591,7 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 		{
 			ppu_oam_buffer_count = 0;
 			ppu_obj_x_candidates.clear();
+            cgb_obj_scan_large_dot = cgb_obj_scan_no_retention;
 		}
 		else if (new_mode == LCDS_MODE_3_DRAWING)
 		{
@@ -2659,6 +2666,16 @@ static bool ppu_lcdc_obj_disable_early()
 static void ppu_observe_obj_gate(uint8_t value)
 {
     ppu_quiet_span.invalidate();
+    // At the first (even) dot's coincident CPU/PPU edge, the CGB
+    // parser has already observed the old size. A preceding half-dot
+    // write in double speed has not reached that aperture. Preserve
+    // a falling large-size input until this entry's odd-dot match,
+    // without delaying the live LCDC.2 pin seen by the OBJ fetcher.
+    if (hardware_is_cgb() && LCDC_ENABLE_LCD && (value & 0x80) &&
+        LCDS_PPU_MODE == LCDS_MODE_2_OAM_SEARCH && ppu_scanline_dot < 80 &&
+        ppu_obj_size_pin.level() && !(value & 4) &&
+        ((ppu_scanline_dot & 1) || !cgb_clock.dot_phase))
+        cgb_obj_scan_large_dot = uint8_t(ppu_scanline_dot | 1);
     ppu_sample_obj_pins(value);
     if (!ppu_obj_fetch_pin.level() && ppu_fetcher_sprite_active)
     {
@@ -3202,7 +3219,7 @@ void ppu_oam_search_tick()
 		memory + OBJECT_ATTRIBUTE_ADDRESS;
 
 	const uint8_t sprite_height =
-		ppu_obj_size_pin.level() ? 16 : 8;
+		(ppu_obj_size_pin.level() || cgb_obj_scan_large_dot == dot) ? 16 : 8;
 
 	// Mode 2 starts at dot zero and has one address slot on each odd
 	// dot, even when DMA gates the data latch. The ten-entry limit
