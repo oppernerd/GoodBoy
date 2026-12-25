@@ -72,6 +72,15 @@ static bool sweep_femu = false, sweep_byte = false, sweep_shift_clock = true;
 // ripple or reset can wake a settled sweep circuit; keep processing until
 // the existing latch/clock levels have settled again.
 static bool sweep_clock_pending = true;
+// CGB's sweep load extends beyond the shared FEKU restart pulse.
+// Only a sweep ripple needs to inspect this dot-coordinate deadline.
+static uint64_t cgb_sweep_restart_release = 0;
+// A double-speed write can open the CH1 period load on the alternate
+// local 2 MHz phase, before the sweep/envelope restart FF samples it.
+static bool cgb_sq1_alt_reload = false;
+// Retain the CPU-write phase until FEKU. In double speed the earlier
+// frequency load and the primary duty-latch aperture are distinguishable.
+static uint8_t cgb_sq1_trigger_write_phase = 0xff;
 // Cache the existing idle SRAM/oscillator predicate, not DAVO's
 // channel-active bit. The CPU port and restart propagation can wake it.
 bool apu_clock_detail::wave_clock_pending = true;
@@ -104,6 +113,9 @@ static void apu_reset_trigger_latches()
 	sweep_femu = sweep_byte = false;
 	sweep_shift_clock = true;
 	sweep_clock_pending = true;
+    cgb_sweep_restart_release = 0;
+    cgb_sq1_alt_reload = false;
+    cgb_sq1_trigger_write_phase = 0xff;
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	sq1_clock_enabled = sq2_clock_enabled = false;
@@ -114,8 +126,8 @@ static void apu_reset_trigger_latches()
 	apu_trigger_start = apu_restart_high = 0;
 }
 
-static void apu_tick_trigger_latches();
-static void apu_tick_period_latches();
+template<bool Cgb> static void apu_tick_trigger_latches();
+template<bool Cgb> static void apu_tick_period_latches();
 
 
 #if CORE_RENDER_APU_DEBUG
@@ -1305,8 +1317,8 @@ static inline void apu_control_transition(uint16_t divider_key)
 		noise_live_phases = 0xff;
 	}
 	wave_counter_quiet = false;
-	apu_tick_trigger_latches();
-	apu_tick_period_latches();
+	apu_tick_trigger_latches<Cgb>();
+	apu_tick_period_latches<Cgb>();
 	if (!sweep_clock_pending && !apu_restart_high &&
 		!apu_trigger_start && !apu_trigger_write.pending() &&
 		!apu_trigger_sr.pending() && !wave_clock.gyta &&
@@ -1532,6 +1544,7 @@ static void apu_drive_sweep_shifter(uint8_t shift)
 	sweep_shift_clock = clock;
 }
 
+template<bool Cgb>
 static void apu_tick_sweep_shifter(bool sweep_ripple)
 {
 	const bool restart = (apu_restart_high & 1) != 0;
@@ -1577,7 +1590,17 @@ static void apu_tick_sweep_shifter(bool sweep_ripple)
 	if (restart || old_bexa)
 		sq1_sweep_counter = apu_counter3::complemented_load(SQ1_SWEEP_PERIOD);
 	else if (sweep_ripple)
-		sq1_sweep_counter = apu_counter3::next(sq1_sweep_counter);
+    {
+        if constexpr (Cgb)
+        {
+            // The late load masks an incoming 128 Hz divider edge,
+            // rather than postponing the divider or frame sequencer.
+            if (cgb_clock.dot_edges >= cgb_sweep_restart_release)
+                sq1_sweep_counter = apu_counter3::next(sq1_sweep_counter);
+        }
+        else
+            sq1_sweep_counter = apu_counter3::next(sq1_sweep_counter);
+    }
 
 	if (!SQ1_SWEEP_PERIOD)
 		sweep_tick_latch = false;
@@ -1886,6 +1909,7 @@ static void apu_clock_lengths()
 		apu_clock_noise_length();
 }
 
+template<bool Cgb>
 static void apu_tick_period_latches()
 {
 	bool bure_rising = false, horu_rising = false;
@@ -1926,7 +1950,7 @@ static void apu_tick_period_latches()
 	}
 
 	if (sweep_clock_pending || sweep_ripple)
-		apu_tick_sweep_shifter(sweep_ripple);
+		apu_tick_sweep_shifter<Cgb>(sweep_ripple);
 }
 
 // CGB PCM pins are digital channel levels, before the DAC, NR50/NR51,
@@ -2204,10 +2228,41 @@ static bool apu_restart_length(T& count, T full_length, bool enabled)
 	return !enabled || count > 0;
 }
 
+template<bool Cgb>
 static void apu_restart_sq1()
 {
 	sweep_clock_pending = true;
-	sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY) + square_restart_offset(sq1_clock_enabled);
+    uint16_t restart_offset = square_restart_offset(sq1_clock_enabled);
+    if constexpr (Cgb)
+    {
+        if (cgb_clock.double_speed && cgb_sq1_trigger_write_phase < 8)
+        {
+            const unsigned write_phase = cgb_sq1_trigger_write_phase & 3;
+            if (!sq1_clock_enabled && write_phase == 1 && SQ1_FREQUENCY != 0x7ff)
+            {
+                // A stopped divider can acquire the frequency load on
+                // the alternate 2 MHz edge, one half-period before
+                // FEKU finishes the control restart. A terminal load
+                // retains the existing startup aperture (SameSuite).
+                restart_offset -= 2;
+            }
+            else if (sq1_clock_enabled && write_phase == 3 && sq1_freq_counter == 1)
+            {
+                // The old oscillator's PWM sampling edge is already
+                // due on this dot. Resolve that edge before the
+                // primary FEKU load replaces its period counter.
+                sq1_pwm_latch = square_duty_cycles[(audio_registers->nr1[1] >> 6) * 8 + sq1_phase];
+                sq1_phase = (sq1_phase + 1) & 7;
+            }
+        }
+        cgb_sq1_trigger_write_phase = 0xff;
+        // Keep the period load asserted for three 2 MHz intervals from
+        // FEKU. In the normal-speed write projection this is about eight
+        // dots from NR14, matching the CGB04C sweep-reset boundary.
+        cgb_sweep_restart_release = cgb_clock.dot_edges + 6;
+        cgb_sq1_alt_reload = false;
+    }
+	sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY) + restart_offset;
 	sq1_clock_enabled = SQ1_DAC_POWER;
 
 	// Envelope initialization
@@ -2298,11 +2353,17 @@ static void apu_write_control(unsigned ch, uint8_t value)
 		}
 		return;
 	}
-	const uint8_t mask = uint8_t(1u << ch);
+    if (ch == 0 && cgb_clock.double_speed)
+    {
+        cgb_sq1_trigger_write_phase = (value & 0x80) ? apu_phase : 0xff;
+        cgb_sq1_alt_reload = (value & 0x80) && (apu_phase & 3) == 1 && sq1_clock_enabled;
+    }
+    const uint8_t mask = uint8_t(1u << ch);
 	// The D7 latch is transparent during the CPU write and reset by start.
 	apu_trigger_write.sample(mask, (value & 0x80) != 0);
 }
 
+template<bool Cgb>
 static void apu_tick_trigger_latches()
 {
 	apu_phase = apu_counter3::next(apu_phase);
@@ -2314,12 +2375,24 @@ static void apu_tick_trigger_latches()
 			apu_trigger_start = apu_trigger_write.take();
 			apu_trigger_sr.set(apu_trigger_start);
 		}
-        else if ((apu_trigger_write.pending() & 4) &&
-                 cgb_clock.double_speed && cpu_data_clock_running())
+        else if constexpr (Cgb)
         {
-            // A double-speed CPU M-cycle can close on either 2 MHz
-            // phase of the wave trigger receiver.
-            apu_trigger_sr.set(apu_trigger_write.take(4));
+            if (cgb_clock.double_speed && cpu_data_clock_running())
+            {
+                if (cgb_sq1_alt_reload && (apu_trigger_write.pending() & 1))
+                {
+                    // Early frequency reload cancels the outstanding
+                    // period without moving the duty position. The
+                    // ordinary FEKU phase still reloads the controls.
+                    sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY) +
+                        square_restart_offset(true);
+                    cgb_sq1_alt_reload = false;
+                }
+                // The wave trigger receiver already supports either
+                // local 2 MHz phase.
+                if (apu_trigger_write.pending() & 4)
+                    apu_trigger_sr.set(apu_trigger_write.take(4));
+            }
         }
 		// No channel restart FF samples on an even phase. Preserve
 		// the SR requests and restart levels until their own edge.
@@ -2336,7 +2409,7 @@ static void apu_tick_trigger_latches()
 	if (apu_phase == 3) channel_edges |= 8;
 	const uint8_t rising = apu_trigger_sr.take(channel_edges) & ~apu_restart_high;
 	apu_restart_high = (apu_restart_high & ~channel_edges) | rising;
-	if (rising & 1) apu_restart_sq1();
+	if (rising & 1) apu_restart_sq1<Cgb>();
 	if (rising & 2) apu_restart_sq2();
 	if (rising & 4) apu_restart_wave();
 	if (rising & 8) apu_restart_noise();
