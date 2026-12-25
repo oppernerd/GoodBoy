@@ -100,15 +100,18 @@ static inline void dma_advance_clocks_impl()
 			uint16_t source =
 				dma_source_addr + dma_transfer_index;
 
-			if (source >= 0xE000)
-				source -= 0x2000;
+			// Only DMG mirrors the high source pages into WRAM.
+            // On physical CGB those pages have no DMA source driver.
+            const bool invalid_cgb_source = source >= 0xE000 && hardware_is_cgb();
+            if (source >= 0xE000 && !invalid_cgb_source)
+                source -= 0x2000;
 
             // The higher-priority VRAM DMA source address/data can
             // drive this OAM write, without stopping the OAM counter.
             if (!(cgb_clock.native_mode && cgb_vram_dma_running &&
                   cgb_vram_dma_redirect_oam_byte()))
             {
-                dma_data_latch = memory_bus_read(source, true);
+                dma_data_latch = invalid_cgb_source ? 0xFF : memory_bus_read(source, true);
                 memory[0xFE00 + dma_transfer_index] = dma_data_latch;
             }
 
@@ -148,8 +151,9 @@ void cgb_oam_dma_advance_stop_tail()
     dma_advance_clocks_impl<true>();
 }
 
-// The CPU decoder distinguishes OAM and internal I/O from the two
-// source buses. DMA's FE/FF source pages still select the external bus.
+// DMG has two DMA source buses. Physical CGB also separates WRAM
+// from cartridge ROM/RAM; its invalid high pages use the external
+// conflict decode but do not select a WRAM source.
 enum class dma_bus : uint8_t { external, vram, oam, internal };
 
 static bool dma_address_is_vram(uint16_t addr)
@@ -199,7 +203,7 @@ uint8_t dma_ppu_vram_read(uint16_t addr)
 bool dma_cpu_bus_blocked(uint16_t addr)
 {
 	if (!dma_active) return false;
-    if (cgb_clock.native_mode)
+    if (hardware_is_cgb())
     {
         if (addr >= 0xFE00) return addr < 0xFF00;
         const bool vram = dma_address_is_vram(dma_source_addr);
@@ -221,23 +225,33 @@ bool dma_cpu_fetch_needs_end_sample(const uint16_t addr)
 	return dma_cpu_bus_blocked(addr);
 }
 
-// Called only for a CPU read which conflicts with an owned DMA bus.
-// OAM is unavailable. External-bus reads observe the DMA source data,
-// including FE/FF source pages that select the corresponding WRAM cells.
+// OAM is unavailable while DMA drives its bus. CGB cartridge/invalid
+// sources retain the DMA-selected WRAM bank bit but share the CPU's
+// low address bits on a competing WRAM access. A VRAM conflict also
+// clears the OAM byte at that sampling point.
 uint8_t dma_cpu_conflict_read(const uint16_t addr)
 {
 	if (addr >= 0xFE00)
 		return 0xFF;
 
-	if (cgb_clock.native_mode && dma_transfer_index)
-        return memory[0xFE00 + dma_transfer_index - 1];
+	if (hardware_is_cgb() && dma_transfer_index)
+    {
+        const uint16_t index = dma_transfer_index - 1;
+        if (addr >= 0xC000 && !(dma_source_addr >= 0xC000 && dma_source_addr < 0xE000))
+            return memory_bus_read(0xC000 | (dma_source_addr & 0x1000) | (addr & 0xFFF), true);
+        const uint8_t sample = memory[0xFE00 + index];
+        if (dma_address_is_vram(dma_source_addr)) memory[0xFE00 + index] = 0;
+        return sample;
+    }
 
     return dma_data_latch;
 }
 
-// Called at the CPU write sample for a blocked address. DMG conflicts
-// on the source bus affect the byte whose transfer just completed;
-// OAM-targeted writes are still ignored. No transfer is advanced here.
+// Called at the CPU write sample for a blocked address. CGB WRAM
+// conflicts either inhibit writes or redirect their bank selection;
+// CGB VRAM conflicts clear the currently selected OAM byte.
+// On DMG, retain the established source-bus contention behavior.
+// No transfer is advanced here.
 bool dma_cpu_conflict_write(uint16_t& addr, const uint8_t value)
 {
 	if (addr >= 0xFE00 || !dma_transfer_index)
@@ -245,6 +259,19 @@ bool dma_cpu_conflict_write(uint16_t& addr, const uint8_t value)
 
 	const uint16_t index = dma_transfer_index - 1;
 	const uint16_t source = dma_source_addr + index;
+
+    if (hardware_is_cgb())
+    {
+        if (addr >= 0xC000)
+        {
+            if (dma_source_addr >= 0xC000 && dma_source_addr < 0xE000)
+                return true;
+            addr = 0xC000 | (dma_source_addr & 0x1000) | (addr & 0xFFF);
+            return false;
+        }
+        memory[0xFE00 + index] = dma_address_is_vram(source) ? 0 : value;
+        return true;
+    }
 
 	if (dma_address_is_vram(source))
 	{
@@ -505,9 +532,11 @@ void cgb_vram_dma_finish_oam_overlap()
 {
     if (!vdma.oam_write_pending) return;
     vdma.oam_write_pending = false;
-    const unsigned low = vdma.sampled_source & 0xFF;
-    const unsigned index = low < dma_transfer_bytes ? low : (low & 0xE7);
-    memory[0xFE00 + index] = vdma.source_latch;
+    // The terminal OAM count closes the shared write strobe even while
+    // HDMA is still driving its next source byte.
+    if (dma_transfer_index == dma_transfer_bytes) return;
+    memory_bus_write_cgb_oam(uint16_t(0xFE00 | (vdma.sampled_source & 0xFF)),
+        vdma.source_latch);
 }
 
 static void vram_dma_sample_source()

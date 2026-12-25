@@ -188,7 +188,9 @@ static inline uint8_t cpu_execute_read_mcycle(
         uint8_t early = 0;
         const uint8_t aperture = cgb_clock.double_speed ? sample.clock : uint8_t(sample.clock - 2);
         clock_execute_at(sample.clock, { aperture, clock_phase::after_timer }, [&]() {
-            early_available = !ppu_vram_read_blocked();
+            // An OAM DMA conflict read has a bus side effect; it
+            // must happen at the final CPU sample, not again here.
+            early_available = !ppu_vram_read_blocked() && !dma_cpu_bus_blocked(addr);
             if (early_available)
                 early = memory_bus_read(addr);
         });

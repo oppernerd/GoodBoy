@@ -185,6 +185,35 @@ void memory_bus_init_wram()
 		memory[0xC000 + offset] = (offset & 0x0100) ? 0x00 : 0xFF;
 }
 
+// Physical CGB revisions have different auxiliary OAM row decoders.
+// The main FE00-FE9F array is unchanged. For FEA0-FEFF, store only
+// the selected cell: mirrored addresses share the same memory byte.
+// CGB-E has no writable auxiliary cell; its address nibble is read back.
+static inline uint16_t cgb_aux_oam_address(uint16_t addr)
+{
+    if (current_hardware_model == hardware_model::cgb_d)
+        return addr >= 0xFEC0 ? uint16_t(addr | 0x0030) : addr;
+    return uint16_t(addr & 0xFFE7); // CGB-0/A/B/C
+}
+
+static inline uint8_t cgb_aux_oam_read(uint16_t addr)
+{
+    if (current_hardware_model == hardware_model::cgb_e)
+        return uint8_t((addr & 0xF0) | ((addr & 0xF0) >> 4));
+    return memory[cgb_aux_oam_address(addr)];
+}
+
+// In addition to ordinary OAM writes, the HDMA overlap can select
+// auxiliary OAM via its low source address pins. This is a physical
+// SRAM write, not a CPU access (the caller owns the write strobe).
+void memory_bus_write_cgb_oam(uint16_t addr, uint8_t value)
+{
+    if (addr < 0xFEA0)
+        memory[addr] = value;
+    else if (current_hardware_model != hardware_model::cgb_e)
+        memory[cgb_aux_oam_address(addr)] = value;
+}
+
 static inline bool memory_bus_oam_blocked()
 {
 	return (memory[0xFF40] & 0x80) &&
@@ -432,8 +461,12 @@ uint8_t memory_bus_read(
 	if (addr <= 0xFE9F) // OAM
 		return dma_access ? memory[addr] : ppu_read_cpu_oam(addr);
 
-	if (addr <= 0xFEFF) // Unusable area (DMG)
-		return memory_bus_oam_blocked() ? 0xFF : 0x00;
+	if (addr <= 0xFEFF)
+    {
+        if (hardware_is_cgb())
+            return ppu_oam_read_blocked() ? 0xFF : cgb_aux_oam_read(addr);
+        return memory_bus_oam_blocked() ? 0xFF : 0x00;
+    }
 
 	if (addr <= 0xFF7F)
 	{
@@ -597,7 +630,12 @@ void memory_bus_write(uint16_t addr,
 		ppu_write_cpu_oam(addr, value);
 		return;
 	}
-	if (addr <= 0xFEFF) return;
+	if (addr <= 0xFEFF)
+    {
+        if (hardware_is_cgb() && !ppu_oam_write_blocked())
+            memory_bus_write_cgb_oam(addr, value);
+        return;
+    }
 	if (addr <= 0xFF7F)
 	{
 		if (addr >= 0xFF10 && addr <= 0xFF3F)
