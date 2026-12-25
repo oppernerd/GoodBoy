@@ -2533,6 +2533,39 @@ static void apu_tick_trigger_latches()
 	if (rising & 8) apu_restart_noise();
 }
 
+// CGB's DAC-disable handoff has two observed sample-retention
+// apertures (SameBoy comparison). Before the period reload, the next
+// CPU instruction address selects the byte; through CGB-C, an incoming
+// fetch can instead retain the NR30 address's byte. Resolve that
+// one SRAM data capture here, rather than retiming the oscillator.
+static void apu_cgb_wave_dac_release()
+{
+    if (!APU_STATUS_WAVE || !wave_clock.frequency_enabled ||
+        wave_clock.restart_pending)
+        return;
+
+    const bool reload_imminent =
+        wave_freq_counter <= (cgb_clock.double_speed ? 1 : 2);
+    const bool incoming_fetch = cgb_clock.double_speed
+        ? wave_fetch.data.pending() : wave_fetch.wordline.pending();
+
+    uint8_t index;
+    if (reload_imminent)
+        index = uint8_t(cpu_registers.pc & 15);
+    else if (current_hardware_model <= hardware_model::cgb_c && incoming_fetch)
+        index = 0x0a;
+    else
+        return;
+
+    wave_sram_dout.sample(wave_table[index]);
+    wave_sample_latch = wave_sram_dout.level();
+    // The handoff has resolved the open data capture. Do not let a
+    // pending playback strobe overwrite it after the DAC is stopped.
+    // The ordinary FOZU/DAVO ownership and restart stages stay intact.
+    wave_fetch.wordline.clear();
+    wave_fetch.data = {};
+}
+
 bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 {
 	// NRx2, GEJO and GETU enable their transparent envelope/DAC/
@@ -2685,6 +2718,7 @@ void apu_write(uint16_t addr, uint8_t value)
 
 		if (!WAVE_DAC_POWER)
 		{
+            if (hardware_is_cgb()) apu_cgb_wave_dac_release();
 			apu_stop_wave_dac();
 		}
 	}
