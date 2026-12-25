@@ -484,7 +484,12 @@ void apu_reset()
     {
         // CGB firmware hands off in a different divider-sequencer
         // phase. Sample the live DIV tap instead of the DMG snapshot.
-        apu_frame_ripple = 1;
+        // The native boot projection starts with ripple stage 1 below
+        // DIV $2000. Each DIV12 falling edge advances that stage. CGB-0's
+        // extra firmware time and some licensed title paths cross the
+        // boundary before handoff; preserve the settled sequencer state
+        // along with the already-projected divider value.
+        apu_frame_ripple = uint8_t((1 + (timer_internal_sysclk >> 13)) & 7);
         apu_div_latched = (timer_internal_sysclk & cgb_clock.apu_div_mask()) == 0;
     }
 	env1_latch.stopped = true;
