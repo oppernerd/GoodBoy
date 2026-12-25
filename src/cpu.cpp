@@ -334,7 +334,16 @@ void cpu_reset()
 	cpu_registers.sp = 0xFFFE;
 	cpu_registers.pc = 0x0100;
     cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
-    if (hardware_is_cgb())
+    if (current_hardware_model == hardware_model::dmg_0)
+    {
+        // The launch firmware checks the header before the animation.
+        // Its final register state differs from the later DMG bootstrap.
+        cpu_registers.af = 0x0100;
+        cpu_registers.bc = 0xFF13;
+        cpu_registers.de = 0x00C1;
+        cpu_registers.hl = 0x8403;
+    }
+    else if (hardware_is_cgb())
     {
         memory_bus_reset_infrared();
         // CGB boot ROM handoff differs in native and compatibility mode.

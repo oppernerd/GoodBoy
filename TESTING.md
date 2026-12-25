@@ -1,9 +1,13 @@
 # Testing GoodBoy
 
-GoodBoy targets the original monochrome Game Boy (**DMG-CPU B**) and
-the Game Boy Color (**CPU-CGB 0, A, B, C, D and E**), with CGB-C as the
-default Color model. The aim is to reproduce hardware behavior, not merely
-to match another emulator or obtain a higher test count. Native CGB and
+GoodBoy targets the original monochrome Game Boy (**DMG-CPU 0, A, B and C**)
+and the Game Boy Color (**CPU-CGB 0, A, B, C, D and E**), with DMG-B and
+CGB-C as the respective defaults. DMG-0 uses a separate launch-firmware
+handoff derived from boot ROM replay and hardware-specific tests;
+all four revisions share the established DMG timing core. DMG-A/C
+circuit-specific deviations are not yet independently modeled.
+The aim is to reproduce hardware behavior, not merely to match another
+emulator or obtain a higher test count. Native CGB and
 CGB monochrome compatibility mode are distinct execution modes.
 
 A passing test is evidence for the behavior it exercises, not a guarantee of
@@ -66,11 +70,61 @@ Always select the physical model explicitly for a reproducible test run.
 A cartridge's header is not a hardware test eligibility declaration.
 
 ```sh
-./build/GoodBoy -rom "/path/to/dmg-test.gb" -model dmg
+./build/GoodBoy -rom "/path/to/dmg-test.gb" -model dmg-b
+./build/GoodBoy -rom "/path/to/dmg-test.gb" -model dmg-0
+./build/GoodBoy -rom "/path/to/dmg-test.gb" -model dmg-c
 ./build/GoodBoy -rom "/path/to/cgb-test.gbc" -model cgb-c
 ./build/GoodBoy -rom "/path/to/cgb-test.gbc" -model cgb-e
 ./build/GoodBoy -rom "/path/to/dmg-mode-test.gb" -model cgb-b
 ```
+
+Use `dmg-0`, `dmg-a`, `dmg-b` or `dmg-c` to label the four physical
+DMG revisions; `dmg` aliases DMG-B. Do not treat identical emulator
+results as evidence that the physical revisions behave identically.
+For revision-tagged tests, retain separate per-revision results and
+exclude non-eligible hardware from the matching-model denominator.
+The published DMG-B totals below remain DMG-B results only.
+
+Initial DMG revision probes (not a complete separate revision suite):
+
+| Physical model | Matching hardware reference | Initial result |
+| --- | --- | --- |
+| DMG-0 | Mooneye `boot_div-dmg0`, `boot_hwio-dmg0`, `boot_regs-dmg0` | **3/3**; distinct launch-firmware handoff |
+| DMG-A/B/C | Four Mooneye DMG-ABC boot DIV, HWIO, registers and serial startup alignment tests | 4/4 on each |
+| DMG-C | AGE register tests | 10/11; `oam-write-dmgC` remains different |
+| DMG-C | AGE visual tests | 2/3; `m3-bg-bgp` remains different |
+
+With DMG-0 selected, all 93 selected Mooneye configurations passed
+(3 explicitly tagged DMG-0 tests and 90 shared DMG-path probes). This
+is not an independent hardware claim for every shared timing test.
+
+### DMG-0 post-boot verification
+
+The launch firmware was replayed without generating a recording, using
+a temporary boot mapping in the GoodBoy test harness and the boot-ROM
+loaders in Gambatte and SameBoy. The three cores execute 24,844,328
+T-clocks up to cartridge entry. GoodBoy's divider projection is
+`182E`; the hardware timing fingerprint and the six Mooneye DIV
+samples uniquely select that value on the established two-T-clock
+alignment. GoodBoy's raster position (line 145, dot 92) agrees with
+Gambatte's video-cycle coordinate. SameBoy's display state projects
+to dot 100 in its own coordinate system. GoodBoy preserves STAT=$81
+and starts with the launch firmware's logo layout (no trademark tile).
+
+The CH1 oscillator, envelope, sweep and frame-sequencer initial
+states are derived from replay through GoodBoy's existing DMG phase
+implementation. They are model projections, not transistor-level
+measurements on a DMG-CPU 0. Unspecified power-up SRAM remains
+deterministic. Boot firmware execution is a diagnostic only; GoodBoy
+continues to skip the boot ROM at normal cartridge load.
+
+The available hardware-derived checks are the three Mooneye tests
+above and [whichboot.gb](https://github.com/nitro2k01/whichboot.gb):
+the initial CPU signature, LY/DIV timing and no-trademark logo
+are all identified as DMG0. See also
+[Pan Docs: Power-Up Sequence](https://gbdev.io/pandocs/Power_Up_Sequence.html).
+The usual DMG-B totals remain unchanged, rather than relabeling them
+as DMG-0 hardware results.
 
 Use any of `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d` and `cgb-e` for
 the six physical revisions. `cgb` is an alias for CGB-C. With the default
@@ -87,7 +141,7 @@ experiments on Color hardware:
   that branches on the boot identity. Other CGB state is unchanged.
 - Both overrides require CGB hardware; `-model auto` selects CGB-C
   when either override is present. Neither overrides the physical model's
-  timing, and neither is interchangeable with `-model dmg`.
+  timing, and neither is interchangeable with an explicit DMG model.
 - CGB-only ROMs may not execute correctly in forced compatibility mode.
   Do not count resulting failures as normal native CGB failures.
 

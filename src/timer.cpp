@@ -54,7 +54,14 @@ void timer_init()
 	// 1 MHz divider clock. Start with the shared two-clock alignment
 	// previously applied only to serial.
 	timer_internal_sysclk = 0xABC8 | 2;
-    if (hardware_is_cgb())
+    if (current_hardware_model == hardware_model::dmg_0)
+    {
+        // Early boot firmware reaches the cartridge with DIV=$18.
+        // Mooneye's six startup reads differ by 39 NOPs (156 T)
+        // from the later DMG test; retain the shared two-T phase.
+        timer_internal_sysclk = 0x182E;
+    }
+    else if (hardware_is_cgb())
     {
         // Native CGB and CGB compatibility take different boot ROM paths.
         // Hardware-reference startup DIV/TIMA tests constrain each to a

@@ -1203,19 +1203,22 @@ static void ppu_init_boot_vram()
 		}
 	}
 
-	// Registered trademark symbol, supplied by the boot ROM
-	// rather than the cartridge header.
-	static constexpr uint8_t trademark[8] =
-	{
-		0x3C, 0x42, 0xB9, 0xA5,
-		0xB9, 0xA5, 0x42, 0x3C
-	};
-
-	for (uint8_t row = 0; row < 8; row++)
-	{
-		memory[dest++] = trademark[row];
-		memory[dest++] = 0;
-	}
+    const bool dmg0_boot = current_hardware_model == hardware_model::dmg_0;
+    // The launch firmware expands the same logo, but has no registered
+    // trademark tile. Do not populate that tile or its tile-map entry.
+    if (!dmg0_boot)
+    {
+        static constexpr uint8_t trademark[8] =
+        {
+            0x3C, 0x42, 0xB9, 0xA5,
+            0xB9, 0xA5, 0x42, 0x3C
+        };
+        for (uint8_t row = 0; row < 8; row++)
+        {
+            memory[dest++] = trademark[row];
+            memory[dest++] = 0;
+        }
+    }
 
 	// Native CGB boot clears the tile map before cartridge handoff.
     if (hardware_is_cgb())
@@ -1232,7 +1235,7 @@ static void ppu_init_boot_vram()
 		memory[0x9924 + column] = 13 + column;
 	}
 
-	memory[0x9910] = 0x19;
+    if (!dmg0_boot) memory[0x9910] = 0x19;
 }
 
 void ppu_init()
@@ -1278,13 +1281,15 @@ void ppu_reset()
     ppu_quiet_span.invalidate();
     dmg_modes = {}; // post-boot physical VBlank, mode1 set
     const bool cgb_boot = hardware_is_cgb();
+    const bool dmg0_boot = current_hardware_model == hardware_model::dmg_0;
+    const bool boot_ly_zero = !cgb_boot && !dmg0_boot;
     cgb_lcd_started_double_speed = false; // boot finishes at normal speed
     cgb_render_cpu_hold_until = 0;
     cgb_mode0_irq_ready = false;
     cgb_mode2_irq_lead = false;
     cgb_stat_line_tail = 0;
     cgb_fine_scx_until = 0;
-    dmg_modes.vbl = cgb_boot; // CGB starts on physical scanline 144
+    dmg_modes.vbl = !boot_ly_zero; // DMG-0 and CGB have not reached LY wrap
     ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
     cgb_stat_irq_aperture_active = false;
@@ -1307,10 +1312,10 @@ void ppu_reset()
 #endif
 
 
-	// The DMG boot ROM exits near the end of physical scanline 153.
+	// Later DMG firmware exits near the end of physical scanline 153.
 	// LY has already wrapped to zero, but VBlank has not ended.
-	// CGB exits during the first VBlank line, before LY wraps.
-	ppu_final_vblank_line = !cgb_boot;
+	// DMG-0 exits on line 145; CGB also exits before LY wraps.
+	ppu_final_vblank_line = boot_ly_zero;
 	ppu_post_boot_vblank_tail = true;
 
 	ppu_lcd_registers->control = 0x91;
@@ -1318,8 +1323,8 @@ void ppu_reset()
     cgb_obj_fetch_size_ready_at = 0;
     cgb_obj_fetch_size_previous = false;
     cgb_obj_scan_large_dot = cgb_obj_scan_no_retention;
-	ppu_lcd_registers->status = cgb_boot ? 0x81 : 0x85;
-	ppu_lcd_registers->ly = cgb_boot ? 144 : 0;
+	ppu_lcd_registers->status = boot_ly_zero ? 0x85 : 0x81;
+	ppu_lcd_registers->ly = cgb_boot ? 144 : dmg0_boot ? 145 : 0;
 	ppu_lcd_registers->lyc = 0;
 	ppu_lcd_registers->oam_dma = cgb_boot ? 0x00 : 0xFF;
 	ppu_lcd_registers->bgp = 0xFC;
@@ -1330,9 +1335,11 @@ void ppu_reset()
 
 	ppu_fetcher_last_sprite_x = -32768;
 	// CGB-C post-boot raster: line 144, dot 164 (reference model
-	// validated by display_startstate tests). DMG has 60 dots left
-	// on physical line 153.
-	ppu_scanline_dot = cgb_boot ? 164 : 396;
+	// validated by display_startstate tests). Later DMG has 60 dots left
+	// on physical line 153. Replaying the launch firmware in GoodBoy
+	// and Gambatte places DMG-0 at line 145, dot 92 (24,844,328 T since
+	// reset). Keep the standard VBlank circuitry and change its seed.
+	ppu_scanline_dot = cgb_boot ? 164 : dmg0_boot ? 92 : 396;
     if (cgb_boot && !cgb_clock.native_mode)
     {
         // Post-VBlank palette selection and the logo comparison loop
@@ -1364,9 +1371,9 @@ void ppu_reset()
 	interrupt_drive_stat(false);
 	ppu_clocks.source_pins = 0;
 	ppu_ly_compare_input = ppu_lcd_registers->ly;
-	ppu_clocks.lyc_source = !cgb_boot;
-	ppu_clocks.lyc_comparator = !cgb_boot;
-    cgb_lyc_irq.reset(!cgb_boot, ppu_ly_compare_input);
+	ppu_clocks.lyc_source = boot_ly_zero;
+	ppu_clocks.lyc_comparator = boot_ly_zero;
+    cgb_lyc_irq.reset(boot_ly_zero, ppu_ly_compare_input);
 	ppu_clocks.comparator_valid = true;
 	ppu_clocks.hclk_reset_phase = ppu_hclk_phase();
 

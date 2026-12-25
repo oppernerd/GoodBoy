@@ -480,10 +480,13 @@ void apu_reset()
         previous_cgb = false;
     }
 	apu_reset_trigger_latches();
-	// At the DMG boot handoff DIV12 is low. The VRAM clear precedes
-	// NR52 power-on, leaving CARU/BYLU/envelope divider at binary 010.
-	apu_div_latched = true;
-	apu_frame_ripple = 2;
+    const bool dmg0_boot = current_hardware_model == hardware_model::dmg_0;
+	// BARA samples inverted DIV12. Replaying the launch firmware
+	// through the DMG phase path leaves ripple 101 and local phase 4.
+	// Later DMG handoff remains at ripple 010 and local phase 0.
+	apu_div_latched = !dmg0_boot;
+	apu_frame_ripple = dmg0_boot ? 5 : 2;
+    if (dmg0_boot) apu_phase = 4;
     if (cgb_clock.native_mode)
     {
         // CGB firmware hands off in a different divider-sequencer
@@ -545,9 +548,12 @@ void apu_reset()
 	// gives ESUT/EROS/DAPE = 010 and DUWO = 0 at the cartridge handoff.
 	// Raw divider = 2041; the next PWM sampling edge is 27 T-clocks away
 	// in the existing T-clock projection (the native edge is ~26.4 T).
-	sq1_phase = 2;
+	// The launch firmware has a different delay before FF50. Retain
+	// its replayed native duty/edge residue rather than rescale the
+	// reference emulator's different sample-index representation.
+	sq1_phase = dmg0_boot ? 4 : 2;
 	sq1_pwm_latch = 0;
-	sq1_freq_counter = 27;
+	sq1_freq_counter = dmg0_boot ? 67 : 27;
     if (cgb_clock.native_mode)
     {
         // CGB firmware leaves a different CH1 duty phase. The eight
@@ -560,8 +566,8 @@ void apu_reset()
 	// The full boot write timeline (without compressing the low-frequency
 	// clocks) leaves the period counters at these complemented-counter
 	// residues. The envelope has reached zero and its stop latch is set.
-	sq1_env_counter = 6;
-	sq1_sweep_counter = 2;
+	sq1_env_counter = dmg0_boot ? 5 : 6;
+	sq1_sweep_counter = dmg0_boot ? 5 : 2;
 	sq1_sweep_frequency = SQ1_FREQUENCY;
 	sweep_shift_count = 7;
 	sweep_byte = true;

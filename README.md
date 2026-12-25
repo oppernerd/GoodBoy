@@ -9,17 +9,20 @@ appears to work from a game's perspective. It combines an explicit
 clock-phase architecture, hardware research informed by netlists and
 reference tests, and optimizations that preserve the timing model.
 
-GoodBoy targets the original monochrome Game Boy (DMG-CPU B) as well as
-all six CPU-CGB revisions (0, A, B, C, D and E). CGB-C is the default
-Color model. Support includes native Color mode and the CGB's monochrome
-compatibility mode. The physical hardware revision and the cartridge's
+GoodBoy targets the original monochrome Game Boy and all six CPU-CGB
+revisions (0, A, B, C, D and E). DMG-CPU B is the default monochrome
+model and CGB-C is the default Color model. DMG-0/A/B/C are selectable
+physical revisions. DMG-0 has a distinct launch-firmware post-boot
+state; DMG-A/B/C share the established DMG-B timing and initialization
+until other hardware differences are verified. Support
+includes native Color mode and the CGB's monochrome compatibility mode. The physical hardware revision and the cartridge's
 operating mode are separate choices.
 
 ## Features
 
 | Subsystem | Support |
 | --- | --- |
-| Hardware | DMG-CPU B reference; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
+| Hardware | DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
 | CPU | SM83 instruction set, interrupts, HALT and STOP, intra-cycle bus timing, CGB KEY1 speed switching and held CPU states |
 | PPU | 160 × 144 LCD, background/window/sprites, pixel FIFO, variable mode lengths, STAT/LY/LYC phases; CGB 15-bit RGB, 8 BG + 8 OBJ palettes, tile attributes, priority, flips and VRAM banking |
 | APU | Two pulse channels, wave and noise, frame sequencer, sweep, envelopes, wave RAM, stereo mixing and filtering; CGB PCM12/PCM34, speed-domain timing and revision-dependent channel behavior |
@@ -295,7 +298,7 @@ register state, not the boot animation or user-selected boot palettes.
 
 When no model is specified, GoodBoy reads the cartridge header (byte
 `0x0143`). A cartridge advertising CGB support normally starts in native
-CGB-C mode; a DMG cartridge starts on DMG hardware. The extension
+CGB-C mode; a DMG cartridge starts on DMG-B hardware. The extension
 `.gb` or `.gbc` does not determine the model.
 
 Examples:
@@ -304,12 +307,19 @@ Examples:
 ./GoodBoy -rom "game.gbc"                     # Automatic model
 ./GoodBoy -rom "game.gb" -model cgb           # CGB-C, compatibility mode for a DMG ROM
 ./GoodBoy -rom "game.gbc" -model cgb-e        # Later native CGB revision
-./GoodBoy -rom "dual-mode.gbc" -model dmg     # Original Game Boy hardware
+./GoodBoy -rom "dual-mode.gbc" -model dmg     # DMG-B, original Game Boy hardware
+./GoodBoy -rom "test.gb" -model dmg-0         # Early DMG revision selection
+./GoodBoy -rom "test.gb" -model dmg-c         # DMG-C revision selection
 ./GoodBoy -rom "dual-mode.gbc" -model cgb -compat force
 ./GoodBoy -rom "dual-mode.gbc" -model cgb -compat dmg
 ```
 
-For a dual-mode cartridge, `-model dmg` selects genuine DMG emulation.
+For a dual-mode cartridge, `-model dmg` selects genuine DMG emulation
+on DMG-B. Use `dmg-0`, `dmg-a`, `dmg-b` or `dmg-c` to select a physical
+DMG revision explicitly. The `dmg` alias is identical to `dmg-b`.
+DMG-0 starts with its own CPU, divider, VBlank, logo and APU boot
+projection. The DMG timing core remains shared; DMG-A and DMG-C do
+not yet model independently verified revision-specific circuitry.
 The two compatibility overrides retain CGB hardware but disable native
 CGB operation. `force` preserves the usual CGB boot identity (`A=0x11`);
 `dmg` sets the cartridge-entry accumulator to `0x01` so software that
@@ -738,7 +748,7 @@ No environment configuration is needed for normal use.
 | Switch | Default | Description |
 | --- | --- | --- |
 | `-rom PATH` | File chooser | Open a ROM directly, quoting paths with spaces. |
-| `-model MODEL` | `auto` | Physical hardware: `auto`, `dmg`, `cgb` (alias of `cgb-c`), `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d`, `cgb-e`. |
+| `-model MODEL` | `auto` | Physical hardware: `auto`, `dmg` (alias of `dmg-b`), `dmg-0`, `dmg-a`, `dmg-b`, `dmg-c`, `cgb` (alias of `cgb-c`), `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d`, `cgb-e`. |
 | `-compat MODE` | `auto` | CGB mode selection: `auto`, `force` (A=11h), `dmg` (A=01h). |
 | `-help` | Off | Print the list of switches and exit. |
 
@@ -746,14 +756,16 @@ No environment configuration is needed for normal use.
 
 | Physical model request | ROM advertises CGB support | ROM does not advertise CGB support |
 | --- | --- | --- |
-| `-model auto -compat auto` | CGB-C, native | DMG |
-| `-model dmg -compat auto` | DMG (CGB-only games may not run) | DMG |
+| `-model auto -compat auto` | CGB-C, native | DMG-B |
+| `-model dmg -compat auto` | DMG-B (CGB-only games may not run) | DMG-B |
+| Explicit DMG revision with `-compat auto` | Selected DMG (CGB-only games may not run) | Selected DMG |
 | Explicit CGB model with `-compat auto` | Selected CGB, native | Selected CGB, compatibility |
 | `-model auto -compat force` or `dmg` | CGB-C, compatibility | CGB-C, compatibility |
 | Explicit CGB model with `-compat force` or `dmg` | Selected CGB, compatibility | Selected CGB, compatibility |
 
-CGB-C is selected by the unqualified `cgb` alias. `-compat force` and
-`-compat dmg` cannot be combined with `-model dmg`. The two overrides
+DMG-B and CGB-C are selected by the unqualified `dmg` and `cgb` aliases.
+`-compat force` and `-compat dmg` cannot be combined with any explicit
+DMG model. The two overrides
 differ only in the boot accumulator value, not physical hardware timing.
 All native-CGB-only registers remain subject to compatibility-mode
 access rules. GoodBoy reports the selected hardware and compatibility
