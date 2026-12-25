@@ -1805,7 +1805,14 @@ uint8_t ppu_read_ly()
         return ly;
 
     const int half_dot = 2 * ppu_scanline_dot + cgb_clock.dot_phase;
-    const int remaining = 2 * int(ppu_mode_line_end()) - half_dot;
+    // Normal-speed CPU readout can meet the LY increment on a different
+    // phase of the running LCD's four-dot clock after speed selection.
+    // On the late aperture retain the preceding dot's LY driver, without
+    // rephasing the actual raster, comparator or CPU clock.
+    const unsigned lcd_phase = (ppu_hclk_phase() - ppu_clocks.hclk_reset_phase) & lcd_hclk_mask;
+    const bool retain_ly = !cgb_clock.double_speed && !cgb_lcd_started_double_speed &&
+        (lcd_phase == 3 || (lcd_phase == 2 && current_hardware_model == hardware_model::cgb_e));
+    const int remaining = 2 * int(ppu_mode_line_end()) - half_dot + (retain_ly ? 2 : 0);
     if (remaining <= 2)
         return uint8_t(ly + 1);
     // The LY driver can expose the cleared bits of the increment
