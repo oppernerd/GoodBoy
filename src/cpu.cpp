@@ -1,4 +1,5 @@
 #include "cart.h"
+#include "cgb_boot.h"
 #include "apu_clock.h"
 #include "cgb_clock.h"
 #include "cpu.h"
@@ -332,6 +333,14 @@ void cpu_reset()
         cpu_registers.bc = 0x0000;
         cpu_registers.de = cgb_clock.native_mode ? 0xFF56 : 0x0008;
         cpu_registers.hl = cgb_clock.native_mode ? 0x000D : 0x007C;
+        if (!cgb_clock.native_mode)
+        {
+            const auto boot = cgb_boot_profile_for(*cartridge_header);
+            cpu_registers.bc = uint16_t(boot.title_checksum) << 8;
+            // Documented CGB compatibility handoff for the two titles
+            // that retain the legacy logo map.
+            if (boot.restore_logo_map()) cpu_registers.hl = 0x991A;
+        }
     }
 
 	cpu_pending_fetch_clocks.sample(0);

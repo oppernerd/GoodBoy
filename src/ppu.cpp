@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include "ppu.h"
 #include "cart.h"
+#include "cgb_boot.h"
 #include "emulator_core.h"
 #include "presentation.h"
 #include "interrupts.h"
@@ -1065,7 +1066,8 @@ static void ppu_init_boot_vram()
     {
         // CGB also leaves the original cartridge logo buffered in HRAM.
         memcpy(memory + 0xFF80, cartridge_data + 0x0104, 48);
-        if (cgb_clock.native_mode) return;
+        if (cgb_clock.native_mode ||
+            !cgb_boot_profile_for(*cartridge_header).restore_logo_map()) return;
     }
 	// Populate the background tile map.
 	for (uint8_t column = 0; column < 12; column++)
@@ -1161,6 +1163,16 @@ void ppu_reset()
 	// validated by display_startstate tests). DMG has 60 dots left
 	// on physical line 153.
 	ppu_scanline_dot = cgb_boot ? 164 : 396;
+    if (cgb_boot && !cgb_clock.native_mode)
+    {
+        // Compatibility palette installation occurs after the final
+        // VBlank wait. The default CGB-C raster anchor is inferred from
+        // the native and compatibility DIV calibrations (no held keys).
+        const int vblank_dot = 2176 +
+            cgb_boot_profile_for(*cartridge_header).compatibility_tail_clocks();
+        ppu_lcd_registers->ly = uint8_t(144 + vblank_dot / 456);
+        ppu_scanline_dot = vblank_dot % 456;
+    }
 	ppu_clocks.sampled_mode = LCDS_MODE_1_V_BLANK;
 
 	ppu_first_frame_after_lcd_enable = false;
