@@ -958,6 +958,21 @@ static clock_pulse_bank lcd_palette_line_writes;
 // row/address path directly. Its receiving aperture can observe the
 // transparent write before the other LCDC consumers on this dot.
 static clock_retained_latch<bool> ppu_obj_size_pin;
+// The CGB VRAM address receiver retains the old OBJ height through
+// the second dot following an LCDC.2 transition. Both plane transfers
+// observe this receiver independently (mixed tile rows are possible).
+// Keep the direct pin for the Mode 2 comparator and the DMG fetcher.
+// The normal-speed aperture is inferred from CGB-C/D hardware images;
+// the earlier double-speed CPU write aperture is calibrated against
+// Gambatte diagnostic ROMs. master_ticks are physical half-dot ticks.
+static uint64_t cgb_obj_fetch_size_ready_at = 0;
+static bool cgb_obj_fetch_size_previous = false;
+
+static inline bool cgb_obj_fetch_size()
+{
+    return cgb_clock.master_ticks < cgb_obj_fetch_size_ready_at
+        ? cgb_obj_fetch_size_previous : ppu_obj_size_pin.level();
+}
 // CGB's OAM Y comparator accepts the large-height input from either
 // observation in a two-dot entry. Represent only the outstanding
 // falling-edge retention, leaving ordinary scans on the odd-dot path.
@@ -970,8 +985,15 @@ static uint8_t cgb_obj_scan_large_dot = cgb_obj_scan_no_retention;
 static clock_retained_latch<bool> ppu_obj_fetch_pin;
 static void ppu_sample_obj_pins(uint8_t value)
 {
-    ppu_obj_fetch_pin.sample(hardware_is_cgb() || (value & 0x02) != 0);
-    ppu_obj_size_pin.sample((value & 0x04) != 0);
+    const bool cgb = hardware_is_cgb();
+    ppu_obj_fetch_pin.sample(cgb || (value & 0x02) != 0);
+    const bool large = (value & 0x04) != 0;
+    if (cgb && large != ppu_obj_size_pin.level())
+    {
+        cgb_obj_fetch_size_previous = cgb_obj_fetch_size();
+        cgb_obj_fetch_size_ready_at = cgb_clock.master_ticks + (cgb_clock.double_speed ? 3 : 5);
+    }
+    ppu_obj_size_pin.sample(large);
 }
 
 
@@ -1280,6 +1302,8 @@ void ppu_reset()
 
 	ppu_lcd_registers->control = 0x91;
     ppu_sample_obj_pins(ppu_lcd_registers->control);
+    cgb_obj_fetch_size_ready_at = 0;
+    cgb_obj_fetch_size_previous = false;
     cgb_obj_scan_large_dot = cgb_obj_scan_no_retention;
 	ppu_lcd_registers->status = cgb_boot ? 0x81 : 0x85;
 	ppu_lcd_registers->ly = cgb_boot ? 144 : 0;
@@ -3802,7 +3826,8 @@ static inline void ppu_fetcher_read_obj_attributes()
 
 static inline void ppu_fetcher_read_obj_plane(bool high_byte)
 {
-    const bool sprite_size_16 = ppu_obj_size_pin.level();
+    const bool sprite_size_16 = hardware_is_cgb()
+        ? cgb_obj_fetch_size() : ppu_obj_size_pin.level();
     const uint8_t tile_index = sprite_size_16
         ? (ppu_fetcher_tile_no & 0xFE) : ppu_fetcher_tile_no;
     const uint8_t row_mask = sprite_size_16 ? 0x0F : 0x07;
