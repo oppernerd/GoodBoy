@@ -448,6 +448,29 @@ static inline uint8_t cgb_wy_readout()
 // independent oscillator coordinate, not DIV or a PPU mode counter.
 static uint64_t cgb_scy_ready_at = 0;
 static uint8_t cgb_scy_previous = 0;
+// LCDC storage, the map-address mux and the tile-data mux have separate
+// observation phases on CGB. Only the two fetch consumers use these
+// retained values; the CPU, LCD power, window and OBJ logic see storage.
+struct cgb_lcdc_fetch_select
+{
+    uint64_t ready_at = 0;
+    uint8_t previous = 0;
+
+    uint8_t readout() const
+    {
+        return cgb_clock.master_ticks < ready_at ? previous : ppu_lcd_registers->control;
+    }
+
+    void observe(uint8_t value, uint8_t mask, unsigned delay)
+    {
+        if (!((value ^ ppu_lcd_registers->control) & mask)) return;
+        previous = readout();
+        ready_at = cgb_clock.master_ticks + delay;
+    }
+};
+static cgb_lcdc_fetch_select cgb_lcdc_map_select;
+static cgb_lcdc_fetch_select cgb_lcdc_data_select;
+
 // The sampled match is separate from the window-start fetch reset.
 // PYCO -> NUNU -> PYNU/NOPA produces a pulse, not a combinational FIFO clear.
 static clock_pulse_latch ppu_window_select_request;
@@ -1245,6 +1268,8 @@ void ppu_reset()
     cgb_wy_previous = 0;
     cgb_scy_ready_at = 0;
     cgb_scy_previous = 0;
+    cgb_lcdc_map_select = {};
+    cgb_lcdc_data_select = {};
     ppu_wy_sample = false;
     ppu_wy_before_hclk = false;
 
@@ -2958,6 +2983,15 @@ void ppu_on_lcd_control_write(const uint8_t value)
             ppu_fetcher_internal_x_pos = 1;
         }
     }
+    if (hardware_is_cgb())
+    {
+        // Map bits 3/6 follow the SCY aperture; bit 4 reaches its
+        // independent tile-data mux one CPU clock earlier. The odd
+        // normal-speed deadlines refer to master ticks at the existing
+        // T3 write boundary, not measured silicon propagation times.
+        cgb_lcdc_map_select.observe(value, 0x48, cgb_clock.double_speed ? 2 : 5);
+        cgb_lcdc_data_select.observe(value, 0x10, cgb_clock.double_speed ? 1 : 3);
+    }
     ppu_lcd_registers->control = value;
     ppu_sample_obj_pins(value);
     if (!hardware_is_cgb() && !prev_obj_enabled && LCDC_SPRITE_ENABLE && prev_lcd_enabled &&
@@ -3066,6 +3100,8 @@ void ppu_on_lcd_control_write(const uint8_t value)
     cgb_wy_previous = 0;
     cgb_scy_ready_at = 0;
     cgb_scy_previous = 0;
+    cgb_lcdc_map_select = {};
+    cgb_lcdc_data_select = {};
     ppu_wy_sample = false;
     ppu_wy_before_hclk = false;
 
@@ -3560,14 +3596,17 @@ static inline uint8_t ppu_read_vram(uint16_t addr, bool bank1 = false)
     return dma_ppu_vram_read(addr);
 }
 
+template<bool ObserveCgbSelect = true>
 static inline void ppu_fetcher_read_bg_map()
 {
     ppu_fetcher_sample_window_select();
     ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_scy_readout());
+    const uint8_t map_select = ObserveCgbSelect
+        ? cgb_lcdc_map_select.readout() : ppu_lcd_registers->control;
     ppu_fetcher_tile_map_row_address = ppu_fetcher_window_pixels
-        ? (LCDC_WINDOW_TILE_MAP_SELECT ? 0x9C00 : 0x9800) +
+        ? ((map_select & 0x40) ? 0x9C00 : 0x9800) +
             32 * (ppu_fetcher_window_line_counter / 8)
-        : (LCDC_BG_TILE_MAP_SELECT ? 0x9C00 : 0x9800) +
+        : ((map_select & 0x08) ? 0x9C00 : 0x9800) +
             32 * (ppu_fetcher_bg_y / 8);
     const uint8_t tile_x_offset = ppu_fetcher_window_pixels
         ? (ppu_fetcher_internal_x_pos & 31)
@@ -3586,12 +3625,14 @@ static inline bool cgb_retains_map_y()
 {
     return current_hardware_model == hardware_model::cgb_d || current_hardware_model == hardware_model::cgb_e;
 }
+template<bool ObserveCgbSelect = true>
 static inline void ppu_fetcher_sample_bg_plane_address()
 {
     if (!cgb_retains_map_y())
         ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_scy_readout());
     // LCDC tile-data selection remains independent of the retained Y.
-    ppu_fetcher_bg_tileset = LCDC_TILE_DATA_SELECT;
+    ppu_fetcher_bg_tileset = ObserveCgbSelect
+        ? (cgb_lcdc_data_select.readout() & 0x10) != 0 : LCDC_TILE_DATA_SELECT;
 }
 
 static inline void ppu_fetcher_read_bg_plane(bool high_byte)
@@ -4390,27 +4431,28 @@ static inline void ppu_retire_shifter_edge(bool write_aperture)
 // SCX/SCY/LCDC and VRAM cannot change within the certified window.
 static inline void ppu_fetcher_advance_bg_nonempty(unsigned clocks)
 {
+    // The CGB scheduler is scalar; no CGB fetch aperture can be pending here.
     const unsigned begin = ppu_fetcher_internal_clock;
     if (begin >= 6) return;
     const unsigned end = std::min(begin + clocks, 6u);
     if (begin == 0)
         ppu_fetcher_begin_bg_map();
     if (begin <= 1 && end > 1)
-        ppu_fetcher_read_bg_map();
+        ppu_fetcher_read_bg_map<false>();
     const bool sample_low = begin <= 3 && end > 3;
     if (sample_low)
     {
-        ppu_fetcher_sample_bg_plane_address();
+        ppu_fetcher_sample_bg_plane_address<false>();
         ppu_fetcher_read_bg_plane(false);
     }
     const bool sample_middle = begin <= 4 && end > 4;
     if (sample_middle && !sample_low)
-        ppu_fetcher_sample_bg_plane_address();
+        ppu_fetcher_sample_bg_plane_address<false>();
     if (end == 6)
     {
         const bool held = ppu_bg_high_address_held.take();
         if (!held && !sample_low && !sample_middle)
-            ppu_fetcher_sample_bg_plane_address();
+            ppu_fetcher_sample_bg_plane_address<false>();
         ppu_fetcher_read_bg_plane(true);
     }
     ppu_fetcher_internal_clock = uint8_t(end);
