@@ -68,7 +68,13 @@ struct ppu_horizontal_address_phases
     {
         return terminal_decode_edge.take();
     }
-    void begin_map_read() { address_h = count; }
+    void begin_map_read(bool preceding_edge)
+    {
+        // CGB ordinary BG address setup sees the preceding H edge.
+        // HRESET/initial discard cannot underflow the column, and
+        // OBJ alignment observes the held H count instead.
+        address_h = count - (preceding_edge && count != 0);
+    }
 
     uint8_t bg_column(uint8_t scx) const
     {
@@ -3503,7 +3509,9 @@ static inline void ppu_fetcher_begin_bg_map()
     // LCDC remain live at the effective VRAM read phase. This is a
     // dot-domain representation of the MA/MD timing, not a separate
     // hardware H address register.
-    ppu_horizontal.begin_map_read();
+    // Keep the address-phase observation independent of SCX storage,
+    // the fine-scroll comparator, and the horizontal pixel clock.
+    ppu_horizontal.begin_map_read(hardware_is_cgb() && !ppu_fetcher_sprite_active);
     ppu_bg_high_address_held.clear();
 }
 
