@@ -198,7 +198,13 @@ void timer_on_cgb_speed_switch_reset()
     // Count only a rising boundary captured within the wider aperture.
     // These are effective T-clock sample offsets, not measured gate delays.
     const uint8_t tac = timer_registers->timer_tac;
-    const uint16_t aperture = (tac & 3) == 0 ? 4 : 8;
+    // CGB-E narrows the effective reset capture on divider bits 5
+    // and 7 by one M-cycle. Its bit-3 capture is unchanged. The
+    // AGE B/C and E hardware tables constrain these independently.
+    const unsigned tap = tac & 3;
+    const bool late_slow_tap = current_hardware_model == hardware_model::cgb_e &&
+        tap >= 2;
+    const uint16_t aperture = tap == 0 || late_slow_tap ? 4 : 8;
     const uint16_t sample = uint16_t(prev_sysclk + aperture);
     if (!timer_get_input_signal(prev_sysclk, tac) &&
          timer_get_input_signal(sample, tac))
