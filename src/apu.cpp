@@ -83,6 +83,10 @@ static bool cgb_sq1_alt_reload = false, cgb_sq2_alt_reload = false;
 // The latter is a retained phase, not a two-dot advance of the PWM.
 static bool cgb_sq1_trigger_bit10_fall = false;
 static bool cgb_sq1_cold_alt_aperture = false;
+// Retain the CPU clock domain of the primary period load. A running
+// normal-speed square observed through the double-speed write receiver
+// can expose the pending 2 MHz edge at the alternate aperture.
+static bool cgb_sq1_start_double_speed = false;
 // Late-CGB restart aperture: sample the live bank at NR14, then
 // consume the resulting edge at the first period-load phase.
 static bool cgb_sq1_bank_step = false;
@@ -139,6 +143,7 @@ static void apu_reset_trigger_latches()
     cgb_sq1_alt_reload = cgb_sq2_alt_reload = false;
     cgb_sq1_trigger_bit10_fall = false;
     cgb_sq1_cold_alt_aperture = false;
+    cgb_sq1_start_double_speed = false;
     cgb_sq1_bank_step = false;
     cgb_sq1_bank_position = 0;
     cgb_sq1_pwm_suppressed = false;
@@ -2389,7 +2394,9 @@ static void apu_restart_sq1()
             // alternate aperture can also acquire the pending edge one
             // local 2 MHz phase early (CGB04C retrigger capture).
             // Do not advance the free-running PWM clock to model this.
-            const bool pending_edge = cgb_sq1_cold_alt_aperture &&
+            const bool crossed_speed_domain = !hardware_cgb_late_square_reload() &&
+                !cgb_sq1_start_double_speed && cgb_sq1_start_period > 4;
+            const bool pending_edge = (cgb_sq1_cold_alt_aperture || crossed_speed_domain) &&
                 cgb_sq1_trigger_bit10_fall && sq1_freq_counter == 3;
             duty_step |= write_phase == 3 && (sq1_freq_counter == 1 || pending_edge);
         }
@@ -2400,6 +2407,7 @@ static void apu_restart_sq1()
         // the retained phase is consumed only by a later retrigger.
         cgb_sq1_cold_alt_aperture = !sq1_clock_enabled && cgb_clock.double_speed &&
             cgb_sq1_trigger_write_phase == 5 && SQ1_FREQUENCY != 0x7ff;
+        cgb_sq1_start_double_speed = cgb_clock.double_speed;
         cgb_sq1_trigger_write_phase = 0xff;
         cgb_sq1_trigger_bit10_fall = false;
         cgb_sq1_bank_step = false;
