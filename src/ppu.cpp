@@ -524,9 +524,9 @@ enum class ppu_debug_source : uint8_t;
 
 // Arbitration metadata (sprite X and OAM index) belongs to the OBJ FIFO,
 // not the LCD output stages. Both stages carry the same compact signals;
-// DMG/compatibility enable pins and the debug source are sampled at the
-// second stage. Native CGB captures both mixer-enable pins at the shifter;
-// later LCDC writes must not change the priority of in-flight pixels.
+// DMG enable pins and the debug source are sampled at the second stage.
+// Physical CGB captures both mixer-enable pins at the shifter, including
+// compatibility mode; later LCDC writes cannot change in-flight pixels.
 struct ppu_output_latch_data
 {
 	uint16_t screen_index;
@@ -988,6 +988,26 @@ struct ppu_priority_decode_table
     }
 };
 static constexpr ppu_priority_decode_table ppu_priority_decode;
+// CGB compatibility translates the masked BG colour (including zero)
+// through BGP. Both LCDC mixer pins come from the pixel's shifter edge,
+// not the DMG ST/CP observation or the current CPU register value.
+struct cgb_compat_priority_table
+{
+    uint8_t entries[256] = {};
+    constexpr cgb_compat_priority_table()
+    {
+        for (unsigned key = 0; key < 256; ++key)
+        {
+            const unsigned bg = (key & 0x40) ? key & 3 : 0;
+            const unsigned obj = (key >> 2) & 3;
+            const bool use_obj = (key & 0x80) && obj && (!(key & 0x20) || !bg);
+            const unsigned bank = use_obj ? 2 + ((key >> 4) & 1) : 1;
+            entries[key] = uint8_t((bank << 2) | (use_obj ? obj : bg));
+        }
+    }
+};
+static constexpr cgb_compat_priority_table cgb_compat_priority_decode;
+
 // Decoded live palette banks, indexed directly by the priority mux result.
 // Bank zero is the blank output. Refresh the other banks on reset/writes.
 static uint8_t ppu_palette_shades[16] = {};
@@ -1025,29 +1045,32 @@ static inline void ppu_resolve_cgb_pixel(const ppu_output_latch_data& pixel)
 template<bool quiet_palette>
 static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 {
-    if (cgb_clock.native_mode)
-    {
-        ppu_resolve_cgb_pixel(pixel);
-        return;
-    }
-    // The LCD samples its first pixel on falling ST, whereas ordinary
-    // pixels use falling CP. Keep the FIFO pixel until that aperture;
-    // the first sample observes the live BG/OBJ mux pins.
-    const bool first_pixel = (pixel.screen_index & ppu_first_pixel_bit) != 0;
     const uint16_t screen_index = pixel.screen_index & (ppu_first_pixel_bit - 1);
-    // RAJY/TADE gate the two BG colour bits with LCDC.0 before
-    // palette decoding. For the DMG-B CP aperture, retain the sampled
-    // enable through a falling write, but accept a live rising write.
-    // This is a dot-domain approximation of the observed aperture,
-    // not a measured propagation-delay model of the LCD receiver.
-    const unsigned key = pixel.signals |
-        (unsigned(ppu_lcd_registers->control & 3) << 8) |
-        (unsigned(first_pixel) << 10);
-    const uint8_t decoded = ppu_priority_decode.entries[key];
+    uint8_t decoded;
+    if (hardware_is_cgb())
+    {
+        if (cgb_clock.native_mode)
+        {
+            ppu_resolve_cgb_pixel(pixel);
+            return;
+        }
+        decoded = cgb_compat_priority_decode.entries[pixel.signals];
+    }
+    else
+    {
+        // DMG's first ST sample observes live BG/OBJ pins; ordinary CP
+        // samples retain the old BG enable on a falling write but
+        // accept a live rising write. Retain the original DMG mux.
+        const bool first_pixel = (pixel.screen_index & ppu_first_pixel_bit) != 0;
+        const unsigned key = pixel.signals |
+            (unsigned(ppu_lcd_registers->control & 3) << 8) |
+            (unsigned(first_pixel) << 10);
+        decoded = ppu_priority_decode.entries[key];
+    }
     const unsigned bank = decoded >> 2;
 #if CORE_RENDER_PPU_DEBUG
     const bool use_sprite = bank >= 2;
-    const bool bg_enable = bank == 1;
+    const bool bg_enable = bank == 1 && (!hardware_is_cgb() || (pixel.signals & 0x40));
 #endif
     uint8_t shade;
     if constexpr (quiet_palette)
@@ -1095,8 +1118,8 @@ static void ppu_output_latch_tick()
     ppu_output_latch_data pixel;
     if (!ppu_output_latch.take(pixel))
         return;
-    // Native CGB already sampled these pins at the shifter.
-    if (!cgb_clock.native_mode)
+    // Physical CGB already sampled these pins at the shifter.
+    if (!hardware_is_cgb())
         pixel.signals = uint8_t((pixel.signals & 0x3F) |
             ((ppu_lcd_registers->control & 3) << 6));
 #if CORE_RENDER_PPU_DEBUG
@@ -2197,7 +2220,7 @@ void ppu_advance_clocks()
                     cgb_lyc_irq.source = cgb_lyc_irq.target;
             }
 			ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
-            CHANGE_BIT(ppu_lcd_registers->status, (ppu_clocks.lyc_source ? 1 : 0), 2);
+            CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
             // ROPO still samples on every HCLK edge. The other STAT
             // sources are driven at their own transitions and writes.
             // If the sampled source and combined wire are unchanged,
@@ -3164,7 +3187,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
     // Initial hclk edge is coincident with the quantized LCD enable boundary.
     ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
     cgb_lyc_irq.reset(ppu_clocks.lyc_comparator, ppu_ly_compare_input);
-    CHANGE_BIT(ppu_lcd_registers->status, (ppu_clocks.lyc_source ? 1 : 0), 2);
+    CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
     ppu_check_stat_signal();
 }
 
@@ -3224,12 +3247,24 @@ void ppu_on_palette_write(const uint16_t addr, const uint8_t value)
     if (LCDC_ENABLE_LCD && addr >= 0xFF47 && addr <= 0xFF49)
     {
         const uint8_t bank = uint8_t(1u << (addr - 0xFF47));
-        // First write: observe the new register value. Later changes in
-        // this line can leave the old and new decode active for one sample.
-        if (LCDS_PPU_MODE == LCDS_MODE_3_DRAWING && previous_value != value &&
-            (lcd_palette_line_writes.pending() & bank))
-            lcd_palette_transition.capture({addr, uint8_t(previous_value | value)});
-        lcd_palette_line_writes.set(bank);
+        if (hardware_is_cgb())
+        {
+            // Physical CGB compatibility mode has no DMG palette OR pulse.
+            // Early CGB retains the old palette at the first LCD aperture;
+            // CGB-D/E exposes the newly committed value at that aperture.
+            if (!cgb_clock.native_mode && current_hardware_model <= hardware_model::cgb_c &&
+                lcd_palette_sample.pending() && previous_value != value)
+                lcd_palette_transition.capture({addr, previous_value});
+        }
+        else
+        {
+            // First write: observe the new register value. Later changes in
+            // this line can leave the old and new decode active for one sample.
+            if (LCDS_PPU_MODE == LCDS_MODE_3_DRAWING && previous_value != value &&
+                (lcd_palette_line_writes.pending() & bank))
+                lcd_palette_transition.capture({addr, uint8_t(previous_value | value)});
+            lcd_palette_line_writes.set(bank);
+        }
     }
 
     // Update the normal palette lookup table.
@@ -4265,7 +4300,7 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 		}
 	}
 
-	// Queue a visible pixel. Native CGB captures the mixer-enable pins here;
+	// Queue a visible pixel. Physical CGB captures the mixer-enable pins here;
 	// palette data is still resolved at the final LCD aperture.
 	if (ppu_shifter_pixel_x == -8)
 		ppu_trace("SHIFT_START");
@@ -4283,7 +4318,7 @@ static void ppu_shifter_tick_impl(bool write_aperture)
             uint8_t((background_only ? ppu_pixel_fifo[ppu_pixel_fifo_cursor].color & 3 :
                 ppu_pack_pixel_signals(ppu_pixel_fifo[ppu_pixel_fifo_cursor].color,
                     obj.color, obj.palette, obj.bg_priority)) |
-                (cgb_clock.native_mode ? (ppu_lcd_registers->control & 3) << 6 : 0)),
+                (hardware_is_cgb() ? (ppu_lcd_registers->control & 3) << 6 : 0)),
             uint8_t((ppu_pixel_fifo[ppu_pixel_fifo_cursor].color >> 2) |
                 (background_only ? 0 : (obj.palette << 4)))
 #if CORE_RENDER_PPU_DEBUG
@@ -4519,7 +4554,7 @@ static inline void ppu_advance_fused_drawing()
     ppu_output_latch_data previous;
     if (ppu_output_latch.take(previous))
     {
-        if (!cgb_clock.native_mode)
+        if (!hardware_is_cgb())
             previous.signals = uint8_t((previous.signals & 0x3f) | enables);
         ppu_resolve_palette_pixel<true>(previous);
     }
@@ -4574,6 +4609,8 @@ static inline void ppu_advance_fused_drawing()
             cgb_frame_pixels[screen + i] = cgb_bg_palette.color(bg & 31);
         }
     }
+    else if (!(control & 1) && hardware_is_cgb())
+        std::fill_n(frame_pixels + screen, Clocks - 2, ppu_palette_shades[4]);
     else
         for (unsigned i = 0; i < Clocks - 2; ++i)
             frame_pixels[screen + i] = shades[ppu_pixel_fifo[(cursor + i) & 15].color & 3];
@@ -4582,7 +4619,7 @@ static inline void ppu_advance_fused_drawing()
     lcd_palette_sample.capture({uint16_t(screen + Clocks - 2),
         uint8_t((penultimate & 3) | enables), uint8_t(penultimate >> 2)});
     ppu_output_latch.capture({uint16_t(screen + Clocks - 1),
-        uint8_t((final & 3) | (cgb_clock.native_mode ? enables : 0)),
+        uint8_t((final & 3) | (hardware_is_cgb() ? enables : 0)),
         uint8_t(final >> 2)});
 
     // Ordinary H edges before XANO's first decode at 167. The span
