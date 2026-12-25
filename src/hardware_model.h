@@ -2,11 +2,12 @@
 #include <stdint.h>
 #include <string_view>
 
-// Physical hardware selection is fixed for the lifetime of a loaded ROM.
-// CGB compatibility (monochrome) mode is separate from the actual model.
-enum class hardware_model : uint8_t { dmg, cgb };
-enum class hardware_request : uint8_t { automatic, dmg, cgb };
+// Physical model/revision is fixed for the lifetime of a loaded ROM.
+// CGB compatibility (monochrome) mode is separate from the physical model.
+enum class hardware_model : uint8_t { dmg, cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e };
+enum class hardware_request : uint8_t { automatic, dmg, cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, cgb = cgb_c };
 
+inline constexpr hardware_model default_cgb_model = hardware_model::cgb_c;
 inline hardware_model current_hardware_model = hardware_model::dmg;
 
 inline constexpr bool cartridge_supports_cgb(uint8_t flag)
@@ -15,16 +16,64 @@ inline constexpr bool cartridge_supports_cgb(uint8_t flag)
 }
 inline constexpr hardware_model resolve_hardware(hardware_request request, uint8_t flag)
 {
-    if (request == hardware_request::dmg) return hardware_model::dmg;
-    if (request == hardware_request::cgb) return hardware_model::cgb;
-    return cartridge_supports_cgb(flag) ? hardware_model::cgb : hardware_model::dmg;
+    switch (request)
+    {
+        case hardware_request::dmg: return hardware_model::dmg;
+        case hardware_request::cgb_0: return hardware_model::cgb_0;
+        case hardware_request::cgb_a: return hardware_model::cgb_a;
+        case hardware_request::cgb_b: return hardware_model::cgb_b;
+        case hardware_request::cgb_c: return hardware_model::cgb_c;
+        case hardware_request::cgb_d: return hardware_model::cgb_d;
+        case hardware_request::cgb_e: return hardware_model::cgb_e;
+        default: return cartridge_supports_cgb(flag) ? default_cgb_model : hardware_model::dmg;
+    }
 }
 inline constexpr bool parse_hardware_request(std::string_view value, hardware_request& result)
 {
     if (value == "auto") result = hardware_request::automatic;
     else if (value == "dmg") result = hardware_request::dmg;
-    else if (value == "cgb") result = hardware_request::cgb;
+    else if (value == "cgb-0") result = hardware_request::cgb_0;
+    else if (value == "cgb-a") result = hardware_request::cgb_a;
+    else if (value == "cgb-b") result = hardware_request::cgb_b;
+    else if (value == "cgb" || value == "cgb-c") result = hardware_request::cgb_c;
+    else if (value == "cgb-d") result = hardware_request::cgb_d;
+    else if (value == "cgb-e") result = hardware_request::cgb_e;
     else return false;
     return true;
 }
-inline bool hardware_is_cgb() { return current_hardware_model == hardware_model::cgb; }
+inline constexpr const char* hardware_model_name(hardware_model model)
+{
+    switch (model)
+    {
+        case hardware_model::dmg: return "DMG";
+        case hardware_model::cgb_0: return "CGB-0";
+        case hardware_model::cgb_a: return "CGB-A";
+        case hardware_model::cgb_b: return "CGB-B";
+        case hardware_model::cgb_c: return "CGB-C";
+        case hardware_model::cgb_d: return "CGB-D";
+        case hardware_model::cgb_e: return "CGB-E";
+    }
+    return "Unknown";
+}
+inline bool hardware_is_cgb() { return current_hardware_model != hardware_model::dmg; }
+
+// Only revision differences actually modeled by the core belong here.
+inline bool hardware_cgb_late_square_reload()
+{
+    return current_hardware_model == hardware_model::cgb_d ||
+           current_hardware_model == hardware_model::cgb_e;
+}
+inline bool hardware_cgb_square_pcm_mask()
+{
+    // SameSuite's frequency-change captures distinguish A from 0/B/C;
+    // A retains the early reload behavior but exposes the PCM rise.
+    return current_hardware_model == hardware_model::cgb_0 ||
+           current_hardware_model == hardware_model::cgb_b ||
+           current_hardware_model == hardware_model::cgb_c;
+}
+inline bool hardware_cgb_early_length_write()
+{
+    return current_hardware_model == hardware_model::cgb_0 ||
+           current_hardware_model == hardware_model::cgb_a ||
+           current_hardware_model == hardware_model::cgb_b;
+}

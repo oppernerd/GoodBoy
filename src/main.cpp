@@ -62,7 +62,7 @@ namespace
             return false;
         }
         std::fprintf(stderr, "[Hardware] %s%s (%s selection)\n",
-            hardware_is_cgb() ? "CGB" : "DMG",
+            hardware_model_name(current_hardware_model),
             hardware_is_cgb() && !cartridge_supports_cgb(cartridge_header->cgb_flag) ? " compatibility mode" : "",
             request == hardware_request::automatic ? "automatic" : "explicit");
         return true;

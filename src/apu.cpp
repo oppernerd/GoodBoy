@@ -83,7 +83,12 @@ static bool cgb_sq1_alt_reload = false;
 static uint8_t cgb_sq1_trigger_write_phase = 0xff;
 // Period actually acquired at the last PWM edge, not the live register
 // value. Zero denotes restart latency (no periodic load acquired yet).
-static uint16_t cgb_sq1_loaded_period = 0;
+struct cgb_square_reload
+{
+    uint16_t period = 0;
+    bool pwm_rise = false;
+};
+static cgb_square_reload cgb_sq1_reload, cgb_sq2_reload;
 // Cache the existing idle SRAM/oscillator predicate, not DAVO's
 // channel-active bit. The CPU port and restart propagation can wake it.
 bool apu_clock_detail::wave_clock_pending = true;
@@ -119,7 +124,7 @@ static void apu_reset_trigger_latches()
     cgb_sweep_restart_release = 0;
     cgb_sq1_alt_reload = false;
     cgb_sq1_trigger_write_phase = 0xff;
-    cgb_sq1_loaded_period = 0;
+    cgb_sq1_reload = cgb_sq2_reload = {};
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	sq1_clock_enabled = sq2_clock_enabled = false;
@@ -1096,9 +1101,9 @@ static inline void apu_update_mixer()
 // silent square may cross several edges during a certified mixer run;
 // advance its hidden phase exactly when the run is materialized.
 // Preserve the zero-count convention of clock_period_edge().
-template<bool TrackCgbSq1 = false>
+template<bool TrackCgb = false>
 static inline void apu_advance_square_clock(uint16_t& counter, uint8_t& phase,
-	uint8_t& pwm, const uint8_t* regs, unsigned elapsed)
+	uint8_t& pwm, const uint8_t* regs, unsigned elapsed, cgb_square_reload* reload = nullptr)
 {
 	if (counter > elapsed)
 		counter -= elapsed;
@@ -1107,18 +1112,28 @@ static inline void apu_advance_square_clock(uint16_t& counter, uint8_t& phase,
 		const unsigned edge = counter ? counter : 1;
 		const unsigned frequency = ((regs[4] & 7) << 8) | regs[3];
 		const unsigned period = 4 * (2048 - frequency);
-        if constexpr (TrackCgbSq1)
-            cgb_sq1_loaded_period = uint16_t(period);
 		unsigned tail = elapsed - edge;
+        const bool multiple = tail >= period;
 		// Usually the next edge is the only one. Only the silent,
 		// deferred oscillator can take this division.
-		if (tail >= period)
+		if (multiple)
 		{
 			phase = (phase + tail / period) & 7;
 			tail %= period;
 		}
 		counter = period - tail;
-		pwm = square_duty_cycles[(regs[1] >> 6) * 8 + phase];
+        const unsigned duty = (regs[1] >> 6) * 8;
+        const uint8_t next_pwm = square_duty_cycles[duty + phase];
+        if constexpr (TrackCgb)
+        {
+            // If several deferred edges have elapsed, the immediately
+            // preceding duty sample belongs to the preceding position.
+            const uint8_t old_pwm = multiple ?
+                square_duty_cycles[duty + ((phase - 1) & 7)] : pwm;
+            reload->period = uint16_t(period);
+            reload->pwm_rise = !old_pwm && next_pwm;
+        }
+        pwm = next_pwm;
 		phase = (phase + 1) & 7;
 	}
 }
@@ -1139,10 +1154,10 @@ static inline void apu_flush_square_clocks(uint8_t now)
 
 	if (sq1_clock_enabled)
 		apu_advance_square_clock<Cgb>(sq1_freq_counter, sq1_phase, sq1_pwm_latch,
-			audio_registers->nr1, elapsed);
+			audio_registers->nr1, elapsed, &cgb_sq1_reload);
 	if (sq2_clock_enabled)
-		apu_advance_square_clock(sq2_freq_counter, sq2_phase, sq2_pwm_latch,
-			audio_registers->nr2, elapsed);
+		apu_advance_square_clock<Cgb>(sq2_freq_counter, sq2_phase, sq2_pwm_latch,
+			audio_registers->nr2, elapsed, &cgb_sq2_reload);
 }
 
 // Closing an output interval runs at only the guest PCM rate. Do
@@ -1976,14 +1991,29 @@ static void apu_tick_period_latches()
 // high-pass filter and resampler. Observe the deferred oscillator state
 // without moving its checkpoint or invalidating the mixer certificate.
 static uint8_t apu_square_pcm(uint16_t counter, uint8_t phase, uint8_t pwm,
-    const uint8_t* regs, bool running, bool active, uint8_t volume)
+    const uint8_t* regs, bool running, bool active, uint8_t volume,
+    cgb_square_reload reload, bool mask_rise)
 {
     if (!active || !volume) return 0;
     const unsigned raw_elapsed =
         (apu_out_accumulator - square_clock_raw_checkpoint) / APU_SAMPLE_RATE;
     const unsigned elapsed = 4 * raw_elapsed + apu_sample_clock - square_clock_checkpoint;
-    if (running && elapsed)
-        apu_advance_square_clock(counter, phase, pwm, regs, elapsed);
+    if (running)
+    {
+        if (mask_rise)
+        {
+            if (elapsed)
+                apu_advance_square_clock<true>(counter, phase, pwm, regs, elapsed, &reload);
+            // The early PCM driver can retain the old low level during
+            // the 2 MHz aperture containing a rising PWM transition.
+            // This changes only the CPU-visible PCM pins, not the mixer.
+            if (reload.pwm_rise && reload.period >= counter &&
+                reload.period - counter < 2)
+                return 0;
+        }
+        else if (elapsed)
+            apu_advance_square_clock(counter, phase, pwm, regs, elapsed);
+    }
     return pwm * volume;
 }
 
@@ -1992,10 +2022,11 @@ uint8_t apu_read_pcm(uint16_t addr)
     if (!APU_POWER_STATUS) return 0;
     if (addr == 0xFF76)
     {
+        const bool mask_rise = hardware_cgb_square_pcm_mask();
         const uint8_t ch1 = apu_square_pcm(sq1_freq_counter, sq1_phase, sq1_pwm_latch,
-            audio_registers->nr1, sq1_clock_enabled, APU_STATUS_SQ1, sq1_env_volume);
+            audio_registers->nr1, sq1_clock_enabled, APU_STATUS_SQ1, sq1_env_volume, cgb_sq1_reload, mask_rise);
         const uint8_t ch2 = apu_square_pcm(sq2_freq_counter, sq2_phase, sq2_pwm_latch,
-            audio_registers->nr2, sq2_clock_enabled, APU_STATUS_SQ2, sq2_env_volume);
+            audio_registers->nr2, sq2_clock_enabled, APU_STATUS_SQ2, sq2_env_volume, cgb_sq2_reload, mask_rise);
         return ch1 | (ch2 << 4);
     }
     const uint8_t ch3 = APU_STATUS_WAVE && WAVE_DAC_POWER
@@ -2276,7 +2307,7 @@ static void apu_restart_sq1()
             }
         }
         cgb_sq1_trigger_write_phase = 0xff;
-        cgb_sq1_loaded_period = 0;
+        cgb_sq1_reload = {};
         // Keep the period load asserted for three 2 MHz intervals from
         // FEKU. In the normal-speed write projection this is about eight
         // dots from NR14, matching the CGB04C sweep-reset boundary.
@@ -2307,8 +2338,10 @@ static void apu_restart_sq1()
 	);
 }
 
+template<bool Cgb>
 static void apu_restart_sq2()
 {
+    if constexpr (Cgb) cgb_sq2_reload = {};
 	sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY) + square_restart_offset(sq2_clock_enabled);
 	sq2_clock_enabled = SQ2_DAC_POWER;
 	sq2_env_volume = SQ2_ENV_VOLUME;
@@ -2357,19 +2390,25 @@ static void apu_restart_noise()
 // Called only after materializing the oscillator at the write phase.
 static inline void apu_cgb_sq1_frequency_write(uint16_t next, bool high_write)
 {
-    if (!sq1_clock_enabled || !cgb_sq1_loaded_period ||
-        next == SQ1_FREQUENCY || sq1_freq_counter > cgb_sq1_loaded_period)
+    if (!sq1_clock_enabled || !cgb_sq1_reload.period ||
+        next == SQ1_FREQUENCY || sq1_freq_counter > cgb_sq1_reload.period)
         return;
 
-    const unsigned age = cgb_sq1_loaded_period - sq1_freq_counter;
-    const unsigned aperture = cgb_clock.double_speed ? 2 : 0;
+    const unsigned age = cgb_sq1_reload.period - sq1_freq_counter;
+    const bool high_bank_fall = high_write &&
+        (SQ1_FREQUENCY >> 8) == 7 && (next >> 8) != 7;
+    // The second double-speed aperture's high-bank fall only inhibits
+    // the duty advance on D/E. The early revisions close that load
+    // before this write; the first aperture is common to all revisions.
+    const unsigned aperture = cgb_clock.double_speed &&
+        (!high_bank_fall || hardware_cgb_late_square_reload()) ? 2 : 0;
     if (age > aperture)
         return;
 
     const unsigned period = 4 * (2048 - next);
-    if (high_write && (SQ1_FREQUENCY >> 8) == 7 && (next >> 8) != 7)
+    if (high_bank_fall)
         sq1_phase = (sq1_phase - 1) & 7;
-    cgb_sq1_loaded_period = uint16_t(period);
+    cgb_sq1_reload.period = uint16_t(period);
     sq1_freq_counter = uint16_t(period - age);
 }
 
@@ -2382,7 +2421,10 @@ static void apu_write_control(unsigned ch, uint8_t value)
             audio_registers->nr1[3]), true);
 	const bool length_enable_prev = (*regs[ch] & 0x40) != 0;
 	*regs[ch] = value & 0x7f;
-	if (!length_enable_prev && (value & 0x40) && apu_length_clock_low())
+	// Early CGB parts can clock an unenabled length bank on an
+    // NRx4 write even when the new length-enable bit is also clear.
+    if (!length_enable_prev && ((value & 0x40) ||
+        hardware_cgb_early_length_write()) && apu_length_clock_low())
 	{
 		switch (ch)
 		{
@@ -2434,7 +2476,7 @@ static void apu_tick_trigger_latches()
                     // ordinary FEKU phase still reloads the controls.
                     sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY) +
                         square_restart_offset(true);
-                    cgb_sq1_loaded_period = 0;
+                    cgb_sq1_reload = {};
                     cgb_sq1_alt_reload = false;
                 }
                 // The wave trigger receiver already supports either
@@ -2459,7 +2501,7 @@ static void apu_tick_trigger_latches()
 	const uint8_t rising = apu_trigger_sr.take(channel_edges) & ~apu_restart_high;
 	apu_restart_high = (apu_restart_high & ~channel_edges) | rising;
 	if (rising & 1) apu_restart_sq1<Cgb>();
-	if (rising & 2) apu_restart_sq2();
+	if (rising & 2) apu_restart_sq2<Cgb>();
 	if (rising & 4) apu_restart_wave();
 	if (rising & 8) apu_restart_noise();
 }
