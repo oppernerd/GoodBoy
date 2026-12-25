@@ -1364,6 +1364,25 @@ static inline ppu_bus_gates ppu_decode_bus_gates()
         oam_scan_write_block || vram_write_block
     };
 
+    // CGB OAM CPU strobes are independent of the DMG SRAM handoff.
+    // On the first local parser dot the read driver still sees the
+    // CPU-selected byte. The write strobe is inhibited on that dot
+    // at double speed, and on the next dot at normal speed.
+    // At the ordinary mode 2 -> 3 handoff, the render owner keeps
+    // OAM writes inhibited, even though the VRAM write gate is open.
+    if (hardware_is_cgb())
+    {
+        if (dmg_modes.oam_parsing)
+        {
+            gates.oam_read = (scan_owner && ppu_clocks.bus.scan_before_dot) ||
+                render_owner || dma_active;
+            gates.oam_write = (cgb_clock.double_speed || ppu_clocks.bus.scan_before_dot) ||
+                vram_write_block;
+        }
+        if (render_owner && ppu_clocks.bus.scan_before_dot)
+            gates.oam_write = true;
+    }
+
     // The first line has no OAM scan, but its CPU read and write
     // strobes close at different phases. A coincident read still sees
     // the old OAM driver while a write is already inhibited. The
@@ -1618,7 +1637,7 @@ uint8_t ppu_read_ly()
 // These are lookaheads of HRESET and STOP_OAM_PARSING, not extra clocks.
 bool ppu_oam_cpu_read_needs_aperture(uint16_t addr)
 {
-    if (!LCDC_ENABLE_LCD || dma_active || dmg_modes.mode3)
+    if (!LCDC_ENABLE_LCD || dma_active || dmg_modes.mode3 || hardware_is_cgb())
         return false;
 
     // A read strobe can hold the parser's last word line through the
@@ -1758,6 +1777,11 @@ void ppu_write_cpu_oam(uint16_t addr, uint8_t value)
 {
     if (ppu_oam_write_blocked())
         return;
+    if (hardware_is_cgb())
+    {
+        memory[addr] = value;
+        return;
+    }
     if (ppu_oam_sram_overlap())
         ppu_oam_complete_overlap(addr, true, value);
     else if (LCDC_ENABLE_LCD && !dma_active &&
@@ -1788,7 +1812,7 @@ uint8_t ppu_read_cpu_oam(uint16_t addr)
 {
     if (ppu_oam_read_blocked())
         return 0xFF;
-    if (LCDC_ENABLE_LCD && ppu_clocks.bus.release_read_latched)
+    if (!hardware_is_cgb() && LCDC_ENABLE_LCD && ppu_clocks.bus.release_read_latched)
         return ppu_clocks.bus.release_data[addr & 1];
     return memory[addr];
 }
