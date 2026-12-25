@@ -2870,14 +2870,16 @@ void apu_write(uint16_t addr, uint8_t value)
 	if (addr == 0xFF10)
 	{
 		sweep_clock_pending = true;
-		// CENU opens NR10 while the data bus is still precharged high.
-		// ARYL asserts before the actual D3 arrives: the ripple adder
-		// sees carry-in 1 with its two previously latched operands.
-		// On a positive write ARYL removes the overflow mask before
-		// CORU's carry can settle, and BERY resets the active SR latch.
-		// Resolve that sub-T pulse at the register write boundary;
-		// it does not consume any extra CPU/APU clocks.
-		const bool carry_with_precharge = sweep_adder_sum(true) > 0x7FF;
+		// On DMG and CGB-0 through C, CENU opens NR10 while the data
+		// bus is still precharged high. ARYL asserts before D3 arrives,
+		// so the held adder operands see an additional carry-in.
+		// On D/E, the overflow aperture instead retains the old negate
+		// input. A positive sum of $7FF must not overflow merely because
+		// a positive NR10 write takes place. Keep the existing shift-clock
+		// transition and resolve the carry at the write boundary.
+		const bool late_cgb = current_hardware_model == hardware_model::cgb_d ||
+			current_hardware_model == hardware_model::cgb_e;
+		const bool carry_with_precharge = sweep_adder_sum(!late_cgb || SQ1_SWEEP_NEGATE) > 0x7FF;
 		apu_drive_sweep_shifter(7);
 		audio_registers->nr1[0] = value;
 		if (!SQ1_SWEEP_PERIOD)
