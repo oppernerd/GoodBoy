@@ -23,6 +23,15 @@ void memory_bus_write_vram_dma(uint16_t addr, uint8_t value);
 
 // Call on cold power-up, not a CPU-only reset or state load.
 void memory_bus_init_wram();
+// Native CGB optical port. Call input/callback functions on the emulation
+// worker at the guest event boundary, not from an unsynchronized host thread.
+// Output callbacks report actual LED transitions in CGB master periods.
+using memory_bus_ir_output_callback = void (*)(bool light, uint64_t master_ticks);
+void memory_bus_reset_infrared();
+void memory_bus_set_infrared_input(bool light);
+bool memory_bus_infrared_led();
+void memory_bus_set_infrared_output_callback(memory_bus_ir_output_callback callback);
+
 
 // MBC5 motor duty cycle, using the core's existing frame clock.
 // The worker binds the counter and publishes once per completed frame.

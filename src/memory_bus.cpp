@@ -1,4 +1,5 @@
 #include "cgb_clock.h"
+#include "cgb_infrared.h"
 #include "memory_bus.h"
 #include "cart.h"
 #include "cart_type.h"
@@ -80,6 +81,36 @@ static uint8_t cgb_vbk = 0;
 static uint8_t cgb_wram_extra[6][0x1000];
 static uint8_t* wram_windows[2] = { memory + 0xC000, memory + 0xD000 };
 static uint8_t cgb_svbk = 0;
+// RP is isolated in the CGB I/O path. The analog envelope advances lazily
+// in the oscillator coordinate, independent of CPU speed and DIV resets.
+static cgb_infrared_receiver infrared_receiver;
+static memory_bus_ir_output_callback infrared_output_callback = nullptr;
+
+void memory_bus_reset_infrared()
+{
+    const bool led_was_on = (memory[0xFF56] & 1) != 0;
+    infrared_receiver.reset();
+    memory[0xFF56] = 0;
+    if (led_was_on && infrared_output_callback)
+        infrared_output_callback(false, cgb_clock.master_ticks);
+}
+
+void memory_bus_set_infrared_input(bool light)
+{
+    if (cgb_clock.native_mode)
+        infrared_receiver.set_input(cgb_clock.master_ticks, memory[0xFF56], light);
+}
+
+bool memory_bus_infrared_led()
+{
+    return cgb_clock.native_mode && (memory[0xFF56] & 1);
+}
+
+void memory_bus_set_infrared_output_callback(memory_bus_ir_output_callback callback)
+{
+    infrared_output_callback = callback;
+}
+
 
 void memory_bus_write_vram_dma(uint16_t addr, uint8_t value)
 {
@@ -416,9 +447,9 @@ uint8_t memory_bus_read(
         case 0xFF4D: return cgb_clock.key1();
         case 0xFF4F: return cgb_clock.native_mode ? uint8_t(0xFE | cgb_vbk) : 0xFF;
         case 0xFF55: return cgb_clock.native_mode ? cgb_vram_dma_status() : 0xFF;
-        // Unconnected infrared port. The LED and read-enable bits are
-        // writable; no received light is modeled.
-        case 0xFF56: return cgb_clock.native_mode ? uint8_t(0x3E | (memory[addr] & 0xC1)) : 0xFF;
+        case 0xFF56:
+            return cgb_clock.native_mode ? infrared_receiver.read(
+                cgb_clock.master_ticks, memory[addr], current_hardware_model == hardware_model::cgb_e) : 0xFF;
         case 0xFF70: return cgb_clock.native_mode ? uint8_t(0xF8 | cgb_svbk) : 0xFF;
         case 0xFF72: case 0xFF73:
             return hardware_is_cgb() ? memory[addr] : 0xFF;
@@ -597,7 +628,15 @@ void memory_bus_write(uint16_t addr,
             else memory[addr] = value;
             return;
         case 0xFF56:
-            memory[addr] = cgb_clock.native_mode ? uint8_t(value & 0xC1) : value;
+            if (cgb_clock.native_mode)
+            {
+                const uint8_t old = memory[addr];
+                infrared_receiver.settle(cgb_clock.master_ticks, old);
+                memory[addr] = value & 0xC1;
+                if (((old ^ value) & 1) && infrared_output_callback)
+                    infrared_output_callback((value & 1) != 0, cgb_clock.master_ticks);
+            }
+            else memory[addr] = value; // preserve the original backing-byte behavior
             return;
         case 0xFF70:
             if (cgb_clock.native_mode)

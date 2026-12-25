@@ -327,6 +327,7 @@ void cpu_reset()
     cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
     if (hardware_is_cgb())
     {
+        memory_bus_reset_infrared();
         // CGB boot ROM handoff differs in native and compatibility mode.
         // The compatibility defaults match Mooneye boot_regs-cgb.
         // Only the deliberate DMG identity override changes A. Keep
