@@ -42,6 +42,7 @@ static bool cpu_dma_prefetch_advance_pc = false;
 static bool cpu_dma_retiring_prefetch = false;
 static uint8_t cpu_dma_prefetched = 0;
 static uint8_t cpu_stop_operand = 0;
+static bool cpu_stop_irq_pending = false;
 
 static uint8_t cpu_take_fetch_tail()
 {
@@ -362,6 +363,7 @@ void cpu_reset()
     cpu_dma_prefetch_credit = false;
     cpu_dma_prefetch_advance_pc = false;
     cpu_dma_retiring_prefetch = false;
+    cpu_stop_irq_pending = false;
 	cpu_crashed = false;
 
 	interrupt_master_enable = false;
@@ -550,8 +552,14 @@ void cpu_tick()
         if (cpu_halt_count == 3)
         {
             const auto slice = cgb_clock.hold_slice();
+            // The clock-selection gate completes unconditionally. Once selected,
+            // the CPU hold can be terminated by an enabled interrupt request.
             core_advance_cpu_clocks(slice);
+            const bool wake = cgb_clock.stage == cgb_speed_stage::cpu_hold &&
+                cpu_pending_interrupt_pins();
             cgb_clock.consume_hold_slice(slice);
+            if (wake)
+                cgb_clock.remaining_cpu_clocks = 0;
             if (!cgb_clock.remaining_cpu_clocks)
             {
                 if (cgb_clock.stage == cgb_speed_stage::settling)
@@ -564,12 +572,32 @@ void cpu_tick()
                         // The grant is latched, but the first source
                         // strobe has not yet occurred. Retain the VRAM
                         // operand through the newly opened bus aperture.
-                        const uint16_t operand_addr = cpu_registers.pc - 1;
+                        const uint16_t operand_addr = cpu_registers.pc - (cpu_stop_irq_pending ? 0 : 1);
                         cpu_dma_prefetch_pending = true;
                         cpu_dma_prefetch_credit = false;
                         cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
                             ? cgb_vram_dma_prefetch_read(operand_addr) : cpu_stop_operand;
                         cpu_dma_prefetch_advance_pc = false;
+                    }
+                    if (cpu_stop_irq_pending)
+                    {
+                        // A request already present at STOP inhibits the
+                        // operand PC advance and the long CPU hold.
+                        cgb_clock.remaining_cpu_clocks = 0;
+                        cgb_clock.release_cpu();
+                        cpu_halt_count = 0;
+                        cgb_vram_dma_cpu_wake();
+                        if (interrupt_master_enable && cpu_pending_interrupt_pins() &&
+                            !cgb_vram_dma_request && !cpu_dma_prefetch_pending)
+                        {
+                            // Effective IRQ-entry overlap inferred from the
+                            // AGE hardware tables. B/C have one M-cycle more
+                            // overlap than E. Other revisions use the E handoff
+                            // provisionally; the tests do not constrain them.
+                            const bool early = current_hardware_model == hardware_model::cgb_b ||
+                                current_hardware_model == hardware_model::cgb_c;
+                            interrupt_jump_to(early ? 8 : 4);
+                        }
                     }
                 }
                 else
@@ -888,6 +916,7 @@ void cpu_rrca()
 void cpu_stop()
 {
     uint8_t operand;
+    cpu_stop_irq_pending = false;
     if (cgb_clock.native_mode && cgb_clock.armed)
     {
         // The STOP operand belongs to the clock gate's retained bus value.
@@ -897,7 +926,10 @@ void cpu_stop()
         cgb_vram_dma_capture_request();
         // A coincident normal-speed raster request belongs to the
         // STOP handoff, not to an ordinary running-CPU grant.
-        operand = memory_bus_read(cpu_registers.pc++);
+        operand = memory_bus_read(cpu_registers.pc);
+        cpu_stop_irq_pending = cpu_pending_interrupt_pins() != 0;
+        if (!cpu_stop_irq_pending)
+            ++cpu_registers.pc;
     }
     else
     {
@@ -921,7 +953,7 @@ void cpu_stop()
         {
             cpu_dma_prefetch_pending = true;
             cpu_dma_prefetch_credit = true;
-            const uint16_t operand_addr = cpu_registers.pc - 1;
+            const uint16_t operand_addr = cpu_registers.pc - (cpu_stop_irq_pending ? 0 : 1);
             cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
                 ? cgb_vram_dma_prefetch_read(operand_addr) : operand;
             cpu_dma_prefetch_advance_pc = false;

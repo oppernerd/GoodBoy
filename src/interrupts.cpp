@@ -205,7 +205,7 @@ static void interrupt_entry_mcycle(uint8_t mcycle, uint8_t stack_value,
         core_advance_cpu_clocks(4);
 }
 
-void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
+void interrupt_jump_to(uint8_t entry_clocks_elapsed)
 {
     interrupt_master_enable = false;
     if (cpu_halt_bug)
@@ -224,16 +224,20 @@ void interrupt_jump_to(uint8_t fetch_clocks_elapsed)
     // latched until the next instruction boundary, after both PC writes.
     // Retain the existing double-speed cycle grants.
     // M1: finish the discarded fetch, including any previously consumed tail.
-    if (fetch_clocks_elapsed == 0)
+    if (entry_clocks_elapsed == 0)
         ppu_oam_bus_conflict(cpu_registers.pc, ppu_oam_access::read_idu);
-    core_advance_cpu_clocks(4 - fetch_clocks_elapsed);
+    if (entry_clocks_elapsed < 4)
+        core_advance_cpu_clocks(4 - entry_clocks_elapsed);
     if (cgb_vram_dma_request && cgb_clock.double_speed) [[unlikely]]
         cpu_wait_vram_dma();
 
     // M2: internal IDU/stack activity, unchanged from the baseline.
     ppu_oam_bus_conflict(cpu_registers.pc + 1, ppu_oam_access::write);
     ppu_oam_bus_conflict(cpu_registers.sp, ppu_oam_access::write);
-    core_advance_cpu_clocks(4);
+    // On the immediate CGB-B/C STOP handoff the second internal M-cycle
+    // also overlaps clock selection; stack and acknowledge phases do not.
+    if (entry_clocks_elapsed < 8)
+        core_advance_cpu_clocks(4);
 
     // M3-M5: stack bus operations and internal latch transitions share
     // a single CPU phase schedule. Only the CGB timer/serial ACK can remain
