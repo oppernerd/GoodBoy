@@ -35,7 +35,11 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
     observe(clock_phase::after_timer);
     if (active && dot) ppu();
     observe(clock_phase::after_ppu);
-    if (active && dot) apu_cgb_clock_tick();
+    if (active && dot)
+    {
+        if (periods == 1) apu_cgb_double_clock_tick();
+        else apu_cgb_clock_tick();
+    }
     observe(clock_phase::after_apu);
     const bool overlapping_dma = dma_active && cgb_vram_dma_running;
     if (cpu_enabled) dma_advance_clocks();
@@ -81,7 +85,8 @@ inline uint8_t cgb_advance_quiet_window(uint8_t clocks, Ppu ppu, AfterDot after_
     const auto dot = cgb_clock.dot_edges;
     const auto divider = timer_internal_sysclk;
     const bool ppu_quiet = ppu_try_advance_cgb_quiet_clocks(uint8_t(dots));
-    const unsigned apu_prefix = apu_try_advance_quiet_clocks<true>(uint8_t(dots));
+    const unsigned apu_prefix = cpu_shift ? apu_try_advance_quiet_clocks<true>(uint8_t(dots))
+        : apu_cgb_double_quiet_prefix(uint8_t(dots));
     unsigned i = 0;
     if (ppu_quiet)
         for (; i < apu_prefix; ++i) after_dot();
@@ -95,7 +100,11 @@ inline uint8_t cgb_advance_quiet_window(uint8_t clocks, Ppu ppu, AfterDot after_
         cgb_clock.cpu_edges = cpu + cpu_offset;
         timer_internal_sysclk = uint16_t(divider + cpu_offset);
         if (!ppu_quiet) ppu();
-        if (i >= apu_prefix) apu_cgb_clock_tick();
+        if (i >= apu_prefix)
+        {
+            if (cpu_shift) apu_cgb_clock_tick();
+            else apu_cgb_double_clock_tick();
+        }
         if (cgb_vram_dma_pending_edge) cgb_vram_dma_dot();
         after_dot();
     }

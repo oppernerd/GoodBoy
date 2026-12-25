@@ -164,6 +164,56 @@ inline void apu_clock_tick_model()
 inline void apu_clock_tick() { apu_clock_tick_model<false>(); }
 inline void apu_cgb_clock_tick() { apu_clock_tick_model<true>(); }
 
+namespace apu_clock_detail
+{
+    // At double speed the CPU normally offers only one or two APU dots.
+    // Retain a local certificate across CPU windows instead of advancing
+    // every oscillator coordinate separately at each visit. The low byte
+    // is the remaining certified dots, the high byte is consumed dots
+    // not yet materialized. Their sum never exceeds 255.
+    extern uint16_t cgb_quiet_credit;
+    void apu_cgb_double_clock_live();
+
+    // Called before any input edge or external APU observation. This
+    // coordinate counts completed APU dots, not CPU or master edges:
+    // a DIV notification can arrive before the current dot's APU phase.
+    void apu_cgb_materialize_quiet();
+    inline void apu_cgb_flush_quiet()
+    {
+        if (cgb_quiet_credit) apu_cgb_materialize_quiet();
+    }
+}
+
+inline void apu_cgb_double_clock_tick()
+{
+    using namespace apu_clock_detail;
+#if CORE_TIMING_DEBUG
+    apu_cgb_clock_tick();
+#else
+    if (uint8_t(cgb_quiet_credit))
+        cgb_quiet_credit += 0xff; // one dot: remaining--, consumed++
+    else
+        apu_cgb_double_clock_live();
+#endif
+}
+
+// Return a certified prefix without touching the oscillator state.
+// Once the prefix is exhausted, the ordinary dot path handles the
+// next terminal edge using its original absolute clock coordinates.
+inline uint8_t apu_cgb_double_quiet_prefix(uint8_t dots)
+{
+    using namespace apu_clock_detail;
+#if CORE_TIMING_DEBUG
+    return 0;
+#else
+    const uint8_t credit = uint8_t(cgb_quiet_credit);
+    const uint8_t span = credit < dots ? credit : dots;
+    cgb_quiet_credit += uint16_t(span) * 0xff;
+    return span;
+#endif
+}
+
+
 // A prefix of a timer/LCD-quiet window may omit APU calls only if
 // no local control, wave, noise or uncertified raw-sample boundary is
 // reached. A certified constant raw sample is just a resampler-coordinate

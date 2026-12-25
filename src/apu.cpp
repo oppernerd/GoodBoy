@@ -29,6 +29,7 @@ const uint32_t APU_SAMPLES_PER_FRAME = 17556;
 const uint32_t APU_OUT_SAMPLES_PER_FRAME = (APU_SAMPLE_RATE / 60);
 const uint32_t APU_INTERNAL_SAMPLE_RATE = 4194304 / 4;
 uint8_t apu_clock_detail::apu_sample_clock = 0;
+uint16_t apu_clock_detail::cgb_quiet_credit = 0;
 uint8_t apu_clock_detail::apu_raw_quiet_samples = 0;
 // The last materialized square-clock position in this four-T raw sample.
 static uint8_t square_clock_checkpoint = 0;
@@ -217,6 +218,7 @@ static clock_retained_latch<uint8_t> wave_sram_dout{ 0xff };
 
 void apu_open_wave_cpu_read(uint16_t addr)
 {
+    apu_cgb_flush_quiet();
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	wave_cpu.read_index.sample(uint8_t(addr & 15));
@@ -224,6 +226,7 @@ void apu_open_wave_cpu_read(uint16_t addr)
 
 void apu_close_wave_cpu_read()
 {
+    apu_cgb_flush_quiet();
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	wave_cpu.read_index.sample(0xff);
@@ -457,6 +460,7 @@ void apu_init()
 
 void apu_reset()
 {
+    cgb_quiet_credit = 0;
     // Mainline CGB boot ROM writes the alternating wave-RAM pattern.
     // Retain the existing DMG wave RAM across same-process model changes,
     // just as on DMG-only reloads; no extra state on the audio hot path.
@@ -1359,6 +1363,7 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_raw_sample()
 
 void apu_on_div12_transition(bool falling, bool natural)
 {
+    apu_cgb_flush_quiet();
     // At CGB double speed a DIV tap can rise and be reset by a CPU
     // write between two BARA samples. Retain the observed falling
     // edge for the next local frame-sequencer sample, even when the
@@ -1388,6 +1393,7 @@ void apu_on_div12_transition(bool falling)
 
 void apu_on_cgb_speed_switch_div_reset(bool falling)
 {
+    apu_cgb_flush_quiet();
     // Retain the old-speed divider edge until the local sample observes
     // the reset level. The clock selector must not discard this pulse.
     if (falling && APU_POWER_STATUS)
@@ -1432,9 +1438,56 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_control_transition(uint16_t
     apu_control_transition<true>(key);
 }
 
+// Materialization is purely arithmetic: no terminal edge is covered by
+// the certificate, so neither the original mixer input nor phase order
+// can change. Clearing unused credit revokes the certificate before
+// any asynchronous register or divider input is allowed to change.
+GOODBOY_NOINLINE void apu_clock_detail::apu_cgb_materialize_quiet()
+{
+    const unsigned span = cgb_quiet_credit >> 8;
+    cgb_quiet_credit = 0;
+    if (!span) return;
+    if (APU_POWER_STATUS)
+    {
+        if (wave_counter_quiet) wave_freq_counter -= span;
+        if (APU_STATUS_NOISE && cgb_noise_countdown)
+            cgb_noise_countdown -= span;
+        apu_phase = (apu_phase + span) & 7;
+    }
+    const unsigned elapsed = apu_sample_clock + span;
+    apu_sample_clock = elapsed & 3;
+    if (const unsigned samples = elapsed >> 2)
+        apu_advance_raw_quiet(samples);
+}
+
+GOODBOY_NOINLINE void apu_clock_detail::apu_cgb_double_clock_live()
+{
+    apu_cgb_flush_quiet();
+    apu_cgb_clock_tick();
+
+    // The existing raw-sample certificate ends before a PCM bin or
+    // mixer transition. Also stop one dot short of every live local
+    // channel terminal and never cover pending control/SRAM activity.
+    unsigned span = 3 - apu_sample_clock + 4 * unsigned(apu_raw_quiet_samples);
+    if (APU_POWER_STATUS)
+    {
+        if (!apu_control_quiet.armed() || (!wave_counter_quiet && wave_clock_pending))
+            return;
+        if (wave_counter_quiet)
+            span = std::min(span, unsigned(wave_freq_counter ? wave_freq_counter - 1 : 0));
+        if (APU_STATUS_NOISE && cgb_noise_countdown)
+            span = std::min(span, unsigned(cgb_noise_countdown - 1));
+    }
+    cgb_quiet_credit = uint16_t(std::min(span, 255u));
+}
+
 void apu_tick()
 {
-	if (hardware_is_cgb()) apu_cgb_clock_tick();
+	if (hardware_is_cgb())
+    {
+        if (cgb_clock.double_speed) apu_cgb_double_clock_tick();
+        else apu_cgb_clock_tick();
+    }
 	else apu_clock_tick();
 }
 
@@ -2113,6 +2166,7 @@ static uint8_t apu_square_pcm(uint16_t counter, uint8_t phase, uint8_t pwm,
 
 uint8_t apu_read_pcm(uint16_t addr)
 {
+    apu_cgb_flush_quiet();
     if (!APU_POWER_STATUS) return 0;
     if (addr == 0xFF76)
     {
@@ -2133,6 +2187,7 @@ uint8_t apu_read_pcm(uint16_t addr)
 
 uint8_t apu_read(uint16_t addr)
 {
+    apu_cgb_flush_quiet();
 	if (addr >= 0xFF10 && addr <= 0xFF14)
 	{
 		const uint16_t reg_idx = addr - 0xFF10;
@@ -2817,6 +2872,7 @@ static void apu_cgb_square_dac_stop(uint16_t& counter, uint8_t& phase,
 
 void apu_write(uint16_t addr, uint8_t value)
 {
+    apu_cgb_flush_quiet();
 	apu_raw_quiet_samples = 0;
 	apu_materialize_silent_noise();
 	if (hardware_is_cgb())
