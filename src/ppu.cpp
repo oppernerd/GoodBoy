@@ -1297,7 +1297,7 @@ static bool ppu_cgb_terminal_stat_aperture()
     // At normal speed on an LCD started in double speed, the CPU
     // mode readout can release on the penultimate pixel's aperture.
     // Do not release while OBJ/window work can still hold CLKPIPE.
-    if (!dmg_modes.mode3 || ppu_shifter_pixel_x < LCD_PIXELS_WIDTH - 2 ||
+    if (!dmg_modes.mode3 || ppu_shifter_pixel_x < int(LCD_PIXELS_WIDTH) - 2 ||
         ppu_fetcher_sprite_active || cgb_window_refill ||
         ppu_window_select_request.pending() ||
         (ppu_window_previous_match && LCDC_WINDOW_ENABLE))
@@ -1329,6 +1329,17 @@ uint8_t ppu_read_stat()
         else if (ppu_cgb_terminal_stat_aperture())
             return (ppu_lcd_registers->status & 0xFC) | 0x80;
     }
+    // The CPU's Mode 3 read driver leads the raw parser/render
+    // ownership handoff by one dot on the normal-speed-started LCD
+    // phase, and four dots after switching a DS-started LCD to NS.
+    // An LCD started and still running in DS retains the raw edge.
+    // This advances neither the IRQ sources nor the VRAM/OAM mux.
+    if (hardware_is_cgb() && dmg_modes.oam_parsing &&
+        (!cgb_lcd_started_double_speed || !cgb_clock.double_speed) &&
+        ppu_scanline_dot < ppu_normal_mode3_dot &&
+        ppu_scanline_dot >= ppu_normal_mode3_dot -
+            (cgb_lcd_started_double_speed ? 4 : 1))
+        return (ppu_lcd_registers->status & 0xFC) | 0x83;
     if (!dmg_modes.mode3 && cgb_render_cpu_hold())
         return (ppu_lcd_registers->status & 0xFC) | 0x83;
     return (ppu_lcd_registers->status & 0xFC) | dmg_modes.read_mode() | 0x80;
@@ -1614,11 +1625,11 @@ static uint8_t ppu_mode_next_vertical()
 uint8_t ppu_read_ly()
 {
     const uint8_t ly = ppu_lcd_registers->ly;
-    // At double speed the final-VBlank CPU read aperture still
-    // sees 153 on dot 4, although the renderer's LY is already zero.
-    // The following dot closes this readout interval. Leave the
-    // vertical counter, comparator and STAT interrupt clocks alone.
-    if (cgb_clock.native_mode && cgb_clock.double_speed &&
+    // An LCD clock started in double speed retains 153 in the
+    // CPU read aperture on dot 4 of final VBlank. On the other
+    // LCD clock phase it has already released. Do not shift the
+    // vertical counter, comparator or STAT IRQ clocks.
+    if (cgb_clock.native_mode && cgb_clock.double_speed && cgb_lcd_started_double_speed &&
         (ppu_lcd_registers->control & 0x80) && ppu_final_vblank_line &&
         ppu_scanline_dot == 4)
         return 153;
@@ -1630,9 +1641,10 @@ uint8_t ppu_read_ly()
     const int remaining = 2 * int(ppu_mode_line_end()) - half_dot;
     if (remaining <= 2)
         return uint8_t(ly + 1);
-    // The normal-speed read aperture can observe the intermediate
-    // cleared bits during the ripple. Do not apply it in double speed.
-    if (!cgb_clock.double_speed && remaining == 4)
+    // The LY driver can expose the cleared bits of the increment
+    // before the new value settles. The same aperture remains visible
+    // after switching a normal-speed-started LCD to double speed.
+    if (remaining == 4 && (!cgb_clock.double_speed || !cgb_lcd_started_double_speed))
         return uint8_t(ly & (ly + 1));
     return ly;
 }
