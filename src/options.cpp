@@ -21,7 +21,7 @@ namespace
     };
     constexpr definition definitions[] = {
         {"rom", "PATH", kind::text, 0, 0, "Open a ROM directly; otherwise show a file picker."},
-        {"model", "auto|dmg|cgb|cgb-0|cgb-a|cgb-b|cgb-c|cgb-d|cgb-e", kind::model, 0, 0, "Select hardware revision (auto from ROM header; cgb defaults to CGB-C)."},
+        {"model", "auto|dmg|dmg-0|dmg-a|dmg-b|dmg-c|cgb|cgb-0|cgb-a|cgb-b|cgb-c|cgb-d|cgb-e", kind::model, 0, 0, "Select physical revision (auto from ROM header; dmg = DMG-B; cgb = CGB-C)."},
         {"compat", "auto|force|dmg", kind::compatibility, 0, 0, "CGB compatibility override: force retains CGB boot A; dmg sets A=01 (default auto)."},
         {"max-recovery-overspeed", "PERCENT", kind::decimal, 0, 0, "Maximum recovery percentage above 100% (default 15)."},
         {"bgb-listen", "IP:PORT", kind::address, 0, 0, "Listen for a BGB-compatible link peer."},
@@ -121,7 +121,7 @@ bool parse(int argc, const char* const* argv, std::string& error)
         {
             hardware_request request;
             if (!parse_hardware_request(value, request))
-            { error = "Invalid model for " + arg + " (expected auto, dmg, cgb, or cgb-0/a/b/c/d/e)"; return false; }
+            { error = "Invalid model for " + arg + " (expected auto, dmg, dmg-0/a/b/c, cgb, or cgb-0/a/b/c/d/e)"; return false; }
         }
         else if (def->type == kind::compatibility)
         {
@@ -164,7 +164,7 @@ bool parse(int argc, const char* const* argv, std::string& error)
     if (next.count("compat")) parse_compatibility_request(next.at("compat"), compatibility);
     if (!valid_hardware_request(model, compatibility))
     {
-        error = "-compat force/dmg requires CGB hardware; cannot combine with -model dmg";
+        error = "-compat force/dmg requires CGB hardware; cannot combine with any explicit DMG model";
         return false;
     }
     values.swap(next);

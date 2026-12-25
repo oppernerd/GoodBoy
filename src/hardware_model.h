@@ -4,15 +4,30 @@
 
 // Physical model/revision is fixed for the lifetime of a loaded ROM.
 // CGB compatibility (monochrome) mode is separate from the physical model.
-enum class hardware_model : uint8_t { dmg, cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e };
-enum class hardware_request : uint8_t { automatic, dmg, cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, cgb = cgb_c };
+// Keep each physical family contiguous and its revisions ordered. The hot
+// hardware-family predicate needs only one comparison, not a model switch.
+// dmg/cgb aliases preserve the original source-level defaults.
+enum class hardware_model : uint8_t
+{
+    dmg_0, dmg_a, dmg_b, dmg_c,
+    cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e,
+    dmg = dmg_b
+};
+enum class hardware_request : uint8_t
+{
+    automatic,
+    dmg_0, dmg_a, dmg_b, dmg_c,
+    cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e,
+    dmg = dmg_b, cgb = cgb_c
+};
 
 // Forced compatibility changes the operating mode, not the physical
 // revision. dmg additionally overrides only A at cartridge entry.
 enum class compatibility_request : uint8_t { automatic, force, dmg };
 
+inline constexpr hardware_model default_dmg_model = hardware_model::dmg_b;
 inline constexpr hardware_model default_cgb_model = hardware_model::cgb_c;
-inline hardware_model current_hardware_model = hardware_model::dmg;
+inline hardware_model current_hardware_model = default_dmg_model;
 inline compatibility_request current_compatibility_request = compatibility_request::automatic;
 
 inline constexpr bool cartridge_supports_cgb(uint8_t flag)
@@ -24,7 +39,10 @@ inline constexpr hardware_model resolve_hardware(hardware_request request, uint8
 {
     switch (request)
     {
-        case hardware_request::dmg: return hardware_model::dmg;
+        case hardware_request::dmg_0: return hardware_model::dmg_0;
+        case hardware_request::dmg_a: return hardware_model::dmg_a;
+        case hardware_request::dmg_b: return hardware_model::dmg_b;
+        case hardware_request::dmg_c: return hardware_model::dmg_c;
         case hardware_request::cgb_0: return hardware_model::cgb_0;
         case hardware_request::cgb_a: return hardware_model::cgb_a;
         case hardware_request::cgb_b: return hardware_model::cgb_b;
@@ -32,19 +50,24 @@ inline constexpr hardware_model resolve_hardware(hardware_request request, uint8
         case hardware_request::cgb_d: return hardware_model::cgb_d;
         case hardware_request::cgb_e: return hardware_model::cgb_e;
         default: return (compatibility != compatibility_request::automatic || cartridge_supports_cgb(flag))
-            ? default_cgb_model : hardware_model::dmg;
+            ? default_cgb_model : default_dmg_model;
     }
 }
 inline constexpr bool valid_hardware_request(hardware_request model, compatibility_request compatibility)
 {
     // An override requires physical CGB hardware. Automatic model
     // selection chooses the default CGB revision when forced.
-    return model != hardware_request::dmg || compatibility == compatibility_request::automatic;
+    return compatibility == compatibility_request::automatic ||
+           model == hardware_request::automatic || model >= hardware_request::cgb_0;
+}
+inline constexpr bool hardware_is_cgb(hardware_model model)
+{
+    return model >= hardware_model::cgb_0;
 }
 inline constexpr bool resolve_native_cgb_mode(hardware_model model, uint8_t flag,
                                                compatibility_request compatibility)
 {
-    return model != hardware_model::dmg && compatibility == compatibility_request::automatic &&
+    return hardware_is_cgb(model) && compatibility == compatibility_request::automatic &&
            cartridge_supports_cgb(flag);
 }
 inline bool hardware_native_cgb(uint8_t flag)
@@ -71,7 +94,10 @@ inline constexpr const char* compatibility_request_name(compatibility_request re
 inline constexpr bool parse_hardware_request(std::string_view value, hardware_request& result)
 {
     if (value == "auto") result = hardware_request::automatic;
-    else if (value == "dmg") result = hardware_request::dmg;
+    else if (value == "dmg-0") result = hardware_request::dmg_0;
+    else if (value == "dmg-a") result = hardware_request::dmg_a;
+    else if (value == "dmg" || value == "dmg-b") result = hardware_request::dmg_b;
+    else if (value == "dmg-c") result = hardware_request::dmg_c;
     else if (value == "cgb-0") result = hardware_request::cgb_0;
     else if (value == "cgb-a") result = hardware_request::cgb_a;
     else if (value == "cgb-b") result = hardware_request::cgb_b;
@@ -85,7 +111,10 @@ inline constexpr const char* hardware_model_name(hardware_model model)
 {
     switch (model)
     {
-        case hardware_model::dmg: return "DMG";
+        case hardware_model::dmg_0: return "DMG-0";
+        case hardware_model::dmg_a: return "DMG-A";
+        case hardware_model::dmg_b: return "DMG-B";
+        case hardware_model::dmg_c: return "DMG-C";
         case hardware_model::cgb_0: return "CGB-0";
         case hardware_model::cgb_a: return "CGB-A";
         case hardware_model::cgb_b: return "CGB-B";
@@ -95,7 +124,8 @@ inline constexpr const char* hardware_model_name(hardware_model model)
     }
     return "Unknown";
 }
-inline bool hardware_is_cgb() { return current_hardware_model != hardware_model::dmg; }
+inline bool hardware_is_cgb() { return hardware_is_cgb(current_hardware_model); }
+inline bool hardware_is_dmg() { return !hardware_is_cgb(); }
 
 // Only revision differences actually modeled by the core belong here.
 inline bool hardware_cgb_late_square_reload()

@@ -261,7 +261,7 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 {
     if (!valid_hardware_request(request, compatibility))
     {
-        std::fprintf(stderr, "Compatibility override requires CGB hardware; omit -model dmg.\n");
+        std::fprintf(stderr, "Compatibility override requires CGB hardware; omit the explicit DMG model.\n");
         return false;
     }
 	if (filename == nullptr || !*filename)
@@ -438,7 +438,7 @@ void cart_close()
 {
 	memory_bus_reset_rumble();
 	current_rom.clear();
-    current_hardware_model = hardware_model::dmg;
+    current_hardware_model = default_dmg_model;
     current_compatibility_request = compatibility_request::automatic;
     cgb_clock.reset(false);
 	cartridge_mbc1_multicart = false;
