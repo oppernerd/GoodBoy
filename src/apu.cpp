@@ -75,12 +75,26 @@ static bool sweep_clock_pending = true;
 // CGB's sweep load extends beyond the shared FEKU restart pulse.
 // Only a sweep ripple needs to inspect this dot-coordinate deadline.
 static uint64_t cgb_sweep_restart_release = 0;
-// A double-speed write can open the CH1 period load on the alternate
-// local 2 MHz phase, before the sweep/envelope restart FF samples it.
-static bool cgb_sq1_alt_reload = false;
-// Retain the CPU-write phase until FEKU. In double speed the earlier
-// frequency load and the primary duty-latch aperture are distinguishable.
-static uint8_t cgb_sq1_trigger_write_phase = 0xff;
+// A double-speed write can open a square period load on the alternate
+// local 2 MHz phase, before the primary restart FF samples it.
+static bool cgb_sq1_alt_reload = false, cgb_sq2_alt_reload = false;
+// Preserve the old NRx4 frequency-bank transition and the cold
+// alternate aperture separately from the visible oscillator countdown.
+// The latter is a retained phase, not a two-dot advance of the PWM.
+static bool cgb_sq1_trigger_bit10_fall = false;
+static bool cgb_sq1_cold_alt_aperture = false;
+// Late-CGB restart aperture: sample the live bank at NR14, then
+// consume the resulting edge at the first period-load phase.
+static bool cgb_sq1_bank_step = false;
+static uint8_t cgb_sq1_bank_position = 0;
+// A cold-start PWM remains suppressed until a duty edge is acquired.
+// Materialize from reload.period only at writes/restarts; no tick check.
+static bool cgb_sq1_pwm_suppressed = false;
+static bool cgb_sq1_terminal_hold = false;
+static uint16_t cgb_sq1_start_period = 0;
+// Retain the CPU-write phase until the primary restart FF. In double
+// speed the earlier frequency load and duty-latch aperture differ.
+static uint8_t cgb_sq1_trigger_write_phase = 0xff, cgb_sq2_trigger_write_phase = 0xff;
 // Period actually acquired at the last PWM edge, not the live register
 // value. Zero denotes restart latency (no periodic load acquired yet).
 struct cgb_square_reload
@@ -122,8 +136,15 @@ static void apu_reset_trigger_latches()
 	sweep_shift_clock = true;
 	sweep_clock_pending = true;
     cgb_sweep_restart_release = 0;
-    cgb_sq1_alt_reload = false;
-    cgb_sq1_trigger_write_phase = 0xff;
+    cgb_sq1_alt_reload = cgb_sq2_alt_reload = false;
+    cgb_sq1_trigger_bit10_fall = false;
+    cgb_sq1_cold_alt_aperture = false;
+    cgb_sq1_bank_step = false;
+    cgb_sq1_bank_position = 0;
+    cgb_sq1_pwm_suppressed = false;
+    cgb_sq1_terminal_hold = false;
+    cgb_sq1_start_period = 0;
+    cgb_sq1_trigger_write_phase = cgb_sq2_trigger_write_phase = 0xff;
     cgb_sq1_reload = cgb_sq2_reload = {};
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
@@ -2340,6 +2361,16 @@ static bool apu_restart_length(T& count, T full_length, bool enabled)
 	return !enabled || count > 0;
 }
 
+// Resolve a duty step on a late-CGB frequency bank load without
+// touching the free-running period clock or envelope.
+static inline void apu_cgb_sq1_bank_step()
+{
+    sq1_pwm_latch = square_duty_cycles[(audio_registers->nr1[1] >> 6) * 8 + sq1_phase];
+    sq1_phase = (sq1_phase + 1) & 7;
+    cgb_sq1_bank_step = false;
+    cgb_sq1_pwm_suppressed = false;
+}
+
 template<bool Cgb>
 static void apu_restart_sq1()
 {
@@ -2347,28 +2378,40 @@ static void apu_restart_sq1()
     uint16_t restart_offset = square_restart_offset(sq1_clock_enabled);
     if constexpr (Cgb)
     {
+        // An ordinary edge between the write and load can already
+        // have satisfied the bank request. Do not clock it twice.
+        bool duty_step = cgb_sq1_bank_step && sq1_phase == cgb_sq1_bank_position;
         if (cgb_clock.double_speed && cgb_sq1_trigger_write_phase < 8)
         {
             const unsigned write_phase = cgb_sq1_trigger_write_phase & 3;
-            if (!sq1_clock_enabled && cgb_sq1_trigger_write_phase == 5 && SQ1_FREQUENCY != 0x7ff)
-            {
-                // Retain the earlier load on the second alternate
-                // aperture, but not the first: the latter aligns the
-                // frequency-change transition with CGB D/E PCM.
-                // Terminal loads retain their existing aperture.
-                // This revision-dependent boundary is still empirical.
-                restart_offset -= 2;
-            }
-            else if (sq1_clock_enabled && write_phase == 3 && sq1_freq_counter == 1)
-            {
-                // The old oscillator's PWM sampling edge is already
-                // due on this dot. Resolve that edge before the
-                // primary FEKU load replaces its period counter.
-                sq1_pwm_latch = square_duty_cycles[(audio_registers->nr1[1] >> 6) * 8 + sq1_phase];
-                sq1_phase = (sq1_phase + 1) & 7;
-            }
+            // The old PWM edge normally completes when it is due on
+            // this dot. A bit-10 falling trigger after the second cold
+            // alternate aperture can also acquire the pending edge one
+            // local 2 MHz phase early (CGB04C retrigger capture).
+            // Do not advance the free-running PWM clock to model this.
+            const bool pending_edge = cgb_sq1_cold_alt_aperture &&
+                cgb_sq1_trigger_bit10_fall && sq1_freq_counter == 3;
+            duty_step |= write_phase == 3 && (sq1_freq_counter == 1 || pending_edge);
         }
+        if (sq1_clock_enabled && duty_step)
+            apu_cgb_sq1_bank_step();
+        // Preserve the alternate cold-load phase through the ensuing
+        // run. The ordinary startup delay is common to both apertures;
+        // the retained phase is consumed only by a later retrigger.
+        cgb_sq1_cold_alt_aperture = !sq1_clock_enabled && cgb_clock.double_speed &&
+            cgb_sq1_trigger_write_phase == 5 && SQ1_FREQUENCY != 0x7ff;
         cgb_sq1_trigger_write_phase = 0xff;
+        cgb_sq1_trigger_bit10_fall = false;
+        cgb_sq1_bank_step = false;
+        if (!sq1_clock_enabled)
+            cgb_sq1_pwm_suppressed = true;
+        else if (cgb_sq1_reload.period)
+            cgb_sq1_pwm_suppressed = false;
+        // A terminal-frequency retrigger before the first sampled
+        // duty edge retains one extra 1 MHz cycle on D/E.
+        if (cgb_sq1_terminal_hold)
+            restart_offset += 4;
+        cgb_sq1_terminal_hold = false;
         cgb_sq1_reload = {};
         // Keep the period load asserted for three 2 MHz intervals from
         // FEKU. In the normal-speed write projection this is about eight
@@ -2376,7 +2419,9 @@ static void apu_restart_sq1()
         cgb_sweep_restart_release = cgb_clock.dot_edges + 6;
         cgb_sq1_alt_reload = false;
     }
-	sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY) + restart_offset;
+    const uint16_t period = 4 * (2048 - SQ1_FREQUENCY);
+    if constexpr (Cgb) cgb_sq1_start_period = period;
+	sq1_freq_counter = period + restart_offset;
 	sq1_clock_enabled = SQ1_DAC_POWER;
 
 	// Envelope initialization
@@ -2403,7 +2448,22 @@ static void apu_restart_sq1()
 template<bool Cgb>
 static void apu_restart_sq2()
 {
-    if constexpr (Cgb) cgb_sq2_reload = {};
+    if constexpr (Cgb)
+    {
+        // Like CH1, a coincident old PWM edge completes on the
+        // primary restart aperture. Only the subsequent period is
+        // replaced by the trigger load.
+        if (cgb_clock.double_speed && sq2_clock_enabled &&
+            cgb_sq2_trigger_write_phase < 8 &&
+            (cgb_sq2_trigger_write_phase & 3) == 3 && sq2_freq_counter == 1)
+        {
+            sq2_pwm_latch = square_duty_cycles[(audio_registers->nr2[1] >> 6) * 8 + sq2_phase];
+            sq2_phase = (sq2_phase + 1) & 7;
+        }
+        cgb_sq2_trigger_write_phase = 0xff;
+        cgb_sq2_alt_reload = false;
+        cgb_sq2_reload = {};
+    }
 	sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY) + square_restart_offset(sq2_clock_enabled);
 	sq2_clock_enabled = SQ2_DAC_POWER;
 	sq2_env_volume = SQ2_ENV_VOLUME;
@@ -2482,6 +2542,37 @@ static void apu_write_control(unsigned ch, uint8_t value)
     if (ch == 0 && hardware_is_cgb() && !(value & 0x80))
         apu_cgb_sq1_frequency_write(uint16_t(((value & 7) << 8) |
             audio_registers->nr1[3]), true);
+    if (ch == 0 && hardware_is_cgb())
+    {
+        if (cgb_clock.double_speed)
+            cgb_sq1_trigger_bit10_fall = (value & 0x80) &&
+                (*regs[ch] & 4) && !(value & 4);
+        cgb_sq1_bank_step = false;
+        cgb_sq1_terminal_hold = false;
+        if (cgb_sq1_reload.period)
+            cgb_sq1_pwm_suppressed = false;
+        if ((value & 0x80) && APU_STATUS_SQ1 && sq1_clock_enabled &&
+            hardware_cgb_late_square_reload())
+        {
+            cgb_sq1_terminal_hold = (value & 7) == 7 &&
+                audio_registers->nr1[3] == 0xff &&
+                SQ1_FREQUENCY != 0x7ff && cgb_sq1_pwm_suppressed;
+            const bool just_loaded = cgb_sq1_reload.period &&
+                sq1_freq_counter == cgb_sq1_reload.period;
+            if (!(value & 4) && !just_loaded)
+            {
+                // Inverted live bank in 1 MHz units, excluding the
+                // terminal count and the remaining restart delay.
+                // Use the actually acquired period during startup,
+                // not the possibly changed NR13/NR14 input registers.
+                const int period = cgb_sq1_start_period;
+                const int rest = !cgb_sq1_reload.period && period && sq1_freq_counter >= period
+                    ? period - 6 : int(sq1_freq_counter) - 4;
+                cgb_sq1_bank_step = !((rest / 4) & 0x400);
+                cgb_sq1_bank_position = sq1_phase;
+            }
+        }
+    }
 	const bool length_enable_prev = (*regs[ch] & 0x40) != 0;
 	*regs[ch] = value & 0x7f;
 	// Early CGB parts can clock an unenabled length bank on an
@@ -2516,6 +2607,11 @@ static void apu_write_control(unsigned ch, uint8_t value)
         cgb_sq1_trigger_write_phase = (value & 0x80) ? apu_phase : 0xff;
         cgb_sq1_alt_reload = (value & 0x80) && (apu_phase & 3) == 1 && sq1_clock_enabled;
     }
+    if (ch == 1 && cgb_clock.double_speed)
+    {
+        cgb_sq2_trigger_write_phase = (value & 0x80) ? apu_phase : 0xff;
+        cgb_sq2_alt_reload = (value & 0x80) && (apu_phase & 3) == 1 && sq2_clock_enabled;
+    }
     const uint8_t mask = uint8_t(1u << ch);
 	// The D7 latch is transparent during the CPU write and reset by start.
 	apu_trigger_write.sample(mask, (value & 0x80) != 0);
@@ -2539,13 +2635,28 @@ static void apu_tick_trigger_latches()
             {
                 if (cgb_sq1_alt_reload && (apu_trigger_write.pending() & 1))
                 {
-                    // Early frequency reload cancels the outstanding
-                    // period without moving the duty position. The
-                    // ordinary FEKU phase still reloads the controls.
-                    sq1_freq_counter = 4 * (2048 - SQ1_FREQUENCY) +
-                        square_restart_offset(true);
+                    // The late-CGB lower-bank load can capture a duty
+                    // step at this aperture, independently of FEKU.
+                    if (cgb_sq1_bank_step && sq1_phase == cgb_sq1_bank_position)
+                        apu_cgb_sq1_bank_step();
+                    cgb_sq1_bank_step = false;
+                    // Otherwise the early reload only replaces the period.
+                    cgb_sq1_start_period = 4 * (2048 - SQ1_FREQUENCY);
+                    sq1_freq_counter = cgb_sq1_start_period +
+                        square_restart_offset(true) + (cgb_sq1_terminal_hold ? 4 : 0);
+                    if (cgb_sq1_reload.period)
+                        cgb_sq1_pwm_suppressed = false;
                     cgb_sq1_reload = {};
                     cgb_sq1_alt_reload = false;
+                }
+                // CH2 has the same alternate period-load aperture;
+                // do not clock its duty counter or envelope here.
+                if (cgb_sq2_alt_reload && (apu_trigger_write.pending() & 2))
+                {
+                    sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY) +
+                        square_restart_offset(true);
+                    cgb_sq2_reload = {};
+                    cgb_sq2_alt_reload = false;
                 }
                 // The wave trigger receiver already supports either
                 // local 2 MHz phase.
@@ -2624,6 +2735,19 @@ bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 		return false;
 	plan = cpu_bus_write_plan::commit({ 3 }, value);
 	return true;
+}
+
+// On CGB the DAC power gate closes one dot after the bus aperture.
+// A terminal period edge already in flight can advance the duty
+// counter before the oscillator stops. Its PCM/mixer output is then
+// suppressed until the next oscillator sample; the duty position is
+// retained across the restart, unlike APU power-off.
+static void apu_cgb_square_dac_stop(uint16_t& counter, uint8_t& phase,
+    uint8_t& pwm, const uint8_t* regs, bool running, cgb_square_reload& reload)
+{
+    if (running && counter == 1)
+        apu_advance_square_clock<true>(counter, phase, pwm, regs, 1, &reload);
+    pwm = 0;
 }
 
 void apu_write(uint16_t addr, uint8_t value)
@@ -2710,6 +2834,9 @@ void apu_write(uint16_t addr, uint8_t value)
 
 		if (!SQ1_DAC_POWER)
 		{
+            if (hardware_is_cgb())
+                apu_cgb_square_dac_stop(sq1_freq_counter, sq1_phase,
+                    sq1_pwm_latch, audio_registers->nr1, sq1_clock_enabled, cgb_sq1_reload);
 			sq1_clock_enabled = false;
 			SET_APU_STATUS_SQ1(0);
 		}
@@ -2728,6 +2855,9 @@ void apu_write(uint16_t addr, uint8_t value)
 
 		if (!SQ2_DAC_POWER)
 		{
+            if (hardware_is_cgb())
+                apu_cgb_square_dac_stop(sq2_freq_counter, sq2_phase,
+                    sq2_pwm_latch, audio_registers->nr2, sq2_clock_enabled, cgb_sq2_reload);
 			sq2_clock_enabled = false;
 			SET_APU_STATUS_SQ2(0);
 		}
