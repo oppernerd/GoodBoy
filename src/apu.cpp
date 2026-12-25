@@ -2376,6 +2376,17 @@ static inline void apu_cgb_sq1_bank_step()
     cgb_sq1_pwm_suppressed = false;
 }
 
+// Across a speed-domain change the earlier CPU-side aperture can
+// acquire the next duty step before the old dot-domain countdown
+// reaches its terminal value. This applies to early CGB parts only;
+// D/E already resolve their live bank using the separate load model.
+static inline bool apu_cgb_sq1_crossed_speed_domain()
+{
+    return !hardware_cgb_late_square_reload() &&
+        !cgb_sq1_start_double_speed && cgb_sq1_start_period != 0 &&
+        cgb_sq1_trigger_bit10_fall;
+}
+
 template<bool Cgb>
 static void apu_restart_sq1()
 {
@@ -2394,10 +2405,9 @@ static void apu_restart_sq1()
             // alternate aperture can also acquire the pending edge one
             // local 2 MHz phase early (CGB04C retrigger capture).
             // Do not advance the free-running PWM clock to model this.
-            const bool crossed_speed_domain = !hardware_cgb_late_square_reload() &&
-                !cgb_sq1_start_double_speed && cgb_sq1_start_period > 4;
-            const bool pending_edge = (cgb_sq1_cold_alt_aperture || crossed_speed_domain) &&
-                cgb_sq1_trigger_bit10_fall && sq1_freq_counter == 3;
+            const bool pending_edge = sq1_freq_counter == 3 &&
+                (apu_cgb_sq1_crossed_speed_domain() ||
+                 (cgb_sq1_cold_alt_aperture && cgb_sq1_trigger_bit10_fall));
             duty_step |= write_phase == 3 && (sq1_freq_counter == 1 || pending_edge);
         }
         if (sq1_clock_enabled && duty_step)
@@ -2643,9 +2653,11 @@ static void apu_tick_trigger_latches()
             {
                 if (cgb_sq1_alt_reload && (apu_trigger_write.pending() & 1))
                 {
-                    // The late-CGB lower-bank load can capture a duty
-                    // step at this aperture, independently of FEKU.
-                    if (cgb_sq1_bank_step && sq1_phase == cgb_sq1_bank_position)
+                    // The alternate aperture can capture a duty step
+                    // independently of FEKU: the late-CGB live-bank
+                    // request, or the early cross-domain pending edge.
+                    if ((cgb_sq1_bank_step && sq1_phase == cgb_sq1_bank_position) ||
+                        (apu_cgb_sq1_crossed_speed_domain() && sq1_freq_counter == 2))
                         apu_cgb_sq1_bank_step();
                     cgb_sq1_bank_step = false;
                     // Otherwise the early reload only replaces the period.
