@@ -23,6 +23,7 @@ static uint8_t ppu_fetcher_saved_bg_clock = 0;
 static uint8_t ppu_fetcher_saved_bg_tile_no = 0;
 static uint16_t ppu_fetcher_tile_map_row_address = 0x9800;
 static uint8_t ppu_fetcher_bg_y = 0;
+
 // Horizontal pixel-pipe counter and the address-setup observation.
 // XEHO/SAVY/XODU/XYDO count CLKPIPE; TOCA clocks the upper nibble.
 // The fine-scroll clock gate (ROXY) holds this counter while fine
@@ -441,6 +442,12 @@ static inline uint8_t cgb_wy_readout()
 {
     return cgb_clock.master_ticks < cgb_wy_ready_at ? cgb_wy_previous : ppu_lcd_registers->wy;
 }
+// SCY storage and the video address adder observe different apertures.
+// A pending CGB write leaves the previous value visible to VRAM address
+// generation, without delaying CPU-visible register storage. Use the
+// independent oscillator coordinate, not DIV or a PPU mode counter.
+static uint64_t cgb_scy_ready_at = 0;
+static uint8_t cgb_scy_previous = 0;
 // The sampled match is separate from the window-start fetch reset.
 // PYCO -> NUNU -> PYNU/NOPA produces a pulse, not a combinational FIFO clear.
 static clock_pulse_latch ppu_window_select_request;
@@ -1236,6 +1243,8 @@ void ppu_reset()
 	ppu_window_y_triggered = false;
     cgb_wy_ready_at = 0;
     cgb_wy_previous = 0;
+    cgb_scy_ready_at = 0;
+    cgb_scy_previous = 0;
     ppu_wy_sample = false;
     ppu_wy_before_hclk = false;
 
@@ -2764,6 +2773,21 @@ static void ppu_cgb_observe_fine_scx(uint8_t value)
     cgb_fine_scx_until = ppu_total_clocks + 1;
 }
 
+static inline uint8_t ppu_scy_readout()
+{
+    return cgb_clock.master_ticks < cgb_scy_ready_at ? cgb_scy_previous : ppu_lcd_registers->scy;
+}
+static void ppu_cgb_observe_scy(uint8_t value)
+{
+    if (value == ppu_lcd_registers->scy) return;
+    cgb_scy_previous = ppu_scy_readout();
+    // Normal speed: new SCY reaches the adder on the third following
+    // dot. Double speed: retain for two master ticks, then observe at
+    // the first eligible dot. These are dot-domain apertures, not measured
+    // propagation delays within the physical CGB silicon.
+    cgb_scy_ready_at = cgb_clock.master_ticks + (cgb_clock.double_speed ? 2 : 5);
+}
+
 // LCD register sampling policy. The CPU executes the returned events;
 // it does not need to know why the PPU observes these phases.
 bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
@@ -2811,6 +2835,13 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 		!(addr >= 0xFF47 && addr <= 0xFF49) &&
 		addr != 0xFF4A && addr != 0xFF4B)
 		return false;
+    if (addr == 0xFF42 && hardware_is_cgb())
+    {
+        plan = cpu_bus_write_plan::transition(
+            cpu_bus_write_event::at({ 3 }, { value, ppu_cgb_observe_scy }),
+            cpu_bus_write_event::at({ 3 }, value));
+        return true;
+    }
     const uint8_t lcdc_change = ppu_lcd_registers->control ^ value;
     if (addr == 0xFF43 && ppu_first_frame_after_lcd_enable &&
         ppu_lcd_registers->ly == 0 && !ppu_final_vblank_line &&
@@ -3033,6 +3064,8 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	ppu_window_y_triggered = false;
     cgb_wy_ready_at = 0;
     cgb_wy_previous = 0;
+    cgb_scy_ready_at = 0;
+    cgb_scy_previous = 0;
     ppu_wy_sample = false;
     ppu_wy_before_hclk = false;
 
@@ -3530,7 +3563,7 @@ static inline uint8_t ppu_read_vram(uint16_t addr, bool bank1 = false)
 static inline void ppu_fetcher_read_bg_map()
 {
     ppu_fetcher_sample_window_select();
-    ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_lcd_registers->scy);
+    ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_scy_readout());
     ppu_fetcher_tile_map_row_address = ppu_fetcher_window_pixels
         ? (LCDC_WINDOW_TILE_MAP_SELECT ? 0x9C00 : 0x9800) +
             32 * (ppu_fetcher_window_line_counter / 8)
@@ -3546,9 +3579,18 @@ static inline void ppu_fetcher_read_bg_map()
         cgb_bg_attributes = ppu_read_vram(addr, true);
 }
 
+// CGB-D/E retain Y at tile-map capture; earlier revisions can select
+// distinct rows for the two bitplanes. OBJ fetches do not change BG Y;
+// cancelled window refills restore it through the retained BG state.
+static inline bool cgb_retains_map_y()
+{
+    return current_hardware_model == hardware_model::cgb_d || current_hardware_model == hardware_model::cgb_e;
+}
 static inline void ppu_fetcher_sample_bg_plane_address()
 {
-    ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_lcd_registers->scy);
+    if (!cgb_retains_map_y())
+        ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_scy_readout());
+    // LCDC tile-data selection remains independent of the retained Y.
     ppu_fetcher_bg_tileset = LCDC_TILE_DATA_SELECT;
 }
 
