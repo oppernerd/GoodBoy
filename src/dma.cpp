@@ -274,6 +274,12 @@ bool dma_cpu_conflict_write(uint16_t& addr, const uint8_t value)
                 if (current_hardware_model == hardware_model::cgb_0 ||
                     current_hardware_model == hardware_model::cgb_a)
                     memory[0xFE00 + index] = value;
+                // CGB-B has an intermediate, low-dominant data-bus
+                // contention model (as modeled by the original quirk
+                // discoverer). The independent CGB-B truth table is
+                // still to be verified on silicon.
+                else if (current_hardware_model == hardware_model::cgb_b)
+                    memory[0xFE00 + index] &= value;
                 return true;
             }
             addr = 0xC000 | (dma_source_addr & 0x1000) | (addr & 0xFFF);
