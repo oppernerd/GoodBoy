@@ -4134,7 +4134,11 @@ static void ppu_try_arm_bg_quiet()
         (hardware_is_cgb() && (ppu_lcd_registers->wy == ppu_lcd_registers->ly ||
             cgb_wy_readout() == ppu_lcd_registers->ly)))
     {
-        const int distance = int(ppu_lcd_registers->wx) - (hardware_is_cgb() ? 8 : 7) - ppu_shifter_pixel_x;
+        // Only the initial CGB window selection uses the predecessor
+        // H sample. An active window's second comparison is evaluated
+        // at WX-7 by the shifter, including on the FIFO refill dot.
+        const int distance = int(ppu_lcd_registers->wx) -
+            (hardware_is_cgb() && !window ? 8 : 7) - ppu_shifter_pixel_x;
         if (distance >= 0 && h + unsigned(distance) < end)
             end = h + unsigned(distance);
     }
