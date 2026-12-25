@@ -2445,13 +2445,14 @@ static void apu_restart_sq1()
         {
             const unsigned write_phase = cgb_sq1_trigger_write_phase & 3;
             // The old PWM edge normally completes when it is due on
-            // this dot. A bit-10 falling trigger after the second cold
-            // alternate aperture can also acquire the pending edge one
-            // local 2 MHz phase early (CGB04C retrigger capture).
-            // Do not advance the free-running PWM clock to model this.
+            // this dot. The retained cold alternate aperture can also
+            // acquire the pending edge one local 2 MHz phase early,
+            // regardless of the incoming frequency bank. Resolve it
+            // before reloading the period, without advancing the
+            // free-running PWM clock.
             const bool pending_edge = sq1_freq_counter == 3 &&
                 (apu_cgb_sq1_crossed_speed_domain() ||
-                 (cgb_sq1_cold_alt_aperture && cgb_sq1_trigger_bit10_fall));
+                 cgb_sq1_cold_alt_aperture);
             duty_step |= write_phase == 3 && (sq1_freq_counter == 1 || pending_edge);
         }
         if (sq1_clock_enabled && duty_step)
