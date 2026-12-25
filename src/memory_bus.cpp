@@ -390,7 +390,8 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 		return apu_plan_cpu_write(addr, value, plan);
 	if (addr >= 0xFF40 && addr <= 0xFF4B)
         return ppu_plan_cpu_write(addr, value, plan);
-    if (cgb_clock.native_mode && addr >= 0xFF68 && addr <= 0xFF6C)
+    if (addr >= 0xFF68 && addr <= 0xFF6C &&
+        (cgb_clock.native_mode || (hardware_is_cgb() && (addr == 0xFF68 || addr == 0xFF6A))))
     {
         plan = cpu_bus_write_plan::commit({ 3 }, value);
         return true;
@@ -478,7 +479,7 @@ uint8_t memory_bus_read(
 		case 0xFF00: return joypad_read_input();
 		case 0xFF02: return memory[addr] | (cgb_clock.native_mode ? 0x7C : 0x7E);
         case 0xFF4D: return cgb_clock.key1();
-        case 0xFF4F: return cgb_clock.native_mode ? uint8_t(0xFE | cgb_vbk) : 0xFF;
+        case 0xFF4F: return hardware_is_cgb() ? uint8_t(0xFE | cgb_vbk) : 0xFF;
         case 0xFF55: return cgb_clock.native_mode ? cgb_vram_dma_status() : 0xFF;
         case 0xFF56:
             return cgb_clock.native_mode ? infrared_receiver.read(
@@ -492,7 +493,9 @@ uint8_t memory_bus_read(
             return hardware_is_cgb() ? apu_read_pcm(addr) : 0xFF;
         case 0xFF75:
             return hardware_is_cgb() ? uint8_t(0x8F | (memory[addr] & 0x70)) : 0xFF;
-        case 0xFF68: case 0xFF69: case 0xFF6A: case 0xFF6B: case 0xFF6C:
+        case 0xFF68: case 0xFF6A:
+            return hardware_is_cgb() ? ppu_read_cgb_color_register(addr) : 0xFF;
+        case 0xFF69: case 0xFF6B: case 0xFF6C:
             return cgb_clock.native_mode ? ppu_read_cgb_color_register(addr) : 0xFF;
 		case 0xFF07: return timer_registers->timer_tac | 0xF8;
 
@@ -684,7 +687,11 @@ void memory_bus_write(uint16_t addr,
             }
             else memory[addr] = value;
             return;
-        case 0xFF68: case 0xFF69: case 0xFF6A: case 0xFF6B: case 0xFF6C:
+        case 0xFF68: case 0xFF6A:
+            if (hardware_is_cgb()) ppu_write_cgb_color_register(addr, value);
+            else memory[addr] = value;
+            return;
+        case 0xFF69: case 0xFF6B: case 0xFF6C:
             if (cgb_clock.native_mode) ppu_write_cgb_color_register(addr, value);
             else memory[addr] = value;
             return;

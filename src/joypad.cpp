@@ -2,6 +2,7 @@
 #include "memory_bus.h"
 #include "interrupts.h"
 #include "cpu.h"
+#include "cgb_clock.h"
 
 bool joy_button_a = false;
 bool joy_button_b = false;
@@ -24,8 +25,9 @@ void joypad_init()
 	joy_dpad_up = false;
 	joy_dpad_down = false;
 
-	// DMG post-boot register state.
-	memory[JOYPAD_REGISTER_ADDRESS] = 0xCF;
+	// The CGB compatibility boot exits with neither key group selected.
+	// Native CGB and physical DMG exit with both groups selected.
+	memory[JOYPAD_REGISTER_ADDRESS] = hardware_is_cgb() && !cgb_clock.native_mode ? 0xFF : 0xCF;
 }
 
 static void joypad_update_input()

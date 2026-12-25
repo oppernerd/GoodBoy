@@ -59,7 +59,7 @@ void timer_init()
         // Native CGB and CGB compatibility take different boot ROM paths.
         // Hardware-reference startup DIV/TIMA tests constrain each to a
         // four-T-clock interval; retain the shared two-clock alignment.
-        timer_internal_sysclk = cgb_boot_divider(cgb_boot_profile_for(*cartridge_header), cgb_clock.native_mode);
+        timer_internal_sysclk = cgb_boot_divider(cgb_boot_profile_for(*cartridge_header), cgb_clock.native_mode, current_hardware_model);
     }
 	// Initialization can replace the divider at an arbitrary phase.
 	apu_on_div12_transition();

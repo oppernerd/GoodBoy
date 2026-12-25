@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cart.h"
+#include "hardware_model.h"
 
 // CGB-C boot handoff, with no boot animation or held joypad buttons.
 // This describes the cartridge-dependent portion of the firmware's
@@ -129,11 +130,14 @@ inline cgb_boot_profile cgb_boot_profile_for(const cart_header_struct& header)
     return boot;
 }
 
-inline uint16_t cgb_boot_divider(const cgb_boot_profile& boot, bool native)
+inline uint16_t cgb_boot_divider(const cgb_boot_profile& boot, bool native, hardware_model model)
 {
     // Anchors retain the earlier CGB-C reference calibration. All title
     // deltas are whole instruction clocks, before LCD enable except the
     // compatibility tail. $2676 was the extended-first-byte rejection.
-    return uint16_t((native ? 0x1E9E : 0x267A) + boot.pre_lcd_clocks +
+    // CGB-0 firmware takes 524 extra T-cycles before the common
+    // LCD/compatibility handoff, in both cartridge modes.
+    const int revision_clocks = model == hardware_model::cgb_0 ? 524 : 0;
+    return uint16_t((native ? 0x1E9E : 0x267A) + revision_clocks + boot.pre_lcd_clocks +
         (native ? 0 : boot.compatibility_tail_clocks()));
 }

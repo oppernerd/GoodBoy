@@ -1259,6 +1259,13 @@ void ppu_init()
         memset(cgb_obj_palette.bytes, 0, sizeof(cgb_obj_palette.bytes));
         cgb_obj_palette.index = 0x81;
     }
+    else if (hardware_is_cgb())
+    {
+        // Compatibility palette installation ends after 8 BG and 16 OBJ
+        // bytes. The indices remain readable, even though data access locks.
+        cgb_bg_palette.index = 0x88;
+        cgb_obj_palette.index = 0x90;
+    }
     cgb_opri = 0;
     cgb_palette_release_at = 0;
     std::fill_n(cgb_frame_pixels, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT, uint16_t(0x7FFF));
@@ -2310,7 +2317,7 @@ void ppu_advance_clocks()
                     cgb_lyc_irq.source = cgb_lyc_irq.target;
             }
 			ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
-            CHANGE_BIT(ppu_lcd_registers->status, (ppu_clocks.lyc_source ? 1 : 0), 2);
+            CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
             // ROPO still samples on every HCLK edge. The other STAT
             // sources are driven at their own transitions and writes.
             // If the sampled source and combined wire are unchanged,
@@ -3279,7 +3286,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
     // Initial hclk edge is coincident with the quantized LCD enable boundary.
     ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
     cgb_lyc_irq.reset(ppu_clocks.lyc_comparator, ppu_ly_compare_input);
-    CHANGE_BIT(ppu_lcd_registers->status, (ppu_clocks.lyc_source ? 1 : 0), 2);
+    CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
     ppu_check_stat_signal();
 }
 
