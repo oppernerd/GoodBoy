@@ -480,6 +480,13 @@ struct cgb_lcdc_fetch_select
 };
 static cgb_lcdc_fetch_select cgb_lcdc_map_select;
 static cgb_lcdc_fetch_select cgb_lcdc_data_select;
+// The CGB tile-data mux can expose a retained byte instead of VRAM
+// during an LCDC.4 transition. It is not part of the FIFO payload:
+// OBJ transfers can drive it while a BG row is suspended.
+static uint8_t cgb_tile_data_bus = 0;
+// A falling selection still settling at the high-plane address setup
+// can reach the data mux during an intervening OBJ transfer.
+static uint64_t cgb_bg_high_fall = 0;
 
 // The sampled match is separate from the window-start fetch reset.
 // PYCO -> NUNU -> PYNU/NOPA produces a pulse, not a combinational FIFO clear.
@@ -582,6 +589,7 @@ struct ppu_cgb_bg_fetch_state
     bool tileset = false;
     bool first_scanline_steps = false;
     bool high_address_held = false;
+    uint64_t high_fall = 0;
 
     void capture()
     {
@@ -597,6 +605,7 @@ struct ppu_cgb_bg_fetch_state
         tileset = ppu_fetcher_bg_tileset;
         first_scanline_steps = ppu_fetcher_first_scanline_steps;
         high_address_held = ppu_bg_high_address_held.pending();
+        high_fall = cgb_bg_high_fall;
     }
 
     void restore() const
@@ -613,6 +622,7 @@ struct ppu_cgb_bg_fetch_state
         ppu_fetcher_bg_tileset = tileset;
         ppu_fetcher_first_scanline_steps = first_scanline_steps;
         ppu_bg_high_address_held.sample(high_address_held);
+        cgb_bg_high_fall = high_fall;
     }
 };
 static ppu_cgb_bg_fetch_state cgb_retained_bg_fetch;
@@ -1309,6 +1319,8 @@ void ppu_reset()
     cgb_scy_previous = 0;
     cgb_lcdc_map_select = {};
     cgb_lcdc_data_select = {};
+    cgb_tile_data_bus = 0;
+    cgb_bg_high_fall = 0;
     ppu_wy_sample = false;
     ppu_wy_before_hclk = false;
 
@@ -3157,6 +3169,8 @@ void ppu_on_lcd_control_write(const uint8_t value)
     cgb_scy_previous = 0;
     cgb_lcdc_map_select = {};
     cgb_lcdc_data_select = {};
+    cgb_tile_data_bus = 0;
+    cgb_bg_high_fall = 0;
     ppu_wy_sample = false;
     ppu_wy_before_hclk = false;
 
@@ -3712,7 +3726,8 @@ static inline void ppu_fetcher_sample_bg_plane_address()
         ? (cgb_lcdc_data_select.readout() & 0x10) != 0 : LCDC_TILE_DATA_SELECT;
 }
 
-static inline void ppu_fetcher_read_bg_plane(bool high_byte)
+template<bool ObserveCgbSelect = true>
+static inline void ppu_fetcher_read_bg_plane(bool high_byte, bool held = false)
 {
     const int32_t base = ppu_fetcher_bg_tileset ? 0x8000 : 0x9000;
     const int32_t tile_index = ppu_fetcher_bg_tileset
@@ -3721,8 +3736,48 @@ static inline void ppu_fetcher_read_bg_plane(bool high_byte)
         ? ppu_fetcher_window_line_counter & 7 : ppu_fetcher_bg_y & 7;
     const uint8_t attributes = cgb_clock.native_mode ? cgb_bg_attributes : 0;
     if (attributes & 0x40) row ^= 7;
-    ppu_fetcher_tile_data[high_byte] = ppu_read_vram(
-        uint16_t(base + tile_index * 16 + 2 * row + high_byte), attributes & 8);
+    const uint16_t addr = uint16_t(base + tile_index * 16 + 2 * row + high_byte);
+    uint8_t data = ppu_read_vram(addr, attributes & 8);
+    if constexpr (ObserveCgbSelect)
+    {
+        if (hardware_is_cgb())
+        {
+            const bool unsigned_select = LCDC_TILE_DATA_SELECT;
+            // Normal speed: the vulnerable read is two dots (four
+            // master ticks) after the CPU's T3 write. Earlier captures
+            // use the old selection, later ones see the settled mux.
+            // A resumed OBJ-held address is not a new BG setup edge.
+            const bool transition = !held && !cgb_clock.double_speed &&
+                cgb_lcdc_data_select.ready_at &&
+                cgb_clock.master_ticks == cgb_lcdc_data_select.ready_at + 1;
+            if (transition)
+            {
+                if (unsigned_select)
+                    data = cgb_tile_data_bus;
+                else
+                {
+                    // Preserve the unsigned VRAM byte driven by the
+                    // interrupted read, independently of the payload.
+                    const uint16_t old_addr = uint16_t(0x8000 +
+                        ppu_fetcher_tile_no * 16 + 2 * row + high_byte);
+                    cgb_tile_data_bus = ppu_read_vram(old_addr, attributes & 8);
+                    // CGB-D has a different high-plane select conflict.
+                    // On other CGB revisions the non-overlapping tile index can
+                    // instead reach the bitplane latch.
+                    if (current_hardware_model == hardware_model::cgb_d)
+                    {
+                        if (high_byte)
+                            data = ppu_read_vram(addr & ~1, attributes & 8);
+                    }
+                    else if (!(ppu_fetcher_tile_no & 0x80))
+                        data = ppu_fetcher_tile_no;
+                }
+            }
+            else if (high_byte && ppu_fetcher_bg_tileset && unsigned_select)
+                cgb_tile_data_bus = data;
+        }
+    }
+    ppu_fetcher_tile_data[high_byte] = data;
 }
 
 static inline void ppu_fetcher_read_obj_attributes()
@@ -3747,6 +3802,8 @@ static inline void ppu_fetcher_read_obj_plane(bool high_byte)
     ppu_fetcher_tile_data[high_byte] = ppu_read_vram(
         uint16_t(0x8000 + tile_index * 16 + row * 2 + high_byte),
         cgb_clock.native_mode && (ppu_fetcher_sprite_flags & 8));
+    if (high_byte && hardware_is_cgb())
+        cgb_tile_data_bus = ppu_fetcher_tile_data[1];
 }
 
 static void ppu_fetcher_push_obj()
@@ -3905,9 +3962,18 @@ static void ppu_fetcher_bg_data(unsigned phase)
     else
     {
         // OBJ may have interrupted an already driven BG high address.
-        if (!ppu_bg_high_address_held.take())
+        const bool held = ppu_bg_high_address_held.take();
+        if (!held)
             ppu_fetcher_sample_bg_plane_address();
-        ppu_fetcher_read_bg_plane(true);
+        else if (hardware_is_cgb() && !cgb_clock.double_speed &&
+            cgb_bg_high_fall && cgb_bg_high_fall == cgb_lcdc_data_select.ready_at &&
+            cgb_clock.master_ticks > cgb_bg_high_fall + 1 && !LCDC_TILE_DATA_SELECT)
+        {
+            // Keep the address's Y/attribute latches. Only the falling
+            // tile-data select that was pending at setup can settle.
+            ppu_fetcher_bg_tileset = false;
+        }
+        ppu_fetcher_read_bg_plane(true, held);
         if (ppu_pixel_fifo_occupancy == 0 ||
             (cgb_window_refill && LCDC_WINDOW_ENABLE && ppu_fetcher_window_pixels))
             ppu_fetcher_push_bg();
@@ -3935,7 +4001,14 @@ static inline void ppu_fetcher_step_bg()
     if (phase == 0)
         ppu_fetcher_begin_bg_map();
     else if (phase == 4)
+    {
         ppu_fetcher_sample_bg_plane_address();
+        if (hardware_is_cgb())
+            cgb_bg_high_fall = !cgb_clock.double_speed &&
+                ppu_fetcher_bg_tileset && !LCDC_TILE_DATA_SELECT &&
+                cgb_clock.master_ticks < cgb_lcdc_data_select.ready_at
+                ? cgb_lcdc_data_select.ready_at : 0;
+    }
     else
         ppu_fetcher_bg_data(phase + 1);
 }
@@ -4522,7 +4595,7 @@ static inline void ppu_fetcher_advance_bg_nonempty(unsigned clocks)
     if (sample_low)
     {
         ppu_fetcher_sample_bg_plane_address<false>();
-        ppu_fetcher_read_bg_plane(false);
+        ppu_fetcher_read_bg_plane<false>(false);
     }
     const bool sample_middle = begin <= 4 && end > 4;
     if (sample_middle && !sample_low)
@@ -4532,7 +4605,7 @@ static inline void ppu_fetcher_advance_bg_nonempty(unsigned clocks)
         const bool held = ppu_bg_high_address_held.take();
         if (!held && !sample_low && !sample_middle)
             ppu_fetcher_sample_bg_plane_address<false>();
-        ppu_fetcher_read_bg_plane(true);
+        ppu_fetcher_read_bg_plane<false>(true);
     }
     ppu_fetcher_internal_clock = uint8_t(end);
 }
