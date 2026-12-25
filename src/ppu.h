@@ -93,6 +93,7 @@ bool ppu_plan_cpu_write(const uint16_t addr, const uint8_t value,
 
 void ppu_on_window_position_write(uint16_t addr, uint8_t value);
 void ppu_on_lyc_write(const uint8_t value);
+void ppu_on_scx_write(uint8_t value);
 void ppu_on_lcd_control_write(const uint8_t value);
 void ppu_on_lcd_status_write(const uint8_t value);
 void ppu_on_palette_write(const uint16_t addr);

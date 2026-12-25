@@ -626,6 +626,7 @@ void memory_bus_write(uint16_t addr,
 		case 0xFF07: timer_on_tac_write(value); return;
 		case 0xFF0F: interrupt_flag_write(value); return;
 		case 0xFF40: ppu_on_lcd_control_write(value); return;
+        case 0xFF43: ppu_on_scx_write(value); return;
 		case 0xFF41: ppu_on_lcd_status_write(value); return;
 		case 0xFF44: return; // LY is read-only.
 		case 0xFF45: ppu_on_lyc_write(value); return;
@@ -645,7 +646,7 @@ void memory_bus_write(uint16_t addr,
 		default:
 			memory[addr] = value;
 #if CORE_RENDER_PPU_DEBUG
-			if (addr == 0xFF42 || addr == 0xFF43)
+			if (addr == 0xFF42)
 				ppu_debug_capture_scroll_write(addr);
 #endif
 			return;

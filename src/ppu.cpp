@@ -448,6 +448,16 @@ static inline uint8_t cgb_wy_readout()
 // independent oscillator coordinate, not DIV or a PPU mode counter.
 static uint64_t cgb_scy_ready_at = 0;
 static uint8_t cgb_scy_previous = 0;
+// SCX storage and the fine-scroll comparator keep their own apertures.
+// The BG column adder sees SCX at the same settling aperture as SCY
+// and LCDC map selection. In particular a CPU write between address
+// setup and map capture need not affect the row already in flight.
+static uint64_t cgb_scx_map_ready_at = 0;
+static uint8_t cgb_scx_map_previous = 0;
+static inline uint8_t ppu_scx_map_readout()
+{
+    return cgb_clock.master_ticks < cgb_scx_map_ready_at ? cgb_scx_map_previous : ppu_lcd_registers->scx;
+}
 // LCDC storage, the map-address mux and the tile-data mux have separate
 // observation phases on CGB. Only the two fetch consumers use these
 // retained values; the CPU, LCD power, window and OBJ logic see storage.
@@ -1267,6 +1277,7 @@ void ppu_reset()
     cgb_wy_ready_at = 0;
     cgb_wy_previous = 0;
     cgb_scy_ready_at = 0;
+    cgb_scx_map_ready_at = 0;
     cgb_scy_previous = 0;
     cgb_lcdc_map_select = {};
     cgb_lcdc_data_select = {};
@@ -2802,6 +2813,20 @@ static inline uint8_t ppu_scy_readout()
 {
     return cgb_clock.master_ticks < cgb_scy_ready_at ? cgb_scy_previous : ppu_lcd_registers->scy;
 }
+void ppu_on_scx_write(uint8_t value)
+{
+    if (hardware_is_cgb() && value != ppu_lcd_registers->scx)
+    {
+        cgb_scx_map_previous = ppu_scx_map_readout();
+        // Relative to the real T3 storage commit, not a stall of the
+        // CPU, FIFO, OBJ transfer or fine-scroll counter.
+        cgb_scx_map_ready_at = cgb_clock.master_ticks + (cgb_clock.double_speed ? 2 : 5);
+    }
+    ppu_lcd_registers->scx = value;
+#if CORE_RENDER_PPU_DEBUG
+    ppu_debug_capture_scroll_write(0xFF43);
+#endif
+}
 static void ppu_cgb_observe_scy(uint8_t value)
 {
     if (value == ppu_lcd_registers->scy) return;
@@ -3100,6 +3125,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
     cgb_wy_ready_at = 0;
     cgb_wy_previous = 0;
     cgb_scy_ready_at = 0;
+    cgb_scx_map_ready_at = 0;
     cgb_scy_previous = 0;
     cgb_lcdc_map_select = {};
     cgb_lcdc_data_select = {};
@@ -3621,7 +3647,7 @@ static inline void ppu_fetcher_read_bg_map()
             32 * (ppu_fetcher_bg_y / 8);
     const uint8_t tile_x_offset = ppu_fetcher_window_pixels
         ? (ppu_fetcher_internal_x_pos & 31)
-        : ppu_horizontal.bg_column(ppu_lcd_registers->scx);
+        : ppu_horizontal.bg_column(ObserveCgbSelect ? ppu_scx_map_readout() : ppu_lcd_registers->scx);
     const uint16_t addr = ppu_fetcher_tile_map_row_address + tile_x_offset;
     ppu_fetcher_tile_no = ppu_read_vram(addr);
     // CGB captures map ID and its attribute byte at the same aperture.
