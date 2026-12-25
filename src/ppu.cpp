@@ -2985,11 +2985,12 @@ void ppu_on_lcd_control_write(const uint8_t value)
     }
     if (hardware_is_cgb())
     {
-        // Map bits 3/6 follow the SCY aperture; bit 4 reaches its
-        // independent tile-data mux one CPU clock earlier. The odd
-        // normal-speed deadlines refer to master ticks at the existing
-        // T3 write boundary, not measured silicon propagation times.
-        cgb_lcdc_map_select.observe(value, 0x48, cgb_clock.double_speed ? 2 : 5);
+        // Map bits 3/6 and the active-window map gate (bit 5) follow
+        // the SCY aperture; bit 4 reaches its independent tile-data
+        // mux one CPU clock earlier. The odd normal-speed deadlines
+        // refer to the existing T3 write boundary, not measured
+        // silicon propagation times.
+        cgb_lcdc_map_select.observe(value, 0x68, cgb_clock.double_speed ? 2 : 5);
         cgb_lcdc_data_select.observe(value, 0x10, cgb_clock.double_speed ? 1 : 3);
     }
     ppu_lcd_registers->control = value;
@@ -3561,9 +3562,18 @@ static inline void ppu_fetcher_copy_bg_group(unsigned cursor, uint8_t packed)
 }
 
 // BG/window address selection remains live until the second map dot.
+// On CGB the active-window map gate observes LCDC.5 at the same
+// aperture as the tile-map select bits. A delayed falling level can
+// still be visible after a CPU re-enable; do not mask it with live
+// LCDC. New window requests and pending refill cancellation remain
+// live and use the register rather than the settled map gate.
+template<bool ObserveCgbSelect = true>
 static inline void ppu_fetcher_sample_window_select()
 {
-    if (ppu_fetcher_window_pixels && !LCDC_WINDOW_ENABLE)
+    if (ppu_fetcher_window_pixels &&
+        (ObserveCgbSelect && !cgb_window_refill
+            ? !(cgb_lcdc_map_select.readout() & 0x20)
+            : !LCDC_WINDOW_ENABLE))
     {
         ppu_fetcher_window_pixels = false;
         ppu_fetcher_internal_x_pos =
@@ -3571,9 +3581,10 @@ static inline void ppu_fetcher_sample_window_select()
     }
 }
 
+template<bool ObserveCgbSelect = true>
 static inline void ppu_fetcher_begin_bg_map()
 {
-    ppu_fetcher_sample_window_select();
+    ppu_fetcher_sample_window_select<ObserveCgbSelect>();
     // Address setup precedes LABU tile-number capture; SCX/SCY and
     // LCDC remain live at the effective VRAM read phase. This is a
     // dot-domain representation of the MA/MD timing, not a separate
@@ -3599,7 +3610,7 @@ static inline uint8_t ppu_read_vram(uint16_t addr, bool bank1 = false)
 template<bool ObserveCgbSelect = true>
 static inline void ppu_fetcher_read_bg_map()
 {
-    ppu_fetcher_sample_window_select();
+    ppu_fetcher_sample_window_select<ObserveCgbSelect>();
     ppu_fetcher_bg_y = uint8_t(ppu_lcd_registers->ly + ppu_scy_readout());
     const uint8_t map_select = ObserveCgbSelect
         ? cgb_lcdc_map_select.readout() : ppu_lcd_registers->control;
@@ -4436,7 +4447,7 @@ static inline void ppu_fetcher_advance_bg_nonempty(unsigned clocks)
     if (begin >= 6) return;
     const unsigned end = std::min(begin + clocks, 6u);
     if (begin == 0)
-        ppu_fetcher_begin_bg_map();
+        ppu_fetcher_begin_bg_map<false>();
     if (begin <= 1 && end > 1)
         ppu_fetcher_read_bg_map<false>();
     const bool sample_low = begin <= 3 && end > 3;
