@@ -1496,11 +1496,23 @@ static inline ppu_bus_gates ppu_decode_bus_gates()
             gates.oam_write = true;
     }
 
+    // At normal CGB speed the VRAM write strobe spans the renderer's
+    // ownership handoff. The final CPU bus commit can occur two dots
+    // into raw Mode 3 while the earlier write aperture was still open.
+    // Do not carry this allowance into the independent OAM write gate.
+    if (hardware_is_cgb() && !cgb_clock.double_speed && render_owner)
+    {
+        const bool startup = ppu_first_frame_after_lcd_enable &&
+            ppu_lcd_registers->ly == 0 && !ppu_final_vblank_line;
+        const unsigned rise = startup ? ppu_startup_mode3_dot : ppu_normal_mode3_dot;
+        if (ppu_scanline_dot <= rise + 2)
+            gates.vram_write = false;
+    }
+
     // The first line has no OAM scan, but its CPU read and write
     // strobes close at different phases. A coincident read still sees
-    // the old OAM driver while a write is already inhibited. The
-    // normal-speed startup VRAM write aperture is open two dots
-    // after the initial raw render pin. DMA ownership still wins.
+    // the old OAM driver while a write is already inhibited.
+    // DMA ownership still wins.
     if (ppu_first_frame_after_lcd_enable && ppu_lcd_registers->ly == 0 &&
         !ppu_final_vblank_line && hardware_is_cgb())
     {
@@ -1509,8 +1521,6 @@ static inline ppu_bus_gates ppu_decode_bus_gates()
             gates.oam_read = dma_active;
             gates.oam_write = true;
         }
-        else if (!cgb_clock.double_speed && ppu_scanline_dot == ppu_normal_mode3_dot)
-            gates.vram_write = false;
     }
     return gates;
 }
@@ -2232,7 +2242,7 @@ void ppu_advance_clocks()
                     cgb_lyc_irq.source = cgb_lyc_irq.target;
             }
 			ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
-            CHANGE_BIT(ppu_lcd_registers->status, (ppu_clocks.lyc_source ? 1 : 0), 2);
+            CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
             // ROPO still samples on every HCLK edge. The other STAT
             // sources are driven at their own transitions and writes.
             // If the sampled source and combined wire are unchanged,
@@ -3201,7 +3211,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
     // Initial hclk edge is coincident with the quantized LCD enable boundary.
     ppu_clocks.lyc_source = ppu_clocks.lyc_comparator;
     cgb_lyc_irq.reset(ppu_clocks.lyc_comparator, ppu_ly_compare_input);
-    CHANGE_BIT(ppu_lcd_registers->status,(ppu_clocks.lyc_source ? 1 : 0), 2);
+    CHANGE_BIT(ppu_lcd_registers->status, ppu_clocks.lyc_source, 2);
     ppu_check_stat_signal();
 }
 
