@@ -262,6 +262,7 @@ static inline bool ppu_lyc_irq_source()
 // CGB's IRQ enable aperture precedes the visible STAT storage latch.
 // The temporary enable bank is valid only between the two T4 events.
 static bool cgb_stat_irq_aperture_active = false;
+static bool cgb_stat_irq_boundary_pending = false;
 static uint8_t cgb_stat_irq_aperture_enables = 0;
 static inline uint8_t ppu_stat_irq_enable_pins()
 {
@@ -1165,6 +1166,7 @@ void ppu_reset()
     ppu_clocks.bus = {};
     ppu_clocks.obj_enable_rise.clear();
     cgb_stat_irq_aperture_active = false;
+    cgb_stat_irq_boundary_pending = false;
     cgb_stat_irq_aperture_enables = 0;
 
 #if CORE_RENDER_PPU_DEBUG
@@ -1873,6 +1875,11 @@ static void ppu_advance_mode_signals()
     {
         vblank_rise = !dmg_modes.mode1 && dmg_modes.vbl;
         dmg_modes.mode1 = dmg_modes.vbl;
+        if (cgb_stat_irq_boundary_pending)
+        {
+            cgb_stat_irq_aperture_active = true;
+            cgb_stat_irq_boundary_pending = false;
+        }
         changed = true;
     }
 
@@ -2707,6 +2714,16 @@ static void ppu_cgb_observe_stat_irq_enable(uint8_t value)
     const uint8_t old = ppu_lcd_registers->status & 0x78;
     const uint8_t next = value & 0x78;
     const uint8_t pins = ppu_clocks.source_pins;
+    // At the coincident VBlank boundary the new enable bank is sampled
+    // by the incoming mode source, without a separate evaluation of
+    // the outgoing source. The visible register still commits at T4.
+    if (dmg_modes.events.remaining(ppu_mode_event::nype_rise) == 1 &&
+        dmg_modes.mode1 != dmg_modes.vbl)
+    {
+        cgb_stat_irq_boundary_pending = true;
+        cgb_stat_irq_aperture_enables = next;
+        return;
+    }
     if ((!dmg_modes.vbl && (pins & next & ~old & 0x08)) ||
         ((pins & old & 0x18) && (pins & next & ~old)))
     {
@@ -3028,6 +3045,7 @@ void ppu_on_lcd_status_write(const uint8_t value)
 {
     ppu_quiet_span.invalidate();
     cgb_stat_irq_aperture_active = false;
+    cgb_stat_irq_boundary_pending = false;
 	uint8_t prev_value = ppu_lcd_registers->status;
 	uint8_t new_value = (prev_value & 0b10000111) | (value & 0b01111000);
 	ppu_lcd_registers->status = new_value;
