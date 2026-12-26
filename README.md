@@ -25,6 +25,11 @@ so skipping the boot animation does not introduce a spurious startup click. The 
 restores the firmware-written HRAM stack residue and CGB WRAM bank 2
 palette workspace, including title-dependent data and the CGB-0
 staging bytes. Untouched SRAM keeps the deterministic cold-power policy.
+GoodBoy reconstructs the original firmware handoff rather than replacing
+it with a common test-oriented startup state. In particular, the
+CGB-0 boot path advances the divider and APU sequencer differently from
+later CGB firmware; tests that assume the CGB-C handoff can legitimately
+produce different results on CGB-0.
 
 ## Features
 
@@ -302,6 +307,10 @@ starting the emulation worker. The desktop application starts from an initialize
 the selected model; no separate Nintendo boot ROM is required. The CGB
 initialization models cartridge-header-dependent handoff timing and
 register state, not the boot animation or user-selected boot palettes.
+The model's initial divider and APU phases are preserved instead of
+normalizing them to another revision. An alternative boot firmware or
+a generic skip-boot initializer may produce a different timing-dependent
+test result even when the running hardware model is unchanged.
 
 #### Choosing the hardware model
 
@@ -934,7 +943,10 @@ The following core results were rechecked on 26 December 2026 after
 the deterministic boot-state and CGB compatibility-colorization
 corrections. The tests execute the guest core headless with explicit
 model selection, retain the established hardware test oracles and
-include additional full-color compatibility checks. Earlier RTC,
+include additional full-color compatibility checks. A subsequent targeted
+audit of the same source revision compared the initial I/O reads and
+CGB-0 APU tests with unmodified original firmware in Gambatte and
+SameBoy; it did not change the full regression results. Earlier RTC,
 host/link and infrared integration results are identified separately
 in [TESTING.md](TESTING.md).
 
@@ -1004,8 +1016,11 @@ verified previously; the C results and DMG-0 selection were rerun here.
 | SameSuite APU (explicit revision suffix filter) | 43/67 | 53/63 | 43/67 | 39/63 | 57/63 | 57/63 |
 
 A dash means no model-labelled comparison was scored, not a pass.
-The raw CGB-04C Gambatte expectations are shared comparison oracles;
-a mismatch on another revision may be a genuine hardware difference.
+The raw CGB-04C Gambatte expectations are comparison oracles for the
+CGB-C revision and its startup conditions. A mismatch on another
+revision may reflect different hardware or the original boot firmware's
+handoff rather than an emulation defect. The tables deliberately retain
+raw scores, including explained cross-revision differences.
 The additional 465 LCD-numeric cases are disjoint from the 2,555
 single-value tests. The OAM DMA row is a subset of the 465, and the
 speed-switch audio row is a subset of the 95 audio tests.
@@ -1022,12 +1037,19 @@ changing the prior shade-based timing scores.
 
 The remaining raw differences are best interpreted by hardware revision:
 
-- **CGB-0:** three DIV/TIMA results are explained by the original CGB-0
-  firmware's additional 524 T-cycles. Gambatte and SameBoy executing that
-  firmware reproduce all three results; removing the correction breaks
-  Mooneye's CGB-0 boot-divider test. Four additional LCD-numeric APU
-  cases and nine audio-activity cases concern post-boot channel timing;
-  independent CGB-0 measurements are still useful.
+- **CGB-0:** the original launch firmware takes an additional 524 T-cycles
+  relative to the standard firmware for the relevant test headers.
+  Three DIV/TIMA, four LCD-numeric APU and nine audio-activity
+  discrepancies (16 comparisons in total) are reproduced by executing
+  that original firmware in Gambatte and SameBoy. Switching back to
+  the original standard CGB firmware in the same Gambatte core
+  restores all 13 CGB-C APU expectations, isolating the boot precondition
+  rather than a runtime APU defect. GoodBoy already reproduces all 13.
+  The raw 3,003/3,020 numeric and 86/95 audio scores remain visible;
+  seven numeric differences and all nine audio differences have
+  firmware-execution explanations. Ten numeric OAM DMA differences
+  still require the contention analysis below. See
+  [CGB-0 initial APU timing and original firmware](TESTING.md#cgb-0-initial-apu-timing-and-original-firmware).
 - **CGB-0/A/B:** ten OAM DMA LCD-numeric differences per model reflect
   the early WRAM contention model. CGB-0/A use CPU-write data at the DMA
   destination; B uses a provisional low-dominant AND model. The exact
@@ -1084,6 +1106,22 @@ state. Only the RGB output of 12 compatibility-mode configurations
 changes in the paired clock-domain selection; the shade buffers remain
 identical. The aggregate is a stability result, not a count of unique
 passing ROMs or proof of perfect hardware emulation.
+
+Additional post-boot validation (separate from the 36,845 regression
+comparisons):
+
+| Diagnostic | Result |
+| --- | ---: |
+| Initial cartridge I/O reads agreed upon by Gambatte and SameBoy | **16,971/16,971** |
+| CGB-0 initial APU LCD-numeric cases, original-firmware replay | **4/4** |
+| CGB-0 initial APU audio-activity cases, original-firmware replay | **9/9** |
+
+The initial-I/O audit included 17,934 guest-visible reads across 14
+model/mode configurations. Of the 963 reads where the reference cores
+differed, GoodBoy matched at least one in 931; the other 32 are DMG
+wave RAM reads of untouched power-up contents. DMG-A and DMG-C also
+matched the DMG-B startup probes (10/10 each). These are independent
+emulator comparisons, not new physical hardware captures.
 
 Additional colorization-specific validation:
 

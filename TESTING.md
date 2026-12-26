@@ -293,6 +293,49 @@ CGB drawing accelerator was newly enabled.
 The boot animation and manual button-selected boot palettes are not
 implemented; no firmware binary is bundled.
 
+### Final post-boot I/O handoff audit
+
+Guest diagnostic ROMs read the complete FF00–FF7F I/O range and IE
+(FFFF), then use separate probes to repeatedly read DIV, LY, STAT,
+NR52, PCM12, PCM34, IF, SC and RP after cartridge entry. The repeated
+reads sample the initial transitions, not only an instantaneous
+emulator register snapshot. Each probe executes the same cartridge
+instructions after GoodBoy's reconstructed handoff and after original
+boot ROM execution in Gambatte and SameBoy. The audit uses the
+original five supplied firmware dumps. SameBoy's DMG-B model is used
+for the DMG-0 firmware replay; the two reference cores are not
+independent silicon models for every DMG revision.
+
+| Audit category | Comparisons |
+| --- | ---: |
+| Model/mode configurations (DMG-0/B and six CGB models in both modes) | 14 |
+| Probe configurations | 140 |
+| Total guest-visible reads | 17,934 |
+| Reads where both reference cores agree | 16,971 |
+| GoodBoy matching those agreed reads | **16,971/16,971** |
+| Reads where the reference cores differ | 963 |
+| GoodBoy matches at least one of the differing references | 931 |
+| Matches neither reference (untouched DMG wave RAM) | 32 |
+
+The remaining reference disagreements are uninitialized DMG or
+CGB-0 wave RAM, native CGB SC bit 1 (SameBoy initializes SC to 7Eh),
+native OBPD readback of an unwritten palette byte, isolated STAT
+read-aperture differences, and CGB-E RP bit 4 (Gambatte lacks the
+revision-specific read mask). GoodBoy agrees with at least one of
+the two references for each of these except the two sets of sixteen
+DMG wave RAM bytes, which are not guaranteed firmware-defined values.
+The existing model-aware boot, DMA, timer and PPU hardware-reference
+tests are unchanged. DMG-A and DMG-C additionally match all ten
+DMG-B probes in separate runs; this is a shared-path check, not a
+new independent physical DMG-A/C measurement.
+
+No additional deterministic post-boot discrepancy was established.
+The original firmware's button-dependent branches, untouched
+power-up SRAM and analog chip variation are distinct from a
+no-input cartridge-entry snapshot. The CGB-0 APU differences are
+examined separately in
+[CGB-0 initial APU timing and original firmware](#cgb-0-initial-apu-timing-and-original-firmware).
+
 ### Post-boot wave RAM and analog APU state
 
 Independent replay of the original CGB-0 firmware in Gambatte and
@@ -619,7 +662,10 @@ be silently substituted for the original test suite.
 The core results below were rechecked on 26 December 2026 on the
 locally audited source snapshot after the revision-specific LCD, OAM
 DMA/read, timer, post-boot RAM and CGB compatibility-colorization
-investigations. This is not an asserted upstream commit. The headless
+investigations. A subsequent targeted boot-firmware audit of this
+unchanged source snapshot examined first cartridge I/O reads and
+the 13 CGB-0 APU reference differences; it did not repeat the full
+regression matrix. This is not an asserted upstream commit. The headless
 Release build uses GCC and C++20 with production CPU, scheduler,
 memory, PPU, APU, DMA, serial and RTC modules. Headless adapters
 capture output without an actual SDL window or audio device. Instrumented
@@ -961,16 +1007,21 @@ framebuffer hashes and state/PCM signatures.
 
 The raw cross-revision audio scores remain visible above. CGB-C has
 95/95 Gambatte audio cases; CGB-A/B also match all 95. CGB-0 has nine
-audio-activity discrepancies (two CH1 initial sweep-counter cases,
-five CH2 initial/reset envelope-counter cases, and two CH2 initial
-length-counter cases). Four more CGB-0 APU cases appear in the LCD
-numeric suite. CGB-D/E have 21 identical CH1 audio-activity
-discrepancies each, involving duty pattern, pending duty transitions
-and initial channel position. The 18/36 speed-switch activity
-score on D/E is an overlapping subset, not 18 additional failures.
-Revision-specific waveform/PCM and boot-state behavior require
-matching silicon evidence; these scores are not physical accuracy
-percentages. No expectation was changed to obtain a pass.
+disagreements against the CGB-04C audio-activity oracle (two CH1
+initial sweep-counter cases, five CH2 initial/reset envelope-counter
+cases, and two CH2 initial length-counter cases). All nine reproduce
+GoodBoy's result when both reference cores execute the original
+CGB-0 firmware. The four additional CGB-0 LCD-numeric APU differences
+are also reproduced. They are explained firmware-precondition
+differences rather than demonstrated CGB-0 APU failures; see
+[CGB-0 initial APU timing and original firmware](#cgb-0-initial-apu-timing-and-original-firmware).
+CGB-D/E have 21 identical CH1 audio-activity discrepancies each,
+involving duty pattern, pending duty transitions and initial channel
+position. The 18/36 speed-switch activity score on D/E is an overlapping
+subset, not 18 additional failures. Remaining hardware-revision
+waveform/PCM differences need matching silicon evidence; these scores
+are not physical accuracy percentages. No expectation was changed to
+obtain a pass.
 
 ### Remaining CGB follow-up
 
@@ -982,13 +1033,13 @@ the OAM DMA subset.
 
 | Disagreement group | CGB-0 | CGB-A | CGB-B | CGB-C | CGB-D | CGB-E | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Boot DIV / TIMA (single-value) | 3 | 0 | 0 | 0 | 0 | 0 | 3 |
+| Boot DIV / TIMA (single-value; firmware explained) | 3 | 0 | 0 | 0 | 0 | 0 | 3 |
 | LCD startup and LY/STAT (single-value) | 0 | 0 | 0 | 0 | 5 | 6 | 11 |
 | OAM read aperture (single-value) | 0 | 0 | 0 | 0 | 2 | 2 | 4 |
 | Speed-switch TIMA (single-value) | 0 | 0 | 0 | 0 | 0 | 8 | 8 |
 | Early WRAM/OAM DMA contention (LCD-numeric) | 10 | 10 | 10 | 0 | 0 | 0 | 30 |
 | Auxiliary OAM/DMA (LCD-numeric) | 0 | 0 | 0 | 0 | 0 | 26 | 26 |
-| Initial APU timing (LCD-numeric) | 4 | 0 | 0 | 0 | 0 | 0 | 4 |
+| Initial APU timing (LCD-numeric; firmware explained) | 4 | 0 | 0 | 0 | 0 | 0 | 4 |
 | **Total** | **17** | **10** | **10** | **0** | **7** | **42** | **86** |
 
 #### CGB-0 boot DIV and TIMA
@@ -1045,6 +1096,99 @@ made all three shared CGB-C expectations pass on CGB-0, but
 passes that Mooneye test. Retain the correction and the original
 2552/2555 raw single-value score. This is strong independent
 firmware-execution evidence, not a new physical-board trace.
+
+#### CGB-0 initial APU timing and original firmware
+
+Thirteen originally reported CGB-0 APU discrepancies are reproduced
+by the original CGB-0 launch firmware: four LCD-numeric cases and
+nine audio-activity cases. They depend on the initial divider/APU
+sequencer phase. The relevant tests retain or observe the boot
+handoff's timing rather than establishing identical CGB-C startup
+conditions on every hardware revision.
+
+To isolate the firmware variable, run the original, unmodified test
+ROMs in Gambatte's CGB core, first with the supplied original CGB-0
+firmware and then with the supplied original standard CGB firmware.
+The runtime core and cartridge stay unchanged. Independently run
+the original firmware in SameBoy 1.0.2 with the corresponding
+CGB-0 or CGB-C model. Compare with GoodBoy's existing model-specific
+skip-boot state. No modified boot ROM, test-specific initialization,
+or changes to the cartridge instructions or reference expectations
+are used. Boot sound and animation are excluded from guest capture:
+the LCD result is sampled after approximately 16 guest frames, and
+audio activity is measured over the final frame of a 40-frame guest
+run (approximately 2,808,960 T-cycles after entry). The audio
+comparison is activity versus silence, not bit-identical PCM across
+emulators using different mixing and resampling implementations.
+
+**LCD-numeric tests:** names are shortened below by omitting the
+reference suffix and extension.
+
+| Gambatte test | CGB-04C expected | GoodBoy CGB-0 | Gambatte original CGB-0 boot | SameBoy original CGB-0 boot |
+| --- | ---: | ---: | ---: | ---: |
+| `ch1_init_reset_sweep_counter_timing_nr52_3` | 1 | 0 | 0 | 0 |
+| `ch2_init_reset_length_counter_timing_nr52_1` | 0 | 2 | 2 | 2 |
+| `ch2_init_reset_length_counter_timing_nr52_2` | 0 | 2 | 2 | 2 |
+| `ch2_init_reset_length_counter_timing_nr52_4` | 0 | 2 | 2 | 2 |
+
+All four also reproduce the published CGB-C result in GoodBoy,
+Gambatte and SameBoy with the standard firmware represented.
+
+**Audio-activity tests:** 0 = silence, 1 = activity.
+
+| Gambatte test | CGB-04C expected | GoodBoy CGB-0 | Gambatte original CGB-0 boot | SameBoy original CGB-0 boot | Gambatte original standard CGB boot | SameBoy original standard CGB boot |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ch1_init_reset_sweep_counter_timing_10` | 1 | 0 | 0 | 0 | 1 | 0 |
+| `ch1_init_reset_sweep_counter_timing_9` | 0 | 1 | 1 | 1 | 0 | 0 |
+| `ch2_init_env_counter_timing_3` | 0 | 1 | 1 | 1 | 0 | 0 |
+| `ch2_init_reset_env_counter_timing_14` | 1 | 0 | 0 | 0 | 1 | 1 |
+| `ch2_init_reset_env_counter_timing_15` | 0 | 1 | 1 | 1 | 0 | 1 |
+| `ch2_init_reset_env_counter_timing_4` | 1 | 0 | 0 | 0 | 1 | 1 |
+| `ch2_init_reset_env_counter_timing_7` | 0 | 1 | 1 | 1 | 0 | 1 |
+| `ch2_init_reset_length_counter_timing_6` | 0 | 1 | 1 | 1 | 0 | 0 |
+| `ch2_init_reset_length_counter_timing_7` | 1 | 0 | 0 | 0 | 1 | 1 |
+
+
+Both reference emulators reproduce all nine GoodBoy CGB-0 audio
+outcomes. In the unchanged Gambatte core changing only from original
+CGB-0 to original standard firmware restores all nine published
+CGB-04C expectations. SameBoy CGB-C with original standard firmware
+matches six of the nine standard expectations; its three differing
+CGB-C outcomes are included above rather than treated as independent
+confirmation of the CGB-C oracle. GoodBoy CGB-C matches all nine and
+the complete 95-ROM audio set.
+
+| CGB-0 reference-difference group | Reproduced by original firmware in both reference cores |
+| --- | ---: |
+| DIV/TIMA numeric cases (earlier audit) | 3/3 |
+| Initial CH1 sweep and CH2 length LCD-numeric cases | 4/4 |
+| Initial CH1 sweep audio activity | 2/2 |
+| Initial CH2 envelope audio activity | 5/5 |
+| Initial CH2 length audio activity | 2/2 |
+| **Total firmware-explained divergent comparisons** | **16/16** |
+
+The 524T firmware-dependent divider offset established in the
+DIV/TIMA investigation is retained by GoodBoy and changes the
+initial APU sequencer timing relevant to these tests. The controlled
+Gambatte experiment demonstrates that the original boot firmware
+alone is sufficient to cause all thirteen APU outcomes; a different
+runtime APU implementation is not required to explain them.
+
+GoodBoy skips the animation by reconstructing the authentic
+model- and cartridge-dependent post-boot state, including the
+divider and APU sequencer. An HLE initializer, generic skip-boot
+state, or replacement boot ROM can instead establish different
+startup preconditions; making a CGB-0 configuration conform to
+the CGB-04C test preconditions is not a correction of the emulated
+hardware. These are not demonstrated CGB-0 failures, although
+physical CGB-0 measurements remain valuable. Retain the raw
+CGB-C-oracle scores for reproducibility: 86/95 audio (all nine
+differences explained) and 3,003/3,020 numeric (seven firmware
+differences explained, ten separate OAM DMA differences).
+The 13 successful firmware-replay comparisons are additional
+evidence, not a change to the original raw pass counts or a
+proof of physical CGB-0 accuracy. No production code change is
+needed for this finding.
 
 #### CGB-0/A/B WRAM DMA contention and CGB-E auxiliary OAM
 
@@ -1144,14 +1288,6 @@ retained.
 
 #### Other remaining reference differences
 
-- **Four CGB-0 LCD-numeric APU cases:** one CH1 initial reset sweep
-  counter (`ch1_init_reset_sweep_counter_timing_nr52_3`) and three
-  CH2 initial reset length counter NR52 tests (variants 1, 2 and 4).
-  Keep these separate from the nine raw audio-activity differences
-  discussed above. Original CGB-0 firmware shifts the initial timer
-  phase, but the DIV/TIMA experiment alone does not establish the
-  correct channel phase in every APU case. Matching hardware samples
-  are needed to resolve these.
 - **Native RGB images:** the three common OBJ-palette-dependent
   failures are explained by the boot experiments above. The other
   25 CGB-D/E image differences per model require corresponding
@@ -1217,7 +1353,9 @@ pre-colorization revision.
 
 The additional 62 hardware-reference RGB checks, 630 same-model
 firmware-based RGB555 comparisons and 36 physical DMG fused/scalar
-checks are separate from the established regression count. A Linux
+checks are separate from the established regression count. The later
+17,934 initial I/O reads and 13 CGB-0 original-firmware APU comparisons
+provide further evidence without altering the regression totals. A Linux
 Release build with SDL3 3.4.0 also succeeded and a compatibility-mode
 ROM ran under SDL's dummy video/audio drivers until the four-second
 smoke-test timeout. Real host devices and the prior network integration
