@@ -7,22 +7,39 @@
 // Scalar reference path for observation and cross-domain event boundaries.
 // CPU observations remain
 // CPU-relative even when a dot boundary precedes the closing CPU edge.
-template<typename Ppu, typename Observe>
+// KEY0 is locked before the guest starts. Compatibility mode cannot
+// select double speed, request VRAM DMA, or select the fast serial tap.
+// It still has CGB timer, ACK, PPU, APU, OAM DMA and link apertures.
+template<bool Native = true, typename Ppu, typename Observe>
 inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
 {
-    const bool cpu_enabled = active && cgb_clock.cpu_clock_enabled();
-    const unsigned periods = cgb_clock.cpu_period();
+    const bool cpu_enabled = active && (!Native || cgb_clock.cpu_clock_enabled());
+    const unsigned periods = Native ? cgb_clock.cpu_period() : 2;
     uint8_t dots = 0;
-    for (unsigned i = 1; i < periods; ++i)
-        if (cgb_clock.master_edge())
-        {
-            ++dots;
-            if (active) { ppu(); apu_cgb_clock_tick(); if (cgb_vram_dma_running || cgb_vram_dma_pending_edge) cgb_vram_dma_dot(); }
-            if (active && link_bgb_connected) link_bgb_tick();
-        }
-
-    const bool dot = cgb_clock.master_edge();
-    dots += dot;
+    bool dot;
+    if constexpr (Native)
+    {
+        for (unsigned i = 1; i < periods; ++i)
+            if (cgb_clock.master_edge())
+            {
+                ++dots;
+                if (active) { ppu(); apu_cgb_clock_tick(); if (cgb_vram_dma_running || cgb_vram_dma_pending_edge) cgb_vram_dma_dot(); }
+                if (active && link_bgb_connected) link_bgb_tick();
+            }
+        dot = cgb_clock.master_edge();
+        dots += dot;
+    }
+    else
+    {
+        // Reset establishes phase zero; only KEY1 speed transitions
+        // could create an odd master phase, and KEY1 is locked here.
+        assert(!cgb_clock.native_mode && !cgb_clock.double_speed &&
+            cgb_clock.dot_phase == 0 && !cgb_clock.cpu_held());
+        cgb_clock.master_ticks += 2;
+        ++cgb_clock.dot_edges;
+        dots = 1;
+        dot = true;
+    }
     if (cpu_enabled)
     {
         ++cgb_clock.cpu_edges;
@@ -41,14 +58,23 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
         else apu_cgb_clock_tick();
     }
     observe(clock_phase::after_apu);
-    const bool overlapping_dma = dma_active && cgb_vram_dma_running;
-    if (cpu_enabled) dma_advance_clocks();
-    else if (active && cgb_clock.stage == cgb_speed_stage::settling)
-        cgb_oam_dma_advance_stop_tail();
-    if (active && dot && (cgb_vram_dma_running || cgb_vram_dma_pending_edge)) cgb_vram_dma_dot();
-    if (overlapping_dma) cgb_vram_dma_finish_oam_overlap();
+    if constexpr (Native)
+    {
+        const bool overlapping_dma = dma_active && cgb_vram_dma_running;
+        if (cpu_enabled) dma_advance_clocks();
+        else if (active && cgb_clock.stage == cgb_speed_stage::settling)
+            cgb_oam_dma_advance_stop_tail();
+        if (active && dot && (cgb_vram_dma_running || cgb_vram_dma_pending_edge)) cgb_vram_dma_dot();
+        if (overlapping_dma) cgb_vram_dma_finish_oam_overlap();
+    }
+    else if (cpu_enabled) dma_advance_clocks();
     observe(clock_phase::after_dma);
-    if (cpu_enabled) serial_advance_clocks();
+    if (cpu_enabled)
+    {
+        if constexpr (Native) serial_advance_clocks();
+        else if (!(timer_internal_sysclk & ((1u << serial_divider_bits) - 1)))
+            serial_advance_clocks();
+    }
     observe(clock_phase::after_serial);
     if (active && dot && link_bgb_connected) link_bgb_tick();
     return dots;
@@ -57,21 +83,23 @@ inline uint8_t cgb_peripheral_tick(bool active, Ppu ppu, Observe observe)
 // The whole CPU-domain interval must have no observable edge. Timer and
 // serial share DIV but fast serial uses a shorter period. Exclude live DMA
 // and pending edges, ACK release, STOP/speed transitions and active transports.
+template<bool Native = true>
 inline bool cgb_cpu_window_quiet(bool active, uint8_t clocks)
 {
-    if (!active || clocks < 2 || cgb_clock.stage != cgb_speed_stage::running)
+    if (!active || clocks < 2 || (Native && cgb_clock.stage != cgb_speed_stage::running))
         return false;
     // These are pure reads of independent wake sources. Evaluate their
     // disjunction once instead of a chain of almost-always-false branches.
     if (link_bgb_connected | bool(interrupt_cgb_ack_release_edge) |
-        cgb_vram_dma_running | cgb_vram_dma_pending_edge | !dma_clock_idle())
+        (Native && cgb_vram_dma_running) | (Native && cgb_vram_dma_pending_edge) | !dma_clock_idle())
         return false;
 
     // Both endpoints are the current DIV with a low-bit mask set
     // (timer_rearm_deadline and the power-of-two serial divider).
     // Their intersection is the earlier inclusive quiet endpoint.
     const uint16_t div = timer_internal_sysclk;
-    const uint16_t through = timer_quiet_through & (div | (serial_cgb_period - 1));
+    const unsigned period = Native ? serial_cgb_period : (1u << serial_divider_bits);
+    const uint16_t through = timer_quiet_through & (div | (period - 1));
     return clocks <= uint16_t(through - div);
 }
 
@@ -85,7 +113,7 @@ inline bool cgb_cpu_window_quiet(bool active, uint8_t clocks)
 // An aligned window ends on a dot edge. Advance the coordinates
 // monotonically, retaining each live dot's original CPU and DIV phase.
 // The non-aligned window below retains the general coordinate calculation.
-template<bool DoubleSpeed, typename Ppu, typename AfterDot>
+template<bool DoubleSpeed, bool Native = true, typename Ppu, typename AfterDot>
 inline uint8_t cgb_advance_aligned_quiet_window(uint8_t dots, Ppu ppu, AfterDot after_dot)
 {
     constexpr unsigned cpu_per_dot = DoubleSpeed ? 2 : 1;
@@ -115,7 +143,8 @@ inline uint8_t cgb_advance_aligned_quiet_window(uint8_t dots, Ppu ppu, AfterDot 
             if constexpr (DoubleSpeed) apu_cgb_double_clock_tick();
             else apu_cgb_clock_tick();
         }
-        if (cgb_vram_dma_pending_edge) cgb_vram_dma_dot();
+        if constexpr (Native)
+            if (cgb_vram_dma_pending_edge) cgb_vram_dma_dot();
         after_dot();
     }
     return dots;
@@ -164,28 +193,37 @@ GOODBOY_NOINLINE uint8_t cgb_advance_unaligned_quiet_window(uint8_t clocks, Ppu 
     return uint8_t(dots);
 }
 
-template<typename Ppu, typename AfterDot>
+template<bool Native = true, typename Ppu, typename AfterDot>
 inline uint8_t cgb_advance_quiet_window(uint8_t clocks, Ppu ppu, AfterDot after_dot)
 {
-    if (cgb_clock.dot_phase == 0) [[likely]]
+    if constexpr (!Native)
     {
-        if (!cgb_clock.double_speed)
-            return cgb_advance_aligned_quiet_window<false>(clocks, ppu, after_dot);
-        if ((clocks & 1) == 0)
-            return cgb_advance_aligned_quiet_window<true>(clocks / 2, ppu, after_dot);
+        assert(!cgb_clock.native_mode && !cgb_clock.double_speed &&
+            cgb_clock.dot_phase == 0 && !cgb_clock.cpu_held());
+        return cgb_advance_aligned_quiet_window<false, false>(clocks, ppu, after_dot);
     }
-    return cgb_advance_unaligned_quiet_window(clocks, ppu, after_dot);
+    else
+    {
+        if (cgb_clock.dot_phase == 0) [[likely]]
+        {
+            if (!cgb_clock.double_speed)
+                return cgb_advance_aligned_quiet_window<false>(clocks, ppu, after_dot);
+            if ((clocks & 1) == 0)
+                return cgb_advance_aligned_quiet_window<true>(clocks / 2, ppu, after_dot);
+        }
+        return cgb_advance_unaligned_quiet_window(clocks, ppu, after_dot);
+    }
 }
 
-template<typename Ppu, typename AfterDot>
+template<bool Native = true, typename Ppu, typename AfterDot>
 inline uint8_t cgb_peripheral_window_body(bool active, uint8_t clocks, Ppu ppu, AfterDot after_dot)
 {
-    if (cgb_cpu_window_quiet(active, clocks))
-        return cgb_advance_quiet_window(clocks, ppu, after_dot);
+    if (cgb_cpu_window_quiet<Native>(active, clocks))
+        return cgb_advance_quiet_window<Native>(clocks, ppu, after_dot);
     unsigned dots = 0;
     for (unsigned i = 0; i < clocks; ++i)
     {
-        const auto n = cgb_peripheral_tick(active, ppu, [](clock_phase){});
+        const auto n = cgb_peripheral_tick<Native>(active, ppu, [](clock_phase){});
         dots += n;
         if (n) after_dot();
     }
@@ -196,7 +234,8 @@ inline uint8_t cgb_peripheral_window_body(bool active, uint8_t clocks, Ppu ppu, 
 template<typename Ppu, typename AfterDot>
 GOODBOY_NOINLINE uint8_t cgb_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterDot after_dot)
 {
-    return cgb_peripheral_window_body(active, clocks, ppu, after_dot);
+    return cgb_clock.native_mode ? cgb_peripheral_window_body<true>(active, clocks, ppu, after_dot)
+        : cgb_peripheral_window_body<false>(active, clocks, ppu, after_dot);
 }
 
 // Retire accounting at exactly the old completed-window boundary.
@@ -204,13 +243,19 @@ GOODBOY_NOINLINE uint8_t cgb_peripheral_window(bool active, uint8_t clocks, Ppu 
 template<typename Ppu, typename Account>
 GOODBOY_NOINLINE void cgb_peripheral_window_accounted(bool active, uint8_t clocks, Ppu ppu, Account account)
 {
-    account(cgb_peripheral_window_body(active, clocks, ppu, []() {}), active);
+    if (cgb_clock.native_mode)
+        account(cgb_peripheral_window_body<true>(active, clocks, ppu, []() {}), active);
+    else
+        account(cgb_peripheral_window_body<false>(active, clocks, ppu, []() {}), active);
 }
 
 template<typename Ppu, typename Observe, typename Account>
 GOODBOY_NOINLINE void cgb_peripheral_tick_accounted(bool active, Ppu ppu, Observe observe, Account account)
 {
-    account(cgb_peripheral_tick(active, ppu, observe), active);
+    if (cgb_clock.native_mode)
+        account(cgb_peripheral_tick<true>(active, ppu, observe), active);
+    else
+        account(cgb_peripheral_tick<false>(active, ppu, observe), active);
 }
 
 // Dispatch only at existing CPU windows, not on each DMG peripheral edge.
@@ -228,7 +273,8 @@ template<typename Ppu, typename Observe>
 inline uint8_t model_peripheral_tick(bool active, Ppu ppu, Observe observe)
 {
     if (hardware_is_cgb()) [[unlikely]]
-        return cgb_peripheral_tick(active, ppu, observe);
+        return cgb_clock.native_mode ? cgb_peripheral_tick<true>(active, ppu, observe)
+            : cgb_peripheral_tick<false>(active, ppu, observe);
     clock_peripheral_tick(active, timer_advance_clocks, ppu, apu_clock_tick,
         dma_advance_clocks, serial_advance_clocks,
         [](){ if (link_bgb_connected) link_bgb_tick(); }, observe);
