@@ -418,7 +418,7 @@ static uint8_t cpu_sample_halt_wake(uint8_t remaining)
     {
         const uint8_t aperture = uint8_t(remaining -
             (!cgb_clock.double_speed && remaining == cpu_machine_cycle_clocks));
-        clock_execute_at(remaining, { aperture, clock_phase::after_timer }, [&]() {
+        clock_execute_interior_at<clock_phase::after_timer>(remaining, aperture, [&]() {
             request = cpu_pending_interrupt_pins();
         });
         return request;

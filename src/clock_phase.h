@@ -205,6 +205,24 @@ inline void clock_execute_at(uint8_t clocks, clock_position pos, Fire fire)
     });
 }
 
+// A single interior observation has a statically known aperture. Advance
+// the same prefix and tail as the generic event stream, but do not build
+// a cursor or compare position keys on every peripheral observation.
+template<clock_phase Phase, typename Fire>
+inline void clock_execute_interior_at(uint8_t clocks, uint8_t at, Fire fire)
+{
+    static_assert(Phase > clock_phase::before_tick && Phase < clock_phase::after_tick);
+    assert(at && at <= clocks);
+    if (at > 1)
+        core_advance_cpu_clocks(at - 1);
+    core_advance_cpu_clock_phased([](void* context, clock_phase phase) {
+        if (phase == Phase)
+            (*static_cast<Fire*>(context))();
+    }, &fire);
+    if (at < clocks)
+        core_advance_cpu_clocks(clocks - at);
+}
+
 // A partially elapsed fixed-length clock window. Moving its cursor never
 // replays completed clocks. Samples at an already reached boundary do
 // not issue an empty core advance. Only the owner chooses when to retain
