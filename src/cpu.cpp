@@ -326,8 +326,12 @@ void cpu_start_debug()
 
 void cpu_reset()
 {
-	// DMG post-boot register values.
-	cpu_registers.af = 0x01B0;
+	// Later DMG bootstrap: the final ADD sums the header checksum and
+	// its additive inverse. Z is set, N is clear, and H/C depend on
+	// the low nibble / full byte respectively. DMG-0 and CGB override AF.
+	const uint8_t checksum = cartridge_header->header_checksum;
+	cpu_registers.af = uint16_t(0x0180 | (checksum ? 0x10 : 0)
+	                                  | ((checksum & 0x0F) ? 0x20 : 0));
 	cpu_registers.bc = 0x0013;
 	cpu_registers.de = 0x00D8;
 	cpu_registers.hl = 0x014D;

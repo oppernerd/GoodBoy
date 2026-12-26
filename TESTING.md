@@ -129,6 +129,40 @@ across every physical DMG-C chip or SRAM delay condition. The standard
 DMG-B broad-test results below intentionally retain the two cross-revision
 AGE mismatches.
 
+### DMG-A/B/C header-dependent AF handoff
+
+The shared later DMG bootstrap finishes the header checksum verification
+with an ADD at `$00F9`, adding the stored byte at `$014D` to the
+accumulator's additive inverse of that byte. With a valid header the
+result is zero (Z set, N clear). Carry is set if the checksum is nonzero;
+half-carry is set if its low nibble is nonzero. The subsequent load of
+A=`01` and boot-ROM unmap preserve all four flags.
+
+| Header checksum | AF at cartridge entry |
+| --- | --- |
+| `00` | `0180` |
+| `10`, `20`, ..., `F0` | `0190` |
+| All other values | `01B0` |
+
+This also corrects the nonzero multiples-of-16 case, rather than only
+special-casing zero. Gambatte's skip-boot path unconditionally initializes
+F to `B0`, but its execution of the original DMG boot ROM reproduces all
+three cases. An exhaustive 256-value valid-header sweep through the
+original later boot ROM in Gambatte matched GoodBoy on DMG-A/B/C for
+all 768 model/checksum combinations. The original DMG-0 launch firmware
+has a different final flag-producing sequence and retains AF=`0100`
+for all 256 checksum values. The recorded cartridge-entry timing was
+constant within each firmware (23,440,324 T-clocks for later DMG and
+24,844,328 for DMG-0, in Gambatte). CGB initialization is
+unchanged in native and compatibility modes. GoodBoy continues to skip
+boot firmware and does not add header validation: the formula assumes a
+valid checksum; a corrupt header has no authentic successful boot handoff.
+
+The full regression for this correction retained all 35,974 recorded
+configurations from the preceding DMG-C AGE revision; the 93 DMG-0 and
+760 shared-path DMG-C comparisons were also unchanged. All twelve shared
+DMG-A/B/C boot test configurations and all fourteen DMG-C AGE tests pass.
+
 ### DMG-0 post-boot verification
 
 The launch firmware was replayed without generating a recording, using

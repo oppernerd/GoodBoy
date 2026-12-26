@@ -13,7 +13,8 @@ GoodBoy targets the original monochrome Game Boy and all six CPU-CGB
 revisions (0, A, B, C, D and E). DMG-CPU B is the default monochrome
 model and CGB-C is the default Color model. DMG-0/A/B/C are selectable
 physical revisions. DMG-0 has a distinct launch-firmware post-boot
-state; DMG-A/B/C share the established DMG initialization. DMG-C also
+state; DMG-A/B/C share the established DMG initialization, including
+header-checksum-dependent AF flags. DMG-C also
 has revision-selected OAM overlap and first-pixel palette behavior. Support
 includes native Color mode and the CGB's monochrome compatibility mode. The physical hardware revision and the cartridge's
 operating mode are separate choices.
