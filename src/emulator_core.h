@@ -12,6 +12,7 @@ extern gfx_context* gfx_render_ctx;
 
 // Main thread: initialize and release host resources.
 int core_init();
+void core_prepare_cartridge_input();
 void core_release_host();
 void core_present();
 void core_request_quit();

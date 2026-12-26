@@ -10,7 +10,7 @@ namespace options
 {
 namespace
 {
-    enum class kind { text, address, decimal, bounded, model, compatibility, flag };
+    enum class kind { text, address, decimal, bounded, model, compatibility, motion, flag };
     struct definition
     {
         const char* name;
@@ -23,6 +23,7 @@ namespace
         {"rom", "PATH", kind::text, 0, 0, "Open a ROM directly; otherwise show a file picker."},
         {"model", "auto|dmg|dmg-0|dmg-a|dmg-b|dmg-c|cgb|cgb-0|cgb-a|cgb-b|cgb-c|cgb-d|cgb-e", kind::model, 0, 0, "Select physical revision (auto from ROM header; dmg = DMG-B; cgb = CGB-C)."},
         {"compat", "auto|force|dmg", kind::compatibility, 0, 0, "CGB compatibility override: force retains CGB boot A; dmg sets A=01 (default auto)."},
+        {"motion", "auto|sensor|stick|off", kind::motion, 0, 0, "MBC7 tilt input (default auto: prefer accelerometer, otherwise stick)."},
         {"max-recovery-overspeed", "PERCENT", kind::decimal, 0, 0, "Maximum recovery percentage above 100% (default 15)."},
         {"bgb-listen", "IP:PORT", kind::address, 0, 0, "Listen for a BGB-compatible link peer."},
         {"bgb-connect", "IP:PORT", kind::address, 0, 0, "Connect to a BGB-compatible listener."},
@@ -128,6 +129,11 @@ bool parse(int argc, const char* const* argv, std::string& error)
             compatibility_request request;
             if (!parse_compatibility_request(value, request))
             { error = "Invalid compatibility for " + arg + " (expected auto, force, or dmg)"; return false; }
+        }
+        else if (def->type == kind::motion)
+        {
+            if (value != "auto" && value != "sensor" && value != "stick" && value != "off")
+            { error = "Invalid motion mode for " + arg + " (expected auto, sensor, stick, or off)"; return false; }
         }
         else if (def->type == kind::decimal)
         {

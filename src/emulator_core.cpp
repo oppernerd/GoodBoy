@@ -6,6 +6,7 @@
 #include "host_wait.h"
 #include "rtc.h"
 #include "mbc7.h"
+#include "host_motion.h"
 #include "cart.h"
 #include "cpu.h"
 #include "timer.h"
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdlib>
+#include <cstring>
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -52,6 +54,12 @@ struct core_pad_device_event
     SDL_JoystickID device;
 };
 static std::mutex core_input_mutex;
+// Set once on the main thread, before the worker starts. Motion samples
+// use the same mailbox lock and frame boundary as the existing input.
+static bool core_motion_enabled = false;
+static host_motion_mode core_motion_mode = host_motion_mode::automatic;
+static host_motion_sample core_pending_motion{};
+static host_motion_sample core_host_motion{}; // main-thread copy
 static std::vector<core_input_event> core_pending_input;
 static std::vector<core_input_event> core_frame_input;
 // Device handles belong exclusively to the presentation thread.
@@ -186,6 +194,49 @@ static std::string core_binding_directory()
     const char* base = SDL_GetBasePath();
     return base ? std::string(base) : std::string{};
 #endif
+}
+
+// Optional SDL-standard mapping database in the existing configuration
+// directory. Let SDL interpret GUIDs, controls and platform selectors.
+static void core_load_gamepad_mappings(const std::string& directory)
+{
+    if (directory.empty()) return;
+    const std::string path = directory + "gamecontrollerdb.txt";
+    SDL_PathInfo info{};
+    if (!SDL_GetPathInfo(path.c_str(), &info)) return; // optional file
+    if (info.type != SDL_PATHTYPE_FILE)
+    {
+        std::fprintf(stderr, "[Input] %s is not a regular file; keeping SDL gamepad mappings.\n", path.c_str());
+        return;
+    }
+    SDL_IOStream* file = SDL_IOFromFile(path.c_str(), "rb");
+    if (!file)
+    {
+        std::fprintf(stderr, "[Input] Cannot open %s: %s\n", path.c_str(), SDL_GetError());
+        return;
+    }
+    // A UTF-8 BOM would otherwise become part of the first GUID on some
+    // SDL releases. Consume it if present, or rewind to the original byte.
+    uint8_t prefix[3]{};
+    const size_t read = SDL_ReadIO(file, prefix, sizeof(prefix));
+    const bool bom = read == sizeof(prefix) &&
+        prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF;
+    if (SDL_GetIOStatus(file) == SDL_IO_STATUS_ERROR ||
+        (!bom && SDL_SeekIO(file, 0, SDL_IO_SEEK_SET) < 0))
+    {
+        std::fprintf(stderr, "[Input] Cannot read %s: %s\n", path.c_str(), SDL_GetError());
+        SDL_CloseIO(file);
+        return;
+    }
+    // SDL owns the stream from here. A new mapping for an already
+    // connected joystick generates the existing GAMEPAD_ADDED event.
+    const int added = SDL_AddGamepadMappingsFromIO(file, true);
+    if (added < 0)
+        std::fprintf(stderr, "[Input] Cannot load SDL gamepad mappings from %s: %s\n",
+            path.c_str(), SDL_GetError());
+    else
+        std::printf("[Input] Loaded %s (%d new SDL gamepad mapping%s).\n",
+            path.c_str(), added, added == 1 ? "" : "s");
 }
 
 // Same alias/partial-override format for both input devices. Parse into
@@ -340,6 +391,7 @@ struct core_host_pad
     bool can_rumble;
     Uint16 rumble_strength = 0;
     Uint64 next_refresh = 0;
+    host_motion_pad motion{};
 };
 static std::vector<core_host_pad> core_host_pads;
 static bool core_gamepads_available = false;
@@ -363,6 +415,7 @@ static void core_snapshot_pad(const core_host_pad& pad)
 
 static void core_close_pad(core_host_pad& pad)
 {
+    if (core_motion_enabled) pad.motion.close(pad.handle);
     if (pad.rumble_strength) SDL_RumbleGamepad(pad.handle, 0, 0, 0);
     SDL_CloseGamepad(pad.handle);
 }
@@ -415,6 +468,25 @@ static Uint16 core_sample_rumble(Uint64 now)
     return core_rumble_strength;
 }
 
+// Publish only the latest complete sample, not the high-rate sensor
+// event stream. Prefer any working motion sensor; otherwise use the first
+// connected stick in attachment order. With no source the sample is neutral.
+static void core_service_motion()
+{
+    host_motion_sample sample{};
+    bool found = false;
+    for (const auto& pad : core_host_pads)
+        if (pad.motion.read_sensor(pad.handle, sample)) { found = true; break; }
+    if (!found)
+        for (const auto& pad : core_host_pads)
+            if (pad.motion.read_stick(pad.handle, sample)) { found = true; break; }
+    if (!found) sample = {};
+    if (sample == core_host_motion) return;
+    core_host_motion = sample;
+    std::lock_guard<std::mutex> lock(core_input_mutex);
+    core_pending_motion = sample;
+}
+
 // SDL handles and rumble calls are presentation-thread-only. No host call
 // is made under core_input_mutex, or in the emulated cartridge bus path.
 static void core_service_gamepads()
@@ -456,12 +528,17 @@ static void core_service_gamepads()
                         it = core_host_pads.end() - 1;
                     }
                 }
-                if (it != core_host_pads.end() && SDL_GamepadConnected(it->handle)) core_snapshot_pad(*it);
+                if (it != core_host_pads.end() && SDL_GamepadConnected(it->handle))
+                {
+                    if (core_motion_enabled) it->motion.configure(it->handle, core_motion_mode);
+                    core_snapshot_pad(*it);
+                }
             }
         }
         SDL_UnlockJoysticks();
     }
     core_frame_devices.clear();
+    if (core_motion_enabled) core_service_motion();
     bool capable = false;
     if (core_rumble_percent)
         for (const auto& pad : core_host_pads)
@@ -525,6 +602,8 @@ int core_init()
     core_gamepads_available = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     if (!core_gamepads_available)
         std::fprintf(stderr, "[Input] Gamepad initialization failed; keyboard remains available.\n");
+    else
+        core_load_gamepad_mappings(binding_dir);
 
     if (!core_init_gfx_contexts())
     {
@@ -532,6 +611,20 @@ int core_init()
         return -1;
     }
     return 0;
+}
+
+void core_prepare_cartridge_input()
+{
+    // Called after ROM selection and before creating the worker. Host
+    // configuration is immutable for this run, even during cart shutdown.
+    const char* mode = options::get("motion");
+    core_motion_mode = host_motion_mode::automatic;
+    if (mode && !std::strcmp(mode, "sensor")) core_motion_mode = host_motion_mode::sensor;
+    else if (mode && !std::strcmp(mode, "stick")) core_motion_mode = host_motion_mode::stick;
+    else if (mode && !std::strcmp(mode, "off")) core_motion_mode = host_motion_mode::off;
+    core_motion_enabled = cartridge_header->cartridge_type == 0x22 &&
+        core_motion_mode != host_motion_mode::off;
+    core_pending_motion = core_host_motion = {};
 }
 
 void core_request_quit()
@@ -630,10 +723,13 @@ void core_handle_event(const SDL_Event& event)
 
 static void core_apply_input()
 {
+    host_motion_sample motion{};
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
 		core_frame_input.swap(core_pending_input);
+        if (core_motion_enabled) motion = core_pending_motion;
 	}
+    if (core_motion_enabled) mbc7_set_acceleration(motion.x, motion.y);
 	for (const auto& event : core_frame_input)
     {
         if (event.kind == core_input_kind::key)

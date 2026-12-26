@@ -75,6 +75,7 @@ namespace
 
     SDL_AppResult start_worker()
     {
+        core_prepare_cartridge_input();
         try
         {
             emulation_worker = std::thread([] {
