@@ -1,13 +1,13 @@
 #pragma once
 #include <stdint.h>
 
-#define SET_FLAG_ZERO(value)		cpu_registers.f = (cpu_registers.f & ~(1UL << 7)) | ((value) << 7);
+#define SET_FLAG_ZERO(value)		cpu_registers.f = (cpu_registers.f & ~(1UL << 7)) | (static_cast<unsigned>(value) << 7);
 #define GET_FLAG_ZERO				((cpu_registers.f & (1UL << 7)) >> 7)
-#define SET_FLAG_SUBTRACT(value)	cpu_registers.f = (cpu_registers.f & ~(1UL << 6)) | ((value) << 6);
+#define SET_FLAG_SUBTRACT(value)	cpu_registers.f = (cpu_registers.f & ~(1UL << 6)) | (static_cast<unsigned>(value) << 6);
 #define GET_FLAG_SUBTRACT			((cpu_registers.f & (1UL << 6)) >> 6)
-#define SET_FLAG_HALF_CARRY(value)	cpu_registers.f = (cpu_registers.f & ~(1UL << 5)) | ((value) << 5);
+#define SET_FLAG_HALF_CARRY(value)	cpu_registers.f = (cpu_registers.f & ~(1UL << 5)) | (static_cast<unsigned>(value) << 5);
 #define GET_FLAG_HALF_CARRY			((cpu_registers.f & (1UL << 5)) >> 5)
-#define SET_FLAG_CARRY(value)		cpu_registers.f = (cpu_registers.f & ~(1UL << 4)) | ((value) << 4);
+#define SET_FLAG_CARRY(value)		cpu_registers.f = (cpu_registers.f & ~(1UL << 4)) | (static_cast<unsigned>(value) << 4);
 #define GET_FLAG_CARRY				((cpu_registers.f & (1UL << 4)) >> 4)
 
 struct gb_cpu_registers {

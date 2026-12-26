@@ -60,7 +60,8 @@ struct ppu_horizontal_address_phases
     }
     void shift(bool write_aperture)
     {
-        write_aperture_edge |= write_aperture;
+        write_aperture_edge = (static_cast<unsigned>(write_aperture_edge) |
+            static_cast<unsigned>(write_aperture)) != 0;
         const bool previous = terminal_decode();
         ++count;
         terminal_decode_edge.sample(!previous && terminal_decode());
@@ -4710,8 +4711,9 @@ static void ppu_retire_exceptional_pixel(bool write_aperture)
         bool obj_match = false;
         if ((hardware_is_cgb() || LCDC_SPRITE_ENABLE) && ppu_obj_x_candidates.contains(ppu_horizontal.count))
             for (unsigned i = 0; i < ppu_oam_buffer_count; ++i)
-                obj_match |= !ppu_oam_buffer[i].drawn &&
-                    ppu_oam_buffer[i].x == ppu_horizontal.count;
+                obj_match = (static_cast<unsigned>(obj_match) |
+                    static_cast<unsigned>(!ppu_oam_buffer[i].drawn &&
+                        ppu_oam_buffer[i].x == ppu_horizontal.count)) != 0;
 
         if (!obj_match)
         {

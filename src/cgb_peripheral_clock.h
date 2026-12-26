@@ -90,8 +90,11 @@ inline bool cgb_cpu_window_quiet(bool active, uint8_t clocks)
         return false;
     // These are pure reads of independent wake sources. Evaluate their
     // disjunction once instead of a chain of almost-always-false branches.
-    if (link_bgb_connected | bool(interrupt_cgb_ack_release_edge) |
-        (Native && cgb_vram_dma_running) | (Native && cgb_vram_dma_pending_edge) | !dma_clock_idle())
+    if (static_cast<unsigned>(link_bgb_connected) |
+        static_cast<unsigned>(interrupt_cgb_ack_release_edge != 0) |
+        static_cast<unsigned>(Native && cgb_vram_dma_running) |
+        static_cast<unsigned>(Native && cgb_vram_dma_pending_edge) |
+        static_cast<unsigned>(!dma_clock_idle()))
         return false;
 
     // Both endpoints are the current DIV with a low-bit mask set

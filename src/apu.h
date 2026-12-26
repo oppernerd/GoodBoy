@@ -28,10 +28,10 @@ static constexpr float apu_dac_convert(const uint8_t value, const bool powered)
 
 #define APU_POWER_STATUS (audio_registers->nr5[2] >> 7)
 
-#define SET_APU_STATUS_SQ1(value) audio_registers->nr5[2] = ((audio_registers->nr5[2] & 0b11111110) | (value))
-#define SET_APU_STATUS_SQ2(value) audio_registers->nr5[2] = ((audio_registers->nr5[2] & 0b11111101) | ((value) << 1))
-#define SET_APU_STATUS_WAVE(value) audio_registers->nr5[2] = ((audio_registers->nr5[2] & 0b11111011) | ((value) << 2))
-#define SET_APU_STATUS_NOISE(value) audio_registers->nr5[2] = ((audio_registers->nr5[2] & 0b11110111) | ((value) << 3))
+#define SET_APU_STATUS_SQ1(value) audio_registers->nr5[2] = ((audio_registers->nr5[2] & 0b11111110) | static_cast<int>(value))
+#define SET_APU_STATUS_SQ2(value) audio_registers->nr5[2] = ((audio_registers->nr5[2] & 0b11111101) | (static_cast<int>(value) << 1))
+#define SET_APU_STATUS_WAVE(value) audio_registers->nr5[2] = ((audio_registers->nr5[2] & 0b11111011) | (static_cast<int>(value) << 2))
+#define SET_APU_STATUS_NOISE(value) audio_registers->nr5[2] = ((audio_registers->nr5[2] & 0b11110111) | (static_cast<int>(value) << 3))
 
 #define SQ1_DAC_POWER ((audio_registers->nr1[2] & 0xF8) != 0)
 #define SQ1_SWEEP_PERIOD ((audio_registers->nr1[0] & 0b01110000) >> 4)

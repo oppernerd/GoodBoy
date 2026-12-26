@@ -859,7 +859,7 @@ static void apu_advance_silent_noise_tap(unsigned edges)
         unsigned toggles = ((noise_clock.ripple & mask) + edges) >> shift;
         if (toggles)
         {
-            const bool final_clock = noise_clock.lfsr_clock ^ bool(toggles & 1);
+            const bool final_clock = (static_cast<unsigned>(noise_clock.lfsr_clock) ^ (toggles & 1u)) != 0;
             const bool narrow = (audio_registers->nr4[3] & 8) != 0;
             // A leading rising edge consumes the retained JOTO value.
             if (!noise_clock.lfsr_clock)
@@ -2081,7 +2081,8 @@ static void apu_envelope_period_tick(apu_envelope_latch& latch,
 	{
 		latch.tick = true;
 		// KYNO/HEPO/FYNO sample the terminal volume on the rising tick.
-		latch.stopped |= add ? volume == 15 : volume == 0;
+		latch.stopped = (static_cast<unsigned>(latch.stopped) |
+			static_cast<unsigned>(add ? volume == 15 : volume == 0)) != 0;
 	}
 	if (latch.tick)
 		count = apu_counter3::complemented_load(period);
@@ -2558,7 +2559,8 @@ static void apu_restart_sq1()
             const bool pending_edge = sq1_freq_counter == 3 &&
                 (apu_cgb_sq1_crossed_speed_domain() ||
                  cgb_sq1_cold_alt_aperture);
-            duty_step |= write_phase == 3 && (sq1_freq_counter == 1 || pending_edge);
+            duty_step = (static_cast<unsigned>(duty_step) |
+                static_cast<unsigned>(write_phase == 3 && (sq1_freq_counter == 1 || pending_edge))) != 0;
         }
         if (sq1_clock_enabled && duty_step)
             apu_cgb_sq1_bank_step();

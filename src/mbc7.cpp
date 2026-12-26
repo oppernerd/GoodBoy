@@ -160,11 +160,11 @@ namespace
         case transfer::command:
             // Leading zeroes before the start bit are ignored.
             if (!state.bits && !state.di) return;
-            state.shift = uint16_t((state.shift << 1) | state.di);
+            state.shift = uint16_t((state.shift << 1) | static_cast<unsigned>(state.di));
             if (++state.bits == 11) decode_command();
             break;
         case transfer::payload:
-            state.data = uint16_t((state.data << 1) | state.di);
+            state.data = uint16_t((state.data << 1) | static_cast<unsigned>(state.di));
             if (++state.bits == 16) state.phase = transfer::complete;
             break;
         case transfer::read:
