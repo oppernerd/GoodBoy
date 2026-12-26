@@ -470,11 +470,42 @@ Exercise normal window presentation, input and audio on a real desktop.
 Verify keyboard and gamepad bindings, including the Linux XDG user
 configuration location documented in [README.md](README.md#controls).
 Check that missing or invalid binding files leave the default mappings in
-place. Close the emulator cleanly and verify cartridge persistence using a
+place. For custom SDL mappings, put `gamecontrollerdb.txt` in the same
+configuration directory, start with an otherwise unrecognized joystick
+connected, and confirm the controller is opened after SDL loads its GUID
+mapping. Verify later hotplug, the current-platform filter, mapping
+overrides, optional-file startup, and UTF-8 BOM/CRLF handling. Leave
+`goodboy.pad` separate and verify its overrides still work. Close the
+emulator cleanly and verify cartridge persistence using a
 disposable ROM copy. If testing an installation on Linux, also run the
 installed executable from a directory unrelated to the build or source
 tree. Test both a build using an existing SDL3 installation and the pinned
 automatic dependency path when changing the build system.
+
+The custom mapping loader was tested using SDL 3.4.0 with 79
+assertions. A standalone host-input harness compiled the current
+`emulator_core.cpp` input functions verbatim with graphics and guest
+hardware endpoints stubbed. It checked the startup loader, an initially
+unmapped virtual joystick, ordinary mapped controllers, later hotplug,
+keyboard/controller OR behavior and retention of MBC7 right-stick
+sampling at the guest frame boundary. It also checked a UTF-8 BOM/CRLF
+database, Linux XDG paths with spaces, a wrong-platform row, replacement
+of an existing mapping and an ordinary `goodboy.pad` override. This
+focused test did not rerun the full cartridge/hardware regression suite
+or use a physical Windows controller.
+
+The optional `MotionX`/`MotionY` settings were tested with SDL 3.4.0
+using the same current production host-input harness. All 79 mapping
+database checks remained unchanged, and 125 additional assertions passed:
+V-Pad-like raw joystick to mapped left-stick tilt, independent physical
+D-pad/button bindings, both axis polarities, mixed axes, the unchanged
+radial dead zone and diagonal normalization, invalid/partial/duplicate
+configuration rollback, missing selected axes, default stick fallback,
+physical-sensor priority and fallback, forced sensor/stick/off modes,
+motion handoff at the original frame boundary, hotplug/disconnect, and
+ordinary non-MBC7 input. The graphics and guest hardware endpoints were
+stubbed; this is a focused SDL/input integration test, not a fresh full
+emulator regression run or a physical V-Pad test.
 
 Previous Linux native-library tests used actual SDL3 offscreen rendering,
 disk audio, a virtual PulseAudio sink and controlled Zenity subprocess
@@ -1713,12 +1744,44 @@ Close cleanly after the write completes and verify the 256-byte save.
 The nominal accelerometer conversion is 81D0 plus 70 (hex) per g,
 rounded to a 16-bit value. The initial latch is ready for one capture;
 writing 55 rearms it and resets both visible values to 8000. Motion
-input from SDL is deliberately not yet wired to this hook. The physical
+input from SDL is published through the existing frame-boundary input
+mailbox, without changing guest register timing. The physical
 sensor settling/noise during PHI interruption, exact saturation behavior,
 undocumented controller aliases and exact physical EEPROM programming
-duration await hardware verification, as does gameplay on actual MBC7
-cartridges. An unfinished programming cycle at power-off conservatively
+duration await hardware verification. An unfinished programming cycle at power-off conservatively
 preserves the previous word/array contents.
+
+### MBC7 host motion regression
+
+The SDL3 motion implementation leaves `mbc7.cpp`, the mapper bus,
+hardware scheduler, APU, frame pacer and link code unchanged. The host
+samples motion on the presentation thread and publishes the latest
+complete X/Y pair under the existing input lock. The worker transfers the
+pair to the mapper at the normal guest frame boundary; only the guest's
+55/AA latch sequence changes the visible cartridge values.
+
+Validation on Linux (GCC, SDL 3.4.0, Release):
+
+| Check | Result |
+| --- | --- |
+| SDL3 virtual joystick / accelerometer integration | 86/86 assertions, including units/sign, neutral, radial dead zone, diagonal limit, priority across pads, auto/stick/sensor/off, hotplug and ordinary key/D-pad coexistence. |
+| MBC7 direct device checks | 55,942/55,942 passed on the current desktop objects. |
+| MBC7 guest diagnostics | 22/22 matched their previous passing endpoints. |
+| Full available differential timing suite | 25,106/25,106 unchanged across DMG, CGB compatibility and native CGB; 293 baseline endpoints freshly replayed. |
+| Kirby Tilt 'n' Tumble | CGB-C, 1,800 guest frames with double speed active throughout; completed balance calibration, title/file selection, entered Level 1-1, and moved in all four directions. |
+| Sensor versus stick gameplay | All 26 corresponding rendered frames and sampled guest coordinates/PCs identical for the scripted equivalent accelerations. |
+| Stick flick | A five-frame full-up tilt followed by five frames full-down caused a visible jump with a separate shadow and landing; neutral control did not jump. |
+| Desktop smoke test | SDL dummy video/audio device startup and clean 256-byte EEPROM save. |
+
+This is a deterministic frontend/guest integration test using SDL's
+virtual gamepad API and the supplied game ROM, not a physical controller
+measurement. The game harness removes only real-time frame pacing and uses
+the actual motion sampling and worker input code; a separate desktop smoke
+test exercises the unmodified host pacing path. The differential regression
+runs the current production scheduler and frame input code with host
+pacing disabled; 42 older unavailable configurations remain excluded.
+Physical controller orientation, driver support, analog response and
+real-cartridge sensing still warrant manual hardware testing.
 
 References:
 - [Pan Docs MBC7](https://gbdev.io/pandocs/MBC7.html)

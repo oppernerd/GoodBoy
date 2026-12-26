@@ -58,6 +58,7 @@ static std::mutex core_input_mutex;
 // use the same mailbox lock and frame boundary as the existing input.
 static bool core_motion_enabled = false;
 static host_motion_mode core_motion_mode = host_motion_mode::automatic;
+static host_motion_axes core_motion_axes{}; // main-thread configuration
 static host_motion_sample core_pending_motion{};
 static host_motion_sample core_host_motion{}; // main-thread copy
 static std::vector<core_input_event> core_pending_input;
@@ -160,6 +161,22 @@ static int core_resolve_pad(const std::string& name)
     return button >= 0 && button < SDL_GAMEPAD_BUTTON_COUNT ? button : -1;
 }
 
+// Motion settings select full bipolar axes, not digital half-axis
+// bindings. A trailing minus reverses the corresponding tilt direction.
+static bool core_resolve_motion_axis(std::string name, SDL_GamepadAxis& axis, bool& invert)
+{
+    if (name.empty() || name.front() == '+' || name.front() == '-') return false;
+    const bool reversed = name.back() == '-';
+    if (reversed || name.back() == '+') name.pop_back();
+    auto resolved = SDL_GetGamepadAxisFromString(name.c_str());
+    if (resolved != SDL_GAMEPAD_AXIS_LEFTX && resolved != SDL_GAMEPAD_AXIS_LEFTY &&
+        resolved != SDL_GAMEPAD_AXIS_RIGHTX && resolved != SDL_GAMEPAD_AXIS_RIGHTY)
+        return false;
+    axis = resolved;
+    invert = reversed;
+    return true;
+}
+
 // Linux uses the XDG configuration directory, not SDL_GetPrefPath()'s
 // XDG data directory. On other platforms preserve the portable layout.
 static std::string core_binding_directory()
@@ -240,10 +257,12 @@ static void core_load_gamepad_mappings(const std::string& directory)
 }
 
 // Same alias/partial-override format for both input devices. Parse into
-// temporary storage, including optional rumble strength, before committing.
+// temporary storage, including optional rumble and motion settings,
+// before committing.
 template<size_t N, typename Resolver>
 static void core_load_bindings(const std::string& directory, const char* filename, const char* kind,
-    std::array<uint8_t, N>& bindings, Resolver resolve, unsigned* rumble = nullptr)
+    std::array<uint8_t, N>& bindings, Resolver resolve, unsigned* rumble = nullptr,
+    host_motion_axes* motion = nullptr)
 {
     if (directory.empty()) return;
     const std::string path = directory + filename;
@@ -263,6 +282,8 @@ static void core_load_bindings(const std::string& directory, const char* filenam
     std::array<uint8_t, N> explicit_bindings{};
     unsigned seen = 0, line_number = 0;
     unsigned strength = rumble ? *rumble : 0;
+    host_motion_axes axes{};
+    unsigned motion_seen = 0;
     std::istringstream input(config);
     std::string line;
     auto invalid = [&](const char* reason) {
@@ -292,6 +313,24 @@ static void core_load_bindings(const std::string& directory, const char* filenam
             if (strength > 100) { invalid("rumble must be from 0 to 100"); return; }
             continue;
         }
+        if (motion)
+        {
+            const bool x = !SDL_strcasecmp(action.c_str(), "MotionX");
+            const bool y = !SDL_strcasecmp(action.c_str(), "MotionY");
+            if (x || y)
+            {
+                const unsigned bit = x ? 1 : 2;
+                if (motion_seen & bit) { invalid("duplicate motion axis"); return; }
+                if (!core_resolve_motion_axis(name, x ? axes.x : axes.y,
+                                              x ? axes.invert_x : axes.invert_y))
+                {
+                    invalid("motion axis must be leftx, lefty, rightx or righty (optional +/- suffix)");
+                    return;
+                }
+                motion_seen |= bit;
+                continue;
+            }
+        }
         size_t i = 0;
         while (i < core_default_keys.size() &&
             SDL_strcasecmp(core_default_keys[i].name, action.c_str()) != 0) ++i;
@@ -305,6 +344,11 @@ static void core_load_bindings(const std::string& directory, const char* filenam
         explicit_bindings[control] = static_cast<uint8_t>(i + 1);
         seen |= 1u << i;
     }
+    if (motion_seen && (motion_seen != 3 || axes.x == axes.y))
+    {
+        invalid("MotionX and MotionY must specify two distinct axes");
+        return;
+    }
     for (size_t control = 0; control < N; ++control)
     {
         const unsigned action = bindings[control];
@@ -314,6 +358,7 @@ static void core_load_bindings(const std::string& directory, const char* filenam
     }
     bindings = explicit_bindings;
     if (rumble) *rumble = strength;
+    if (motion) *motion = axes;
     std::printf("[Input] Loaded %s\n", path.c_str());
 }
 
@@ -530,7 +575,7 @@ static void core_service_gamepads()
                 }
                 if (it != core_host_pads.end() && SDL_GamepadConnected(it->handle))
                 {
-                    if (core_motion_enabled) it->motion.configure(it->handle, core_motion_mode);
+                    if (core_motion_enabled) it->motion.configure(it->handle, core_motion_mode, core_motion_axes);
                     core_snapshot_pad(*it);
                 }
             }
@@ -598,7 +643,7 @@ int core_init()
     const std::string binding_dir = core_binding_directory();
     core_load_bindings(binding_dir, "goodboy.keys", "keys", core_key_bindings, core_resolve_key);
     core_load_bindings(binding_dir, "goodboy.pad", "controller bindings", core_pad_bindings,
-        core_resolve_pad, &core_rumble_percent);
+        core_resolve_pad, &core_rumble_percent, &core_motion_axes);
     core_gamepads_available = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     if (!core_gamepads_available)
         std::fprintf(stderr, "[Input] Gamepad initialization failed; keyboard remains available.\n");

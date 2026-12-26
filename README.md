@@ -41,13 +41,13 @@ produce different results on CGB-0.
 | APU | Two pulse channels, wave and noise, frame sequencer, sweep, envelopes, wave RAM, stereo mixing and filtering; CGB PCM12/PCM34, speed-domain timing and revision-dependent channel behavior |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
-| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3/MBC30, MBC5 and MBC7 (cartridge core) |
+| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3/MBC30, MBC5 and MBC7 |
 | Persistence | Battery-backed cartridge RAM, MBC7 serial EEPROM, MBC3/MBC30 real-time clock with persistent RTC state |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol |
 | Infrared | Native CGB RP register, LED, receiver envelope, self-reception and core hooks for optical input/output |
 | Audio output | 48 kHz stereo output, adaptive pitch-preserving playback and crossfaded catch-up recovery |
-| Input | Keyboard, SDL-compatible gamepads and configurable bindings |
+| Input | Keyboard, SDL-compatible gamepads, configurable bindings and MBC7 motion controls |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
 ### Scope and limitations
@@ -78,10 +78,11 @@ is required.
 
 MBC7 (type 22) implements ROM banking, dual register gating, a latched
 2-axis acceleration interface and 256-byte Microwire EEPROM persistence.
-The sensor defaults to neutral and exposes an emulation-worker input hook;
-SDL motion input, analog-stick controls and physical sensor noise/PHI
-behavior are not implemented yet. Motion-controlled games therefore still
-need the planned frontend input support for normal gameplay.
+SDL3 gamepad accelerometers provide motion input when available; the
+right analog stick provides simulated tilt otherwise. The MBC7 core
+continues to model only its two cartridge axes; physical sensor noise,
+PHI-dependent behavior and the exact physical transfer gain remain
+unverified. See [motion controls](#mbc7-motion-controls).
 
 ## Getting started
 
@@ -425,6 +426,35 @@ Use SDL input names for the corresponding keys and controller controls.
 Controller axes can use a `+` or `-` suffix (for example, `leftx+`).
 Rumble strength is an integer from 0 to 100 (default 50; 0 disables it).
 Invalid or conflicting configurations fall back to the default bindings.
+MBC7 stick axes can also be selected using the optional `MotionX` and
+`MotionY` settings; see [motion controls](#mbc7-motion-controls).
+
+### SDL gamepad mapping database
+
+For a controller that Windows/Linux recognizes but SDL does not identify as
+a gamepad, put an optional `gamecontrollerdb.txt` in the same configuration
+directory as `goodboy.pad` (beside the executable on Windows, under the XDG
+configuration directory on Linux). GoodBoy loads it once when initializing
+the SDL gamepad subsystem, before dispatching controller input. A restart
+applies edits to the file. No environment variable or extra switch is needed.
+
+This is SDL's standard controller database format: one
+`GUID,name,logical:raw,...,platform:Windows,` (or `platform:Linux,`) line per
+controller. Use the actual controller GUID and raw axis/button/hat indices
+reported by SDL; include the platform field and its trailing comma.
+UTF-8 files with or without a byte-order mark and Windows CRLF line endings
+are supported. SDL filters mappings by the current platform, and user
+entries can supplement or override built-in mappings. Missing databases
+are silently ignored; load failures are nonfatal. The log reports the number
+of new mappings, not the number of updated mappings.
+
+`gamecontrollerdb.txt` maps raw joystick controls to SDL's standard gamepad
+controls. `goodboy.pad` still maps those standardized controls to Game Boy
+buttons; it is not the place to put a raw SDL mapping. Motion, rumble,
+keyboard bindings and existing gamepad hotplug behavior are unchanged.
+
+See [SDL's gamepad mapping documentation](https://wiki.libsdl.org/SDL3/SDL_AddGamepadMapping)
+for mapping syntax.
 
 ## Architecture
 
@@ -803,7 +833,83 @@ No environment configuration is needed for normal use.
 | `-rom PATH` | File chooser | Open a ROM directly, quoting paths with spaces. |
 | `-model MODEL` | `auto` | Physical hardware: `auto`, `dmg` (alias of `dmg-b`), `dmg-0`, `dmg-a`, `dmg-b`, `dmg-c`, `cgb` (alias of `cgb-c`), `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d`, `cgb-e`. |
 | `-compat MODE` | `auto` | CGB mode selection: `auto`, `force` (A=11h), `dmg` (A=01h). |
+| `-motion MODE` | `auto` | MBC7 input: `auto`, `sensor`, `stick`, `off`. See [motion controls](#mbc7-motion-controls). |
 | `-help` | Off | Print the list of switches and exit. |
+
+### MBC7 motion controls
+
+For cartridges such as Kirby Tilt 'n' Tumble, the default `-motion auto`
+prefers an accelerometer on a connected SDL gamepad. Hold the controller
+roughly level and tilt it in the desired direction. The standard SDL
+accelerometer, or a right/left split-controller accelerometer, is used;
+its two in-plane axes are converted from m/s² to units of g.
+
+Without an available accelerometer, the right stick controls tilt
+(the left stick is used for controllers with no right stick). The radial
+12% dead zone produces neutral acceleration near the center, with a
+continuous response up to one g; releasing the stick returns to neutral.
+Existing digital bindings are unchanged. The right stick is not mapped
+to the Game Boy D-pad by default.
+
+To use the left stick for tilt instead (for example with a virtual
+controller such as V-Pad), add both settings to `goodboy.pad`:
+
+```ini
+MotionX = leftx
+MotionY = lefty
+```
+
+Select any two distinct full bipolar SDL stick axes: `leftx`, `lefty`,
+`rightx` or `righty`. A trailing minus reverses an axis (e.g.
+`MotionY = lefty-`); no suffix or a trailing plus preserves its normal
+direction. Unlike ordinary button bindings, these are full analog axes,
+not digital half-axis selections. Both properties must be supplied
+together. Omit both to retain automatic right-stick/left-stick selection.
+An explicitly selected axis that a controller lacks is not silently
+replaced with another axis: that controller cannot supply stick motion,
+but a different connected controller or an enabled physical sensor can.
+
+Motion settings do not implicitly consume or reassign ordinary buttons
+and directions. The left stick also drives the Game Boy D-pad by default.
+If you want it to control **only** tilt, explicitly bind the four Game Boy
+directions to the physical D-pad:
+
+```ini
+MotionX = leftx
+MotionY = lefty
+Up = dpup
+Down = dpdown
+Left = dpleft
+Right = dpright
+```
+
+The settings are read once at startup and apply only to MBC7 stick input.
+Physical accelerometer orientation, mode selection, and other cartridge
+input are unchanged. Use `-motion stick` to force the selected axes even
+if the controller also exposes a physical accelerometer.
+
+| Mode | Behavior |
+| --- | --- |
+| `-motion auto` | Use a working accelerometer if present, otherwise a stick (default). |
+| `-motion sensor` | Accelerometer only; neutral without a usable sensor. |
+| `-motion stick` | Analog stick only, even when a sensor is present. |
+| `-motion off` | Neutral; disables cartridge motion input. |
+
+For example:
+
+```sh
+./GoodBoy -rom "Kirby - Tilt 'n' Tumble (USA).gbc" -motion stick
+```
+
+With multiple pads, the first usable sensor takes priority over sticks
+in attachment order. Disconnecting the active controller selects another
+available source or returns to neutral. Only MBC7 cartridges enable this
+input. The frontend publishes a coherent two-axis sample at the existing
+guest-frame input boundary; the guest still decides when to latch the
+sensor registers. The stick models tilt rather than a full physical
+shake/jerk or a third acceleration axis. In Kirby Tilt 'n' Tumble, a
+quick forward/back reversal of the stick can trigger the jump gesture;
+this was verified with scripted stick input during Level 1-1.
 
 ### Model and compatibility selection
 
@@ -940,6 +1046,7 @@ there updates the generated project; keep standalone test programs outside
 | [src/memory_bus.cpp](src/memory_bus.cpp), [src/cart.cpp](src/cart.cpp) | Memory map, cached cartridge windows and battery persistence |
 | [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
 | [src/mbc7.cpp](src/mbc7.cpp), [src/mbc7.h](src/mbc7.h) | MBC7 serial EEPROM and accelerometer register device |
+| [src/host_motion.h](src/host_motion.h) | SDL gamepad sensor selection, unit conversion and analog tilt mapping |
 | [src/timer.cpp](src/timer.cpp), [src/dma.cpp](src/dma.cpp), [src/rtc.cpp](src/rtc.cpp) | Timer, OAM/VRAM DMA and RTC |
 | [src/cgb_infrared.h](src/cgb_infrared.h) | CGB RP optical envelope and lazy timing |
 | [src/serial.cpp](src/serial.cpp), [src/link_bgb.cpp](src/link_bgb.cpp) | Guest serial hardware and BGB-compatible network transport |

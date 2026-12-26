@@ -6,6 +6,17 @@
 
 enum class host_motion_mode { automatic, sensor, stick, off };
 
+// Optional host-only stick assignment. Invalid axes select the default
+// right-stick / single-left-stick policy; a configured pair is exact.
+struct host_motion_axes
+{
+    SDL_GamepadAxis x = SDL_GAMEPAD_AXIS_INVALID;
+    SDL_GamepadAxis y = SDL_GAMEPAD_AXIS_INVALID;
+    bool invert_x = false;
+    bool invert_y = false;
+    bool configured() const { return x != SDL_GAMEPAD_AXIS_INVALID && y != SDL_GAMEPAD_AXIS_INVALID; }
+};
+
 struct host_motion_sample
 {
     float x = 0, y = 0; // cartridge-axis units of g
@@ -37,7 +48,7 @@ inline host_motion_sample host_motion_from_stick(Sint16 x, Sint16 y)
     if (length <= deadzone) return {};
     // Radial dead zone and a unit circle: simulated stationary tilt cannot
     // have an in-plane gravity component larger than one g.
-    const float gain = (min(length, 1.0f) - deadzone) /
+    const float gain = ((std::min)(length, 1.0f) - deadzone) /
         ((1.0f - deadzone) * length);
     return {-dx * gain, -dy * gain};
 }
@@ -49,6 +60,7 @@ struct host_motion_pad
     SDL_SensorType sensor = SDL_SENSOR_INVALID;
     SDL_GamepadAxis axis_x = SDL_GAMEPAD_AXIS_INVALID;
     SDL_GamepadAxis axis_y = SDL_GAMEPAD_AXIS_INVALID;
+    bool invert_x = false, invert_y = false;
 
     void close(SDL_Gamepad* pad)
     {
@@ -56,9 +68,10 @@ struct host_motion_pad
             SDL_SetGamepadSensorEnabled(pad, sensor, false);
         sensor = SDL_SENSOR_INVALID;
         axis_x = axis_y = SDL_GAMEPAD_AXIS_INVALID;
+        invert_x = invert_y = false;
     }
 
-    void configure(SDL_Gamepad* pad, host_motion_mode mode)
+    void configure(SDL_Gamepad* pad, host_motion_mode mode, const host_motion_axes& axes = {})
     {
         close(pad);
         if (mode == host_motion_mode::off) return;
@@ -77,9 +90,21 @@ struct host_motion_pad
         }
         if (mode != host_motion_mode::sensor)
         {
+            // An explicit pair is not silently replaced by the default
+            // stick if this controller lacks either requested axis.
+            if (axes.configured())
+            {
+                if (SDL_GamepadHasAxis(pad, axes.x) && SDL_GamepadHasAxis(pad, axes.y))
+                {
+                    axis_x = axes.x;
+                    axis_y = axes.y;
+                    invert_x = axes.invert_x;
+                    invert_y = axes.invert_y;
+                }
+            }
             // Right stick is independent of the default joypad bindings.
             // Single-stick controllers may use their left stick instead.
-            if (SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX) &&
+            else if (SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX) &&
                 SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY))
             {
                 axis_x = SDL_GAMEPAD_AXIS_RIGHTX;
@@ -107,6 +132,8 @@ struct host_motion_pad
         if (axis_x == SDL_GAMEPAD_AXIS_INVALID || !SDL_GamepadConnected(pad)) return false;
         sample = host_motion_from_stick(SDL_GetGamepadAxis(pad, axis_x),
                                        SDL_GetGamepadAxis(pad, axis_y));
+        if (invert_x) sample.x = -sample.x;
+        if (invert_y) sample.y = -sample.y;
         return true;
     }
 };
