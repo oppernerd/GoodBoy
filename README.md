@@ -946,7 +946,10 @@ model selection, retain the established hardware test oracles and
 include additional full-color compatibility checks. A subsequent targeted
 audit of the same source revision compared the initial I/O reads and
 CGB-0 APU tests with unmodified original firmware in Gambatte and
-SameBoy; it did not change the full regression results. Earlier RTC,
+SameBoy. A further contention audit compared the ten early-CGB OAM
+DMA differences against both reference cores, including generated
+phase and exhaustive data-bus probes. These targeted audits did not
+change the full regression results. Earlier RTC,
 host/link and infrared integration results are identified separately
 in [TESTING.md](TESTING.md).
 
@@ -1021,6 +1024,10 @@ CGB-C revision and its startup conditions. A mismatch on another
 revision may reflect different hardware or the original boot firmware's
 handoff rather than an emulation defect. The tables deliberately retain
 raw scores, including explained cross-revision differences.
+A raw mismatch is not automatically an emulation failure: interpret
+the reference's hardware revision, firmware and initialized state.
+Known revision-dependent outcomes are retained, and unresolved ones
+remain measurement targets rather than being silently counted as passes.
 The additional 465 LCD-numeric cases are disjoint from the 2,555
 single-value tests. The OAM DMA row is a subset of the 465, and the
 speed-switch audio row is a subset of the 95 audio tests.
@@ -1047,13 +1054,24 @@ The remaining raw differences are best interpreted by hardware revision:
   rather than a runtime APU defect. GoodBoy already reproduces all 13.
   The raw 3,003/3,020 numeric and 86/95 audio scores remain visible;
   seven numeric differences and all nine audio differences have
-  firmware-execution explanations. Ten numeric OAM DMA differences
-  still require the contention analysis below. See
+  firmware-execution explanations. The ten other numeric differences
+  are revision-dependent OAM DMA contention, described below. See
   [CGB-0 initial APU timing and original firmware](TESTING.md#cgb-0-initial-apu-timing-and-original-firmware).
-- **CGB-0/A/B:** ten OAM DMA LCD-numeric differences per model reflect
-  the early WRAM contention model. CGB-0/A use CPU-write data at the DMA
-  destination; B uses a provisional low-dominant AND model. The exact
-  CGB-0/B contention rules need silicon verification.
+- **CGB-0/A/B:** all 30 OAM DMA LCD-numeric differences (ten ROMs per
+  model) exactly match SameBoy 1.0.2 with the corresponding model and
+  original boot firmware. GoodBoy CGB-0/A use CPU-write data at the
+  DMA destination; B resolves the two bytes with bitwise AND; C/D/E
+  retain the DMA data. Gambatte produces the CGB-C results with both
+  original CGB-0 and standard CGB firmware, isolating the runtime
+  arbitration model, not a startup effect. The follow-up also agrees
+  in 360/360 phase-probe comparisons and all 16 exhaustive paired
+  signatures (2,097,152 transfers across GoodBoy and SameBoy).
+  [which.gb v0.4](https://github.com/mattcurrie/which.gb) corroborates the
+  A/B hardware distinction; it does not prove the full AND truth table
+  or the CGB-0 extension. These are revision-dependent reference
+  differences, not identified GoodBoy defects. The raw 377/387 DMA
+  scores remain unchanged; physical early-revision validation remains
+  desirable. See [WRAM DMA contention](TESTING.md#cgb-0ab-wram-dma-contention-and-cgb-e-auxiliary-oam).
 - **CGB-D/E:** five/six LCD/LY/STAT differences and two OAM read-boundary
   differences per model remain against CGB-C. Matching-model AGE tests
   constrain the retained read apertures; forcing the CGB-C behavior
@@ -1079,9 +1097,19 @@ differences each against the shared CGB-C image references. The
 CGB-D cgb-acid-hell result differs by 176 pixels from the shared image;
 the earlier model-specific SameBoy CGB-D comparison matched exactly.
 
+Of the 86 combined numeric reference differences, seven are explained
+by the original CGB-0 firmware, 60 have matching-model emulator
+reproductions (30 early WRAM DMA, 26 auxiliary OAM and four late OAM
+read cases), and 19 late LCD/STAT and TIMA results are constrained by
+revision-labelled tests and counterfactuals. This classifies the
+evidence for the differences; it is not an adjusted pass count or
+proof that every detail matches physical silicon. The nine CGB-0 audio
+activity differences are separate from that numeric total. Image,
+audio and other suite differences are discussed independently.
+
 See [TESTING.md](TESTING.md#remaining-cgb-follow-up) for the individual
 numeric cases, the revision-aware evidence, counterfactual tests and
-remaining measurement priorities. Raw failures are not silently
+remaining measurement priorities. The raw outcomes are not silently
 converted into passes. In particular, the aggregate raw numeric score
 is not a physical hardware-accuracy percentage.
 
@@ -1122,6 +1150,22 @@ differed, GoodBoy matched at least one in 931; the other 32 are DMG
 wave RAM reads of untouched power-up contents. DMG-A and DMG-C also
 matched the DMG-B startup probes (10/10 each). These are independent
 emulator comparisons, not new physical hardware captures.
+
+Additional revision-specific DMA validation (separate from the 36,845
+regression comparisons):
+
+| Diagnostic | Result |
+| --- | ---: |
+| Early-CGB WRAM DMA cases against matching SameBoy models | **30/30** |
+| CGB-C control cases against SameBoy and Gambatte | **10/10** |
+| Paired DMA phase/WRAM address and speed probes | **360/360** |
+| Exhaustive CPU/DMA byte-pair diagnostic signatures | **16/16** |
+
+The exhaustive audit uses four source/speed configurations on each
+of CGB-0/A/B/C, in both emulators, testing all 65,536 ordered byte
+pairs per configuration. These are corroborating emulator results,
+not new physical measurements, and are not added to the raw suite
+denominators.
 
 Additional colorization-specific validation:
 
