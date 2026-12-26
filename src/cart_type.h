@@ -62,7 +62,7 @@ const cart_type_info cart_type_data[256] =
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0x1F
 	{ CART_TYPE::MBC6,		true,	true,	false,	false,	false,	"MBC6 + RAM + Battery" },	// 0x20
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0x21
-	{ CART_TYPE::MBC7,		true,	true,	false,	false,	true,	"MBC7 + RAM + Battery + Accelerometer" },// 0x22
+	{ CART_TYPE::MBC7,		true,	true,	false,	false,	true,	"MBC7 + EEPROM + Battery + Accelerometer" },// 0x22
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0x23
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0x24
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0x25

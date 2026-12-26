@@ -41,8 +41,8 @@ produce different results on CGB-0.
 | APU | Two pulse channels, wave and noise, frame sequencer, sweep, envelopes, wave RAM, stereo mixing and filtering; CGB PCM12/PCM34, speed-domain timing and revision-dependent channel behavior |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
-| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3 and MBC5 |
-| Persistence | Battery-backed cartridge RAM, MBC3 real-time clock with persistent RTC state |
+| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3/MBC30, MBC5 and MBC7 (cartridge core) |
+| Persistence | Battery-backed cartridge RAM, MBC7 serial EEPROM, MBC3/MBC30 real-time clock with persistent RTC state |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol |
 | Infrared | Native CGB RP register, LED, receiver envelope, self-reception and core hooks for optical input/output |
@@ -66,9 +66,22 @@ produce different results on CGB-0.
   calibrated analog optical simulation. The core exposes optical input
   and output hooks; there is no IR network transport or user-facing IR
   device setting. BGB networking carries the serial link, not infrared.
-- Cartridge controllers beyond the supported list, including MBC30,
-  MBC6/7 and HuC1/HuC3, are not implemented. SGB enhancements and GBA
+- Cartridge controllers beyond the supported list, including
+  MBC6 and HuC1/HuC3, are not implemented. SGB enhancements and GBA
   hardware/timing are not supported targets.
+
+MBC30 is automatically detected for MBC3-family cartridges with more than
+2 MiB of ROM or 32 KiB of RAM. It supports up to 4 MiB of ROM and
+64 KiB of banked SRAM, with the existing battery and RTC persistence
+for timer-equipped cartridge types. No model or command-line override
+is required.
+
+MBC7 (type 22) implements ROM banking, dual register gating, a latched
+2-axis acceleration interface and 256-byte Microwire EEPROM persistence.
+The sensor defaults to neutral and exposes an emulation-worker input hook;
+SDL motion input, analog-stick controls and physical sensor noise/PHI
+behavior are not implemented yet. Motion-controlled games therefore still
+need the planned frontend input support for normal gameplay.
 
 ## Getting started
 
@@ -356,8 +369,8 @@ the boot identity even if the native hardware features are disabled;
 
 Use ROMs you are entitled to use. Games are not included with the emulator.
 
-When applicable, GoodBoy stores battery-backed RAM in a `.sav` file and
-MBC3 clock state in a `.rtc` file alongside the ROM, using the same base
+When applicable, GoodBoy stores battery-backed RAM or MBC7 EEPROM in a `.sav` file and
+MBC3/MBC30 clock state in a `.rtc` file alongside the ROM, using the same base
 filename. Use separate ROM directories for simultaneous emulator instances
 if cartridges save persistent data, to avoid competing writes.
 
@@ -924,7 +937,9 @@ there updates the generated project; keep standalone test programs outside
 | [src/hardware_model.h](src/hardware_model.h), [src/cgb_clock.h](src/cgb_clock.h), [src/cgb_peripheral_clock.h](src/cgb_peripheral_clock.h), [src/cgb_boot.h](src/cgb_boot.h) | Model selection, CGB CPU/dot domains, speed switching and boot handoff |
 | [src/ppu.cpp](src/ppu.cpp) | LCD pipeline, RGB555 output, pixel generation and OAM behavior |
 | [src/apu.cpp](src/apu.cpp), [src/apu_clock.h](src/apu_clock.h) | Audio channels, timing, mixing and PCM output |
-| [src/memory_bus.cpp](src/memory_bus.cpp), [src/cart.cpp](src/cart.cpp) | Memory map, cartridge banking and battery-backed RAM |
+| [src/memory_bus.cpp](src/memory_bus.cpp), [src/cart.cpp](src/cart.cpp) | Memory map, cached cartridge windows and battery persistence |
+| [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
+| [src/mbc7.cpp](src/mbc7.cpp), [src/mbc7.h](src/mbc7.h) | MBC7 serial EEPROM and accelerometer register device |
 | [src/timer.cpp](src/timer.cpp), [src/dma.cpp](src/dma.cpp), [src/rtc.cpp](src/rtc.cpp) | Timer, OAM/VRAM DMA and RTC |
 | [src/cgb_infrared.h](src/cgb_infrared.h) | CGB RP optical envelope and lazy timing |
 | [src/serial.cpp](src/serial.cpp), [src/link_bgb.cpp](src/link_bgb.cpp) | Guest serial hardware and BGB-compatible network transport |
@@ -983,6 +998,7 @@ infrared integration results are identified separately in
 | AGE visual tests | **2/3** | Remaining difference against a DMG-C palette-write image. |
 | dmg-acid2 | **Pass** | All 23,040 pixels match. |
 | RTC3test | **3/3 pages matched** | Earlier OAM DMA revision: basic, range and sub-second-write pages matched the prior baseline; differential result, not a new hardware-oracle score. |
+| MBC3 Tester (MBC30) | **255/255 bank choices** | DMG-B success reference matches all 23,040 pixels; CGB compatibility matches after normalizing the reference palette. |
 
 The selected 2,567-case DMG-B regression retains the previously
 recorded verdicts, shade-framebuffer and state/PCM comparison results.

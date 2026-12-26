@@ -1633,6 +1633,98 @@ source-only repository.
 The hardware timing suites are not sufficient for testing the desktop
 frontend or external peripherals.
 
+### MBC30 cartridge banking
+
+MBC30 uses the MBC3 cartridge type codes; it is inferred when an
+MBC3-family ROM has more than 128 physical ROM banks or the RAM header
+declares more than four banks. It is not a CGB CPU mode. The same cartridge
+decoder is used by physical DMG, CGB compatibility mode and native CGB.
+The valid capacity is up to 256 ROM banks (4 MiB) and eight RAM banks
+(64 KiB). Bank register zero selects ROM bank one before physical mirroring.
+
+| Check | Result |
+| --- | --- |
+| MBC3 Tester, DMG-B | 255/255 nonzero ROM bank choices; all 23,040 shade pixels match the supplied success reference (previously 1280 differing pixels). |
+| MBC3 Tester, CGB-C compatibility | All 23,040 normalized shade pixels match; the RGB reference uses a different green palette entry, so raw RGB differs at 3,825 pixels. |
+| Original guest mapper diagnostics | 8/8 on GoodBoy, Gambatte and SameBoy (two standard MBC3 layouts, six extended layouts). |
+| Direct mapper assertions | 342,734 checks passed, including every ROM selection, every SRAM/RTC selector, RAM gating, DMA ROM reads, and SRAM/RTC persistence. |
+| Existing regression fingerprints | 25,106/25,106 available configurations unchanged (3,542 DMG, 675 CGB compatibility, 20,889 native CGB); 291 baseline endpoints were also freshly replayed. |
+
+The broad differential run excludes 42 unavailable inputs/configurations
+(36 earlier synthetic clock-domain cases and six CGB acid-hell cases).
+These are unchanged-result counts, not a new claim that all configurations
+pass their hardware oracles. The published raw hardware-reference totals
+above retain their original meaning.
+
+To repeat the mapper validation, run the upstream MBC3 Tester and check
+the final bank grid, then use an MBC3-family header with either more than
+2 MiB of ROM or RAM size code 05 (64 KiB). Verify ROM selectors 00, 01,
+7F, 80 and FF; write distinct patterns to all eight 8 KiB SRAM banks;
+and verify that the RTC selectors 08--0C remain separate from SRAM.
+Close cleanly, verify the 65,536-byte save and reload every bank.
+A timer-equipped cartridge with no external RAM must still permit RTC
+access. Tests not using a clock must not accidentally enable one.
+
+The extended selector decoding (RTC-equipped: low nibble; without RTC:
+low three bits), and undriven unpopulated RAM selections on RTC-equipped
+MBC30, follow the Gambatte reference model. The total capacity is
+documented by the Open Game Boy Documentation Project and the physical
+Japanese Crystal cartridge is documented by the Game Boy Hardware
+Database. Unusual undersized/oversized cartridge layouts and all
+undocumented selector aliases have not been independently probed on a
+physical MBC30. Ordinary MBC3 behavior is unchanged.
+
+### MBC7 cartridge device
+
+MBC7 (type 22) has a 7-bit ROM bank latch, two independent register-enable
+latches, a 256-byte (128 x 16-bit) 93LC56 Microwire EEPROM and a two-axis
+accelerometer. MBC7 register addressing follows Pan Docs; EEPROM
+transactions, write protection, deselection and programming status follow
+the Microchip legacy 93LC46/56/66 datasheet. The nominal programming
+durations selected for the model are 4 ms per word, 8 ms for ERAL,
+and 16 ms for WRAL. They are typical datasheet values, not measurements
+from a physical Game Boy cartridge. EEPROM data is stored as little-endian
+words in a 256-byte .sav file; serial words are transmitted MSB-first.
+No host wall-clock or per-cycle EEPROM tick is used.
+
+| Check | Result |
+| --- | --- |
+| Original guest mapper diagnostics | 22/22: all four DMG models at normal speed and all six CGB models at native normal speed, native double speed and compatibility mode. |
+| Direct device assertions | 55,942 passed, including every ROM selection, all EEPROM words and aliases, both register gates, mirrored sensor registers, incomplete commands, write protection, busy deadlines, sequential READ wrap, WRAL/ERAL, save/reload and frame-clock rollover. |
+| Existing MBC3/MBC30 diagnostics | 80/80 guest configurations and 342,734 direct checks passed; MBC3 Tester still matches the DMG reference at all 23,040 pixels. |
+| Existing timing regressions | 25,106/25,106 available configurations match the previous revision, including 293 freshly replayed pre-change endpoints. No new differential failures. |
+
+The broad differential regression covers 3,542 DMG, 675 CGB compatibility
+and 20,889 native CGB configurations. The 42 older unavailable configurations
+(36 synthetic clock-domain cases and six CGB acid-hell cases) are not
+counted as rerun. These unchanged outcomes do not replace the raw hardware
+reference scores above.
+
+For new mapper validation, check both enable sequences, bank zero and
+bank 127, register address aliases, initial 8000 sensor latches, reset/latch
+ordering and the separation between sensor input and latched values.
+Exercise all EEPROM command classes, including programming while disabled,
+incomplete commands and partial data, the dummy READ zero, repeated clocks,
+a complete array read with address rollover, and CS-triggered programming.
+Poll DO with CS asserted without advancing SK, and verify that double-speed
+CPU operation doesn't shorten the device's emulated-time busy interval.
+Close cleanly after the write completes and verify the 256-byte save.
+
+The nominal accelerometer conversion is 81D0 plus 70 (hex) per g,
+rounded to a 16-bit value. The initial latch is ready for one capture;
+writing 55 rearms it and resets both visible values to 8000. Motion
+input from SDL is deliberately not yet wired to this hook. The physical
+sensor settling/noise during PHI interruption, exact saturation behavior,
+undocumented controller aliases and exact physical EEPROM programming
+duration await hardware verification, as does gameplay on actual MBC7
+cartridges. An unfinished programming cycle at power-off conservatively
+preserves the previous word/array contents.
+
+References:
+- [Pan Docs MBC7](https://gbdev.io/pandocs/MBC7.html)
+- [Microchip 93LC46/56/66 datasheet](https://datasheet.ersaelectronics.com/static/datasheets/microchip-technology/microchip-technology-93lc56-p.pdf) (legacy LC family)
+- [Game Boy Hardware Database: MBC7](https://gbhwdb.gekkio.fi/cartridges/mbc7.html)
+
 ### RTC and cartridge persistence
 
 Run `rtc3test` on a disposable cartridge copy. Select and complete Basic

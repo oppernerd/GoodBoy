@@ -4,6 +4,9 @@
 #include "host_path.h"
 #include "cart_type.h"
 #include "memory_bus.h"
+#include "mbc2.h"
+#include "mbc3.h"
+#include "mbc7.h"
 
 #include <iostream>
 #include <fstream>
@@ -64,8 +67,8 @@ uint16_t cart_get_rom_bank_count()
 
 uint16_t cart_get_ram_bank_count()
 {
-	if (!cartridge_loaded)
-		return 0;
+	if (!cartridge_loaded || cartridge_header->cartridge_type == 0x22)
+		return 0; // MBC7 has EEPROM, not banked SRAM.
 
 	switch (cartridge_header->ram_size)
 	{
@@ -138,6 +141,8 @@ void cart_load_sram()
 }
 void cart_save_sram()
 {
+	// Commit any completed programming cycle before saving the EEPROM.
+	if (cartridge_header->cartridge_type == 0x22) mbc7_synchronize();
 
 	if (cartridge_ram_size == 0 ||
 		cartridge_ram_size > ERAM_SIZE ||
@@ -320,6 +325,7 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 	memory_bus_reset_rumble();
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
+	mbc7_detach();
 	memset(cartridge_data, 0, MAX_CART_SIZE);
 
 	file.seekg(0, std::ios::beg);
@@ -382,7 +388,12 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 	if (cart_info.type == CART_TYPE::MBC2)
 	{
 		// 512 individually addressable 4-bit RAM cells.
-		cartridge_ram_size = 0x0200;
+		cartridge_ram_size = mbc2_ram_size;
+	}
+	else if (cart_info.type == CART_TYPE::MBC7)
+	{
+		// 128 words, independent of the legacy SRAM-size header.
+		cartridge_ram_size = mbc7_eeprom_size;
 	}
 	else if (cartridge_header->ram_size == 0x01)
 	{
@@ -421,6 +432,8 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 	cartridge_mbc30 = cart_info.type == CART_TYPE::MBC3 &&
 		(cartridge_rom_bank_count > 128 || cartridge_ram_bank_count > 4);
 
+	if (cart_info.type == CART_TYPE::MBC7) mbc7_reset(eram);
+
 	// Detect MBC1M multicart ROM layout.
 	if (cart_info.type == CART_TYPE::MBC1 &&
 		cartridge_rom_size >= 0x44000)
@@ -450,5 +463,6 @@ void cart_close()
     cgb_clock.reset(false);
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
+	mbc7_detach();
 	memory_bus_refresh_cartridge_mapping();
 }

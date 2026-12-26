@@ -4,6 +4,11 @@
 #include "memory_bus.h"
 #include "cart.h"
 #include "cart_type.h"
+#include "mbc1.h"
+#include "mbc2.h"
+#include "mbc3.h"
+#include "mbc5.h"
+#include "mbc7.h"
 #include "timer.h"
 #include "interrupts.h"
 #include "ppu.h"
@@ -145,7 +150,7 @@ static void memory_bus_refresh_rom_mapping()
         ? cartridge_data + 0x4000 : nullptr;
 
     if (type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
-        type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5)
+        type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::MBC7)
         return;
 
     const uint16_t num_banks = cart_get_rom_bank_count();
@@ -158,13 +163,9 @@ static void memory_bus_refresh_rom_mapping()
     uint16_t lower = 0;
     uint16_t upper = rom_bank_number;
     if (type == CART_TYPE::MBC1)
-    {
-        const uint8_t high_shift = cartridge_mbc1_multicart ? 4 : 5;
-        const uint8_t low_mask = cartridge_mbc1_multicart ? 0x0F : 0x1F;
-        const uint16_t high = mbc1_bank_high << high_shift;
-        lower = rom_ram_mode_select ? high : 0;
-        upper = high | (rom_bank_number & low_mask);
-    }
+        mbc1_rom_banks(lower, upper);
+    else if (type == CART_TYPE::MBC7)
+        upper = mbc7_rom_bank();
     rom_windows[0] = cartridge_data + 0x4000u * (lower % num_banks);
     rom_windows[1] = cartridge_data + 0x4000u * (upper % num_banks);
 }
@@ -234,30 +235,16 @@ static inline bool memory_bus_oam_blocked()
 			LCDS_PPU_MODE == LCDS_MODE_3_DRAWING);
 }
 
-// MBC3 and MBC30 share the cartridge type codes for RTC presence.
-static inline bool memory_bus_has_rtc()
-{
-	const uint8_t type = cartridge_header->cartridge_type;
-	return type == 0x0F || type == 0x10;
-}
-
-// MBC5 rumble variants use bit 3 for motor control, not RAM banking.
-static inline bool memory_bus_has_rumble()
-{
-	const uint8_t type = cartridge_header->cartridge_type;
-	return type >= 0x1C && type <= 0x1E;
-}
-
 bool memory_bus_bind_rumble_clock(const uint32_t& counter)
 {
-    if (!memory_bus_has_rumble()) return false;
+    if (!mbc5_has_rumble()) return false;
     rumble_frame_clock = &counter;
     rumble_cursor = counter;
     return true;
 }
 
 
-// Derived cartridge RAM/RTC decoder outputs. An empty span is undriven.
+// Derived cartridge RAM/device decoder outputs. An empty span is undriven.
 // MBC2 drives only four data bits; force_high describes its open high bits.
 struct eram_window_mapping
 {
@@ -266,7 +253,8 @@ struct eram_window_mapping
     uint16_t mask = 0x1FFF;
     uint16_t limit = 0;
     uint8_t force_high = 0;
-    uint8_t rtc_register = 0;
+    // 0: memory/undriven, 08-0C: RTC, FF: MBC7 register window.
+    uint8_t device_register = 0;
 };
 static eram_window_mapping eram_window;
 
@@ -275,12 +263,19 @@ static void memory_bus_refresh_eram_mapping()
     eram_window = {};
     const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
 
+    // MBC7 has a peripheral register window rather than byte-addressed RAM.
+    if (type == CART_TYPE::MBC7)
+    {
+        if (mbc7_registers_enabled()) eram_window.device_register = mbc7_register_window;
+        return;
+    }
+
     // RTC selection precedes physical RAM size/availability. It can exist
     // even on cartridges with no external RAM. Never cache RTC data.
-    if (memory_bus_has_rtc() && ram_bank_number >= 0x08 && ram_bank_number <= 0x0C)
+    if (mbc3_rtc_selected())
     {
         if (ram_enabled)
-            eram_window.rtc_register = static_cast<uint8_t>(ram_bank_number);
+            eram_window.device_register = static_cast<uint8_t>(ram_bank_number);
         return;
     }
 
@@ -290,9 +285,9 @@ static void memory_bus_refresh_eram_mapping()
         if (ram_enabled)
         {
             eram_window.base = eram;
-            eram_window.mask = 0x01FF;
-            eram_window.limit = 0x0200;
-            eram_window.force_high = 0xF0;
+            eram_window.mask = mbc2_ram_mask;
+            eram_window.limit = mbc2_ram_size;
+            eram_window.force_high = mbc2_force_high;
         }
         return;
     }
@@ -307,13 +302,10 @@ static void memory_bus_refresh_eram_mapping()
     case CART_TYPE::NO_MBC:
         break;
     case CART_TYPE::MBC1:
-        if (rom_ram_mode_select && !cartridge_mbc1_multicart)
-            bank = mbc1_bank_high % ram_banks;
+        bank = mbc1_ram_bank(ram_banks);
         break;
     case CART_TYPE::MBC3:
-        if (ram_bank_number > (cartridge_mbc30 ? 0x07 : 0x03)) return;
-        // On RTC-equipped MBC30, unpopulated RAM selections are undriven.
-        if (cartridge_mbc30 && memory_bus_has_rtc() && ram_bank_number >= ram_banks) return;
+        if (!mbc3_ram_bank_valid(ram_banks)) return;
         bank = ram_bank_number % ram_banks;
         break;
     case CART_TYPE::MBC5:
@@ -349,15 +341,6 @@ void memory_bus_refresh_cartridge_mapping()
 {
     memory_bus_refresh_rom_mapping();
     memory_bus_refresh_eram_mapping();
-}
-
-template<void (*Refresh)(), typename T, typename U>
-static inline void memory_bus_set_mapping_latch(T& latch, U value)
-{
-    const T next = static_cast<T>(value);
-    if (latch == next) return;
-    latch = next;
-    Refresh();
 }
 
 bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
@@ -463,8 +446,9 @@ uint8_t memory_bus_read(
 
 	if (addr <= 0xBFFF) // External RAM / RTC
     {
-        if (eram_window.rtc_register)
-            return rtc_read(eram_window.rtc_register);
+        if (eram_window.device_register)
+            return eram_window.device_register == mbc7_register_window
+                ? mbc7_read_register(addr) : rtc_read(eram_window.device_register);
 
         const uint16_t offset = addr & eram_window.mask;
         if (offset >= eram_window.limit) return 0xFF;
@@ -557,66 +541,32 @@ void memory_bus_write(uint16_t addr,
 	// Existing memory mapping continues here.
 	if (addr <= 0x7FFF) {
 		const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
-		if (cart_info.type == CART_TYPE::MBC1)
-		{
-			if (addr <= 0x1FFF)
-				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_enabled, (value & 0x0F) == 0x0A);
-			else if (addr <= 0x3FFF)
-			{
-				const uint16_t bank = value & 0x1F;
-				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, bank ? bank : 1);
-			}
-			else if (addr <= 0x5FFF)
-				memory_bus_set_mapping_latch<memory_bus_refresh_cartridge_mapping>(mbc1_bank_high, value & 0x03);
-			else
-				memory_bus_set_mapping_latch<memory_bus_refresh_cartridge_mapping>(rom_ram_mode_select, (value & 1) != 0);
-		}
-		else if (cart_info.type == CART_TYPE::MBC2 && addr <= 0x3FFF)
-		{
-			// A8 selects the register; writes to 4000-7FFF are ignored.
-			if (addr & 0x0100)
-			{
-				const uint16_t bank = value & 0x0F;
-				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, bank ? bank : 1);
-			}
-			else
-				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_enabled, (value & 0x0F) == 0x0A);
-		}
-		else if (cart_info.type == CART_TYPE::MBC3)
-		{
-			if (addr <= 0x1FFF)
-				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_enabled, (value & 0x0F) == 0x0A);
-			else if (addr <= 0x3FFF)
-			{
-				const uint16_t bank = value & (cartridge_mbc30 ? 0xFF : 0x7F);
-				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, bank ? bank : 1);
-			}
-			else if (addr <= 0x5FFF)
-			{
-				// MBC30 decodes three RAM bits and the RTC-select bit.
-				const uint8_t select = cartridge_mbc30
-					? value & (memory_bus_has_rtc() ? 0x0F : 0x07) : value;
-				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_bank_number, select);
-			}
-			else if (memory_bus_has_rtc())
-				rtc_latch(value);
-		}
-		else if (cart_info.type == CART_TYPE::MBC5)
-		{
-			if (addr <= 0x1FFF)
-				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_enabled, (value & 0x0F) == 0x0A);
-			else if (addr <= 0x2FFF)
-				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, (rom_bank_number & 0x100) | value);
-			else if (addr <= 0x3FFF)
-				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, (rom_bank_number & 0xFF) | ((value & 1) << 8));
-			else if (addr <= 0x5FFF)
-			{
-				const bool rumble = memory_bus_has_rumble();
-				if (rumble) memory_bus_rumble_set((value & 0x08) != 0);
-				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_bank_number, value & (rumble ? 0x07 : 0x0F));
-			}
-			// 6000-7FFF: ignored. ROM bank zero is valid.
-		}
+        switch (cart_info.type)
+        {
+        case CART_TYPE::MBC1:
+            mbc1_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping,
+                memory_bus_refresh_cartridge_mapping>(addr, value);
+            break;
+        case CART_TYPE::MBC2:
+            mbc2_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
+            break;
+        case CART_TYPE::MBC3:
+            mbc3_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
+            break;
+        case CART_TYPE::MBC5:
+            mbc5_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping,
+                memory_bus_rumble_set>(addr, value);
+            break;
+        case CART_TYPE::MBC7:
+            switch (mbc7_write_control(addr, value))
+            {
+            case mbc7_mapping_change::rom: memory_bus_refresh_rom_mapping(); break;
+            case mbc7_mapping_change::registers: memory_bus_refresh_eram_mapping(); break;
+            default: break;
+            }
+            break;
+        default: break;
+        }
 		return;
 	}
 	if (addr <= 0x9FFF) // VRAM
@@ -626,9 +576,12 @@ void memory_bus_write(uint16_t addr,
 	}
 	if (addr <= 0xBFFF) // External RAM / RTC
     {
-        if (eram_window.rtc_register)
+        if (eram_window.device_register)
         {
-            rtc_write(eram_window.rtc_register, value);
+            if (eram_window.device_register == mbc7_register_window)
+                mbc7_write_register(addr, value);
+            else
+                rtc_write(eram_window.device_register, value);
             return;
         }
 
