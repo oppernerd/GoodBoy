@@ -461,7 +461,9 @@ void apu_init()
 void apu_reset()
 {
     cgb_quiet_credit = 0;
-    // Mainline CGB boot ROM writes the alternating wave-RAM pattern.
+    // CGB-A and later firmware fills wave RAM with alternating $00/$FF.
+    // CGB-0 firmware leaves it untouched; use the deterministic zero
+    // cold-power seed for that revision, in both native and compat mode.
     // Retain the existing DMG wave RAM across same-process model changes,
     // just as on DMG-only reloads; no extra state on the audio hot path.
     static bool previous_cgb = false;
@@ -470,8 +472,11 @@ void apu_reset()
     {
         if (!previous_cgb)
             memcpy(retained_dmg_wave, wave_table, sizeof wave_table);
-        for (unsigned i = 0; i < 16; ++i)
-            wave_table[i] = (i & 1) ? 0xFF : 0x00;
+        if (current_hardware_model == hardware_model::cgb_0)
+            memset(wave_table, 0, sizeof wave_table);
+        else
+            for (unsigned i = 0; i < sizeof wave_table; ++i)
+                wave_table[i] = (i & 1) ? 0xFF : 0x00;
         previous_cgb = true;
     }
     else if (previous_cgb)
@@ -527,7 +532,6 @@ void apu_reset()
     cgb_noise_countdown = cgb_noise_reload_extra = cgb_noise_ripple = 0;
     cgb_noise_just_reloaded = false;
 	prev_sampleL = prev_sampleR = 0.f;
-	hpf_capacitorL = hpf_capacitorR = 0.0;
 	memset(apu_dacs, 0, sizeof(apu_dacs));
 	mixer_cache = {};
 #if CORE_RENDER_APU_DEBUG
@@ -590,6 +594,19 @@ void apu_reset()
 	audio_registers->nr5[0] = 0x77;
 	audio_registers->nr5[1] = 0xF3;
 	audio_registers->nr5[2] = 0x81;
+
+	// At cartridge entry the boot chime has decayed to digital zero,
+	// but CH1's DAC is still powered and routed to both outputs at full
+	// volume. The mixer divides by four, and the coupling capacitors
+	// have settled to that DC level. Skip the boot audio, not its charge.
+	// Keep the mixer key invalid so the first sample handles any writes
+	// or host debug mute settings through the ordinary cache-miss path.
+	constexpr float boot_dac_level = apu_dac_convert(0, true);
+	constexpr float boot_dc = boot_dac_level / 4.f;
+	apu_dacs[0] = { boot_dac_level, DAC_DECAY_SAMPLES };
+	mixer_cache.left = mixer_cache.right = boot_dc;
+	mixer_cache.connected = true;
+	hpf_capacitorL = hpf_capacitorR = boot_dc;
 }
 
 static bool debug_mute_sq1 = false;

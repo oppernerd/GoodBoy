@@ -17,7 +17,11 @@ state; DMG-A/B/C share the established DMG initialization, including
 header-checksum-dependent AF flags. DMG-C also
 has revision-selected OAM overlap and first-pixel palette behavior. Support
 includes native Color mode and the CGB's monochrome compatibility mode. The physical hardware revision and the cartridge's
-operating mode are separate choices.
+operating mode are separate choices. CGB-0 uses a deterministic zero-filled
+wave RAM power-up seed (its original firmware leaves wave RAM untouched);
+CGB-A through E retain the firmware's alternating `00 FF` pattern. All
+models initialize the analog APU at the settled boot-chime DC level,
+so skipping the boot animation does not introduce a spurious startup click.
 
 ## Features
 
@@ -1031,18 +1035,24 @@ remaining measurement priorities. Raw failures are not silently
 converted into passes. In particular, the aggregate raw numeric score
 is not a physical hardware-accuracy percentage.
 
-| Regression selection | Unchanged |
+| Regression selection | Previous digital results retained |
 | --- | ---: |
 | Established 28-table regression (includes 15,330 CGB numeric and 2,567 DMG executions) | 31,300/31,300 |
 | Supplemental numeric, Mooneye, AGE and acid-image configurations | 3,430/3,430 |
 | Wilbertpol DMG tests | 95/95 |
-| Separate paired PCM/state comparisons | 786/786 |
-| **Total comparisons (including overlapping selections)** | **35,611/35,611** |
+| Separate paired PCM/state comparisons (excluding intentional analog differences) | 786/786 |
+| Paired clock-domain/frame comparisons | 309/309 |
+| Long-running CGB stress comparisons | 54/54 |
+| **Total comparisons (including overlapping selections)** | **35,974/35,974** |
 
-All comparisons were freshly re-executed on the unchanged core after
-the last investigation. The general DMG regression retains both
-framebuffer and state/PCM hashes. Zero changed comparisons is a
-stability result, not a claim that every reference oracle passed.
+All recorded digital outcomes, image comparisons and test verdicts are
+retained in the post-boot APU regression. Audio hashes intentionally change:
+the high-pass capacitor starts at the settled boot-chime level rather
+than an artificial zero charge. The silent startup diagnostic produces
+exactly zero PCM in all 16 model/mode configurations. Sample counts and
+APU activity verdicts are preserved. See [TESTING.md](TESTING.md) for
+the boot-state evidence and interpretation. This is a stability result,
+not a claim that every reference oracle passed.
 
 #### Link and infrared verification
 

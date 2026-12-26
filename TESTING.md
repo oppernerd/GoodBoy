@@ -163,6 +163,46 @@ configurations from the preceding DMG-C AGE revision; the 93 DMG-0 and
 760 shared-path DMG-C comparisons were also unchanged. All twelve shared
 DMG-A/B/C boot test configurations and all fourteen DMG-C AGE tests pass.
 
+### Post-boot wave RAM and analog APU state
+
+Independent replay of the original CGB-0 firmware in Gambatte and
+SameBoy established that it does **not** initialize wave RAM. Three
+preloaded patterns survived to cartridge entry in Gambatte (native
+mode), as did three patterns in SameBoy in each of native and
+compatibility mode. The correct distinction is therefore firmware
+behavior, not a guaranteed RAM power-up value on every physical unit.
+GoodBoy uses the deterministic all-zero cold-power seed for CGB-0 in
+both modes. CGB-A through E retain the alternating `00 FF` boot pattern;
+DMG wave RAM and its same-process reload preservation are unchanged.
+
+The original boot chime ends with a powered, routed CH1 DAC (digital
+sample zero, NR12=`F3`, NR50=`77`, NR51=`F3`). The existing GoodBoy
+analog model maps that to +1 at the DAC and +0.25 at each stereo mixer
+output. Replaying both original DMG boot ROMs in the GoodBoy test
+harness produced capacitor and mixer levels of +0.25, and a powered
+CH1 DAC with the decay counter fully refreshed. Original CGB-0 firmware
+replay in SameBoy confirmed the zero sample and active, powered CH1 in
+both operating modes. The analog values are normalized model values,
+not a measurement of voltage on physical CGB hardware.
+
+`apu_reset()` now initializes both high-pass capacitors, the DAC and
+cached analog mixer output to that settled level. Its cache key is
+still invalid, so subsequent writes and debug-mute settings are
+processed normally. The host resampling epoch and low-pass history
+start fresh, without generating the omitted boot audio. No timing,
+quiet-interval, filter-integration, cache hot path or resampler code
+changes were needed.
+
+A diagnostic idle cartridge was run for 140,448 clocks on DMG-0/A/B/C
+and each of CGB-0/A/B/C/D/E in native and compatibility mode. Across
+all 16 configurations, the captured PCM peak fell from 0.245867148
+(normalized full scale) to exactly zero; all produced the same 1,600
+stereo frames. All 128 initial I/O readbacks are unchanged except
+`FF31, FF33, ..., FF3F` on CGB-0, now zero rather than FF. Same-process
+model changes preserve the original DMG wave contents. This is an
+intentional analog-output correction; exact audio hashes from the
+previous zero-capacitor initializer are not expected to match.
+
 ### DMG-0 post-boot verification
 
 The launch firmware was replayed without generating a recording, using
@@ -1013,23 +1053,29 @@ remaining work.
 
 ### Regression comparison and interpretation
 
-| Regression selection | Unchanged |
+| Regression selection | Digital outcomes retained |
 | --- | ---: |
 | Established 28-table regression (includes 15,330 CGB numeric and 2,567 DMG executions) | 31,300/31,300 |
 | Supplemental numeric, Mooneye, AGE and acid-image configurations | 3,430/3,430 |
 | Wilbertpol DMG tests | 95/95 |
 | Separate paired PCM/state comparisons | 786/786 |
-| **Total comparisons (including overlapping selections)** | **35,611/35,611** |
+| Paired clock-domain/frame comparisons | 309/309 |
+| Long-running CGB stress comparisons | 54/54 |
+| **Total comparisons (including overlapping selections)** | **35,974/35,974** |
 
-The final CGB-0 investigation re-executed the unchanged production
-binary against the preceding integrated CGB-E timer snapshot. Every
-recorded result matched across all 28 main comparison tables and
-both supplemental selections. In particular, all 2,567 DMG cases
-retained verdicts, framebuffer, state and PCM hashes. The 786
-separate paired comparisons retained all recorded state fields,
-PCM hashes and partial-sample signatures. The aggregate 35,611
-includes overlapping test configurations and known mismatches; it
-is a regression-stability count, not unique passing ROMs or proof
+The post-boot APU initialization revision was compared to the preceding
+DMG header-checksum revision. Test verdicts, numeric signatures, image
+comparisons, recorded hardware state and recorded sample counts are
+unchanged. PCM hashes and partial-buffer hashes are intentionally
+changed by the settled analog initialization. Separate paired
+comparisons explicitly permit only audio hash/range changes and the
+partial-buffer hash (not its sample count); digital timing, clock-domain
+counts and framebuffer hashes must match. The APU activity expectations
+were not changed. All additional 93 DMG-0, 760 DMG-C shared-path and 18
+DMG-C boot/AGE comparisons retained their recorded digital results.
+
+The aggregate includes overlapping configurations and known mismatches;
+it is a regression-stability count, not unique passing ROMs or proof
 of perfect hardware emulation.
 
 Earlier results (for example 54 supplemental improvements during
