@@ -104,3 +104,10 @@ inline void cgb_boot_ram(uint8_t* bank2, uint8_t* hram,
     hram[0x7A] = uint8_t(ret);
     hram[0x7B] = uint8_t(ret >> 8);
 }
+
+// The boot profile is staged at D008; its expanded triplet lives at
+// DA00 + 24 * index, in physical WRAM bank 2.
+inline const uint8_t* cgb_boot_selected_palette(const uint8_t* bank2)
+{
+    return bank2 + 0xA00 + 24 * bank2[8];
+}

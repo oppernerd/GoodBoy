@@ -193,6 +193,11 @@ void memory_bus_init_wram()
         dmg_boot_stack(memory + 0xFF80, current_hardware_model);
 }
 
+const uint8_t* memory_bus_boot_compat_palettes()
+{
+    return cgb_boot_selected_palette(cgb_wram_extra[0]);
+}
+
 // Physical CGB revisions have different auxiliary OAM row decoders.
 // The main FE00-FE9F array is unchanged. For FEA0-FEFF, store only
 // the selected cell: mirrored addresses share the same memory byte.

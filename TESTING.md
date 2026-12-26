@@ -86,9 +86,9 @@ For revision-tagged tests, retain separate per-revision results and
 exclude non-eligible hardware from the matching-model denominator.
 The published DMG-B totals below remain DMG-B results only.
 
-Initial DMG revision probes (not a complete separate revision suite):
+Revision-specific DMG checks (not a complete independent suite for every chip):
 
-| Physical model | Matching hardware reference | Initial result |
+| Physical model | Matching hardware reference | Result |
 | --- | --- | --- |
 | DMG-0 | Mooneye `boot_div-dmg0`, `boot_hwio-dmg0`, `boot_regs-dmg0` | **3/3**; distinct launch-firmware handoff |
 | DMG-A/B/C | Four Mooneye DMG-ABC boot DIV, HWIO, registers and serial startup alignment tests | 4/4 on each |
@@ -101,13 +101,17 @@ is not an independent hardware claim for every shared timing test.
 
 ### DMG-C AGE timing
 
-The two mismatches against DMG-C hardware references are now corrected
-when `-model dmg-c` is selected. All 14 matching AGE cases pass.
-The four DMG-ABC boot cases also remain unchanged. An additional 760
-DMG-C executions (513 GBMicrotest, 94 Mooneye, 85 Gambatte, 44 Blargg,
-24 Mealybug) match the recorded shared-core baseline exactly, including
-frame, state and PCM signatures. These are compatibility cross-checks,
-not 760 separately measured DMG-C silicon references.
+The two mismatches against DMG-C hardware references are corrected
+when `-model dmg-c` is selected. All **14/14 matching AGE cases** (11
+register and 3 visual) pass. All four shared DMG-ABC boot cases also
+pass, for **18/18** direct checks in the current revision. An additional
+760 DMG-C executions (513 GBMicrotest, 94 Mooneye, 85 Gambatte, 44
+Blargg, 24 Mealybug) retain the preceding revision's verdicts,
+framebuffer, state and PCM comparisons. Of these executions, 727 pass,
+30 are manual, two retain previously investigated GBMicrotest oracle
+disagreements, and one standalone Blargg OAM case is incomplete.
+These are shared-path comparisons, not 760 independent DMG-C silicon
+references.
 
 * `oam-write-dmgC`: the original core differed in four of the 480
   measured bytes, all in the same OAM byte at a CPU-to-parser handoff
@@ -228,6 +232,66 @@ retained all outcomes; the additional 93 DMG-0, 760 DMG-C shared-path
 and 18 DMG-C boot/AGE comparisons also retained their results. Global
 RAM hashes may differ because the deterministic boot residues now exist;
 no oracle expectation was changed.
+
+### Post-boot VRAM, OAM and CGB compatibility colorization
+
+Executing the five original DMG-0, standard DMG, CGB-0, standard CGB
+and CGB-E firmware dumps in Gambatte from two different initial
+VRAM/OAM seeds established that every firmware-defined byte matches
+GoodBoy in 280 model/header configurations (560 boot runs).
+Both DMG boot ROMs initialize all 8 KiB VRAM but do not write OAM.
+All three CGB boot ROMs initialize both 8 KiB VRAM banks and all 160
+primary OAM bytes in native and compatibility modes. No firmware
+writes to auxiliary OAM at FEA0–FEFF were observed. Untouched SRAM
+is not treated as a measured power-up pattern.
+
+The CGB boot firmware installs 24 bytes of RGB555 palette data in
+compatibility mode: OBJ0, OBJ1 and BG0, in that order. The earlier WRAM
+projection already reconstructs the expanded table at DA00 in
+physical bank 2; the selected triplet is at DA00 + 24 × the palette
+index stored at D008. Direct comparison with SameBoy executing the
+three original CGB boot ROMs matched all 105 tested compatibility
+model/header configurations (two distinct palette-RAM seeds each).
+The selection accounts for the title checksum, licensee and collision
+disambiguators.
+
+The PPU initializes palette RAM from that same table, caches its
+three four-color banks, and maps the resolved BGP/OBP shade to RGB555
+at the existing LCD output aperture. The fused BG draw implementation
+also retains a compatibility RGB mapping, but the CGB scheduler still
+deliberately uses scalar drawing for its master-coordinate-dependent
+fetch apertures. Its scan/blanking quiet intervals are unchanged.
+Palette data stays locked in compatibility mode. The monochrome shade
+buffer remains available for timing tests, native CGB colors are
+unchanged, and physical DMG models never load or use the CGB
+title-selected palettes.
+
+| Exact RGB hardware-reference selection (compatibility mode) | Result |
+| --- | ---: |
+| Mealybug, CGB-C/D model-labelled images | 47/47 |
+| AGE, model-labelled NCM images | 9/9 |
+| dmg-acid2, all six CGB models | 6/6 |
+| **Total** | **62/62** |
+
+The comparisons use the existing hardware reference RGB conversion
+and score every one of the 23,040 pixels without shade normalization.
+A separate **630/630** RGB555 comparison against SameBoy executing
+the original CGB firmware uses 35 header cases, three scenes
+(permuted BGP/OBJ mapping, disabled BG and window), and each of the
+six CGB models; 105/105 per model, no differing pixels. All six
+models use their respective original firmware family to select the
+colors. Six distinct palette triplets are covered by these headers;
+this is not an exhaustive manual palette-selection test.
+
+A test-only fused-draw counter and scalar control build verify 36/36
+identical frames and final state across the four physical DMG models
+(three header choices × three scenes per model). The enabled run
+executed 4,822,566 fused spans, the control executed none. The CGB
+compatibility scheduler does not enter that fused drawing path; no
+CGB drawing accelerator was newly enabled.
+
+The boot animation and manual button-selected boot palettes are not
+implemented; no firmware binary is bundled.
 
 ### Post-boot wave RAM and analog APU state
 
@@ -490,13 +554,14 @@ matrix-based color conversion and mask off the low three bits per
 channel. Do not compare RGB888 screenshots from differently configured
 LCD color filters.
 
-In CGB compatibility mode the GoodBoy frontend currently presents
-monochrome shades. To compare a colorized hardware capture for timing,
-normalize the expected BG and OBJ boot colors independently to the
-four hardware shades. For the AGE/dmg-acid2 references used here:
-white → 0, bright green or pink → 1, blue or dark red → 2, black → 3.
-Such a match establishes shade/priority behavior, **not** faithful
-boot-palette colorization.
+CGB compatibility mode emits both RGB555 colors and the existing
+four-shade diagnostic buffer. Use the latter to test monochrome mixer
+timing independently of the boot-selected palette. When normalizing
+the AGE/dmg-acid2 references used here: white → 0, bright green or
+pink → 1, blue or dark red → 2, black → 3. Use the complete RGB555
+framebuffer (with the same RGB conversion as the reference) to verify
+colorization itself. The 62 direct compatibility reference checks
+described below use exact RGB, not shade normalization.
 
 Mealybug CGB-C and CGB-D have model-labelled references; not every ROM
 has an image for every model. A comparison against SameBoy is valuable
@@ -551,20 +616,16 @@ be silently substituted for the original test suite.
 
 ### Scope and configuration
 
-The core results below were rechecked on 25 December 2026 on the
-locally audited final CGB source snapshot after the revision-specific
-LCD, OAM DMA/read and speed-switch timer investigations. The final
-CGB-0 DIV/TIMA investigation required no production source change.
-This is not an asserted upstream commit. The previous Release
-headless binary (GCC, C++20, production CPU, scheduler, memory, PPU,
-APU, DMA, serial and RTC modules) was reused because the source and
-binary were byte-for-byte unchanged, and the entire regression was
-re-executed. Separate instrumented and counterfactual builds were
-used only for diagnostics. Headless adapters capture output without
-an actual SDL window or audio device. The native Linux Release build
-with SDL3 3.4.0 succeeded at an earlier milestone; it was not rebuilt
-in this final headless run. Earlier RTC page, serial/network and
-infrared integration checks are recorded separately.
+The core results below were rechecked on 26 December 2026 on the
+locally audited source snapshot after the revision-specific LCD, OAM
+DMA/read, timer, post-boot RAM and CGB compatibility-colorization
+investigations. This is not an asserted upstream commit. The headless
+Release build uses GCC and C++20 with production CPU, scheduler,
+memory, PPU, APU, DMA, serial and RTC modules. Headless adapters
+capture output without an actual SDL window or audio device. Instrumented
+and counterfactual builds are used only for diagnostics. Earlier RTC
+page, serial/network and infrared integration checks are recorded
+separately.
 
 Inputs: the previously audited ROM snapshots and source rebuilds,
 rather than an assumed byte-identical download of every suite from
@@ -614,8 +675,10 @@ Gambatte, 513 GBMicrotest, 94 Mooneye, 44 Blargg, 24 Mealybug, 14 AGE
 and five SameSuite. Results are 2,532 passes, 30 manual entries, two
 GBMicrotest oracle disagreements, one incomplete Blargg case and two
 AGE reference mismatches. Every recorded verdict, framebuffer hash,
-CPU/memory/timer state signature and PCM signature matches the same
-pre-CGB baseline. The 95 Wilbertpol tests and dmg-acid2 were rerun
+CPU/memory/timer state comparison and PCM comparison retains the
+preceding post-boot RAM revision's result. The earlier pre-CGB reference
+comparisons retain the intentional post-boot state/analog differences
+documented above. The 95 Wilbertpol tests and dmg-acid2 were rerun
 separately. The three earlier RTC page checks are also additional
 results rather than part of that count.
 
@@ -651,7 +714,7 @@ unchanged to every revision.
 | Mealybug vs. SameBoy 1.0.2 (shade comparison) | — | — | — | 21/31 | 21/31 | 21/31 |
 | cgb-acid2 (exact RGB image) | Pass | Pass | Pass | Pass | Pass | Pass |
 | cgb-acid-hell (shared RGB reference) | Pass | Pass | Pass | Pass | 22864/23040 px | Pass |
-| dmg-acid2 (CGB compatibility, normalized shades) | Pass | Pass | Pass | Pass | Pass | Pass |
+| dmg-acid2 (CGB compatibility, exact RGB) | Pass | Pass | Pass | Pass | Pass | Pass |
 
 A dash means no model-labelled score was established. The AGE
 caution ROMs are explicitly separated from the ordinary acceptance set.
@@ -662,8 +725,9 @@ reference, cgb-acid-hell differs by 176 pixels on CGB-D only. The
 earlier comparison with SameBoy 1.0.2 configured for each model
 matched all 23,040 pixels for every revision. That is a per-model
 emulator comparison, not a newly measured hardware reference.
-The normalized compatibility-mode tests are not claims about
-full-color palette fidelity.
+The normalized compatibility-mode tests remain independent timing
+checks. The additional exact-color validation now passes all 62
+reference configurations (47 Mealybug, 9 AGE and 6 dmg-acid2).
 
 **Gambatte numeric scoring:** the 2,555-case phase/timing selection
 compares the value at the ROM's result code at PC 7000h, applying its
@@ -1119,7 +1183,7 @@ remaining work.
 
 ### Regression comparison and interpretation
 
-| Regression selection | Digital outcomes retained |
+| Regression selection | Outcomes retained |
 | --- | ---: |
 | Established 28-table regression (includes 15,330 CGB numeric and 2,567 DMG executions) | 31,300/31,300 |
 | Supplemental numeric, Mooneye, AGE and acid-image configurations | 3,430/3,430 |
@@ -1127,18 +1191,37 @@ remaining work.
 | Separate paired PCM/state comparisons | 786/786 |
 | Paired clock-domain/frame comparisons | 309/309 |
 | Long-running CGB stress comparisons | 54/54 |
-| **Total comparisons (including overlapping selections)** | **35,974/35,974** |
+| **Established regression subtotal** | **35,974/35,974** |
+| DMG-0 Mooneye checks | 93/93 |
+| DMG-C shared-path comparisons | 760/760 |
+| DMG-C shared boot and AGE comparisons | 18/18 |
+| **Total comparisons (including overlapping selections)** | **36,845/36,845** |
 
-The post-boot APU initialization revision was compared to the preceding
-DMG header-checksum revision. Test verdicts, numeric signatures, image
-comparisons, recorded hardware state and recorded sample counts are
-unchanged. PCM hashes and partial-buffer hashes are intentionally
-changed by the settled analog initialization. Separate paired
-comparisons explicitly permit only audio hash/range changes and the
-partial-buffer hash (not its sample count); digital timing, clock-domain
-counts and framebuffer hashes must match. The APU activity expectations
-were not changed. All additional 93 DMG-0, 760 DMG-C shared-path and 18
-DMG-C boot/AGE comparisons retained their recorded digital results.
+The compatibility-colorization revision re-executes the full established
+matrix and the three revision-specific selections against the preceding
+post-boot RAM revision. All scored results and the existing normalized
+shade and native RGB comparisons match. All 786 paired PCM/state
+comparisons and all 54 long-running CGB stress comparisons are exact.
+Of the 309 paired clock-domain comparisons, 297 match entirely and
+12 (two DMG-header probes on all six CGB models) intentionally change
+only the RGB555 framebuffer hash. CPU state, memory, clock-domain
+counts, grayscale output and PCM remain identical. No guest timing
+correction, oracle change or new CGB drawing fast path was needed.
+
+The earlier post-boot APU revision intentionally changed PCM hashes
+through the settled analog initialization. The subsequent HRAM/WRAM
+revision introduced only deterministic residual-memory changes.
+Those intentional differences from older development baselines are
+retained here; they are not new differences from the immediate
+pre-colorization revision.
+
+The additional 62 hardware-reference RGB checks, 630 same-model
+firmware-based RGB555 comparisons and 36 physical DMG fused/scalar
+checks are separate from the established regression count. A Linux
+Release build with SDL3 3.4.0 also succeeded and a compatibility-mode
+ROM ran under SDL's dummy video/audio drivers until the four-second
+smoke-test timeout. Real host devices and the prior network integration
+tests were not exercised in this headless run.
 
 The aggregate includes overlapping configurations and known mismatches;
 it is a regression-stability count, not unique passing ROMs or proof

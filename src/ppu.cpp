@@ -286,7 +286,7 @@ static inline uint8_t ppu_hclk_phase()
 }
 static constexpr bool clock_lyc_source = true;
 uint8_t frame_pixels[LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT];
-// The DMG shade buffer is unchanged; native CGB retains the full 15-bit LCD color.
+// Retain the DMG shade buffer for diagnostics; physical CGB also emits RGB555.
 uint16_t cgb_frame_pixels[LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT];
 struct cgb_palette_ram
 {
@@ -314,6 +314,9 @@ struct cgb_palette_ram
     }
 };
 static cgb_palette_ram cgb_bg_palette, cgb_obj_palette;
+// In compatibility mode the boot-selected palette RAM is locked. Cache
+// the three four-color banks in mixer order (BGP, OBP0, OBP1).
+static uint16_t cgb_compat_colors[16] = {};
 static uint64_t cgb_palette_release_at = 0;
 
 // The LCD oscillator's reset phase is established by LCDC enable,
@@ -1085,7 +1088,8 @@ static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 {
     const uint16_t screen_index = pixel.screen_index & (ppu_first_pixel_bit - 1);
     uint8_t decoded;
-    if (hardware_is_cgb())
+    const bool cgb = hardware_is_cgb();
+    if (cgb)
     {
         if (cgb_clock.native_mode)
         {
@@ -1129,6 +1133,8 @@ static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
         shade = addr ? (palette >> (color * 2)) & 3 : 0;
     }
     frame_pixels[screen_index] = shade;
+    if (cgb)
+        cgb_frame_pixels[screen_index] = cgb_compat_colors[(bank << 2) | shade];
 #if CORE_RENDER_PPU_DEBUG
     ppu_debug_frame[screen_index].shade = shade;
     ppu_debug_frame[screen_index].source = use_sprite ? ppu_debug_source::obj :
@@ -1269,10 +1275,19 @@ void ppu_init()
     }
     else if (hardware_is_cgb())
     {
-        // Compatibility palette installation ends after 8 BG and 16 OBJ
-        // bytes. The indices remain readable, even though data access locks.
+        // The firmware installs the title/licensee-selected triplet from
+        // the expanded WRAM table before locking palette data access.
+        const uint8_t* selected = memory_bus_boot_compat_palettes();
+        memcpy(cgb_obj_palette.bytes, selected, 16);
+        memcpy(cgb_bg_palette.bytes, selected + 16, 8);
         cgb_bg_palette.index = 0x88;
         cgb_obj_palette.index = 0x90;
+        for (unsigned shade = 0; shade < 4; ++shade)
+        {
+            cgb_compat_colors[4 + shade] = cgb_bg_palette.color(shade);
+            cgb_compat_colors[8 + shade] = cgb_obj_palette.color(shade);
+            cgb_compat_colors[12 + shade] = cgb_obj_palette.color(4 + shade);
+        }
     }
     cgb_opri = 0;
     cgb_palette_release_at = 0;
@@ -3443,7 +3458,7 @@ void render_frame()
     auto& mailbox = lcd_presentation();
     auto& frame = mailbox.write();
     frame.blank = !LCDC_ENABLE_LCD || ppu_first_frame_after_lcd_enable;
-    frame.cgb_color = cgb_clock.native_mode;
+    frame.cgb_color = hardware_is_cgb();
     if (!frame.blank)
     {
         if (frame.cgb_color)
@@ -3451,7 +3466,7 @@ void render_frame()
             memcpy(frame.colors.data(), cgb_frame_pixels, sizeof(cgb_frame_pixels));
             std::fill_n(cgb_frame_pixels, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT, uint16_t(0x7FFF));
         }
-        else
+        if (!cgb_clock.native_mode)
             memcpy(frame.pixels.data(), frame_pixels, frame.pixels.size());
         // The working LCD buffer must not depend on host rendering success.
         memset(frame_pixels, 0, sizeof(frame_pixels));
@@ -4852,8 +4867,22 @@ static inline void ppu_advance_fused_drawing()
             cgb_frame_pixels[screen + i] = cgb_bg_palette.color(bg & 31);
         }
     }
-    else if (!(control & 1) && hardware_is_cgb())
-        std::fill_n(frame_pixels + screen, Clocks - 2, ppu_palette_shades[4]);
+    else if (hardware_is_cgb())
+    {
+        if (!(control & 1))
+        {
+            const uint8_t shade = ppu_palette_shades[4];
+            std::fill_n(frame_pixels + screen, Clocks - 2, shade);
+            std::fill_n(cgb_frame_pixels + screen, Clocks - 2, cgb_compat_colors[4 + shade]);
+        }
+        else
+            for (unsigned i = 0; i < Clocks - 2; ++i)
+            {
+                const uint8_t shade = shades[ppu_pixel_fifo[(cursor + i) & 15].color & 3];
+                frame_pixels[screen + i] = shade;
+                cgb_frame_pixels[screen + i] = cgb_compat_colors[4 + shade];
+            }
+    }
     else
         for (unsigned i = 0; i < Clocks - 2; ++i)
             frame_pixels[screen + i] = shades[ppu_pixel_fifo[(cursor + i) & 15].color & 3];

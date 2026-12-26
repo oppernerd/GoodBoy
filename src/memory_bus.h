@@ -24,6 +24,8 @@ void memory_bus_write_cgb_oam(uint16_t addr, uint8_t value);
 
 // Call on cold power-up, not a CPU-only reset or state load.
 void memory_bus_init_wram();
+// The boot firmware-expanded OBJ0, OBJ1, BG0 triplet (24 bytes).
+const uint8_t* memory_bus_boot_compat_palettes();
 // Native CGB optical port. Call input/callback functions on the emulation
 // worker at the guest event boundary, not from an unsynchronized host thread.
 // Output callbacks report actual LED transitions in CGB master periods.
