@@ -163,6 +163,72 @@ configurations from the preceding DMG-C AGE revision; the 93 DMG-0 and
 760 shared-path DMG-C comparisons were also unchanged. All twelve shared
 DMG-A/B/C boot test configurations and all fourteen DMG-C AGE tests pass.
 
+### Post-boot HRAM and WRAM projection
+
+The original DMG-0, standard DMG, CGB-0, standard CGB and CGB-E firmware
+images were independently executed in Gambatte. Seeding the physical
+RAM with both `55` and `AA` before execution separates deterministic
+firmware writes from SRAM power-up contents. At PC=`0100` the DMG
+firmware has written only HRAM `FFFA..FFFD` (a saved BC and remaining
+CALL address); it has written no WRAM. All untouched bytes are left
+under the existing cold-power policy, not assigned a purported
+universal hardware power-up value.
+
+The CGB firmware writes `FF80..FFAF` (cartridge header logo) and
+`FFF2..FFFD` (stack residues). The latter includes a different return
+address for native mode, ordinary compatibility mode and the two
+compatibility logo-restoration paths. Every CGB firmware examined
+clears physical WRAM bank 2, then uses it as a palette workspace. It
+leaves all seven other WRAM banks untouched. Native and compatibility
+firmware runs with the same header selection agree on bank 2.
+
+| Offset in physical bank 2 | Firmware residue |
+| --- | --- |
+| `000`, `008`, `00B` | Title checksum, selected palette index, palette flags |
+| `006`, `009` | Additional staging copies on CGB-0 only |
+| `840..87F` | 32 white RGB555 colors at the end of the animation |
+| `900..959` | Thirty flag-selected palette offset triplets |
+| `A00..CFF` | Expanded palette workspace (96 eight-byte windows) |
+| Remaining bytes | Cleared to zero by firmware |
+
+The 90-byte triplet table and overlapping palette byte windows were
+reconstructed from cartridge-entry SRAM observations; they are used
+only to compute this functional state, without running or including
+any boot ROM. The last six expanded windows use zero offsets after
+the 90-byte triplet table. The CGB-E firmware agrees with the standard
+CGB firmware on the full defined RAM contents for the verified
+headers; CGB-0 differs by the two staging slots. The existing
+`cgb_boot_profile_for()` supplies the title/licensee-dependent fields.
+The post-boot projection does not add a branch to a memory access.
+
+The direct two-seed firmware experiment covered 420 CGB boots over
+70 header combinations and three original CGB firmwares. The skip-boot
+implementation matches all firmware-written bytes on 424 tested
+GoodBoy configurations (70 each of the six CGB models and the four
+DMG models); all untouched bytes match the preceding implementation.
+Companion Gambatte skip-boot runs confirm that its default snapshot
+matches the ordinary CGB native palette workspace but does not
+represent the title-dependent variants or the compatibility-specific
+stack residues. No new claim is made about arbitrary physical SRAM
+contents before any firmware writes.
+
+An additional 1,746 CGB firmware comparisons exercised every title
+checksum in both operating modes, duplicate-table fourth letters and
+uploaded cartridge headers; every firmware-written RAM byte matched.
+In 363 paired timing/stress comparisons of the complete backing memory
+and the final CPU, clock-domain, framebuffer and PCM state, all
+remaining memory-byte differences are the exact original boot residue;
+no propagated differences were observed. The 786 dedicated paired APU
+comparisons retain their complete PCM and partial-buffer hashes.
+The original standard CGB and CGB-E firmware also independently confirm
+the alternating wave RAM pattern in the preceding APU correction.
+
+The full 35,974-comparison regression against the settled-APU revision
+retained all outcomes; the additional 93 DMG-0, 760 DMG-C shared-path
+and 18 DMG-C boot/AGE comparisons also retained their results. Global
+RAM hashes may differ because the deterministic boot residues now exist;
+no oracle expectation was changed.
+
 ### Post-boot wave RAM and analog APU state
 
 Independent replay of the original CGB-0 firmware in Gambatte and

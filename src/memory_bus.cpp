@@ -1,4 +1,5 @@
 #include "cgb_clock.h"
+#include "boot_ram.h"
 #include "cgb_infrared.h"
 #include "memory_bus.h"
 #include "cart.h"
@@ -183,6 +184,13 @@ void memory_bus_init_wram()
 	// bias rather than assuming RAM was cleared by the boot ROM.
 	for (uint16_t offset = 0; offset < 0x2000; ++offset)
 		memory[0xC000 + offset] = (offset & 0x0100) ? 0x00 : 0xFF;
+
+    if (hardware_is_cgb())
+        cgb_boot_ram(cgb_wram_extra[0], memory + 0xFF80,
+            cgb_boot_profile_for(*cartridge_header), current_hardware_model,
+            hardware_native_cgb(cartridge_header->cgb_flag));
+    else
+        dmg_boot_stack(memory + 0xFF80, current_hardware_model);
 }
 
 // Physical CGB revisions have different auxiliary OAM row decoders.

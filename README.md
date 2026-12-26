@@ -21,7 +21,10 @@ operating mode are separate choices. CGB-0 uses a deterministic zero-filled
 wave RAM power-up seed (its original firmware leaves wave RAM untouched);
 CGB-A through E retain the firmware's alternating `00 FF` pattern. All
 models initialize the analog APU at the settled boot-chime DC level,
-so skipping the boot animation does not introduce a spurious startup click.
+so skipping the boot animation does not introduce a spurious startup click. The skip-boot RAM projection also
+restores the firmware-written HRAM stack residue and CGB WRAM bank 2
+palette workspace, including title-dependent data and the CGB-0
+staging bytes. Untouched SRAM keeps the deterministic cold-power policy.
 
 ## Features
 
@@ -1053,6 +1056,12 @@ exactly zero PCM in all 16 model/mode configurations. Sample counts and
 APU activity verdicts are preserved. See [TESTING.md](TESTING.md) for
 the boot-state evidence and interpretation. This is a stability result,
 not a claim that every reference oracle passed.
+
+The subsequent HRAM/WRAM post-boot projection retains all 35,974
+regression results, with identical paired PCM hashes and only the
+intended residual-memory differences. It matches every firmware-written
+byte in the 424 direct model configurations and 1,746 additional CGB
+firmware comparisons.
 
 #### Link and infrared verification
 
