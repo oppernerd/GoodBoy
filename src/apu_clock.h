@@ -17,6 +17,8 @@ extern uint16_t wave_freq_counter;
 // DIV12 changes the input to BARA, not its sampling clock. The timer
 // revokes the quiet certificate; the next APU phase resolves the input.
 void apu_on_div12_transition(bool falling = false);
+// Ordinary DIV write on CGB-D/E; speed-switch resets are separate.
+void apu_on_cgb_div_write();
 // Natural divider advancement can share a sampling edge with BARA.
 void apu_on_div12_transition(bool falling, bool natural);
 // The selector retains a pulse from the old tap across its reset.

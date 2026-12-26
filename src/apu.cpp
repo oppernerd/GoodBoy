@@ -1384,6 +1384,21 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_raw_sample()
     apu_tick_raw_sample_model<true>();
 }
 
+// Late CGB DIV writes can defer an already-running square clock by
+// half its local period. Materialize the old interval before changing
+// its terminal edge; no extra per-dot scheduling or mixer path is needed.
+// The two-dot model is constrained by the revision-specific PCM tests.
+void apu_on_cgb_div_write()
+{
+    if (!APU_POWER_STATUS || (!sq1_clock_enabled && !sq2_clock_enabled)) return;
+    apu_cgb_flush_quiet();
+    apu_flush_square_clocks<true>(apu_sample_clock);
+    apu_raw_quiet_samples = 0;
+    apu_control_quiet.invalidate();
+    if (sq1_clock_enabled) sq1_freq_counter += 2;
+    if (sq2_clock_enabled) sq2_freq_counter += 2;
+}
+
 void apu_on_div12_transition(bool falling, bool natural)
 {
     apu_cgb_flush_quiet();
@@ -2514,6 +2529,17 @@ static void apu_restart_sq1()
 {
 	sweep_clock_pending = true;
     uint16_t restart_offset = square_restart_offset(sq1_clock_enabled);
+    if constexpr (Cgb)
+    {
+        // A DIV write can shift the live square clock by half a local
+        // period on late CGB silicon. An unchanged acquired frequency
+        // bank retains that alignment at a normal-speed retrigger.
+        if (hardware_cgb_late_square_reload() && !cgb_clock.double_speed &&
+            sq1_clock_enabled && cgb_sq1_reload.period == 4 * (2048 - SQ1_FREQUENCY) &&
+            (sq1_freq_counter & 3) == 1)
+            restart_offset += 2;
+    }
+
     if constexpr (Cgb)
     {
         // An ordinary edge between the write and load can already
