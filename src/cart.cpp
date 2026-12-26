@@ -18,6 +18,7 @@ const std::filesystem::path& cart_rom_path() { return current_rom; }
 uint8_t cartridge_data[MAX_CART_SIZE] = {};
 bool cartridge_loaded = false;
 bool cartridge_mbc1_multicart = false;
+bool cartridge_mbc30 = false;
 
 size_t cartridge_rom_size = 0;
 uint16_t cartridge_rom_bank_count = 0;
@@ -214,11 +215,11 @@ void cart_print_info()
 	printf("SGB Flag: %.2X\n",
 		cartridge_header->sgb_flag);
 
-	printf("Type: %.2X (%s)\n",
+	printf("Type: %.2X (%s%s)\n",
 		cartridge_header->cartridge_type,
 		cart_type_data[
 			cartridge_header->cartridge_type
-		].readable_name);
+		].readable_name, cartridge_mbc30 ? "; MBC30" : "");
 
 	printf("ROM Size: %.2X\n",
 		cartridge_header->rom_size);
@@ -318,6 +319,7 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 	// Clear previous cartridge data.
 	memory_bus_reset_rumble();
 	cartridge_mbc1_multicart = false;
+	cartridge_mbc30 = false;
 	memset(cartridge_data, 0, MAX_CART_SIZE);
 
 	file.seekg(0, std::ios::beg);
@@ -414,6 +416,11 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
     current_compatibility_request = compatibility;
     cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
 
+	// MBC30 shares MBC3 header types but exposes an eighth ROM-bank bit
+	// and a third RAM-bank bit. Infer its wiring once from the capacity.
+	cartridge_mbc30 = cart_info.type == CART_TYPE::MBC3 &&
+		(cartridge_rom_bank_count > 128 || cartridge_ram_bank_count > 4);
+
 	// Detect MBC1M multicart ROM layout.
 	if (cart_info.type == CART_TYPE::MBC1 &&
 		cartridge_rom_size >= 0x44000)
@@ -442,5 +449,6 @@ void cart_close()
     current_compatibility_request = compatibility_request::automatic;
     cgb_clock.reset(false);
 	cartridge_mbc1_multicart = false;
+	cartridge_mbc30 = false;
 	memory_bus_refresh_cartridge_mapping();
 }

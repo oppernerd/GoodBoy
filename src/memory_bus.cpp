@@ -127,7 +127,7 @@ void memory_bus_init_vram()
 }
 uint8_t eram[ERAM_SIZE] = { 0x00 };
 extern size_t cartridge_ram_size;
-uint32_t sram_write_count[4] = {};
+uint32_t sram_write_count[8] = {};
 
 // Derived ROM address decoder outputs, not additional MBC register state.
 // A null window is undriven. The cartridge buffer has a stable address.
@@ -234,7 +234,7 @@ static inline bool memory_bus_oam_blocked()
 			LCDS_PPU_MODE == LCDS_MODE_3_DRAWING);
 }
 
-// Only these standard MBC3 cartridge types contain an RTC.
+// MBC3 and MBC30 share the cartridge type codes for RTC presence.
 static inline bool memory_bus_has_rtc()
 {
 	const uint8_t type = cartridge_header->cartridge_type;
@@ -311,7 +311,9 @@ static void memory_bus_refresh_eram_mapping()
             bank = mbc1_bank_high % ram_banks;
         break;
     case CART_TYPE::MBC3:
-        if (ram_bank_number > 0x03) return;
+        if (ram_bank_number > (cartridge_mbc30 ? 0x07 : 0x03)) return;
+        // On RTC-equipped MBC30, unpopulated RAM selections are undriven.
+        if (cartridge_mbc30 && memory_bus_has_rtc() && ram_bank_number >= ram_banks) return;
         bank = ram_bank_number % ram_banks;
         break;
     case CART_TYPE::MBC5:
@@ -586,11 +588,16 @@ void memory_bus_write(uint16_t addr,
 				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_enabled, (value & 0x0F) == 0x0A);
 			else if (addr <= 0x3FFF)
 			{
-				const uint16_t bank = value & 0x7F;
+				const uint16_t bank = value & (cartridge_mbc30 ? 0xFF : 0x7F);
 				memory_bus_set_mapping_latch<memory_bus_refresh_rom_mapping>(rom_bank_number, bank ? bank : 1);
 			}
 			else if (addr <= 0x5FFF)
-				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_bank_number, value);
+			{
+				// MBC30 decodes three RAM bits and the RTC-select bit.
+				const uint8_t select = cartridge_mbc30
+					? value & (memory_bus_has_rtc() ? 0x0F : 0x07) : value;
+				memory_bus_set_mapping_latch<memory_bus_refresh_eram_mapping>(ram_bank_number, select);
+			}
 			else if (memory_bus_has_rtc())
 				rtc_latch(value);
 		}

@@ -34,6 +34,7 @@ struct cart_header_struct
 
 extern cart_header_struct* cartridge_header;
 extern bool cartridge_mbc1_multicart;
+extern bool cartridge_mbc30;
 const std::filesystem::path& cart_rom_path();
 void cart_print_info();
 bool cart_load(const char* filename, hardware_request request = hardware_request::automatic,
