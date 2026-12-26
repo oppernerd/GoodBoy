@@ -1052,6 +1052,8 @@ static constexpr cgb_compat_priority_table cgb_compat_priority_decode;
 // Decoded live palette banks, indexed directly by the priority mux result.
 // Bank zero is the blank output. Refresh the other banks on reset/writes.
 static uint8_t ppu_palette_shades[16] = {};
+struct ppu_compat_shade { uint16_t rgb; uint8_t shade; };
+static ppu_compat_shade ppu_compat_shades[16] = {};
 
 static inline uint8_t ppu_pack_pixel_signals(uint8_t bg, uint8_t obj,
     bool palette, bool priority)
@@ -1083,15 +1085,15 @@ static inline void ppu_resolve_cgb_pixel(const ppu_output_latch_data& pixel)
 #endif
 }
 
-template<bool quiet_palette>
+template<bool quiet_palette, bool Compat = false>
 static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 {
     const uint16_t screen_index = pixel.screen_index & (ppu_first_pixel_bit - 1);
     uint8_t decoded;
-    const bool cgb = hardware_is_cgb();
+    const bool cgb = Compat || hardware_is_cgb();
     if (cgb)
     {
-        if (cgb_clock.native_mode)
+        if (!Compat && cgb_clock.native_mode)
         {
             ppu_resolve_cgb_pixel(pixel);
             return;
@@ -1109,6 +1111,16 @@ static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
             (unsigned(first_pixel) << 10);
         decoded = ppu_priority_decode.entries[key];
     }
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+    if constexpr (quiet_palette)
+        if (cgb)
+        {
+            const auto entry = ppu_compat_shades[decoded];
+            frame_pixels[screen_index] = entry.shade;
+            cgb_frame_pixels[screen_index] = entry.rgb;
+            return;
+        }
+#endif
     const unsigned bank = decoded >> 2;
 #if CORE_RENDER_PPU_DEBUG
     const bool use_sprite = bank >= 2;
@@ -1154,21 +1166,22 @@ static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 #endif
 }
 
-template<bool quiet_palette = false>
+template<bool quiet_palette = false, bool Compat = false>
 static inline void ppu_sample_palette_output()
 {
     ppu_output_latch_data pixel;
     if (lcd_palette_sample.take(pixel))
-        ppu_resolve_palette_pixel<quiet_palette>(pixel);
+        ppu_resolve_palette_pixel<quiet_palette, Compat>(pixel);
 }
 
+template<bool Compat = false>
 static void ppu_output_latch_tick()
 {
     ppu_output_latch_data pixel;
     if (!ppu_output_latch.take(pixel))
         return;
     // Physical CGB already sampled these pins at the shifter.
-    if (!hardware_is_cgb())
+    if (!Compat && !hardware_is_cgb())
         pixel.signals = uint8_t((pixel.signals & 0x3F) |
             ((ppu_lcd_registers->control & 3) << 6));
 #if CORE_RENDER_PPU_DEBUG
@@ -2245,8 +2258,8 @@ bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 }
 
 // CGB scan and blanking certificates already exclude all raster events.
-// Drawing has master-coordinate-dependent fetch apertures, so do not
-// enter the DMG fused drawing path even in CGB compatibility mode.
+// Drawing has master-coordinate-dependent fetch apertures. The
+// aligned compatibility scheduler uses a separate CGB drawing path.
 bool ppu_try_advance_cgb_quiet_clocks(uint8_t clocks)
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
@@ -2284,7 +2297,8 @@ static inline void ppu_cgb_retire_lyc_irq_edge()
     }
 }
 
-void ppu_advance_clocks()
+template<bool Compat>
+static void ppu_advance_clocks_impl()
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
     // Skip only settled control work; keep each live raster data path.
@@ -2302,8 +2316,8 @@ void ppu_advance_clocks()
             // bypass the LCD's two independent pixel observations or
             // the prior-PYCO sample, even during a fetcher stall.
             // The outer certificate excludes pending and active palette transients.
-            ppu_sample_palette_output<true>();
-            ppu_output_latch_tick();
+            ppu_sample_palette_output<true, Compat>();
+            ppu_output_latch_tick<Compat>();
             ppu_window_nunu_match = ppu_window_previous_match;
             if (ppu_bg_quiet_span.quiet(ppu_horizontal.count))
             {
@@ -2358,10 +2372,10 @@ void ppu_advance_clocks()
         active_palette_transition.addr != 0)
         active_palette_transition = {};
 
-	ppu_sample_palette_output();
+	ppu_sample_palette_output<false, Compat>();
 
 	// Emit the previous dot's pixel.
-	ppu_output_latch_tick();
+	ppu_output_latch_tick<Compat>();
 
 	uint8_t ppu_mode = LCDS_PPU_MODE;
 
@@ -2701,6 +2715,8 @@ void ppu_advance_clocks()
 #endif
     ppu_scanline_dot++;
 }
+void ppu_advance_clocks() { ppu_advance_clocks_impl<false>(); }
+void ppu_advance_compat_clocks() { ppu_advance_clocks_impl<true>(); }
 
 void ppu_check_stat_signal()
 {
@@ -3590,7 +3606,13 @@ void extract_palette(uint16_t address, uint8_t* palette)
 	palette[2] = (pal & 0b00110000) >> 4;
 	palette[3] = (pal & 0b11000000) >> 6;
     if (address >= 0xFF47 && address <= 0xFF49)
-        memcpy(ppu_palette_shades + 4 * (address - 0xFF46), palette, 4);
+    {
+        const unsigned base = 4 * (address - 0xFF46);
+        memcpy(ppu_palette_shades + base, palette, 4);
+        if (hardware_is_cgb() && !cgb_clock.native_mode)
+            for (unsigned i = 0; i < 4; ++i)
+                ppu_compat_shades[base + i] = {cgb_compat_colors[base + palette[i]], palette[i]};
+    }
 }
 void ppu_oam_search_tick()
 {
@@ -4784,7 +4806,7 @@ static inline void ppu_retire_shifter_edge(bool write_aperture)
 // SCX/SCY/LCDC and VRAM cannot change within the certified window.
 static inline void ppu_fetcher_advance_bg_nonempty(unsigned clocks)
 {
-    // CGB drawing stays scalar; no CGB fetch aperture can be pending here.
+    // DMG-only transport: no physical CGB fetch aperture can be pending here.
     const unsigned begin = ppu_fetcher_internal_clock;
     if (begin >= 6) return;
     const unsigned end = std::min(begin + clocks, 6u);
@@ -4927,6 +4949,134 @@ static inline void ppu_advance_fused_drawing()
     timing_debug.ppu_active_clocks += Clocks;
 #endif
 }
+
+#endif
+// A nonempty BG FIFO cannot insert another row. Transport only
+// the live map/plane apertures; the held phases require no clock work.
+// During this isolated window no DMA or CPU observer is present, and
+// the fetcher observes master ticks, H/X and its own phase, not DIV,
+// CPU edges, total PPU clocks or the raster-dot count.
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+static inline void ppu_advance_compat_nonempty(unsigned clocks)
+{
+    const unsigned begin = ppu_fetcher_internal_clock;
+    const unsigned live = begin < 6 ? std::min(clocks, 6u - begin) : 0;
+    const uint64_t master = cgb_clock.master_ticks;
+    const unsigned h = ppu_horizontal.count;
+    const int x = ppu_shifter_pixel_x;
+    for (unsigned i = 0; i < live; ++i)
+    {
+        if (begin + i == 2)
+        {
+            ++ppu_fetcher_internal_clock;
+            continue;
+        }
+        cgb_clock.master_ticks = master + 2 * (i + 1);
+        ppu_horizontal.count = uint8_t(h + i);
+        ppu_shifter_pixel_x = int16_t(x + i);
+        ppu_fetcher_step_bg();
+    }
+    cgb_clock.master_ticks = master + 2 * clocks;
+    ppu_horizontal.count = uint8_t(h + clocks);
+    ppu_shifter_pixel_x = int16_t(x + clocks);
+    ppu_pixel_fifo_occupancy -= clocks;
+    ppu_pixel_fifo_cursor = (ppu_pixel_fifo_cursor + clocks) & 15;
+}
+
+// A chunk is at most one tile long. The previous LCD samples and
+// the last two outgoing samples retain their own logical apertures.
+static inline void ppu_advance_compat_fused_chunk(unsigned clocks)
+{
+    const unsigned cursor = ppu_pixel_fifo_cursor;
+    const uint16_t screen = ppu_output_screen_index(ppu_lcd_registers->ly, ppu_shifter_pixel_x);
+    const unsigned enables = (ppu_lcd_registers->control & 3) << 6;
+    ppu_sample_palette_output<true, true>();
+    ppu_output_latch_data previous;
+    if (ppu_output_latch.take(previous))
+        ppu_resolve_palette_pixel<true, true>(previous);
+
+    const unsigned initial = ppu_pixel_fifo_occupancy;
+    if (initial >= clocks)
+        ppu_advance_compat_nonempty(clocks);
+    else
+    {
+        if (initial) ppu_advance_compat_nonempty(initial);
+        cgb_clock.master_ticks += 2;
+        ppu_fetcher_step_bg();
+        assert(ppu_pixel_fifo_occupancy == 8);
+        ++ppu_horizontal.count;
+        ++ppu_shifter_pixel_x;
+        --ppu_pixel_fifo_occupancy;
+        ppu_pixel_fifo_cursor = (ppu_pixel_fifo_cursor + 1) & 15;
+        if (const unsigned remaining = clocks - initial - 1)
+            ppu_advance_compat_nonempty(remaining);
+    }
+
+    // At most one refill, using disjoint ring slots; the retired
+    // pixels remain available until both output latches are rebuilt.
+    for (unsigned i = 0; i + 2 < clocks; ++i)
+    {
+        const unsigned bg = (enables & 0x40) ? ppu_pixel_fifo[(cursor + i) & 15].color & 3 : 0;
+        const auto color = ppu_compat_shades[4 + bg];
+        frame_pixels[screen + i] = color.shade;
+        cgb_frame_pixels[screen + i] = color.rgb;
+    }
+    const uint8_t penultimate = ppu_pixel_fifo[(cursor + clocks - 2) & 15].color;
+    const uint8_t final = ppu_pixel_fifo[(cursor + clocks - 1) & 15].color;
+    lcd_palette_sample.capture({uint16_t(screen + clocks - 2),
+        uint8_t((penultimate & 3) | enables), uint8_t(penultimate >> 2)});
+    ppu_output_latch.capture({uint16_t(screen + clocks - 1),
+        uint8_t((final & 3) | enables), uint8_t(final >> 2)});
+}
+#endif
+
+// CGB compatibility retains the physical CGB fetch apertures and
+// the scheduler's original CPU/APU clocks; no DMG fetch shortcut.
+bool ppu_try_advance_compat_fused_drawing(uint8_t clocks)
+{
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+    if (clocks < 2 || !ppu_quiet_drawing ||
+        !ppu_quiet_span.covers(ppu_scanline_dot, clocks) ||
+        !ppu_bg_quiet_span.covers(ppu_horizontal.count, clocks) ||
+        ppu_pending_window_shift.pending() || ppu_horizontal.write_aperture_edge ||
+        ppu_shifter_pixel_x < 1 || ppu_shifter_pixel_x + clocks > LCD_PIXELS_WIDTH - 3 ||
+        unsigned(ppu_horizontal.count) + clocks >= 167 ||
+        ppu_lcd_registers->ly >= LCD_PIXELS_HEIGHT)
+        return false;
+    const unsigned initial = ppu_pixel_fifo_occupancy;
+    if (initial < clocks && unsigned(ppu_fetcher_internal_clock) + initial < 5)
+        return false;
+
+    const uint64_t master = cgb_clock.master_ticks;
+    // Once the first refill succeeds, six fetch phases fit into the
+    // eight-pixel row. Later refills cannot stall under this certificate.
+    unsigned remaining = clocks;
+    while (remaining > 8)
+    {
+        const unsigned n = remaining == 9 ? 7 : 8;
+        ppu_advance_compat_fused_chunk(n);
+        remaining -= n;
+    }
+    ppu_advance_compat_fused_chunk(remaining);
+    cgb_clock.master_ticks = master;
+    ppu_scanline_dot += clocks;
+    ppu_total_clocks += clocks;
+    ppu_horizontal.terminal_decode_edge.clear();
+    ppu_window_nunu_match = false;
+    ppu_window_previous_match = false;
+    ppu_window_terminal_match = false;
+    ppu_window_start_pending = false;
+#if CORE_TIMING_DEBUG
+    timing_debug.ppu_clocks += clocks;
+    timing_debug.ppu_active_clocks += clocks;
+#endif
+    return true;
+#else
+    return false;
+#endif
+}
+
+#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
 
 static bool ppu_try_advance_drawing_span(uint8_t clocks)
 {

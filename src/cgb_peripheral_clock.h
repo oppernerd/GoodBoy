@@ -117,7 +117,9 @@ template<bool DoubleSpeed, bool Native = true, typename Ppu, typename AfterDot>
 inline uint8_t cgb_advance_aligned_quiet_window(uint8_t dots, Ppu ppu, AfterDot after_dot)
 {
     constexpr unsigned cpu_per_dot = DoubleSpeed ? 2 : 1;
-    const bool ppu_quiet = ppu_try_advance_cgb_quiet_clocks(dots);
+    bool ppu_quiet = ppu_try_advance_cgb_quiet_clocks(dots);
+    if constexpr (!Native)
+        if (!ppu_quiet) ppu_quiet = ppu_try_advance_compat_fused_drawing(dots);
     const unsigned apu_prefix = [&] {
         if constexpr (DoubleSpeed) return apu_cgb_double_quiet_prefix(dots);
         else return apu_try_advance_quiet_clocks<true>(dots);
@@ -256,6 +258,24 @@ GOODBOY_NOINLINE void cgb_peripheral_tick_accounted(bool active, Ppu ppu, Observ
         account(cgb_peripheral_tick<true>(active, ppu, observe), active);
     else
         account(cgb_peripheral_tick<false>(active, ppu, observe), active);
+}
+
+template<typename Ppu, typename Account, typename CompatPpu>
+GOODBOY_NOINLINE void cgb_peripheral_window_accounted(bool active, uint8_t clocks, Ppu ppu, Account account, CompatPpu compat_ppu)
+{
+    if (cgb_clock.native_mode)
+        account(cgb_peripheral_window_body<true>(active, clocks, ppu, []() {}), active);
+    else
+        account(cgb_peripheral_window_body<false>(active, clocks, compat_ppu, []() {}), active);
+}
+
+template<typename Ppu, typename Observe, typename Account, typename CompatPpu>
+GOODBOY_NOINLINE void cgb_peripheral_tick_accounted(bool active, Ppu ppu, Observe observe, Account account, CompatPpu compat_ppu)
+{
+    if (cgb_clock.native_mode)
+        account(cgb_peripheral_tick<true>(active, ppu, observe), active);
+    else
+        account(cgb_peripheral_tick<false>(active, compat_ppu, observe), active);
 }
 
 // Dispatch only at existing CPU windows, not on each DMG peripheral edge.

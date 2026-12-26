@@ -854,7 +854,9 @@ void core_advance_cpu_clocks(const uint8_t clocks)
 {
     if (hardware_is_cgb()) [[unlikely]]
         return cgb_peripheral_window_accounted(cpu_halt_count != 2, clocks,
-            ppu_advance_clocks, [](uint8_t dots, bool active) { core_account_clocks(dots, active); });
+            ppu_advance_clocks, [](uint8_t dots, bool active) { core_account_clocks(dots, active); }
+            , ppu_advance_compat_clocks
+            );
     return core_advance_dmg_clocks(clocks);
 }
 
@@ -873,7 +875,9 @@ void core_advance_cpu_clock_phased(clock_phase_action action, void* context)
     if (hardware_is_cgb()) [[unlikely]]
         return cgb_peripheral_tick_accounted(cpu_halt_count != 2, ppu_advance_clocks,
             [=](clock_phase phase) { action(context, phase); },
-            [](uint8_t dots, bool active) { core_account_clocks(dots, active); });
+            [](uint8_t dots, bool active) { core_account_clocks(dots, active); }
+            , ppu_advance_compat_clocks
+            );
     return core_advance_dmg_clock_phased(action, context);
 }
 
