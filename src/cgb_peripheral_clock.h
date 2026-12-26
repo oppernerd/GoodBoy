@@ -125,6 +125,12 @@ inline uint8_t cgb_advance_aligned_quiet_window(uint8_t dots, Ppu ppu, AfterDot 
         else
             ppu_quiet = ppu_try_advance_compat_fused_drawing(dots);
     }
+    // Successful native PPU admission excludes the x=159 HDMA edge.
+    // CPU admission also excludes an outstanding edge or running DMA.
+    // Neither APU nor accounting can assert a new raster request.
+    if constexpr (Native)
+        if (ppu_quiet)
+            assert(!cgb_vram_dma_pending_edge && !cgb_vram_dma_running);
     const unsigned apu_prefix = [&] {
         if constexpr (DoubleSpeed) return apu_cgb_double_quiet_prefix(dots);
         else return apu_try_advance_quiet_clocks<true>(dots);
@@ -140,6 +146,22 @@ inline uint8_t cgb_advance_aligned_quiet_window(uint8_t dots, Ppu ppu, AfterDot 
     {
         for (; i < apu_prefix; ++i) after_dot();
         advance(apu_prefix);
+        if constexpr (Native)
+        {
+            // All PPU dots have already retired without crossing a DMA
+            // request aperture. Only the live APU suffix still needs
+            // per-dot work. Preserve its original absolute coordinates.
+            assert(!cgb_vram_dma_pending_edge && !cgb_vram_dma_running);
+            for (; i < dots; ++i)
+            {
+                advance(1);
+                if constexpr (DoubleSpeed) apu_cgb_double_clock_tick();
+                else apu_cgb_clock_tick();
+                assert(!cgb_vram_dma_pending_edge && !cgb_vram_dma_running);
+                after_dot();
+            }
+            return dots;
+        }
     }
     for (; i < dots; ++i)
     {
