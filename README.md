@@ -41,13 +41,13 @@ produce different results on CGB-0.
 | APU | Two pulse channels, wave and noise, frame sequencer, sweep, envelopes, wave RAM, stereo mixing and filtering; CGB PCM12/PCM34, speed-domain timing and revision-dependent channel behavior |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
-| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3/MBC30, MBC5 and MBC7 |
+| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3/MBC30 (up to 4 MiB ROM / 64 KiB SRAM with MBC30), MBC5 and MBC7 (tilt sensor and serial EEPROM) |
 | Persistence | Battery-backed cartridge RAM, MBC7 serial EEPROM, MBC3/MBC30 real-time clock with persistent RTC state |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol |
 | Infrared | Native CGB RP register, LED, receiver envelope, self-reception and core hooks for optical input/output |
 | Audio output | 48 kHz stereo output, adaptive pitch-preserving playback and crossfaded catch-up recovery |
-| Input | Keyboard, SDL-compatible gamepads, configurable bindings and MBC7 motion controls |
+| Input | Keyboard, SDL3 gamepads, optional custom controller database, configurable bindings, accelerometer and configurable analog-stick tilt for MBC7 |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
 ### Scope and limitations
@@ -70,19 +70,37 @@ produce different results on CGB-0.
   MBC6 and HuC1/HuC3, are not implemented. SGB enhancements and GBA
   hardware/timing are not supported targets.
 
-MBC30 is automatically detected for MBC3-family cartridges with more than
-2 MiB of ROM or 32 KiB of RAM. It supports up to 4 MiB of ROM and
-64 KiB of banked SRAM, with the existing battery and RTC persistence
-for timer-equipped cartridge types. No model or command-line override
-is required.
+### MBC30 and MBC7 cartridge support
 
-MBC7 (type 22) implements ROM banking, dual register gating, a latched
-2-axis acceleration interface and 256-byte Microwire EEPROM persistence.
-SDL3 gamepad accelerometers provide motion input when available; the
-right analog stick provides simulated tilt otherwise. The MBC7 core
-continues to model only its two cartridge axes; physical sensor noise,
-PHI-dependent behavior and the exact physical transfer gain remain
-unverified. See [motion controls](#mbc7-motion-controls).
+**MBC30** extends MBC3 banking, as used by the Japanese release of
+Pokémon Crystal. GoodBoy detects it automatically from an MBC3-family
+cartridge with more than 128 physical ROM banks (2 MiB) or more than
+four declared RAM banks (32 KiB). It supports up to 256 ROM banks
+(4 MiB) and eight SRAM banks (64 KiB), including battery-backed saves
+and RTC persistence where the cartridge has a timer. ROM bank zero
+selects bank one before physical mirroring. No model or command-line
+override is required; ordinary MBC3 retains its existing behavior.
+
+**MBC7** (cartridge type 0x22), used by Kirby Tilt 'n' Tumble, supports
+128 ROM banks (up to 2 MiB), including bank zero, two independent
+register gates, a latched two-axis accelerometer and a 256-byte
+Microwire EEPROM (128 × 16-bit words). EEPROM write protection, serial
+commands and busy intervals are modeled using emulated time, independent
+of CPU double speed or host pacing. EEPROM contents persist in a
+256-byte `.sav` file rather than conventional banked SRAM.
+
+SDL3 gamepad accelerometers provide motion input when available, with
+the right analog stick as the default fallback. Choose either stick's
+axes and polarity in `goodboy.pad`, or select the input source using
+`-motion`. An optional `gamecontrollerdb.txt` supplies SDL mappings for
+otherwise unrecognized controllers. See [motion controls](#mbc7-motion-controls)
+and [controller configuration](#controls).
+
+The EEPROM's nominal 4/8/16 ms programming intervals follow the
+datasheet; physical sensor noise, PHI-dependent behavior, exact
+accelerometer gain and physical cartridge programming timing remain
+unverified. See [MBC30 validation](TESTING.md#mbc30-cartridge-banking)
+and [MBC7 validation](TESTING.md#mbc7-cartridge-device).
 
 ## Getting started
 
@@ -1079,16 +1097,63 @@ defective.
 
 ### Test suite results
 
-The full established regression matrix was re-executed on
+The latest integrated regression replay, completed on **27 December 2026**,
+includes MBC30, MBC7, SDL3 controller mappings and configurable motion
+axes, followed by the behavior-preserving boolean warning cleanup.
+
+| Operating mode | Configurations | Unchanged |
+| --- | ---: | ---: |
+| Physical DMG (0/A/B/C) | 3,697 | 3,697 |
+| CGB compatibility mode | 1,548 | 1,548 |
+| Native CGB (0/A/B/C/D/E) | 21,277 | 21,277 |
+| **Total** | **26,522** | **26,522** |
+
+All configurations retained their recorded guest state, framebuffer,
+native PCM and clock fingerprints. The integrated frontend changes
+were checked against the preceding core and the subsequent warning
+cleanup was freshly replayed against the integrated build. There were
+**no new differential regressions**. The latest optimized Linux builds
+before and after the warning cleanup were also byte-for-byte identical.
+
+These are differential stability comparisons, not 26,522 independently
+passing hardware oracles. They include repeated ROM/model combinations,
+known discrepancies and bounded or manually scored tests. The raw
+hardware-reference tables below retain the results established on
 26 December 2026 after the CGB DIV-write square-clock, normal-speed
-CH1 retrigger and NR10 sweep-overflow corrections. The current source
-retains the revision-specific PCM and envelope behavior, deterministic
-boot state, CGB compatibility colorization and DMG path. The headless
-tests use explicit model selection and unchanged reference oracles.
-Earlier firmware and DMA contention audits provide additional
-revision-specific evidence, as described below. RTC, host/link and
-infrared integration results are identified separately in
-[TESTING.md](TESTING.md).
+CH1 retrigger and NR10 sweep-overflow corrections. The new selection
+is not identical to the earlier 36,845-comparison matrix.
+
+See [latest integrated regression](TESTING.md#latest-integrated-regression)
+for the suite breakdown and methodology. Earlier firmware, DMA, RTC,
+host/link and infrared verification is recorded separately.
+
+#### Cartridge and controller validation
+
+| Test | Result |
+| --- | --- |
+| MBC3/MBC30 banking | **80/80** guest configurations; **342,734** direct assertions |
+| MBC3 Tester (MBC30) | **255/255** nonzero bank choices; exact DMG-B reference image |
+| MBC7 device implementation | **22/22** guest configurations; **55,942** direct assertions |
+| MBC7 EEPROM recheck after warning cleanup | **28,534/28,534** assertions across 22 model/mode configurations; 20/20 separate guest latch checks unchanged |
+| SDL3 controller database | **79/79** focused assertions |
+| Configurable motion axes | **125/125** focused assertions |
+| Motion input to actual MBC7 registers | **178/178** focused assertions |
+| Virtual-controller stress | **40,000** frames; **136,234** assertions, motion on/off |
+| CPU/APU boolean flag packing | **4,096/4,096** exhaustive cases |
+
+The original mapper tests cover ROM and SRAM banking, RTC selection and
+persistence, EEPROM commands and busy timing, sensor latching and mapper
+gating. The newer SDL tests cover mapping overrides, hotplug,
+configurable axes and polarity, fallback behavior and the motion-to-guest
+register bridge. All three focused SDL harnesses also passed with
+AddressSanitizer and UndefinedBehaviorSanitizer enabled.
+Kirby Tilt 'n' Tumble was previously exercised in native CGB double
+speed with equivalent sensor and stick input producing identical
+sampled game state and rendered frames.
+
+These are separate checks, not additive hardware-oracle scores, and the
+automated virtual controller tests do not establish physical sensor
+calibration or controller compatibility on every desktop.
 
 #### DMG-CPU B
 
@@ -1263,6 +1328,11 @@ remaining measurement priorities. The raw outcomes are not silently
 converted into passes. In particular, the aggregate raw numeric score
 is not a physical hardware-accuracy percentage.
 
+#### Earlier CGB timing-correction regression (26 December 2026)
+
+The following historical comparison is retained because it documents
+the intended APU changes relative to the preceding implementation.
+
 | Regression selection | Configurations | Unchanged comparisons | Accounted-for APU changes |
 | --- | ---: | ---: | ---: |
 | Established 28-table regression (includes 15,330 CGB numeric and 2,567 DMG executions) | 31,300 | 31,270 | 30 |
@@ -1282,7 +1352,7 @@ to the previous fully recorded compatibility-colorization matrix,
 36,815 comparisons retain their results and 30 SameSuite rows have
 accounted-for changes: 27 fail-to-pass transitions and three
 still-failing sweep-restart cases with changed timing/readback.
-The latest 420-case paired SameSuite run independently verifies the
+That 420-case paired SameSuite run independently verifies the
 15 newly passing cases and 274 additional matching readback bytes
 against the immediate pre-correction build. All 786 paired PCM/state,
 309 clock-domain/frame and 54 stress comparisons are unchanged

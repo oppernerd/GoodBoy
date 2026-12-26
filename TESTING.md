@@ -491,8 +491,10 @@ keyboard/controller OR behavior and retention of MBC7 right-stick
 sampling at the guest frame boundary. It also checked a UTF-8 BOM/CRLF
 database, Linux XDG paths with spaces, a wrong-platform row, replacement
 of an existing mapping and an ordinary `goodboy.pad` override. This
-focused test did not rerun the full cartridge/hardware regression suite
-or use a physical Windows controller.
+initial focused test did not rerun the full cartridge/hardware regression
+suite or use a physical Windows controller. A subsequent integrated
+regression replay did cover the hardware core; see
+[latest integrated regression](#latest-integrated-regression).
 
 The optional `MotionX`/`MotionY` settings were tested with SDL 3.4.0
 using the same current production host-input harness. All 79 mapping
@@ -504,8 +506,11 @@ configuration rollback, missing selected axes, default stick fallback,
 physical-sensor priority and fallback, forced sensor/stick/off modes,
 motion handoff at the original frame boundary, hotplug/disconnect, and
 ordinary non-MBC7 input. The graphics and guest hardware endpoints were
-stubbed; this is a focused SDL/input integration test, not a fresh full
-emulator regression run or a physical V-Pad test.
+stubbed in that initial focused SDL/input test. The later integrated
+validation also exercised the actual MBC7 register interface and reran
+the full available hardware matrix; see
+[latest integrated regression](#latest-integrated-regression).
+The automated checks used virtual devices, not a physical V-Pad.
 
 Previous Linux native-library tests used actual SDL3 offscreen rendering,
 disk audio, a virtual PulseAudio sink and controlled Zenity subprocess
@@ -697,11 +702,133 @@ memory. These are gate-level observations, **not new measurements on a
 physical console**. Diagnostic ROMs with changed expected values must not
 be silently substituted for the original test suite.
 
+## Latest integrated regression
+
+**27 December 2026 — MBC30/MBC7, SDL controller mappings, configurable
+motion axes and boolean bitwise-warning cleanup.** The current integrated
+source was built in Linux Release mode using GCC, C++20 and SDL 3.4.0.
+The regression selection consists of 26,419 available ROM/model
+configurations plus 103 supplemental source-built AGE configurations.
+
+| Operating mode | Configurations | Unchanged endpoints |
+| --- | ---: | ---: |
+| Physical DMG (0/A/B/C) | 3,697 | 3,697 |
+| CGB monochrome compatibility | 1,548 | 1,548 |
+| Native CGB (0/A/B/C/D/E) | 21,277 | 21,277 |
+| **Total** | **26,522** | **26,522** |
+
+The initial integration run freshly compared both the integrated core and
+the preceding pre-motion core. The subsequent warning cleanup freshly
+executed all 26,522 candidate configurations against the recorded
+endpoints of that integrated build. All comparisons were exact in both
+runs. The totals describe one regression selection, not the combined
+number of program launches.
+
+### Coverage by suite
+
+| Test suite | Configurations | Unchanged endpoints |
+| --- | ---: | ---: |
+| Gambatte hardware tests | 22,382 | 22,382 |
+| GBMicrotest (rebuilt from source) | 1,024 | 1,024 |
+| Mooneye standard | 819 | 819 |
+| Mooneye (wilbertpol) | 896 | 896 |
+| SameSuite | 473 | 473 |
+| Mealybug Tearoom | 280 | 280 |
+| Blargg | 208 | 208 |
+| AGE (collection v7) | 162 | 162 |
+| AGE (additional source-built cases) | 103 | 103 |
+| Scribbltests | 80 | 80 |
+| Little Things GB | 20 | 20 |
+| Turtle tests | 20 | 20 |
+| MBC3 Tester | 10 | 10 |
+| dmg-acid2 | 10 | 10 |
+| RTC3test | 7 | 7 |
+| Bully | 7 | 7 |
+| cgb-acid-hell | 7 | 7 |
+| Strikethrough | 7 | 7 |
+| cgb-acid2 | 7 | 7 |
+| **Total** | **26,522** | **26,522** |
+
+Coverage by physical model (includes native and compatibility
+configurations where applicable):
+
+| Model | Configurations |
+| --- | ---: |
+| DMG-0 | 207 |
+| DMG-A | 44 |
+| DMG-B | 2,607 |
+| DMG-C | 839 |
+| CGB-0 | 3,775 |
+| CGB-A | 3,775 |
+| CGB-B | 3,810 |
+| CGB-C | 3,880 |
+| CGB-D | 3,775 |
+| CGB-E | 3,810 |
+| **Total** | **26,522** |
+
+GBMicrotest was rebuilt from source rather than relying on stale or
+defective distributed binaries. The differential matrix used 512 distinct
+binaries from that rebuild on each of DMG-B and DMG-C. AGE was additionally
+built using RGBDS 1.0.1: of 50 rebuilt ROMs, 28 were byte-identical to
+collection v7 and 22 differed; the supplemental selection adds 103
+ROM/model configurations, including development-stage tests. Six CGB
+acid-hell configurations previously missing from the mapper-era replay
+are included again. The 36 earlier synthetic clock-domain cases were not
+part of this selection.
+
+### Interpretation
+
+The headless harness ran the production guest core at fixed emulated
+clock limits (or a recorded terminal PC where applicable). Endpoint
+fingerprints cover CPU/register and memory state, final/partial
+framebuffer, native PCM and clock state. Known hardware-reference
+mismatches and unscored/manual or incomplete tests are included as
+stability checks; matching an endpoint does not convert it to a
+hardware-reference pass. Not every configuration is eligible for the
+same hardware oracle. Consequently the 26,522/26,522 result is a
+**zero-new-regression result**, not a hardware-accuracy percentage.
+The separately scored reference results below retain their original
+denominators and revision-specific caveats. Earlier 25,106- and
+36,845-comparison matrices used different selections and are not
+additive with this one.
+
+### Focused mapper and input verification
+
+| Check | Result |
+| --- | --- |
+| Original MBC3/MBC30 integration | 80/80 guest configurations; 342,734 direct checks |
+| Original MBC7 integration | 22/22 guest configurations; 55,942 direct checks |
+| SDL custom gamepad database | 79/79 assertions |
+| Configurable motion axes | 125/125 assertions |
+| Actual MBC7 register bridge | 178/178 assertions, including unchanged EEPROM contents |
+| Virtual-controller stress, motion disabled/enabled | 20,000 frames per mode; 68,117 assertions and 2,604 logical joypad edges per mode |
+| Latest boolean cleanup: CPU F and APU NR52 | 4,096/4,096 exhaustive flag/status packing cases |
+| Latest boolean cleanup: MBC7 EEPROM | 28,534/28,534 direct checks across 22 physical-model/mode configurations |
+| Latest boolean cleanup: separate MBC7 latch diagnostics | 20/20 unchanged guest endpoints |
+
+The three focused SDL harnesses also passed with AddressSanitizer and
+UndefinedBehaviorSanitizer. The randomized virtual-controller stress
+run exercised 40,000 frames and 136,234 assertions in total. The
+22 EEPROM configurations comprise four DMG models at normal speed and
+each CGB revision in compatibility mode, native normal speed and native
+double speed. The 20 guest latch diagnostics exercise DMG-capable and
+CGB-flagged headers on all ten model selections.
+
+The optimized Linux desktop and headless executables, and all 19
+instrumented object files, were byte-identical before and after the
+boolean warning cleanup. The preceding portable input build was also
+reported working under MSVC; actual MSVC diagnostics for the subsequent
+cleanup were not independently checked. The headless replay does not
+replace real SDL audio, frame-pacing, network-link or physical gamepad
+tests. The original mapper and gameplay checks are described in
+[integration tests](#integration-tests).
+
 ## Reference regression results
 
 ### Scope and configuration
 
-The current core results were rechecked on 26 December 2026 after
+The following raw hardware-reference results were rechecked on
+26 December 2026 after
 the CGB square-clock DIV-write, CH1 retrigger and NR10 sweep-overflow
 corrections, following the earlier LCD, DMA, timer, post-boot and
 compatibility-colorization work. The complete 36-table regression
@@ -763,7 +890,7 @@ The broad DMG regression consists of **2,567 ROM executions**: 1,873
 Gambatte, 513 GBMicrotest, 94 Mooneye, 44 Blargg, 24 Mealybug, 14 AGE
 and five SameSuite. Results are 2,532 passes, 30 manual entries, two
 GBMicrotest oracle disagreements, one incomplete Blargg case and two
-AGE reference mismatches. The latest full regression reproduces the
+AGE reference mismatches. That full reference regression reproduces the
 recorded verdicts, framebuffer and CPU/memory/timer state comparison
 results and PCM comparison results. A separate direct paired run of
 the combined experimental APU correction against the preceding
@@ -783,9 +910,9 @@ on their own prove a revision-B defect. See
 
 ### CGB timing and rendering
 
-#### Latest regression snapshot
+#### Raw hardware-reference snapshot (26 December 2026)
 
-The table reports the final raw results for each physical model
+The table reports the recorded raw results for each physical model
 selection. The common Gambatte expectations are labelled CGB-04C
 (CGB-C) or are shared oracles. Repeating them across all six models
 is useful coverage, not an assertion that the reference applies
@@ -1586,6 +1713,11 @@ not a count of established emulator defects.
 
 ### Regression comparison and interpretation
 
+The following historical matrix documents the 26 December APU timing
+corrections relative to their accepted baselines. For the later mapper,
+controller and warning-cleanup replay, see
+[latest integrated regression](#latest-integrated-regression).
+
 | Regression selection | Configurations | Unchanged comparisons | Accounted-for APU changes |
 | --- | ---: | ---: | ---: |
 | Established 28-table regression (includes 15,330 CGB numeric and 2,567 DMG executions) | 31,300 | 31,270 | 30 |
@@ -1600,7 +1732,7 @@ not a count of established emulator defects.
 | DMG-C shared boot and AGE comparisons | 18 | 18 | 0 |
 | **Total (including overlapping selections)** | **36,845** | **36,815** | **30** |
 
-The current shared CGB APU correction re-executes all 36 established
+That shared CGB APU correction re-executed all 36 established
 regression tables. Relative to the last fully recorded
 compatibility-colorization matrix, 36,815 comparisons retain their
 results and 30 SameSuite rows have accounted-for changes: 27
@@ -1638,7 +1770,7 @@ The subsequent DMA audit adds 30 matching early-revision numeric
 comparisons and ten CGB-C controls, 360 exact paired phase comparisons
 and 16 matching exhaustive byte-pair diagnostic signatures. These
 are separate from the established regression count and the unchanged
-raw CGB-04C oracle scores. The current Linux Release build with
+raw CGB-04C oracle scores. That Linux Release build with
 SDL3 3.4.0 succeeded and launched a compatibility-mode diagnostic
 ROM under SDL's dummy video/audio drivers in a three-second smoke
 run. Real host devices and the prior network integration tests
@@ -1679,13 +1811,15 @@ The valid capacity is up to 256 ROM banks (4 MiB) and eight RAM banks
 | MBC3 Tester, CGB-C compatibility | All 23,040 normalized shade pixels match; the RGB reference uses a different green palette entry, so raw RGB differs at 3,825 pixels. |
 | Original guest mapper diagnostics | 8/8 on GoodBoy, Gambatte and SameBoy (two standard MBC3 layouts, six extended layouts). |
 | Direct mapper assertions | 342,734 checks passed, including every ROM selection, every SRAM/RTC selector, RAM gating, DMA ROM reads, and SRAM/RTC persistence. |
-| Existing regression fingerprints | 25,106/25,106 available configurations unchanged (3,542 DMG, 675 CGB compatibility, 20,889 native CGB); 291 baseline endpoints were also freshly replayed. |
+| Integration-time regression fingerprints | 25,106/25,106 available configurations unchanged (3,542 DMG, 675 CGB compatibility, 20,889 native CGB); 291 baseline endpoints were also freshly replayed. |
 
-The broad differential run excludes 42 unavailable inputs/configurations
-(36 earlier synthetic clock-domain cases and six CGB acid-hell cases).
-These are unchanged-result counts, not a new claim that all configurations
+The earlier mapper integration replay excluded 42 then-unavailable
+configurations (36 synthetic clock-domain and six CGB acid-hell cases).
+The latest 26,522-configuration replay includes acid-hell again; see
+[latest integrated regression](#latest-integrated-regression).
+These are unchanged-result counts, not a claim that all configurations
 pass their hardware oracles. The published raw hardware-reference totals
-above retain their original meaning.
+retain their original meaning.
 
 To repeat the mapper validation, run the upstream MBC3 Tester and check
 the final bank grid, then use an MBC3-family header with either more than
@@ -1723,13 +1857,16 @@ No host wall-clock or per-cycle EEPROM tick is used.
 | Original guest mapper diagnostics | 22/22: all four DMG models at normal speed and all six CGB models at native normal speed, native double speed and compatibility mode. |
 | Direct device assertions | 55,942 passed, including every ROM selection, all EEPROM words and aliases, both register gates, mirrored sensor registers, incomplete commands, write protection, busy deadlines, sequential READ wrap, WRAL/ERAL, save/reload and frame-clock rollover. |
 | Existing MBC3/MBC30 diagnostics | 80/80 guest configurations and 342,734 direct checks passed; MBC3 Tester still matches the DMG reference at all 23,040 pixels. |
-| Existing timing regressions | 25,106/25,106 available configurations match the previous revision, including 293 freshly replayed pre-change endpoints. No new differential failures. |
+| Integration-time timing regressions | 25,106/25,106 available configurations match the previous revision, including 293 freshly replayed pre-change endpoints. No new differential failures. |
 
-The broad differential regression covers 3,542 DMG, 675 CGB compatibility
-and 20,889 native CGB configurations. The 42 older unavailable configurations
-(36 synthetic clock-domain cases and six CGB acid-hell cases) are not
-counted as rerun. These unchanged outcomes do not replace the raw hardware
-reference scores above.
+That integration-time differential regression covered 3,542 DMG,
+675 CGB compatibility and 20,889 native CGB configurations. The later
+integrated replay preserved all 26,522 endpoints, and the warning
+cleanup added a focused EEPROM recheck (28,534 assertions across 22
+model/mode configurations) and 20 separate guest latch diagnostics.
+See [latest integrated regression](#latest-integrated-regression).
+These unchanged outcomes do not replace the raw hardware-reference
+scores above.
 
 For new mapper validation, check both enable sequences, bank zero and
 bank 127, register address aliases, initial 8000 sensor latches, reset/latch
@@ -1760,14 +1897,14 @@ complete X/Y pair under the existing input lock. The worker transfers the
 pair to the mapper at the normal guest frame boundary; only the guest's
 55/AA latch sequence changes the visible cartridge values.
 
-Validation on Linux (GCC, SDL 3.4.0, Release):
+Initial motion integration validation on Linux (GCC, SDL 3.4.0, Release):
 
 | Check | Result |
 | --- | --- |
 | SDL3 virtual joystick / accelerometer integration | 86/86 assertions, including units/sign, neutral, radial dead zone, diagonal limit, priority across pads, auto/stick/sensor/off, hotplug and ordinary key/D-pad coexistence. |
-| MBC7 direct device checks | 55,942/55,942 passed on the current desktop objects. |
+| MBC7 direct device checks | 55,942/55,942 passed on the then-current desktop objects. |
 | MBC7 guest diagnostics | 22/22 matched their previous passing endpoints. |
-| Full available differential timing suite | 25,106/25,106 unchanged across DMG, CGB compatibility and native CGB; 293 baseline endpoints freshly replayed. |
+| Initial available differential timing suite | 25,106/25,106 unchanged across DMG, CGB compatibility and native CGB; 293 baseline endpoints freshly replayed. |
 | Kirby Tilt 'n' Tumble | CGB-C, 1,800 guest frames with double speed active throughout; completed balance calibration, title/file selection, entered Level 1-1, and moved in all four directions. |
 | Sensor versus stick gameplay | All 26 corresponding rendered frames and sampled guest coordinates/PCs identical for the scripted equivalent accelerations. |
 | Stick flick | A five-frame full-up tilt followed by five frames full-down caused a visible jump with a separate shadow and landing; neutral control did not jump. |
@@ -1778,10 +1915,14 @@ virtual gamepad API and the supplied game ROM, not a physical controller
 measurement. The game harness removes only real-time frame pacing and uses
 the actual motion sampling and worker input code; a separate desktop smoke
 test exercises the unmodified host pacing path. The differential regression
-runs the current production scheduler and frame input code with host
-pacing disabled; 42 older unavailable configurations remain excluded.
-Physical controller orientation, driver support, analog response and
-real-cartridge sensing still warrant manual hardware testing.
+ran the production scheduler and frame input code with host pacing
+disabled. The later integrated run includes 26,522 unchanged endpoints
+and additional SDL mapping, motion-axis and actual MBC7-register checks
+(79/79, 125/125 and 178/178), with 40,000 randomized virtual-controller
+frames. See [latest integrated regression](#latest-integrated-regression)
+for coverage and sanitizer results. Physical controller orientation,
+driver support, analog response and real-cartridge sensing still warrant
+manual hardware testing.
 
 References:
 - [Pan Docs MBC7](https://gbdev.io/pandocs/MBC7.html)
