@@ -118,8 +118,13 @@ inline uint8_t cgb_advance_aligned_quiet_window(uint8_t dots, Ppu ppu, AfterDot 
 {
     constexpr unsigned cpu_per_dot = DoubleSpeed ? 2 : 1;
     bool ppu_quiet = ppu_try_advance_cgb_quiet_clocks(dots);
-    if constexpr (!Native)
-        if (!ppu_quiet) ppu_quiet = ppu_try_advance_compat_fused_drawing(dots);
+    if (!ppu_quiet)
+    {
+        if constexpr (Native)
+            ppu_quiet = ppu_try_advance_native_fused_drawing(dots);
+        else
+            ppu_quiet = ppu_try_advance_compat_fused_drawing(dots);
+    }
     const unsigned apu_prefix = [&] {
         if constexpr (DoubleSpeed) return apu_cgb_double_quiet_prefix(dots);
         else return apu_try_advance_quiet_clocks<true>(dots);
@@ -163,7 +168,7 @@ GOODBOY_NOINLINE uint8_t cgb_advance_unaligned_quiet_window(uint8_t clocks, Ppu 
     const auto cpu = cgb_clock.cpu_edges;
     const auto dot = cgb_clock.dot_edges;
     const auto divider = timer_internal_sysclk;
-    const bool ppu_quiet = ppu_try_advance_cgb_quiet_clocks(uint8_t(dots));
+    bool ppu_quiet = ppu_try_advance_cgb_quiet_clocks(uint8_t(dots));
     const unsigned apu_prefix = cpu_shift ? apu_try_advance_quiet_clocks<true>(uint8_t(dots))
         : apu_cgb_double_quiet_prefix(uint8_t(dots));
     unsigned i = 0;

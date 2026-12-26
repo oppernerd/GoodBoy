@@ -4957,7 +4957,7 @@ static inline void ppu_advance_fused_drawing()
 // the fetcher observes master ticks, H/X and its own phase, not DIV,
 // CPU edges, total PPU clocks or the raster-dot count.
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
-static inline void ppu_advance_compat_nonempty(unsigned clocks)
+static inline void ppu_advance_cgb_nonempty(unsigned clocks)
 {
     const unsigned begin = ppu_fetcher_internal_clock;
     const unsigned live = begin < 6 ? std::min(clocks, 6u - begin) : 0;
@@ -4985,22 +4985,36 @@ static inline void ppu_advance_compat_nonempty(unsigned clocks)
 
 // A chunk is at most one tile long. The previous LCD samples and
 // the last two outgoing samples retain their own logical apertures.
-static inline void ppu_advance_compat_fused_chunk(unsigned clocks)
+template<bool Native, unsigned FixedClocks = 0>
+static inline void ppu_advance_cgb_fused_chunk(unsigned count)
 {
+    const unsigned clocks = FixedClocks ? FixedClocks : count;
     const unsigned cursor = ppu_pixel_fifo_cursor;
     const uint16_t screen = ppu_output_screen_index(ppu_lcd_registers->ly, ppu_shifter_pixel_x);
     const unsigned enables = (ppu_lcd_registers->control & 3) << 6;
-    ppu_sample_palette_output<true, true>();
     ppu_output_latch_data previous;
-    if (ppu_output_latch.take(previous))
-        ppu_resolve_palette_pixel<true, true>(previous);
+    if constexpr (Native)
+    {
+        // The two old LCD payloads may still contain OBJ evidence.
+        // Use the ordinary live native RGB555 mixer at both apertures.
+        if (lcd_palette_sample.take(previous))
+            ppu_resolve_cgb_pixel(previous);
+        if (ppu_output_latch.take(previous))
+            ppu_resolve_cgb_pixel(previous);
+    }
+    else
+    {
+        ppu_sample_palette_output<true, true>();
+        if (ppu_output_latch.take(previous))
+            ppu_resolve_palette_pixel<true, true>(previous);
+    }
 
     const unsigned initial = ppu_pixel_fifo_occupancy;
     if (initial >= clocks)
-        ppu_advance_compat_nonempty(clocks);
+        ppu_advance_cgb_nonempty(clocks);
     else
     {
-        if (initial) ppu_advance_compat_nonempty(initial);
+        if (initial) ppu_advance_cgb_nonempty(initial);
         cgb_clock.master_ticks += 2;
         ppu_fetcher_step_bg();
         assert(ppu_pixel_fifo_occupancy == 8);
@@ -5009,17 +5023,29 @@ static inline void ppu_advance_compat_fused_chunk(unsigned clocks)
         --ppu_pixel_fifo_occupancy;
         ppu_pixel_fifo_cursor = (ppu_pixel_fifo_cursor + 1) & 15;
         if (const unsigned remaining = clocks - initial - 1)
-            ppu_advance_compat_nonempty(remaining);
+            ppu_advance_cgb_nonempty(remaining);
     }
 
     // At most one refill, using disjoint ring slots; the retired
     // pixels remain available until both output latches are rebuilt.
     for (unsigned i = 0; i + 2 < clocks; ++i)
     {
-        const unsigned bg = (enables & 0x40) ? ppu_pixel_fifo[(cursor + i) & 15].color & 3 : 0;
-        const auto color = ppu_compat_shades[4 + bg];
-        frame_pixels[screen + i] = color.shade;
-        cgb_frame_pixels[screen + i] = color.rgb;
+        if constexpr (Native)
+        {
+            // The BG certificate excludes all OBJ payloads. LCDC.0
+            // only controls priority on native CGB; it does not blank
+            // the BG. The FIFO carries its original palette and color.
+            const uint8_t bg = ppu_pixel_fifo[(cursor + i) & 15].color;
+            frame_pixels[screen + i] = bg & 3;
+            cgb_frame_pixels[screen + i] = cgb_bg_palette.color(bg & 31);
+        }
+        else
+        {
+            const unsigned bg = (enables & 0x40) ? ppu_pixel_fifo[(cursor + i) & 15].color & 3 : 0;
+            const auto color = ppu_compat_shades[4 + bg];
+            frame_pixels[screen + i] = color.shade;
+            cgb_frame_pixels[screen + i] = color.rgb;
+        }
     }
     const uint8_t penultimate = ppu_pixel_fifo[(cursor + clocks - 2) & 15].color;
     const uint8_t final = ppu_pixel_fifo[(cursor + clocks - 1) & 15].color;
@@ -5030,9 +5056,11 @@ static inline void ppu_advance_compat_fused_chunk(unsigned clocks)
 }
 #endif
 
-// CGB compatibility retains the physical CGB fetch apertures and
+// Both CGB operating modes retain the physical fetch apertures and
 // the scheduler's original CPU/APU clocks; no DMG fetch shortcut.
-bool ppu_try_advance_compat_fused_drawing(uint8_t clocks)
+// The terminal certificate ends before native HDMA's x=159 request.
+template<bool Native>
+static bool ppu_try_advance_cgb_fused_drawing(uint8_t clocks, unsigned opening_phase)
 {
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
     if (clocks < 2 || !ppu_quiet_drawing ||
@@ -5048,17 +5076,46 @@ bool ppu_try_advance_compat_fused_drawing(uint8_t clocks)
         return false;
 
     const uint64_t master = cgb_clock.master_ticks;
+    // For an odd opening half-dot the first raster edge is one
+    // master tick away, rather than two. Seed the local transport
+    // at the preceding dot coordinate, then restore the scheduler.
+    if constexpr (Native)
+    {
+        assert(opening_phase == cgb_clock.dot_phase);
+        cgb_clock.master_ticks -= opening_phase;
+        cgb_clock.dot_phase = 0;
+    }
     // Once the first refill succeeds, six fetch phases fit into the
     // eight-pixel row. Later refills cannot stall under this certificate.
     unsigned remaining = clocks;
-    while (remaining > 8)
+    if constexpr (Native)
     {
-        const unsigned n = remaining == 9 ? 7 : 8;
-        ppu_advance_compat_fused_chunk(n);
-        remaining -= n;
+        // Double speed commonly advances exactly two PPU dots per
+        // CPU window. Resolve the two old LCD payloads and reconstruct
+        // the trailing pair without a dynamic interior-pixel loop.
+        if (remaining == 2)
+        {
+            ppu_advance_cgb_fused_chunk<true, 2>(2);
+            remaining = 0;
+        }
+        else if (remaining == 4)
+        {
+            ppu_advance_cgb_fused_chunk<true, 4>(4);
+            remaining = 0;
+        }
     }
-    ppu_advance_compat_fused_chunk(remaining);
+    if (remaining)
+    {
+        while (remaining > 8)
+        {
+            const unsigned n = remaining == 9 ? 7 : 8;
+            ppu_advance_cgb_fused_chunk<Native>(n);
+            remaining -= n;
+        }
+        ppu_advance_cgb_fused_chunk<Native>(remaining);
+    }
     cgb_clock.master_ticks = master;
+    if constexpr (Native) cgb_clock.dot_phase = uint8_t(opening_phase);
     ppu_scanline_dot += clocks;
     ppu_total_clocks += clocks;
     ppu_horizontal.terminal_decode_edge.clear();
@@ -5074,6 +5131,17 @@ bool ppu_try_advance_compat_fused_drawing(uint8_t clocks)
 #else
     return false;
 #endif
+}
+
+
+bool ppu_try_advance_compat_fused_drawing(uint8_t clocks)
+{
+    return ppu_try_advance_cgb_fused_drawing<false>(clocks, 0);
+}
+
+bool ppu_try_advance_native_fused_drawing(uint8_t clocks, unsigned opening_phase)
+{
+    return ppu_try_advance_cgb_fused_drawing<true>(clocks, opening_phase);
 }
 
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE

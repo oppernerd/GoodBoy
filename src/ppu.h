@@ -86,6 +86,7 @@ void ppu_reset();
 void ppu_advance_clocks();
 void ppu_advance_compat_clocks();
 bool ppu_try_advance_compat_fused_drawing(uint8_t clocks);
+bool ppu_try_advance_native_fused_drawing(uint8_t clocks, unsigned opening_phase = 0);
 // False leaves all state untouched; true advances an entire quiet span.
 bool ppu_try_advance_quiet_clocks(uint8_t clocks);
 // CGB bulk PPU spans exclude the DMG fused drawing path.
