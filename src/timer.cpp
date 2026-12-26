@@ -176,7 +176,7 @@ void timer_advance_clocks()
 
 void timer_on_div_write(const uint8_t _value)
 {
-    if (hardware_cgb_late_square_reload()) apu_on_cgb_div_write();
+    if (hardware_is_cgb()) apu_on_cgb_div_write();
 	(void)_value;
 	const uint16_t prev_sysclk = timer_internal_sysclk;
 	// Reset the physical divider stages, not the oscillator phase.

@@ -1384,10 +1384,11 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_raw_sample()
     apu_tick_raw_sample_model<true>();
 }
 
-// Late CGB DIV writes can defer an already-running square clock by
+// CGB DIV writes can defer an already-running square clock by
 // half its local period. Materialize the old interval before changing
 // its terminal edge; no extra per-dot scheduling or mixer path is needed.
-// The two-dot model is constrained by the revision-specific PCM tests.
+// The two-dot delay is shared across CGB revisions; revision-specific
+// PCM readout remains independent of this clock event.
 void apu_on_cgb_div_write()
 {
     if (!APU_POWER_STATUS || (!sq1_clock_enabled && !sq2_clock_enabled)) return;
@@ -2532,9 +2533,9 @@ static void apu_restart_sq1()
     if constexpr (Cgb)
     {
         // A DIV write can shift the live square clock by half a local
-        // period on late CGB silicon. An unchanged acquired frequency
+        // period on CGB silicon. An unchanged acquired frequency
         // bank retains that alignment at a normal-speed retrigger.
-        if (hardware_cgb_late_square_reload() && !cgb_clock.double_speed &&
+        if (!cgb_clock.double_speed &&
             sq1_clock_enabled && cgb_sq1_reload.period == 4 * (2048 - SQ1_FREQUENCY) &&
             (sq1_freq_counter & 3) == 1)
             restart_offset += 2;
@@ -2975,16 +2976,13 @@ void apu_write(uint16_t addr, uint8_t value)
 	if (addr == 0xFF10)
 	{
 		sweep_clock_pending = true;
-		// On DMG and CGB-0 through C, CENU opens NR10 while the data
-		// bus is still precharged high. ARYL asserts before D3 arrives,
-		// so the held adder operands see an additional carry-in.
-		// On D/E, the overflow aperture instead retains the old negate
-		// input. A positive sum of $7FF must not overflow merely because
-		// a positive NR10 write takes place. Keep the existing shift-clock
-		// transition and resolve the carry at the write boundary.
-		const bool late_cgb = current_hardware_model == hardware_model::cgb_d ||
-			current_hardware_model == hardware_model::cgb_e;
-		const bool carry_with_precharge = sweep_adder_sum(!late_cgb || SQ1_SWEEP_NEGATE) > 0x7FF;
+		// DMG CENU opens NR10 while the bus is precharged high; the
+		// held adder operands see a carry-in. The CGB model
+		// instead retains the previous negate input during
+		// the overflow aperture. A settled positive sum of $7FF does
+		// not overflow solely because another positive write occurs.
+		// Keep the DMG and the CGB shifter clock transitions intact.
+		const bool carry_with_precharge = sweep_adder_sum(!hardware_is_cgb() || SQ1_SWEEP_NEGATE) > 0x7FF;
 		apu_drive_sweep_shifter(7);
 		audio_registers->nr1[0] = value;
 		if (!SQ1_SWEEP_PERIOD)
