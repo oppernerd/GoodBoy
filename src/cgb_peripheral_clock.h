@@ -178,7 +178,7 @@ inline uint8_t cgb_advance_quiet_window(uint8_t clocks, Ppu ppu, AfterDot after_
 }
 
 template<typename Ppu, typename AfterDot>
-GOODBOY_NOINLINE uint8_t cgb_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterDot after_dot)
+inline uint8_t cgb_peripheral_window_body(bool active, uint8_t clocks, Ppu ppu, AfterDot after_dot)
 {
     if (cgb_cpu_window_quiet(active, clocks))
         return cgb_advance_quiet_window(clocks, ppu, after_dot);
@@ -191,6 +191,26 @@ GOODBOY_NOINLINE uint8_t cgb_peripheral_window(bool active, uint8_t clocks, Ppu 
     }
     assert(dots <= 255);
     return uint8_t(dots);
+}
+
+template<typename Ppu, typename AfterDot>
+GOODBOY_NOINLINE uint8_t cgb_peripheral_window(bool active, uint8_t clocks, Ppu ppu, AfterDot after_dot)
+{
+    return cgb_peripheral_window_body(active, clocks, ppu, after_dot);
+}
+
+// Retire accounting at exactly the old completed-window boundary.
+// Separating the DMG dispatcher lets the caller tail-call this entry.
+template<typename Ppu, typename Account>
+GOODBOY_NOINLINE void cgb_peripheral_window_accounted(bool active, uint8_t clocks, Ppu ppu, Account account)
+{
+    account(cgb_peripheral_window_body(active, clocks, ppu, []() {}), active);
+}
+
+template<typename Ppu, typename Observe, typename Account>
+GOODBOY_NOINLINE void cgb_peripheral_tick_accounted(bool active, Ppu ppu, Observe observe, Account account)
+{
+    account(cgb_peripheral_tick(active, ppu, observe), active);
 }
 
 // Dispatch only at existing CPU windows, not on each DMG peripheral edge.

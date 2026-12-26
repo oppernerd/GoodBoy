@@ -815,62 +815,66 @@ void core_on_frame()
     core_frame_pacer.frame_released(host_frame_pacer::clock::now());
 }
 
-static void core_account_clocks(const uint8_t clocks, bool active)
+static GOODBOY_NOINLINE void core_account_frame_boundary()
 {
-    if (active)
-    {
-#if CORE_TIMING_DEBUG
-		static uint32_t debug_clock_counter = 0;
-
-		debug_clock_counter += clocks;
-
-		if (debug_clock_counter >= 4194304)
-		{
-			debug_clock_counter -= 4194304;
-			timing_debug_report();
-		}
-#endif
-	}
-
-	frame_clock_counter += clocks;
-
-	if (frame_clock_counter >= host_frame_pacer::clocks_per_frame)
-	{
-		if (core_cartridge_has_rtc)
-			rtc_frame_boundary(host_frame_pacer::clocks_per_frame);
-		frame_clock_counter -= host_frame_pacer::clocks_per_frame;
-		core_on_frame();
-	}
+    if (core_cartridge_has_rtc)
+        rtc_frame_boundary(host_frame_pacer::clocks_per_frame);
+    frame_clock_counter -= host_frame_pacer::clocks_per_frame;
+    core_on_frame();
 }
 
-template<typename Observe>
-static void core_advance_cpu_clocks_impl(const uint8_t clocks, Observe observe)
+static inline void core_account_clocks(const uint8_t clocks, bool active)
+{
+#if CORE_TIMING_DEBUG
+    if (active)
+    {
+        timing_debug.master_clocks += clocks;
+        static uint32_t debug_clock_counter = 0;
+        debug_clock_counter += clocks;
+        if (debug_clock_counter >= 4194304)
+        {
+            debug_clock_counter -= 4194304;
+            timing_debug_report();
+        }
+    }
+#endif
+    frame_clock_counter += clocks;
+    if (frame_clock_counter >= host_frame_pacer::clocks_per_frame) [[unlikely]]
+        core_account_frame_boundary();
+}
+
+static GOODBOY_NOINLINE void core_advance_dmg_clocks(uint8_t clocks)
 {
     const bool active = cpu_halt_count != 2;
-    unsigned dots = 0;
-    for (unsigned c = 0; c < clocks; ++c)
-        dots += model_peripheral_tick(active, ppu_advance_clocks, observe);
-#if CORE_TIMING_DEBUG
-    if (active) timing_debug.master_clocks += dots;
-#endif
-    core_account_clocks(uint8_t(dots), active);
+    clock_peripheral_window(active, clocks, ppu_advance_clocks, [](){});
+    core_account_clocks(clocks, active);
 }
 
 void core_advance_cpu_clocks(const uint8_t clocks)
 {
+    if (hardware_is_cgb()) [[unlikely]]
+        return cgb_peripheral_window_accounted(cpu_halt_count != 2, clocks,
+            ppu_advance_clocks, [](uint8_t dots, bool active) { core_account_clocks(dots, active); });
+    return core_advance_dmg_clocks(clocks);
+}
+
+static GOODBOY_NOINLINE void core_advance_dmg_clock_phased(clock_phase_action action, void* context)
+{
     const bool active = cpu_halt_count != 2;
-    const auto dots = model_peripheral_window(active, clocks, ppu_advance_clocks, [](){});
-#if CORE_TIMING_DEBUG
-    if (active) timing_debug.master_clocks += dots;
-#endif
-    core_account_clocks(dots, active);
+    clock_peripheral_tick(active, timer_advance_clocks, ppu_advance_clocks, apu_clock_tick,
+        dma_advance_clocks, serial_advance_clocks,
+        [](){ if (link_bgb_connected) link_bgb_tick(); },
+        [=](clock_phase phase) { action(context, phase); });
+    core_account_clocks(1, active);
 }
 
 void core_advance_cpu_clock_phased(clock_phase_action action, void* context)
 {
-    core_advance_cpu_clocks_impl(1, [=](clock_phase phase) {
-        action(context, phase);
-    });
+    if (hardware_is_cgb()) [[unlikely]]
+        return cgb_peripheral_tick_accounted(cpu_halt_count != 2, ppu_advance_clocks,
+            [=](clock_phase phase) { action(context, phase); },
+            [](uint8_t dots, bool active) { core_account_clocks(dots, active); });
+    return core_advance_dmg_clock_phased(action, context);
 }
 
 bool core_init_gfx_contexts()

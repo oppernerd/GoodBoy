@@ -2207,6 +2207,22 @@ uint16_t ppu_halt_quiet_dots()
 #if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
     if (!ppu_quiet_drawing)
         return ppu_quiet_span.remaining(ppu_scanline_dot);
+    if (hardware_is_cgb() && !dmg_modes.stop_mode3 &&
+        !ppu_pending_window_shift.pending() && !ppu_horizontal.write_aperture_edge)
+    {
+        // This is a HALT-wake certificate, not a rendering fast path.
+        // Keep every real fetch, pixel and DMA dot. The earliest terminal
+        // STAT source is WX=A6 / startup WODU at x=158; XANO can pulse at
+        // H=167, and HDMA requests at x=159. A deferred window retirement
+        // can add a second H/pixel step on one dot. Stop strictly before
+        // any of those apertures, even if every dot retires two pixels.
+        const int room_x = 157 - ppu_shifter_pixel_x;
+        const int room_h = 166 - int(ppu_horizontal.count);
+        const int room = std::min(room_x, room_h);
+        if (room >= 2)
+            return std::min<unsigned>(ppu_quiet_span.remaining(ppu_scanline_dot),
+                unsigned(room) / 2);
+    }
 #endif
     return 0;
 }
