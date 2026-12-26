@@ -659,22 +659,20 @@ be silently substituted for the original test suite.
 
 ### Scope and configuration
 
-The core results below were rechecked on 26 December 2026 on the
-locally audited source snapshot after the revision-specific LCD, OAM
-DMA/read, timer, post-boot RAM and CGB compatibility-colorization
-investigations. A subsequent targeted boot-firmware audit of this
-unchanged source snapshot examined first cartridge I/O reads and
-the 13 CGB-0 APU reference differences. A second targeted audit
-re-executed the ten early-CGB WRAM DMA contention ROMs and generated
-phase and exhaustive byte-pair probes on the same core revision.
-Neither audit repeated the full regression matrix or changed production
-code or reference expectations. This is not an asserted upstream commit.
-The headless Release build uses GCC and C++20 with production CPU, scheduler,
-memory, PPU, APU, DMA, serial and RTC modules. Headless adapters
-capture output without an actual SDL window or audio device. Instrumented
-and counterfactual builds are used only for diagnostics. Earlier RTC
-page, serial/network and infrared integration checks are recorded
-separately.
+The current core results were rechecked on 26 December 2026 after
+the CGB square-clock DIV-write, CH1 retrigger and NR10 sweep-overflow
+corrections, following the earlier LCD, DMA, timer, post-boot and
+compatibility-colorization work. The complete 36-table regression
+matrix was rerun on freshly compiled production core sources. The
+previous original-firmware and early-CGB WRAM DMA contention audits
+remain separate evidence, not additional passes. This is a locally
+audited source snapshot, not an asserted upstream commit.
+The headless Release build uses GCC and C++20 with production CPU,
+scheduler, memory, PPU, APU, DMA, serial and RTC modules. Headless
+adapters capture output without an actual SDL window or audio device.
+Instrumented and counterfactual builds are used only for diagnostics.
+Earlier RTC page, serial/network and infrared integration checks are
+recorded separately.
 
 Inputs: the previously audited ROM snapshots and source rebuilds,
 rather than an assumed byte-identical download of every suite from
@@ -723,9 +721,12 @@ The broad DMG regression consists of **2,567 ROM executions**: 1,873
 Gambatte, 513 GBMicrotest, 94 Mooneye, 44 Blargg, 24 Mealybug, 14 AGE
 and five SameSuite. Results are 2,532 passes, 30 manual entries, two
 GBMicrotest oracle disagreements, one incomplete Blargg case and two
-AGE reference mismatches. Every recorded verdict, framebuffer hash,
-CPU/memory/timer state comparison and PCM comparison retains the
-preceding post-boot RAM revision's result. The earlier pre-CGB reference
+AGE reference mismatches. The latest full regression reproduces the
+recorded verdicts, framebuffer and CPU/memory/timer state comparison
+results and PCM comparison results. A separate direct paired run of
+the combined experimental APU correction against the preceding
+accepted build also matched the state/PCM signatures and framebuffers in all 2,567
+cases. The earlier pre-CGB reference
 comparisons retain the intentional post-boot state/analog differences
 documented above. The 95 Wilbertpol tests and dmg-acid2 were rerun
 separately. The three earlier RTC page checks are also additional
@@ -945,8 +946,8 @@ are not added to the 3,020-case per-model numeric denominator.
 | Gambatte audio activity (raw CGB-04C) | 86/95 | 95/95 | 95/95 | 95/95 | 74/95 | 74/95 |
 | Gambatte speed-switch audio subset (overlaps above) | 36/36 | 36/36 | 36/36 | 36/36 | 18/36 | 18/36 |
 | Blargg CGB sound singles | 11/12 | 11/12 | 11/12 | 12/12 | 12/12 | 12/12 |
-| SameSuite APU (raw 70-ROM comparison) | 43/70 | 57/70 | 43/70 | 39/70 | 57/70 | 57/70 |
-| SameSuite APU (explicit revision suffix filter) | 43/67 | 53/63 | 43/67 | 39/63 | 57/63 | 57/63 |
+| SameSuite APU (raw 70-ROM comparison) | 46/70 | 63/70 | 46/70 | 42/70 | 63/70 | 63/70 |
+| SameSuite APU (explicit revision suffix filter) | 46/67 | 59/63 | 46/67 | 42/63 | 63/63 | 63/63 |
 
 For the Gambatte audio activity tests, compare whether audio is
 changing or constant during the final emulated frame, not whether an
@@ -973,7 +974,10 @@ and that NRx2 glitches differ between models. Consequently, even
 the suffix-filtered denominator is **not** a model-specific
 hardware-accuracy percentage. Keep original outcomes, trace
 revision differences and compare with physical hardware where
-possible. CGB-D/E also have remaining generic SameSuite mismatches.
+possible. In the current run CGB-D/E pass every one of the 63
+suffix-eligible ROMs; their seven raw failures on each model belong
+to explicitly different revision suffixes. The early-model generic
+test differences are not automatically explained by the suffix filter.
 
 #### CH1 duty timing regression coverage
 
@@ -1003,12 +1007,12 @@ configurations on the other five CGB revisions were also re-executed
 against the experimental results. These generated tests are
 differential regressions, not new physical hardware captures.
 
-The integrated correction retained all 1,278 recorded Gambatte audio,
+The earlier CH1 duty correction retained all 1,278 recorded Gambatte audio,
 speed-switch, SameSuite and Blargg CGB sound results across six models.
 For the 786 Gambatte audio and speed-switch configurations, a separate
 paired execution also matched every recorded state field, PCM hash and
-partial-sample signature against the pre-correction build. The full
-28-table regression matched **31,300/31,300** configurations; the
+partial-sample signature against the pre-correction build. That earlier
+full 28-table regression matched **31,300/31,300** configurations; the
 3,430 supplemental configurations and 95 Wilbertpol DMG cases matched
 as well. All 2,567 general DMG comparisons retained their verdicts,
 framebuffer hashes and state/PCM signatures.
@@ -1030,6 +1034,98 @@ subset, not 18 additional failures. Remaining hardware-revision
 waveform/PCM differences need matching silicon evidence; these scores
 are not physical accuracy percentages. No expectation was changed to
 obtain a pass.
+
+#### DIV-write square timing and NR10 sweep overflow
+
+The six generic failures previously seen on both CGB-D and CGB-E
+were first corrected by modeling ordinary DIV-write clock deferral
+and retained normal-speed CH1 retrigger alignment on D/E, with the
+existing late CGB sweep aperture. The subsequent shared correction
+applies these events to every CGB revision without merging their
+distinct PCM and envelope behavior:
+
+- An ordinary DIV register write during active square-channel
+  clocking materializes the pending APU quiet interval, invalidates
+  the relevant quiet certificate and defers the active CH1/CH2
+  terminal counters by two APU dots. This is separate from the
+  speed-switch divider reset and requires no added per-dot polling.
+- On a normal-speed CH1 retrigger, an unchanged acquired frequency
+  period retains the two-dot alignment when the live counter is at
+  the corresponding modulo-four phase. The existing double-speed
+  reload and frequency-bank paths remain in place.
+- During the NR10 write overflow aperture, the CGB adder uses the
+  previous negate input rather than the DMG precharge-high carry.
+  An already settled positive sum of 0x7FF does not overflow merely
+  because another positive write occurs. The shifter transitions and
+  the DMG precharge path are retained.
+- The PCM rise mask remains enabled on CGB-0/B/C, not A/D/E.
+  The early CGB envelope-write path and distinct D/E envelope-write
+  path remain intact. These are separate from the shared clock event.
+
+The following progression uses the unchanged 70-ROM set on every
+model. The first column is the preceding fully documented
+post-contention snapshot; the intermediate column is the accepted
+D/E-specific correction; the last column is the current shared
+correction.
+
+| Model | Earlier snapshot | D/E correction | Current |
+| --- | ---: | ---: | ---: |
+| CGB-0 | 43/70 | 43/70 | 46/70 |
+| CGB-A | 57/70 | 57/70 | 63/70 |
+| CGB-B | 43/70 | 43/70 | 46/70 |
+| CGB-C | 39/70 | 39/70 | 42/70 |
+| CGB-D | 57/70 | 63/70 | 63/70 |
+| CGB-E | 57/70 | 63/70 | 63/70 |
+| **Total raw** | **296/420** | **308/420** | **323/420** |
+
+The six formerly failing generic cases are
+`channel_1_stop_div`, `channel_2_stop_div`, `channel_1_sweep`,
+`channel_1_sweep_restart`, `channel_1_volume_div` and
+`channel_2_volume_div`. All six pass on CGB-A/D/E, while CGB-0/B/C
+retain the PCM-mask-dependent single-byte sweep-restart difference.
+The final correction yields 15 additional passes and 274 additional
+matching readback bytes over the immediate accepted build
+(24,609 to 24,883 of 29,034 bytes), with no test losing a pass.
+All 420 official-build readback/verdict comparisons reproduce the
+combined experimental results.
+
+A targeted counterfactual removed the PCM rise mask on CGB-0/B/C:
+
+| Per applicable model | Correct revision mask | Mask removed |
+| --- | ---: | ---: |
+| `channel_1_sweep_restart` | 143/144 | 144/144 |
+| `channel_1_freq_change_timing-cgb0BC` | 16/16 | 14/16 |
+
+Removing the mask would trade a specifically revision-labelled pass
+for a generic sweep test pass. The original expectations and raw
+failures are retained. Across the six targeted cases, each of
+0/B/C matches 495/496 bytes; A/D/E match all 496/496 bytes on
+each model.
+
+The comparison against the audited Gambatte build, using the same
+CGB-C test selection, gives 34/70 raw SameSuite passes. It fails all
+six targeted ROMs (377/496 combined readback bytes), so its generic
+test outcomes are not a sufficient oracle for these corrections.
+In the separate 288-case CGB-C sweep probe, the changed overflow
+aperture improves exact agreement with Gambatte from 252/288 to
+273/288 but reduces agreement with SameBoy from 288/288 to 267/288.
+The 72-case sweep probe on each of 0/A/B matches SameBoy in 69/72
+rather than the former 72/72. Other square-phase probes also retain
+disagreements, including eight new differences against SameBoy on
+each of 0/B/C. These are emulator comparisons, not physical hardware
+measurements. The new timing model is constrained by the test ROMs
+and retains the tested revision-specific paths; the exact circuitry
+remains a target for silicon measurements.
+
+The last correction's full numeric, image, audio and DMG regression
+was re-executed without new failures (see
+[regression comparison and interpretation](#regression-comparison-and-interpretation)).
+All 786 paired PCM/state comparisons are exact. A preceding
+game/demo experiment also matched the accepted build in all 14
+paired CGB-A/C workload runs (including compatibility mode), but
+these particular executions performed no ordinary DIV writes.
+They are an additional differential smoke check, not validation of
+every write-sensitive game or an additional formal suite score.
 
 ### Remaining CGB follow-up
 
@@ -1418,11 +1514,17 @@ retained.
 - **SameSuite:** explicit revision suffixes are filtered only in
   the separate reported row. Generic PCM, envelope, sweep and
   volume tests can still encode revision-dependent behavior. Early
-  CGB PCM readout glitches and NRx2 write differences are known;
-  the six remaining generic late-model failures involve CH1/CH2
-  STOP DIV, CH1 sweep/sweep restart and CH1/CH2 volume DIV.
-  Treat them as candidates for new silicon measurements, not as
-  a reason to alter already constrained behavior.
+  CGB PCM readout glitches and NRx2 write differences are known.
+  The six formerly failing generic late-model cases now pass on D/E;
+  their raw remaining seven cases per model have other-revision
+  suffixes. CGB-0/B/C retain the 143/144-byte generic CH1 sweep restart
+  discrepancy because removing the PCM mask breaks their explicitly
+  model-labelled frequency-change checks. See
+  [DIV-write square timing and NR10 sweep overflow](#div-write-square-timing-and-nr10-sweep-overflow)
+  for counterfactuals and remaining emulator disagreements.
+  Other generic early-model differences still need matching silicon
+  evidence; do not alter constrained behavior solely to match a
+  shared oracle.
 - **Blargg 03-trigger:** the early-length counterfactual above
   shows why passing a shared expectation at the cost of matching
   early-model length tests would be a regression.
@@ -1442,30 +1544,41 @@ not a count of established emulator defects.
 
 ### Regression comparison and interpretation
 
-| Regression selection | Outcomes retained |
-| --- | ---: |
-| Established 28-table regression (includes 15,330 CGB numeric and 2,567 DMG executions) | 31,300/31,300 |
-| Supplemental numeric, Mooneye, AGE and acid-image configurations | 3,430/3,430 |
-| Wilbertpol DMG tests | 95/95 |
-| Separate paired PCM/state comparisons | 786/786 |
-| Paired clock-domain/frame comparisons | 309/309 |
-| Long-running CGB stress comparisons | 54/54 |
-| **Established regression subtotal** | **35,974/35,974** |
-| DMG-0 Mooneye checks | 93/93 |
-| DMG-C shared-path comparisons | 760/760 |
-| DMG-C shared boot and AGE comparisons | 18/18 |
-| **Total comparisons (including overlapping selections)** | **36,845/36,845** |
+| Regression selection | Configurations | Unchanged comparisons | Accounted-for APU changes |
+| --- | ---: | ---: | ---: |
+| Established 28-table regression (includes 15,330 CGB numeric and 2,567 DMG executions) | 31,300 | 31,270 | 30 |
+| Supplemental numeric, Mooneye, AGE and acid-image configurations | 3,430 | 3,430 | 0 |
+| Wilbertpol DMG tests | 95 | 95 | 0 |
+| Separate paired PCM/state comparisons | 786 | 786 | 0 |
+| Paired clock-domain/frame comparisons | 309 | 309 | 0 |
+| Long-running CGB stress comparisons | 54 | 54 | 0 |
+| **Established regression subtotal** | **35,974** | **35,944** | **30** |
+| Additional DMG-0 Mooneye comparisons | 93 | 93 | 0 |
+| Additional DMG-C shared-path comparisons | 760 | 760 | 0 |
+| DMG-C shared boot and AGE comparisons | 18 | 18 | 0 |
+| **Total (including overlapping selections)** | **36,845** | **36,815** | **30** |
 
-The compatibility-colorization revision re-executes the full established
-matrix and the three revision-specific selections against the preceding
-post-boot RAM revision. All scored results and the existing normalized
-shade and native RGB comparisons match. All 786 paired PCM/state
-comparisons and all 54 long-running CGB stress comparisons are exact.
-Of the 309 paired clock-domain comparisons, 297 match entirely and
-12 (two DMG-header probes on all six CGB models) intentionally change
-only the RGB555 framebuffer hash. CPU state, memory, clock-domain
-counts, grayscale output and PCM remain identical. No guest timing
-correction, oracle change or new CGB drawing fast path was needed.
+The current shared CGB APU correction re-executes all 36 established
+regression tables. Relative to the last fully recorded
+compatibility-colorization matrix, 36,815 comparisons retain their
+results and 30 SameSuite rows have accounted-for changes: 27
+fail-to-pass transitions (12 in the earlier D/E correction and
+15 in the shared correction), plus three still-failing
+sweep-restart rows on CGB-0/B/C with changed completion clocks.
+No unexpected regression occurs. The direct 420-case comparison
+against the immediate accepted build confirms 308/420 to 323/420
+with 274 additional matching readback bytes and no pass-to-fail
+transitions. The raw reference scores remain separate from this
+stability count.
+
+All 786 paired PCM/state comparisons, 309 paired clock-domain/frame
+comparisons and 54 long-running CGB stress comparisons are exact
+against the immediate preceding accepted build. The earlier
+compatibility-colorization change intentionally changed the RGB
+output of 12 of the 309 paired clock-domain cases and left the
+grayscale output, CPU/memory/clock-domain counts and PCM identical.
+Those historical intended color differences are not new changes
+in this revision.
 
 The earlier post-boot APU revision intentionally changed PCM hashes
 through the settled analog initialization. The subsequent HRAM/WRAM
@@ -1483,10 +1596,11 @@ The subsequent DMA audit adds 30 matching early-revision numeric
 comparisons and ten CGB-C controls, 360 exact paired phase comparisons
 and 16 matching exhaustive byte-pair diagnostic signatures. These
 are separate from the established regression count and the unchanged
-raw CGB-04C oracle scores. A Linux Release build with SDL3 3.4.0 also
-succeeded and a compatibility-mode ROM ran under SDL's dummy video/audio drivers until the four-second
-smoke-test timeout. Real host devices and the prior network integration
-tests were not exercised in this headless run.
+raw CGB-04C oracle scores. The current Linux Release build with
+SDL3 3.4.0 succeeded and launched a compatibility-mode diagnostic
+ROM under SDL's dummy video/audio drivers in a three-second smoke
+run. Real host devices and the prior network integration tests
+were not exercised in this headless run.
 
 The aggregate includes overlapping configurations and known mismatches;
 it is a regression-stability count, not unique passing ROMs or proof
