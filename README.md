@@ -13,8 +13,8 @@ GoodBoy targets the original monochrome Game Boy and all six CPU-CGB
 revisions (0, A, B, C, D and E). DMG-CPU B is the default monochrome
 model and CGB-C is the default Color model. DMG-0/A/B/C are selectable
 physical revisions. DMG-0 has a distinct launch-firmware post-boot
-state; DMG-A/B/C share the established DMG-B timing and initialization
-until other hardware differences are verified. Support
+state; DMG-A/B/C share the established DMG initialization. DMG-C also
+has revision-selected OAM overlap and first-pixel palette behavior. Support
 includes native Color mode and the CGB's monochrome compatibility mode. The physical hardware revision and the cartridge's
 operating mode are separate choices.
 
@@ -317,9 +317,11 @@ Examples:
 For a dual-mode cartridge, `-model dmg` selects genuine DMG emulation
 on DMG-B. Use `dmg-0`, `dmg-a`, `dmg-b` or `dmg-c` to select a physical
 DMG revision explicitly. The `dmg` alias is identical to `dmg-b`.
+DMG-C includes revision-selected OAM overlap and first-pixel BGP timing (14/14 matching AGE tests).
 DMG-0 starts with its own CPU, divider, VBlank, logo and APU boot
-projection. The DMG timing core remains shared; DMG-A and DMG-C do
-not yet model independently verified revision-specific circuitry.
+projection. The DMG timing core remains shared. DMG-C behavior is
+constrained by its hardware test references; DMG-A otherwise retains
+the established DMG timing path.
 The two compatibility overrides retain CGB hardware but disable native
 CGB operation. `force` preserves the usual CGB boot identity (`A=0x11`);
 `dmg` sets the cartridge-entry accumulator to `0x01` so software that

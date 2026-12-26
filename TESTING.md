@@ -4,8 +4,9 @@ GoodBoy targets the original monochrome Game Boy (**DMG-CPU 0, A, B and C**)
 and the Game Boy Color (**CPU-CGB 0, A, B, C, D and E**), with DMG-B and
 CGB-C as the respective defaults. DMG-0 uses a separate launch-firmware
 handoff derived from boot ROM replay and hardware-specific tests;
-all four revisions share the established DMG timing core. DMG-A/C
-circuit-specific deviations are not yet independently modeled.
+all four revisions share the established DMG timing core. DMG-C adds
+revision-specific OAM overlap and first-pixel BGP behavior constrained
+by AGE hardware results. DMG-A otherwise retains the shared timing path.
 The aim is to reproduce hardware behavior, not merely to match another
 emulator or obtain a higher test count. Native CGB and
 CGB monochrome compatibility mode are distinct execution modes.
@@ -91,12 +92,42 @@ Initial DMG revision probes (not a complete separate revision suite):
 | --- | --- | --- |
 | DMG-0 | Mooneye `boot_div-dmg0`, `boot_hwio-dmg0`, `boot_regs-dmg0` | **3/3**; distinct launch-firmware handoff |
 | DMG-A/B/C | Four Mooneye DMG-ABC boot DIV, HWIO, registers and serial startup alignment tests | 4/4 on each |
-| DMG-C | AGE register tests | 10/11; `oam-write-dmgC` remains different |
-| DMG-C | AGE visual tests | 2/3; `m3-bg-bgp` remains different |
+| DMG-C | AGE register tests | **11/11** |
+| DMG-C | AGE visual tests | **3/3** |
 
 With DMG-0 selected, all 93 selected Mooneye configurations passed
 (3 explicitly tagged DMG-0 tests and 90 shared DMG-path probes). This
 is not an independent hardware claim for every shared timing test.
+
+### DMG-C AGE timing
+
+The two mismatches against DMG-C hardware references are now corrected
+when `-model dmg-c` is selected. All 14 matching AGE cases pass.
+The four DMG-ABC boot cases also remain unchanged. An additional 760
+DMG-C executions (513 GBMicrotest, 94 Mooneye, 85 Gambatte, 44 Blargg,
+24 Mealybug) match the recorded shared-core baseline exactly, including
+frame, state and PCM signatures. These are compatibility cross-checks,
+not 760 separately measured DMG-C silicon references.
+
+* `oam-write-dmgC`: the original core differed in four of the 480
+  measured bytes, all in the same OAM byte at a CPU-to-parser handoff
+  (SCX 0 through 3). The DMG-B netlist reproduced all eight FE01 values in
+  reduced probes (`81 81 81 81 00 00 00 00`). A fully initialized
+  SCX2 probe also matched the complete twelve-byte DMG-B row. The DMG-C projection retains earlier columns of the
+  non-addressed SRAM bank during the overlapping row transfer; this is
+  inferred from ROM results, not measured on a DMG-C netlist.
+* `m3-bg-bgp`: only pixel (0,9) and (0,21) differed. A reduced DMG-B
+  netlist probe reads black on the first ST pixel in both relevant
+  apertures. The DMG-C reference is white. In the DMG-C path the first
+  ST sample observes live BGP rather than the transient OR decode.
+  The remaining pixels, OBJ palette path and DMG-B behavior are retained.
+
+Neither the DMG-B netlist nor Gambatte is independently a DMG-C silicon
+model. The DMG-C corrections reproduce the available DMG-C hardware
+references; they should not be read as a complete description of changes
+across every physical DMG-C chip or SRAM delay condition. The standard
+DMG-B broad-test results below intentionally retain the two cross-revision
+AGE mismatches.
 
 ### DMG-0 post-boot verification
 

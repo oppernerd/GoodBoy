@@ -1118,8 +1118,13 @@ static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
         // Preserve the live register and transient selection on the cold path.
         const uint16_t addr = bank ? uint16_t(0xFF46 + bank) : 0;
         const uint8_t color = decoded & 3;
+        // The first ST sample on DMG-CPU C observes the live BGP
+        // value instead of the transient palette decode. The DMG-C
+        // AGE hardware image distinguishes this from the DMG-B netlist.
         const uint8_t palette = addr == 0 ? 0 :
-            (active_palette_transition.addr == addr ?
+            (active_palette_transition.addr == addr &&
+             !(addr == 0xFF47 && current_hardware_model == hardware_model::dmg_c &&
+               (pixel.screen_index & ppu_first_pixel_bit)) ?
                 active_palette_transition.bits : memory[addr]);
         shade = addr ? (palette >> (color * 2)) & 3 : 0;
     }
@@ -1915,6 +1920,19 @@ static void ppu_oam_complete_overlap(uint16_t addr, bool write, uint8_t value = 
     // the parser opens its word line; the retained bit lines survive.
     if (write)
         sram.precharge_wordlines();
+    if (write && cpu_row != 0 && current_hardware_model == hardware_model::dmg_c)
+    {
+        // DMG-C AGE measurements distinguish the two SRAM byte banks
+        // at the CPU-to-parser overlap. Model the earlier columns of
+        // the non-addressed bank as retaining the parser row's values.
+        // This is a hardware-image/ROM-constrained projection, not a
+        // DMG-C netlist: only the observed overlap is established.
+        const unsigned byte = addr & 7;
+        auto bits = sram.bit_lines.level();
+        for (unsigned col = (byte ^ 1) & 1; col < (byte & ~1u); col += 2)
+            bits.bytes[col] = memory[OBJECT_ATTRIBUTE_ADDRESS + col];
+        sram.bit_lines.sample(bits);
+    }
     sram.select_row(0);
     sram.precharge_wordlines();
     sram.precharge_bitlines();
