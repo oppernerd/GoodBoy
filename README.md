@@ -598,7 +598,7 @@ parts of the machine are actively working. For example:
 | --- | --- | --- |
 | CPU and scheduler | Advance ordinary clock windows in bulk; invoke the phased path only for interior observations. | Bus accesses, interrupt sampling and the order of peripheral events. |
 | Timer | Advance the divider across a certified quiet interval. | Divider edges, TIMA changes, reloads and interrupt requests. |
-| PPU | Retain settled LCD control state and use specialized fetcher/shifter paths; coalesce eligible non-drawing intervals. | OAM entry sampling, live pixel generation, palette sampling and LCD mode transitions. |
+| PPU | Retain settled LCD control state, coalesce eligible non-drawing intervals, and fuse certified BG drawing spans on DMG and CGB compatibility hardware. | OAM entry sampling, live pixel generation, palette sampling and LCD mode transitions. |
 | APU | Retain stable control state and coalesce short spans between relevant local events. | Wave and noise transitions, divider-driven events and every raw audio sample boundary. |
 | Memory bus | Reuse derived ROM and external RAM mappings. | Bank changes, RAM enables, RTC selection and hardware access restrictions. |
 | DMA and serial | Avoid unnecessary per-clock dispatch when the respective paths are inactive or quiet. | DMA ownership and transfers, serial clock edges, and scheduled link events. |
@@ -618,8 +618,14 @@ There is no need to choose a separate, less accurate emulation mode for
 ordinary games. The 48 kHz APU output includes the analytical
 high-pass stage and quiet control spans; the PPU also uses a
 refill-aware fused drawing path and cached palette/priority state.
-The detailed CGB scheduler retains model-specific phases rather than
-assuming every DMG bulk-advance opportunity is safe.
+CGB compatibility mode has its own extended, refill-aware fused
+drawing path. It operates on aligned, certified CPU/PPU quiet windows,
+preserving CGB master-clock map and bitplane fetch apertures, rather
+than borrowing the DMG timing shortcut. The compatibility palette
+resolver is specialized at the scheduler dispatch and uses a combined
+shade/RGB555 cache for settled palette inputs. Transient palette writes
+retain their original timing. Native CGB and physical DMG keep their
+existing execution paths.
 
 ### Measured performance
 
@@ -652,6 +658,18 @@ preserves the DMG scheduler, but CGB adds workload and has not been
 benchmarked here against competing CGB cores. Hardware and audio models
 differ between emulators; the ratios do not isolate the cost of the
 phase architecture alone.
+
+A 26 December 2026 self-comparison of seven commercial DMG games
+measured the official extended CGB compatibility renderer at 48 kHz,
+using the shared CGB-C/DMG-B hardware-core Release build. In a paired
+four-way comparison against the preceding compatibility scheduler,
+compatibility throughput relative to physical DMG was 84.1%
+before and 86.9% after the change. A separate, longer direct
+comparison measured 87.8% of DMG throughput (six 1,200-frame
+samples per game; geometric mean of per-game median paired ratios).
+All gameplay endpoint comparisons matched within each hardware model.
+These headless results exclude presentation/audio-device overhead and
+are subject to host timing variance.
 
 For performance testing, use Release builds, disable debug rendering
 and tracing, and measure representative gameplay rather than relying
@@ -1190,12 +1208,16 @@ Additional colorization-specific validation:
 | Physical DMG fused vs. scalar drawing (4 models × 9 probes) | **36/36** |
 
 The fused DMG path remains enabled and verified, with over 4.8 million
-fused drawing calls in the last selection. CGB retains its existing
-master-coordinate-dependent drawing apertures and scan/blanking quiet
-intervals. The current native Linux Release build with SDL3 3.4.0
-also compiled successfully; a compatibility-mode diagnostic ROM ran
-with SDL dummy video/audio backends. This does not constitute a real
-audio-device or display test.
+fused drawing calls in the historical selection. The official extended
+CGB compatibility fused path retains the physical CGB master-coordinate
+fetch apertures, scan/blanking quiet intervals and original transient
+palette behavior. All **25,148/25,148** regression comparisons against
+the immediately preceding compatibility-scheduler revision matched
+exactly. These are parity results, not a change to the hardware-oracle
+pass counts. The Linux Release build with SDL3 3.4.0 compiled and ran
+DMG, CGB compatibility and native CGB diagnostic ROMs using SDL dummy
+video/audio backends. This does not constitute a real audio-device or
+display test.
 
 #### Link and infrared verification
 

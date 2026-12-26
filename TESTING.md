@@ -257,14 +257,18 @@ disambiguators.
 
 The PPU initializes palette RAM from that same table, caches its
 three four-color banks, and maps the resolved BGP/OBP shade to RGB555
-at the existing LCD output aperture. The fused BG draw implementation
-also retains a compatibility RGB mapping, but the CGB scheduler still
-deliberately uses scalar drawing for its master-coordinate-dependent
-fetch apertures. Its scan/blanking quiet intervals are unchanged.
-Palette data stays locked in compatibility mode. The monochrome shade
-buffer remains available for timing tests, native CGB colors are
-unchanged, and physical DMG models never load or use the CGB
-title-selected palettes.
+at the existing LCD output aperture. Compatibility mode now has its
+own extended fused BG drawing path, distinct from physical DMG's
+fetch timing. Certified aligned quiet windows preserve CGB master-clock
+map/plane read apertures and FIFO/latch order; the fused path processes
+chunks of at most eight pixels, omitting only idle fetch phases.
+A combined shade/RGB555 cache is refreshed on BGP/OBP writes and the
+compatibility palette resolver is specialized at scheduler dispatch.
+Live palette transitions retain the original scalar resolver.
+Scan/blanking quiet intervals are unchanged. Palette data stays locked
+in compatibility mode. The monochrome shade buffer remains available
+for timing tests, native CGB colors are unchanged, and physical DMG
+models never load or use CGB title-selected palettes.
 
 | Exact RGB hardware-reference selection (compatibility mode) | Result |
 | --- | ---: |
@@ -286,9 +290,16 @@ this is not an exhaustive manual palette-selection test.
 A test-only fused-draw counter and scalar control build verify 36/36
 identical frames and final state across the four physical DMG models
 (three header choices × three scenes per model). The enabled run
-executed 4,822,566 fused spans, the control executed none. The CGB
-compatibility scheduler does not enter that fused drawing path; no
-CGB drawing accelerator was newly enabled.
+executed 4,822,566 fused spans, the control executed none. That
+historical check concerns the physical DMG path only. The CGB
+compatibility scheduler now has its own distinct fused implementation.
+All 675 compatibility-specific cases matched the archived reference for
+each of the seven initial optimization combinations and four refined
+fused combinations (7,425 candidate-case comparisons). The official
+extended all-three implementation subsequently matched the preceding
+revision in all 25,148 full regression comparisons, including the
+native CGB and physical DMG paths. The original hardware-expectation
+scores remain unchanged.
 
 The boot animation and manual button-selected boot palettes are not
 implemented; no firmware binary is bundled.
