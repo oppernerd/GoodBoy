@@ -35,6 +35,9 @@ namespace
 	bool redraw_lcd = false;
 	bool auto_hide_bars = false, saved_auto_hide_bars = false;
 	frontend_chrome chrome;
+	frontend_cursor cursor;
+	bool cursor_hidden = false, cursor_activity = true;
+	bool cursor_owns_imgui_flag = false;
 	frontend_preferences::input_settings configured_input;
 	frontend_settings_ui settings_ui;
 	std::vector<std::string> recent_roms;
@@ -75,9 +78,41 @@ namespace
 		}
 	}
 
+	// SDL cursor visibility is application-wide. Suppress ImGui's
+	// automatic cursor updates only while we own a hidden cursor,
+	// otherwise its SDL backend would show it again every frame.
+	void set_cursor_hidden(bool hide)
+	{
+		if (hide == cursor_hidden) return;
+		if (hide)
+		{
+			if (!SDL_HideCursor()) return;
+			cursor_hidden = true;
+			auto& io = ImGui::GetIO();
+			cursor_owns_imgui_flag = !(io.ConfigFlags & ImGuiConfigFlags_NoMouseCursorChange);
+			if (cursor_owns_imgui_flag) io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+		}
+		else
+		{
+			// Hand cursor shape/visibility back to ImGui on the next frame.
+			if (cursor_owns_imgui_flag && ImGui::GetCurrentContext())
+				ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+			cursor_owns_imgui_flag = false;
+			SDL_ShowCursor();
+			cursor_hidden = false;
+		}
+	}
+
+	void note_cursor_activity()
+	{
+		cursor_activity = true;
+		set_cursor_hidden(false);
+	}
+
 	void open_rom()
 	{
 		if (dialog_open || latest.busy) return;
+		note_cursor_activity();
 		dialog_open = true;
 		core_frontend_input_release();
 		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window,
@@ -216,6 +251,7 @@ namespace
 
 	void toggle_fullscreen()
 	{
+		note_cursor_activity();
 		read_window_size();
 		auto next = window_settings;
 		next.fullscreen = !next.fullscreen;
@@ -500,6 +536,12 @@ namespace
 			ImGui::IsPopupOpen("BGB link");
 	}
 
+	bool chrome_popup_open()
+	{
+		return ImGui::IsPopupOpen(nullptr,
+			ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+	}
+
 	frontend_chrome::visibility chrome_visibility()
 	{
 		const auto* viewport = ImGui::GetMainViewport();
@@ -508,11 +550,32 @@ namespace
 		// Include nested menu popups, even when the pointer leaves the top
 		// edge. Skipping BeginMainMenuBar while a submenu is open would
 		// otherwise discard its interaction state.
-		const bool menu_open = ImGui::IsPopupOpen(nullptr,
-			ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+		const bool menu_open = chrome_popup_open();
 		return chrome.update(ImGui::GetTime(), auto_hide_bars, keep_chrome_visible(), menu_open,
 			mouse.x - viewport->Pos.x, mouse.y - viewport->Pos.y,
 			viewport->Size.x, viewport->Size.y, menu_height, menu_height + 4.0f);
+	}
+
+	// Called after drawing the menus and dialogs so opening one in this
+	// frame immediately restores the pointer. Neither the edge-hover nor
+	// cursor-idle timers depend on the emulation clock.
+	void update_cursor_visibility()
+	{
+		const auto* viewport = ImGui::GetMainViewport();
+		const auto mouse = ImGui::GetIO().MousePos;
+		const float x = mouse.x - viewport->Pos.x, y = mouse.y - viewport->Pos.y;
+		const float menu_height = ImGui::GetFrameHeight();
+		const auto pointer = frontend_chrome::hit_test(x, y, viewport->Size.x, viewport->Size.y,
+			menu_height, menu_height + 4.0f);
+		auto* window = gfx_render_ctx->window;
+		// Independent of the bar setting: only active UI interaction or
+		// inactive gameplay should keep an idle pointer visible.
+		const bool eligible = !keep_chrome_visible() && !chrome_popup_open() &&
+			!ImGui::IsAnyMouseDown() &&
+			SDL_GetMouseFocus() == window && SDL_GetKeyboardFocus() == window &&
+			pointer.inside && !pointer.menu && !pointer.status;
+		set_cursor_hidden(cursor.should_hide(ImGui::GetTime(), eligible, x, y, cursor_activity));
+		cursor_activity = false;
 	}
 
 	void draw_lcd_and_status(bool status_visible)
@@ -708,6 +771,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	// A menu action can open a modal during this very frame.
 	draw_lcd_and_status(visible.status || !auto_hide_bars || keep_chrome_visible());
 	dialogs();
+	update_cursor_visibility();
 	ImGui::Render();
 	SDL_Renderer* renderer = gfx_render_ctx->renderer;
 	const ImGuiIO& io = ImGui::GetIO();
@@ -736,6 +800,25 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		std::lock_guard<std::mutex> lock(event_mutex);
 		deferred_events.push_back(std::move(copy));
 		return SDL_APP_CONTINUE;
+	}
+	// Restore immediately on the main thread, including mouse button/
+	// wheel activity and loss of focus even when no motion was reported.
+	switch (event->type)
+	{
+	case SDL_EVENT_MOUSE_MOTION:
+	case SDL_EVENT_MOUSE_BUTTON_DOWN:
+	case SDL_EVENT_MOUSE_BUTTON_UP:
+	case SDL_EVENT_MOUSE_WHEEL:
+	case SDL_EVENT_WINDOW_MOUSE_ENTER:
+	case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+	case SDL_EVENT_WINDOW_FOCUS_GAINED:
+	case SDL_EVENT_WINDOW_FOCUS_LOST:
+	case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+	case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+		note_cursor_activity();
+		break;
+	default:
+		break;
 	}
 	if (settings_ui.active() && settings_ui.event(*event, !latest.loaded || latest.paused))
 		return SDL_APP_CONTINUE;
@@ -793,6 +876,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 
 void SDLCALL SDL_AppQuit(void*, SDL_AppResult)
 {
+	set_cursor_hidden(false);
 	session.stop();
 	if (settings_ready)
 	{
