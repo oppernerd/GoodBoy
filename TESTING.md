@@ -781,6 +781,57 @@ memory. These are gate-level observations, **not new measurements on a
 physical console**. Diagnostic ROMs with changed expected values must not
 be silently substituted for the original test suite.
 
+### BullyGB on CGB-0 (27 December 2026)
+
+The supplied v7 `bully.gb` (SHA-256
+`315c8f52ff77fd400e9d21d5b95827398033d054f0deb46a8614dde5a6594eb3`)
+fails its first DIV assertion on CGB-0, displaying **Invalid initial
+DIV**, not a rendering defect. All other CGB revisions match the
+supplied `All tests OK!` screenshot. The ROM branches at PC 02D2
+to load the same CGB expectation, 1F, regardless of CGB revision.
+At PC 02C9 immediately after reading FF04, current GoodBoy observes
+21 on CGB-0 and 1F on CGB-A through E. The collection's supplied
+Bully how-to records real-device checks on CGB-B/C/E, not CGB-0.
+
+The newly supplied original CGB-0 boot ROM (SHA-256
+`3a307a41689bee99a9a32ea021bf45136906c86b2e4f06c806738398e4f92e45`)
+independently reproduces the failure in both reference emulators.
+
+| Core / model | Boot firmware or projection | DIV read | Pixels differing from v7 success image |
+| --- | --- | ---: | ---: |
+| GoodBoy CGB-0 | Launch revision projection | 21 | 290 |
+| SameBoy CGB-0 | Original CGB-0 | 21 | 290 |
+| SameBoy CGB-C | Original CGB-0 | 21 | 290 |
+| Gambatte generic CGB | Original CGB-0 | 21 | 290 |
+| GoodBoy CGB-A/B/C/D/E | Later revision projection | 1F | 0 each |
+| SameBoy CGB-0 and CGB-C | Original standard CGB or E | 1F | 0 each |
+| Gambatte generic CGB | Original standard CGB or E | 1F | 0 each |
+
+All four failure frames are identical RGB pixel for pixel. Switching
+only firmware (not the model) switches the verdict. The original CGB-0
+firmware takes 524 extra base T-clocks to reach cartridge entry in
+Gambatte, confirming the existing CGB-0 startup projection. This is
+a measured firmware-execution comparison, not a physical-board test.
+
+A local diagnostic ROM changes only the immediate at file offset
+02D3 from 1F to 21, retaining the header and all timing instructions.
+With the launch firmware/projection, GoodBoy CGB-0, SameBoy CGB-0,
+SameBoy CGB-C and Gambatte generic CGB all then match the original
+success screenshot exactly (0 differing pixels). This demonstrates
+completion of the remaining checks; do not score the diagnostic ROM
+as a raw v7 pass or substitute it for the original ROM.
+
+As an independent safeguard, `misc/boot_div-cgb0.gb` passes with the
+current GoodBoy projection and with both reference emulators' execution
+of the original CGB-0 firmware. In both references the same test fails
+with the standard CGB boot ROM while holding the selected model
+constant. Making launch DIV conform to later-CGB Bully expectations
+would therefore break a revision-specific test.
+
+No production code changes are required. Preserve the raw v7 Bully
+score of 5/6, annotate the CGB-0 failure as a firmware-specific test
+expectation mismatch, and record the 4/4 diagnostic results separately.
+
 ## Latest integrated regression
 
 **27 December 2026 — Shared RTC persistence, rejection diagnostics and
