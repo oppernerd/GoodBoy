@@ -291,7 +291,6 @@ huc3_mapping_change huc3_write_control(uint16_t addr, uint8_t value)
 
 uint8_t huc3_read_register()
 {
-    rtc_synchronize_cartridge();
     // D7 is undriven. As for the existing cart decoder, use a nominal
     // pulled-high bit rather than inventing a new global open-bus circuit.
     switch (state.mode)
@@ -307,7 +306,7 @@ uint8_t huc3_read_register()
 
 void huc3_write_register(uint8_t value)
 {
-    const uint64_t now = rtc_synchronize_cartridge();
+    const uint64_t now = cartridge_clock_master_ticks();
     switch (state.mode)
     {
     case 0xB: state.send = value & 0x7F; break;
@@ -389,27 +388,46 @@ void huc3_trigger_alarm(uint8_t address, uint64_t at, bool powered, const rtc_ca
     fire_alarm(address, uint8_t(address + 7), at, powered, false);
 }
 
-huc3_persistent_state huc3_capture_persistent_state()
+rtc_calendar huc3_read_clock_latch()
 {
-    huc3_persistent_state snapshot{};
-    std::memcpy(snapshot.io, state.io.data(), state.io.size());
-    snapshot.index = state.index;
-    snapshot.response = state.response;
-    return snapshot;
+    return {get12(0), get12(3)};
 }
 
-bool huc3_restore_persistent_state(const huc3_persistent_state& snapshot)
+void huc3_write_clock_latch(const rtc_calendar& latch)
 {
-    for (uint8_t value : snapshot.io)
-        if (value > 15) return false;
-    if (snapshot.response > 15 || (snapshot.io[7] & ~3)) return false;
+    put12(0, latch.minutes);
+    put12(3, latch.days);
+}
 
-    std::memcpy(state.io.data(), snapshot.io, state.io.size());
-    // The RTC owns these values. No live register mirror is retained.
-    std::memset(state.io.data() + 0x10, 0, 6);
-    state.io[7] &= 1; // reset cancels any in-flight sound arm
-    state.index = snapshot.index;
-    state.response = snapshot.response;
+// Persist the actual RTC controller registers only. The alarm table is
+// independent battery-backed RTC memory, not external cartridge SRAM.
+// No readout aliases, MCU address/response, busy state, deadlines,
+// cached scan result or duplicate time counters are saved.
+void huc3_read_rtc_registers(uint8_t* data)
+{
+    data[0] = uint8_t(state.io[6] | ((state.io[7] & 1) << 4));
+    data[1] = get8(0x0E); // latched last alarm result
+    data[2] = get8(0x1A); // latched tone header, not a live tone
+    data[3] = get8(0x1C);
+    for (unsigned a = 0x20; a < 0x100; a += 2)
+        data[4 + (a - 0x20) / 2] = get8(a);
+}
+
+bool huc3_write_rtc_registers(const uint8_t* data)
+{
+    if (data[0] & 0xE0) return false;
+    state.io[6] = data[0] & 15;
+    state.io[7] = (data[0] >> 4) & 1;
+    put8(0x0E, data[1]);
+    put8(0x1A, data[2]);
+    put8(0x1C, data[3]);
+    for (unsigned a = 0x20; a < 0x100; a += 2)
+        put8(a, data[4 + (a - 0x20) / 2]);
+
+    // Reconstruct rather than save calculated state.
+    put8(0x0A, alarm_end());
+    state.index = 0;
+    state.response = 0;
     state.send = 0x7F;
     huc3_cancel_pending_command();
     return true;
@@ -420,7 +438,7 @@ bool huc3_restore_persistent_state(const huc3_persistent_state& snapshot)
 bool huc3_mix_audio(const float* pcm, float* mixed, unsigned frames, unsigned rate)
 {
     if (!frames || !rate) return false;
-    const uint64_t now = rtc_synchronize_cartridge();
+    const uint64_t now = cartridge_clock_master_ticks();
     const uint64_t span = (uint64_t(frames) * huc3_master_frequency + rate - 1) / rate;
     bool intersects = false;
     for (const auto& event : tone_events)

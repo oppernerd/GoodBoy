@@ -3,11 +3,8 @@
 #include <chrono>
 
 void rtc_init();
-// Borrow the core's existing frame clock counter for demand-driven updates.
-// The counter must remain valid until rtc_init() or a new binding.
-void rtc_bind_frame_clock(uint32_t& counter);
-// Settle clocks immediately before the core subtracts a frame period.
-void rtc_frame_boundary(uint32_t frame_clocks);
+// Completed cartridge-domain clocks (4,194,304 Hz), supplied directly
+// by the emulator scheduler. No frame cursor or wall-based ticking.
 void rtc_advance_clocks(uint32_t clocks);
 // Core batches defer host sampling until a frame, link wait or run exit.
 void rtc_advance_clocks(uint32_t clocks, bool defer_stamp);
@@ -17,6 +14,6 @@ void rtc_pacing_complete(std::chrono::steady_clock::time_point deadline);
 uint8_t rtc_read(uint8_t reg);
 void rtc_write(uint8_t reg, uint8_t value);
 void rtc_latch(uint8_t value);
-// Pass a separate RTC filename, not the SRAM filename.
+// Persist next to the ROM as <rom filename>.rtc.
 bool rtc_load();
 bool rtc_save();

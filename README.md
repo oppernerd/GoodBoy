@@ -366,8 +366,15 @@ the boot identity even if the native hardware features are disabled;
 Use ROMs you are entitled to use. Games are not included with the emulator.
 
 When applicable, GoodBoy stores battery-backed RAM or MBC7 EEPROM in a `.sav` file and
-MBC3/MBC30 or HuC3 clock state in a `.rtc` file alongside the ROM, using the same base
-filename. Use separate ROM directories for simultaneous emulator instances
+MBC3/MBC30 or HuC3 clock state in a `.rtc` file alongside the ROM.
+The full ROM filename is retained (e.g. `game.gb.rtc` or `game.gbc.rtc`).
+All RTCs read and write this filename exclusively and use the shared
+GBR v3 format. The original 31-byte clock record holds live/latched
+state and the original timestamp/fractional fields. HuC3 additionally
+stores its actual RTC alarm registers in the same record; no derived
+registers or transient MCU state are saved. The cartridge `.sav` file
+remains a raw SRAM or EEPROM dump, with no RTC data appended.
+Use separate ROM directories for simultaneous emulator instances
 if cartridges save persistent data, to avoid competing writes.
 
 ### Controls
@@ -600,7 +607,7 @@ All cartridge controllers feed the same cached memory-bus mapping.
 Peripheral registers, including the RTC, EEPROM, tilt sensor and
 cartridge infrared, are accessed through the decoded cartridge
 window. MBC3/MBC30 and HuC3 reuse the original emulated-time RTC
-divider and frame-clock accounting; only `rtc.cpp` owns the calendar,
+divider and explicit emulated-clock advancement; only `rtc.cpp` owns the calendar,
 offline progression, wall timestamps and RTC file serialization.
 HuC3 consumes calendar outputs and submits timestamp writes without
 maintaining its own clock. See [ARCHITECTURE.md](ARCHITECTURE.md) and
@@ -1177,11 +1184,14 @@ and the shared RTC implementation based on the original MBC3 RTC.
 All configurations retained their recorded guest state, framebuffer,
 native PCM and clock fingerprints. The HuC1, HuC3 and subsequent
 RTC/MCU/alarm revisions were independently replayed against their
-preceding integrated baselines. The final RTC revision had **zero
+preceding integrated baselines. That RTC integration had **zero
 new differential regressions**. A separate 20,000-operation comparison
 against the original pre-HuC3 MBC3 RTC also produced an identical
 digest, including non-wall-clock persistence fields. The Linux GCC
-Release SDL3 desktop build succeeded.
+Release SDL3 desktop build succeeded. The subsequent RTC persistence
+correction restores direct clock delivery (no frame cursor) and uses a
+single GBR v3 format, with the original GBR v1/v2 readers retained. Its targeted tests passed
+14,108 assertions; the complete matrix above was not rerun for that correction.
 
 These are differential stability comparisons, not 26,522 independently
 passing hardware oracles. They include repeated ROM/model combinations,

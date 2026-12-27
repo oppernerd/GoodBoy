@@ -51,8 +51,8 @@ SDL main thread / presentation / input
                                               |
                                               +--> mapper / RTC / IR / EEPROM
 
-     Completed dots -> frame counter -> RTC accounting, input,
-                         frame pacing and link servicing
+     Completed dots -> RTC divider (direct clock delivery)
+                    -> frame counter -> input, frame pacing and link servicing
      Native APU PCM -> host recovery/stretch -> SDL audio stream
 ```
 
@@ -1480,10 +1480,10 @@ RTC-equipped supported controllers. The implementation is an
 extension of the original MBC3 timing, not a second timebase:
 
 ```text
-Core completed guest dots / original frame counter
+Core completed guest dots (4,194,304 Hz)
                        |
                        v
-            RTC synchronize / fractional seconds
+            rtc_advance_clocks / fractional seconds
                        |
               generalized counter carry
                   /             \
@@ -1496,13 +1496,14 @@ Core completed guest dots / original frame counter
            RTC save       -> versioned .rtc file
 ```
 
-Frame-counter synchronization consumes elapsed ticks before a frame
-counter wrap, and retains the already-accounted overshoot. That same
-4,194,304 Hz divider serves either console family at either speed.
+The scheduler passes each completed clock batch directly to the RTC;
+there is no frame cursor or elapsed-time calculation from a frame
+counter. The same 4,194,304 Hz divider serves both console families
+at either CPU speed.
 MBC3 retains its halt/latch and invalid binary-counter behavior.
 For HuC3 the shared rollover logic produces minutes and 12-bit
-day carries. The MCU can request synchronization and supply a
-timestamp write; its own master timestamps order command/alarm
+day carries. The MCU can submit a timestamp write; its own master
+timestamps order command/alarm
 events within an already-accounted interval. The MCU neither
 accumulates RTC clocks nor holds a duplicate live calendar.
 
@@ -1510,11 +1511,19 @@ Runtime host-clock sampling records an anchor for persistence only.
 No wall-clock difference drives guest calendar advancement while
 running. Offline elapsed time is applied when a versioned RTC file
 is loaded. A backward wall adjustment cannot rewind the RTC. Only
-RTC code encodes/decodes RTC save fields, including the legacy
-HuC3 calendar slots; the mapper provides its own MCU state as data.
-Existing GBR v1/v2 and HUC3 v1 formats remain supported.
-Future persistent layout changes must be versioned and retain
-backward-compatible readers.
+RTC code encodes/decodes RTC save fields; the mapper provides its
+own MCU state as data.
+Both variants write one GBR v3 format through one save function.
+The common 31-byte clock record contains live/latched clock data,
+the original latch-edge state, wall timestamp and fractional phase.
+Additional actual RTC register data belongs to the same record
+(HuC3 alarm programming and latched status), not the external SRAM
+dump. Derived aliases, caches, mailbox and transient MCU execution
+state are not serialized. The original GBR v2 timing offsets and
+units are preserved. One loader accepts only GBR headers (versions
+1, 2 and 3).
+The file is named by appending `.rtc` to the full ROM filename.
+Future changes must increment the version and preserve compatible readers.
 
 ## 9. The host boundary: frame pacing, audio and serial networking
 

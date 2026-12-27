@@ -742,8 +742,8 @@ also replayed it against their preceding integrated baselines. The
 final RTC candidate freshly executed all 26,522 configurations and
 matched their recorded results exactly. The totals describe one
 regression selection, not the combined number of program launches.
-The final shared RTC restores the original emulated frame-clock
-accounting and divider; see [shared RTC validation](#shared-rtc-implementation-and-persistence)
+The shared RTC uses the original emulated-clock divider; the later
+persistence correction restores direct clock delivery; see [shared RTC validation](#shared-rtc-implementation-and-persistence)
 for its additional direct original-versus-candidate check.
 
 ### Coverage by suite
@@ -2027,7 +2027,7 @@ not a cycle-verified execution of the original MCU firmware. The RTC
 provides minute-of-day and day count; stored invalid minute values
 retain the observed/modelled write behavior until advancement.
 The HuC3 calendar normalizes at 1440 minutes and wraps at 4096 days.
-It uses the original shared RTC divider and frame-clock accounting
+It uses the original shared RTC divider and direct clock advancement
 described below.
 
 Nine focused protocol probes were compared at the initial HuC3
@@ -2118,49 +2118,55 @@ artwork are not bundled.
 
 ### Shared RTC implementation and persistence
 
-The final RTC integration is based on the original pre-HuC3
-implementation, not a separate wall-clock or cartridge-oscillator
-timebase. MBC3/MBC30 and HuC3 use the existing core frame counter,
-4,194,304 Hz fractional-second accumulator, checkpoint and pacing
-anchor. Normal and double-speed CGB both advance this domain by
-LCD dots, not raw CPU T-clocks. HuC3 adds a whole-second remainder
-to generate minute carries, using the original generalized counter
-rollover arithmetic. MCU timestamps are used only to order service
-and alarm events in already-accounted guest clock windows. The
-mapper receives calendar outputs and returns accepted time-setting
-requests; it neither mirrors the live calendar nor handles RTC files.
+The RTC uses the original pre-HuC3 divider, checkpoint, pacing
+anchor and offline Q0.32 fractional arithmetic. The core supplies the
+completed 4,194,304 Hz cartridge clocks directly to
+`rtc_advance_clocks(clocks, true)`; there is no RTC frame cursor.
+Normal and double-speed CGB both advance this domain by LCD dots.
+HuC3 adds a whole-second remainder to generate minute carries using
+the generalized counter rollover arithmetic. Its master timestamps
+only order commands and alarms, not RTC time progression.
 
-`rtc.cpp` alone owns RTC serialization, wall-time timestamps,
-offline progression, fractional state and the live calendar.
-Existing MBC3 halt, rollover/carry, latch, masks, fractional
-second reset and wall anchor logic are retained. The final build
-was compared directly with the pre-HuC3 RTC through **20,000**
-deterministic mixed operations: register writes, divider updates,
-frame boundaries, halt, latches, host pacing and checkpointing.
-The live/latched state and all non-wall-clock save fields contributed
-to an identical digest in both builds.
+`rtc.cpp` alone owns the calendar, fractional state, timestamps,
+offline progression and file I/O. Both RTC variants use one save
+function and one load function. HuC3 receives outputs and submits
+calendar writes; it does not mirror the live calendar or own a
+wall-clock anchor.
 
-The final shared-RTC test passed **347 assertions**, including
-legacy-file loading, timestamp writes, rollover without an MCU live
-mirror, frame-boundary and explicit RTC clock advancement, and
-changing host or MCU timestamps without advancing the RTC.
-It explicitly moved the MCU timestamp ahead by three minutes with
-the frame clock unchanged and confirmed the calendar did not advance.
+The preceding integrated implementation passed the 20,000-operation
+original-versus-extended MBC3 comparison and 347 shared-RTC assertions
+listed above. The subsequent direct-clock/GBR v3 correction passed
+**14,108 targeted assertions**, including 1,000 repeated 125 ms
+offline intervals for each RTC variant (125 exact seconds),
+1,000 irregular nanosecond intervals for each compared against the
+original fractional arithmetic, guest clock-only progression, pacing
+anchors, backwards wall adjustments, halt, rollover, MCU timestamp
+writes, migration and malformed-file rejection. The whole hardware
+matrix has not been rerun for this correction.
 
 | GoodBoy RTC format | Size | Compatibility |
 | --- | ---: | --- |
-| MBC3/MBC30 GBR v1 | 23 bytes | Read; upgraded to v2 on save |
-| MBC3/MBC30 GBR v2 | 31 bytes | Read/write; Q0.32 fractional seconds |
-| HuC3 HUC3 v1 | 279 bytes | Read/write; MCU persistent data, calendar, fractional minute and Unix timestamp |
+| MBC3/MBC30 GBR v1 | 23 bytes | Read; upgraded to v3 on save |
+| MBC3/MBC30 GBR v2 | 31 bytes | Read; upgraded to v3 on save |
+| Shared GBR v3 | 31-byte clock record plus actual RTC register bytes (HuC3: 116 additional bytes) | One reader/writer; unchanged clock-field offsets, no mapper ID or separate header |
 
-The HUC3 v1 calendar nibbles are encoded/decoded by RTC itself,
-not kept as duplicate live MCU RAM. Existing HuC3 legacy fractional
-minute values in master periods are converted to the original RTC
-whole-T-clock resolution, losing at most half a T-cycle of precision.
-No new on-disk fields or version bump were needed. A future format
-extension should increment its version and retain backwards-compatible
-loaders. The format is GoodBoy-specific; do not assume interchange
-with other emulators.
+The current format preserves the original unsigned Q0.32
+fractional-second fields and Unix seconds/nanoseconds anchor.
+The offline calculation is shared and unchanged. Only GBR headers
+are accepted; other file signatures are rejected without modifying
+RTC state. Calendar values are owned by the RTC, not duplicated in MCU RAM.
+HuC3 stores its canonical live/latched calendar in the common clock
+payload and actual RTC alarm registers as packed nibbles following it.
+The cartridge header determines how many RTC registers exist, so no
+type or length tag is serialized. Derived readout aliases, calculated
+alarm-list bounds and transient MCU mailbox, index, response, pending
+commands and speaker state are not persisted. The RTC alarm table is
+internal to the clock controller, separate from external SRAM. The
+raw SRAM/EEPROM file and cartridge save path remain unchanged.
+
+The RTC filename appends `.rtc` to the complete ROM filename
+(`romname.gb.rtc` or `romname.gbc.rtc`). Only the full filename is consulted, both when loading and saving.
+This format is GoodBoy-specific.
 
 ### RTC and cartridge persistence
 
@@ -2183,7 +2189,9 @@ For the current emulated-clock implementation, additionally:
   second phases. Check that offline time is included once and that restarting
   does not cause cumulative drift. Include a longer offline interval.
 - Check both MBC3/MBC30 GBR v1 (23 bytes) and v2 (31 bytes) `.rtc` files,
-  upgrading v1 to v2 on a subsequent save, and HuC3 HUC3 v1 (279 bytes).
+  upgrading each to the shared GBR v3 on a subsequent
+  save. Check the same GBR v3 format for HuC3, and verify that
+  non-GBR headers are rejected.
   Check the fractional phase and wall timestamp together, including
   second/minute-boundary crossing, the MBC3 halted-clock case, and
   HuC3 alarm effects across a reload.

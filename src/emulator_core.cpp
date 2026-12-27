@@ -922,7 +922,6 @@ void core_start()
 	{
 		rtc_init();
 		rtc_load();
-		rtc_bind_frame_clock(frame_clock_counter);
 	}
 	const auto now = host_frame_pacer::clock::now();
 	core_frame_pacer.reset(now);
@@ -1051,8 +1050,6 @@ void core_on_frame()
 
 static GOODBOY_NOINLINE void core_account_frame_boundary()
 {
-    if (core_cartridge_has_rtc)
-        rtc_frame_boundary(host_frame_pacer::clocks_per_frame);
     if (core_cartridge_has_mbc7) mbc7_frame_boundary(host_frame_pacer::clocks_per_frame);
     if (core_cartridge_has_ir) cartridge_ir_frame_boundary(host_frame_pacer::clocks_per_frame);
     frame_clock_counter -= host_frame_pacer::clocks_per_frame;
@@ -1075,6 +1072,10 @@ static inline void core_account_clocks(const uint8_t clocks, bool active)
     }
 #endif
     frame_clock_counter += clocks;
+    // Explicit, completed cartridge clocks, including HALT/STOP.
+    // The frame coordinate labels HuC3 events only; the RTC does not
+    // derive its elapsed time from it. Count before the frame wrap.
+    if (core_cartridge_has_rtc) rtc_advance_clocks(clocks, true);
     if (frame_clock_counter >= host_frame_pacer::clocks_per_frame) [[unlikely]]
         core_account_frame_boundary();
 }

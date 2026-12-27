@@ -5,7 +5,6 @@
 
 constexpr uint8_t huc3_register_window = 0xFD;
 constexpr uint32_t huc3_master_frequency = 8388608;
-constexpr uint32_t huc3_minute_ticks = huc3_master_frequency * 60u;
 
 // A nominal four crystal-period service interval plus oscillator alignment.
 // Actual MCU firmware service time is variable and has not been measured.
@@ -38,16 +37,16 @@ struct huc3_alarm_event
 huc3_alarm_event huc3_next_alarm(bool powered, const rtc_calendar& current);
 void huc3_trigger_alarm(uint8_t address, uint64_t at, bool powered, const rtc_calendar& current);
 
-// MCU-owned persistent data. Positions 10-15 are reserved (not stored
-// live counters); rtc.cpp populates those slots in the legacy disk format.
-struct huc3_persistent_state
-{
-    uint8_t io[256];
-    uint8_t index;
-    uint8_t response;
-};
-huc3_persistent_state huc3_capture_persistent_state();
-bool huc3_restore_persistent_state(const huc3_persistent_state& snapshot);
+// Clock scratch (latched RTC output and guest time-setting input).
+rtc_calendar huc3_read_clock_latch();
+void huc3_write_clock_latch(const rtc_calendar& latch);
+
+// Actual battery-backed RTC registers beyond the clock/latch.
+// The packed bytes are the RTC controller's alarm programming and
+// latched alarm status, not external SRAM or host/MCU execution state.
+constexpr unsigned huc3_rtc_register_bytes = 116;
+void huc3_read_rtc_registers(uint8_t* data);
+bool huc3_write_rtc_registers(const uint8_t* data);
 
 // Independent cartridge speaker mixed only into host output PCM.
 bool huc3_mix_audio(const float* pcm, float* mixed, unsigned frames, unsigned rate);
