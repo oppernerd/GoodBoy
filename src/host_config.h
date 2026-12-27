@@ -52,9 +52,12 @@ namespace host_config
 		return !key.empty();
 	}
 
-	inline load_result read_lines(const std::string& path, section& lines)
+	// Read the original bytes as well as the parsed view. The frontend
+	// patches only its owned keys, preserving comments, aliases and other
+	// sections instead of serializing the lossy parsed representation.
+	inline load_result read_text(const std::string& path, std::string& text)
 	{
-		lines.clear();
+		text.clear();
 		SDL_PathInfo info{};
 		if (!SDL_GetPathInfo(path.c_str(), &info))
 			return load_result::missing;
@@ -63,7 +66,6 @@ namespace host_config
 			std::fprintf(stderr, "[Config] %s is not a regular file.\n", path.c_str());
 			return load_result::error;
 		}
-
 		size_t size = 0;
 		void* file = SDL_LoadFile(path.c_str(), &size);
 		if (!file)
@@ -71,8 +73,15 @@ namespace host_config
 			std::fprintf(stderr, "[Config] Cannot read %s: %s\n", path.c_str(), SDL_GetError());
 			return load_result::error;
 		}
-		std::string text(static_cast<const char*>(file), size);
+		text.assign(static_cast<const char*>(file), size);
 		SDL_free(file);
+		return load_result::loaded;
+	}
+
+	inline load_result parse_lines(const std::string& path, const std::string& raw, section& lines)
+	{
+		lines.clear();
+		std::string text = raw;
 		if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
 		std::istringstream input(text);
 		std::string entry;
@@ -84,14 +93,21 @@ namespace host_config
 			if (entry.empty() || entry[0] == '#' || entry[0] == ';') continue;
 			if (entry.find('\0') != std::string::npos)
 			{
-				std::fprintf(stderr, "[Config] %s:%u: unexpected NUL byte.\n",
-					path.c_str(), number);
+				std::fprintf(stderr, "[Config] %s:%u: unexpected NUL byte.\n", path.c_str(), number);
 				lines.clear();
 				return load_result::error;
 			}
 			lines.push_back({number, std::move(entry)});
 		}
 		return load_result::loaded;
+	}
+
+	inline load_result read_lines(const std::string& path, section& lines)
+	{
+		lines.clear();
+		std::string text;
+		const auto result = read_text(path, text);
+		return result == load_result::loaded ? parse_lines(path, text, lines) : result;
 	}
 
 	class document
@@ -101,9 +117,16 @@ namespace host_config
 		load_result load(const std::string& path)
 		{
 			sections.clear();
+			std::string text;
+			const auto result = read_text(path, text);
+			return result == load_result::loaded ? parse(path, text) : result;
+		}
+
+		load_result parse(const std::string& path, const std::string& text)
+		{
+			sections.clear();
 			section lines;
-			const auto result = read_lines(path, lines);
-			if (result != load_result::loaded) return result;
+			if (parse_lines(path, text, lines) != load_result::loaded) return load_result::error;
 			std::unordered_map<std::string, section> next;
 			section* current = nullptr;
 			for (auto& entry : lines)

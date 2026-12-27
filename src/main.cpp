@@ -14,6 +14,7 @@
 
 #include "emulator_core.h"
 #include "frontend_session.h"
+#include "frontend_settings_ui.h"
 #include "options.h"
 #include "ppu.h"
 #include "host_path.h"
@@ -27,7 +28,12 @@ namespace
 	frontend_status latest;
 	uint64_t presented_generation = UINT64_MAX;
 	bool lcd_ready = false, previous_paused = false, keyboard_captured = false;
+	frontend_preferences::window_settings window_settings, saved_window;
+	frontend_preferences::input_settings configured_input;
+	frontend_settings_ui settings_ui;
 	std::vector<std::string> recent_roms;
+	std::string config_path;
+	bool settings_ready = false;
 	std::string ui_error;
 	std::string shown_worker_error;
 	// SDL_AppEvent can be invoked by a non-main thread that pushes an
@@ -119,6 +125,103 @@ namespace
 		}
 	}
 
+	int window_chrome()
+	{
+		return int(2 * ImGui::GetFrameHeight() + 8);
+	}
+
+	void read_window_size()
+	{
+		if (!settings_ready) return;
+		auto* window = gfx_render_ctx->window;
+		// Record normal size, not zero/minimized or temporary fullscreen
+		// dimensions. Manual resizing preserves the last chosen preset.
+		if (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))
+			return;
+		auto next = window_settings;
+		if (SDL_GetWindowSize(window, &next.width, &next.height) && frontend_preferences::valid_window(next))
+			window_settings = next;
+	}
+
+	bool resize_window(const frontend_preferences::window_settings& next)
+	{
+		if (!frontend_preferences::valid_window(next)) return false;
+		if (!SDL_SetWindowSize(gfx_render_ctx->window, next.width, next.height)) return false;
+		window_settings = next;
+		return true;
+	}
+
+	bool persist(const frontend_preferences::changes& change, std::string& error)
+	{
+		frontend_preferences::settings saved;
+		if (!frontend_preferences::save(config_path, change, saved, error)) return false;
+		if (change.window) saved_window = saved.window;
+		// Only replace our list when it was updated, incorporating recent
+		// entries another instance may have written since startup.
+		if (change.clear_recent || change.recent_rom) recent_roms = std::move(saved.recent);
+		return true;
+	}
+
+	void remember_rom(std::string path)
+	{
+		// CLI launches may use relative paths. Store a path independent of
+		// the next launch's working directory; do not resolve symlinks or
+		// otherwise change the cartridge's actual save location.
+		try
+		{
+			std::error_code ec;
+			auto absolute = std::filesystem::absolute(host_path_from_utf8(path), ec);
+			if (!ec)
+			{
+				// Removing "." is safe, but collapsing ".." across a
+				// symlink could change the cartridge's meaning.
+				if (std::none_of(absolute.begin(), absolute.end(), [](const auto& part) { return part == ".."; }))
+					absolute = absolute.lexically_normal();
+				path = host_path_to_utf8(absolute);
+			}
+		}
+		catch (const std::filesystem::filesystem_error&) {}
+		if (path.empty()) return;
+		frontend_preferences::touch(recent_roms, path);
+		frontend_preferences::changes change;
+		change.recent_rom = path;
+		if (window_settings != saved_window) change.window = window_settings;
+		std::string error;
+		if (!persist(change, error)) ui_error = std::move(error);
+	}
+
+	std::string apply_settings(const frontend_preferences::window_settings& window,
+		const frontend_preferences::input_settings& input)
+	{
+		if (!frontend_preferences::valid_window(window))
+			return "Window width must be 480-8192 and height 360-8192 pixels.";
+		std::string error;
+		frontend_preferences::changes change;
+		const bool keyboard_changed = input.keyboard != configured_input.keyboard;
+		const bool pad_changed = input.gamepad != configured_input.gamepad ||
+			input.rumble != configured_input.rumble || input.motion_x != configured_input.motion_x ||
+			input.motion_y != configured_input.motion_y;
+		if (keyboard_changed || pad_changed)
+		{
+			if (!core_validate_input_settings(input, error)) return error;
+			if (keyboard_changed) change.keyboard = frontend_preferences::input_lines(input, false);
+			if (pad_changed) change.joypad = frontend_preferences::input_lines(input, true);
+		}
+		// An explicit Save creates the unified file even with the default
+		// display settings; legacy bindings are migrated before writing.
+		change.window = window;
+		const auto previous_window = window_settings;
+		if (window != previous_window && !resize_window(window)) return "Could not resize the window.";
+		if (!persist(change, error))
+		{
+			if (window != previous_window) resize_window(previous_window);
+			return error;
+		}
+		configured_input = input;
+		if (keyboard_changed || pad_changed) ui_error = "Controls saved. Restart GoodBoy to use them.";
+		return {};
+	}
+
 	void menu()
 	{
 		const bool free = !latest.busy && !dialog_open;
@@ -130,6 +233,14 @@ namespace
 			{
 				for (const auto& path : recent_roms)
 					if (ImGui::MenuItem(path.c_str())) send(frontend_action::load, path);
+				ImGui::Separator();
+				if (ImGui::MenuItem("Clear recent ROMs"))
+				{
+					frontend_preferences::changes change;
+					change.clear_recent = true;
+					std::string error;
+					if (!persist(change, error)) ui_error = std::move(error);
+				}
 				ImGui::EndMenu();
 			}
 			if (ImGui::MenuItem("Close ROM", nullptr, false, free && latest.loaded)) send(frontend_action::close);
@@ -202,10 +313,19 @@ namespace
 			{
 				char label[20];
 				std::snprintf(label, sizeof(label), "%dx LCD size", scale);
-				if (ImGui::MenuItem(label))
-					SDL_SetWindowSize(gfx_render_ctx->window,
-						(std::max)(480, int(LCD_PIXELS_WIDTH)*scale),
-						int(LCD_PIXELS_HEIGHT)*scale + int(2*ImGui::GetFrameHeight()+8));
+				if (ImGui::MenuItem(label, nullptr, window_settings.scale == scale))
+					if (!resize_window(frontend_preferences::scaled_window(scale, window_chrome())))
+						ui_error = "Could not resize the window.";
+			}
+			ImGui::EndMenu();
+		}
+		if (ImGui::BeginMenu("Settings", free))
+		{
+			if (ImGui::MenuItem("Preferences..."))
+			{
+				read_window_size();
+				core_frontend_input_release();
+				settings_ui.open(window_settings, configured_input);
 			}
 			ImGui::EndMenu();
 		}
@@ -240,7 +360,8 @@ namespace
 			if (cancel) ImGui::CloseCurrentPopup();
 			ImGui::EndPopup();
 		}
-		if (!ui_error.empty()) ImGui::OpenPopup("GoodBoy message");
+		settings_ui.draw(!latest.loaded || latest.paused, window_chrome(), apply_settings);
+		if (!ui_error.empty() && !settings_ui.active()) ImGui::OpenPopup("GoodBoy message");
 		if (ImGui::BeginPopupModal("GoodBoy message", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 		{
 			ImGui::PushTextWrapPos(420);
@@ -364,16 +485,27 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	SDL_SetHintWithPriority(SDL_HINT_MAIN_CALLBACK_RATE, "120", SDL_HINT_OVERRIDE);
 	if (core_init() != 0) return SDL_APP_FAILURE;
 	host_started = true;
+	config_path = core_config_file();
+	host_config::document config;
+	if (!config_path.empty() && config.load(config_path) == host_config::load_result::loaded)
+	{
+		const auto settings = frontend_preferences::read(config);
+		window_settings = settings.window;
+		recent_roms = settings.recent;
+	}
+	saved_window = window_settings;
+	configured_input = core_get_input_settings();
 	SDL_SetWindowResizable(gfx_render_ctx->window, true);
-	SDL_SetWindowMinimumSize(gfx_render_ctx->window, 480, 360);
-	SDL_SetWindowSize(gfx_render_ctx->window, LCD_PIXELS_WIDTH*PPU_RENDER_SCALE,
-		LCD_PIXELS_HEIGHT*PPU_RENDER_SCALE + 48);
+	SDL_SetWindowMinimumSize(gfx_render_ctx->window, frontend_preferences::min_width, frontend_preferences::min_height);
+	if (!resize_window(window_settings))
+		std::fprintf(stderr, "[Config] Could not restore window size: %s\n", SDL_GetError());
 	if (!init_imgui())
 	{
 		std::fprintf(stderr, "Could not initialize Dear ImGui: %s\n", SDL_GetError());
 		return SDL_APP_FAILURE;
 	}
 	if (!session.start(std::move(initial))) return SDL_APP_FAILURE;
+	settings_ready = true;
 	return SDL_APP_CONTINUE;
 }
 
@@ -399,9 +531,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		core_prepare_cartridge_input(latest.loaded && latest.mbc7);
 		if (latest.loaded)
 		{
-			recent_roms.erase(std::remove(recent_roms.begin(), recent_roms.end(), latest.path), recent_roms.end());
-			recent_roms.insert(recent_roms.begin(), latest.path);
-			if (recent_roms.size() > 8) recent_roms.resize(8);
+			remember_rom(latest.path);
 			const std::string title = "GoodBoy - " + host_path_to_utf8(host_path_from_utf8(latest.path).filename());
 			SDL_SetWindowTitle(gfx_render_ctx->window, title.c_str());
 		}
@@ -416,6 +546,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		shown_worker_error = latest.error;
 	}
 	check_dialog();
+	read_window_size();
 	lcd_ready |= core_frontend_present(new_generation);
 
 	ImGui_ImplSDLRenderer3_NewFrame();
@@ -453,11 +584,13 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		deferred_events.push_back(std::move(copy));
 		return SDL_APP_CONTINUE;
 	}
+	if (settings_ui.active() && settings_ui.event(*event, !latest.loaded || latest.paused))
+		return SDL_APP_CONTINUE;
 	if (imgui_platform) ImGui_ImplSDL3_ProcessEvent(event);
 	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST)
 		core_frontend_input_release();
 
-	if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat && !dialog_open &&
+	if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat && !dialog_open && !settings_ui.active() &&
 		!(ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput))
 	{
 		if (event->key.scancode == SDL_SCANCODE_O && (event->key.mod & SDL_KMOD_CTRL))
@@ -480,7 +613,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	switch (event->type)
 	{
 	case SDL_EVENT_KEY_DOWN:
-		if (gameplay && !(ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureKeyboard))
+		if (gameplay && !settings_ui.active() && !(ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureKeyboard))
 			core_handle_event(*event);
 		break;
 	case SDL_EVENT_KEY_UP:
@@ -501,6 +634,17 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 void SDLCALL SDL_AppQuit(void*, SDL_AppResult)
 {
 	session.stop();
+	if (settings_ready)
+	{
+		read_window_size();
+		if (window_settings != saved_window)
+		{
+			frontend_preferences::changes change;
+			change.window = window_settings;
+			std::string error;
+			if (!persist(change, error)) std::fprintf(stderr, "[Config] %s\n", error.c_str());
+		}
+	}
 	if (imgui_renderer) ImGui_ImplSDLRenderer3_Shutdown();
 	if (imgui_platform) ImGui_ImplSDL3_Shutdown();
 	if (ImGui::GetCurrentContext()) ImGui::DestroyContext();

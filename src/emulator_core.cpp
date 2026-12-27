@@ -9,6 +9,7 @@
 #include "cartridge_infrared.h"
 #include "host_motion.h"
 #include "host_config.h"
+#include "frontend_preferences.h"
 #include "host_path.h"
 #include "cart.h"
 #include "cpu.h"
@@ -93,12 +94,13 @@ static constexpr std::array<core_key_binding, 8> core_default_keys = {{
 // A scancode is either unbound (zero) or points at one joypad button
 // (index + 1). The worker tracks physical keys separately from the OR of
 // all keys assigned to a button; repeated key-down events do not count twice.
-static std::array<uint8_t, SDL_SCANCODE_COUNT> core_key_bindings = [] {
+static const auto core_default_key_bindings = [] {
 	std::array<uint8_t, SDL_SCANCODE_COUNT> keys{};
 	for (size_t i = 0; i < core_default_keys.size(); ++i)
 		keys[core_default_keys[i].scancode] = static_cast<uint8_t>(i + 1);
 	return keys;
 }();
+static auto core_key_bindings = core_default_key_bindings;
 static std::array<bool, SDL_SCANCODE_COUNT> core_held_keys{};
 static std::array<unsigned, core_default_keys.size()> core_held_count{};
 
@@ -129,6 +131,7 @@ static const auto core_default_pad_bindings = [] {
 }();
 static auto core_pad_bindings = core_default_pad_bindings;
 static unsigned core_rumble_percent = 50;
+static std::string core_config_path;
 
 static int core_resolve_key(const std::string& name)
 {
@@ -333,9 +336,10 @@ static void core_load_config_mappings(const std::string& directory,
 // temporary storage, including optional rumble and motion settings,
 // before committing.
 template<size_t N, typename Resolver>
-static void core_apply_bindings(const std::string& path, const char* kind,
+static bool core_apply_bindings(const std::string& path, const char* kind,
 	const host_config::section& entries, std::array<uint8_t, N>& bindings,
-	Resolver resolve, unsigned* rumble = nullptr, host_motion_axes* motion = nullptr)
+	Resolver resolve, unsigned* rumble = nullptr, host_motion_axes* motion = nullptr,
+	std::string* validation_error = nullptr)
 {
 	std::array<uint8_t, N> explicit_bindings{};
 	unsigned seen = 0, line_number = 0;
@@ -343,8 +347,10 @@ static void core_apply_bindings(const std::string& path, const char* kind,
 	host_motion_axes axes{};
 	unsigned motion_seen = 0;
 	auto invalid = [&](const char* reason) {
-		std::fprintf(stderr, "[Input] %s:%u: %s; using default %s.\n",
+		if (validation_error) *validation_error = std::string(kind) + ": " + reason;
+		else std::fprintf(stderr, "[Input] %s:%u: %s; using default %s.\n",
 			path.c_str(), line_number, reason, kind);
+		return false;
 	};
 	for (const auto& entry : entries)
 	{
@@ -352,17 +358,16 @@ static void core_apply_bindings(const std::string& path, const char* kind,
 		std::string action, name;
 		if (!host_config::assignment(entry.text, action, name))
 		{
-			invalid("expected Action = input name");
-			return;
+			return invalid("expected Action = input name");
 		}
 		if (rumble && !SDL_strcasecmp(action.c_str(), "Rumble"))
 		{
 			if (name.empty() || name.size() > 3 || name.find_first_not_of("0123456789") != std::string::npos)
 			{
-				invalid("rumble must be an integer from 0 to 100"); return;
+				return invalid("rumble must be an integer from 0 to 100");
 			}
 			strength = static_cast<unsigned>(std::atoi(name.c_str()));
-			if (strength > 100) { invalid("rumble must be from 0 to 100"); return; }
+			if (strength > 100) { return invalid("rumble must be from 0 to 100"); }
 			continue;
 		}
 		if (motion)
@@ -372,12 +377,11 @@ static void core_apply_bindings(const std::string& path, const char* kind,
 			if (x || y)
 			{
 				const unsigned bit = x ? 1 : 2;
-				if (motion_seen & bit) { invalid("duplicate motion axis"); return; }
+				if (motion_seen & bit) { return invalid("duplicate motion axis"); }
 				if (!core_resolve_motion_axis(name, x ? axes.x : axes.y,
 											  x ? axes.invert_x : axes.invert_y))
 				{
-					invalid("motion axis must be leftx, lefty, rightx or righty (optional +/- suffix)");
-					return;
+					return invalid("motion axis must be leftx, lefty, rightx or righty (optional +/- suffix)");
 				}
 				motion_seen |= bit;
 				continue;
@@ -386,32 +390,32 @@ static void core_apply_bindings(const std::string& path, const char* kind,
 		size_t i = 0;
 		while (i < core_default_keys.size() &&
 			SDL_strcasecmp(core_default_keys[i].name, action.c_str()) != 0) ++i;
-		if (i == core_default_keys.size()) { invalid("unknown joypad button"); return; }
+		if (i == core_default_keys.size()) { return invalid("unknown joypad button"); }
 		const int control = resolve(name);
 		if (control < 0 || static_cast<size_t>(control) >= N)
 		{
-			invalid("unknown input name"); return;
+			return invalid("unknown input name");
 		}
-		if (explicit_bindings[control]) { invalid("input already assigned"); return; }
+		if (explicit_bindings[control]) { return invalid("input already assigned"); }
 		explicit_bindings[control] = static_cast<uint8_t>(i + 1);
 		seen |= 1u << i;
 	}
 	if (motion_seen && (motion_seen != 3 || axes.x == axes.y))
 	{
-		invalid("MotionX and MotionY must specify two distinct axes");
-		return;
+		return invalid("MotionX and MotionY must specify two distinct axes");
 	}
 	for (size_t control = 0; control < N; ++control)
 	{
 		const unsigned action = bindings[control];
 		if (!action || (seen & (1u << (action - 1)))) continue;
-		if (explicit_bindings[control]) { invalid("input conflicts with a default"); return; }
+		if (explicit_bindings[control]) { return invalid("input conflicts with a default"); }
 		explicit_bindings[control] = static_cast<uint8_t>(action);
 	}
 	bindings = explicit_bindings;
 	if (rumble) *rumble = strength;
 	if (motion) *motion = axes;
-	std::printf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
+	if (!validation_error) std::printf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
+	return true;
 }
 
 template<size_t N, typename Resolver>
@@ -424,6 +428,82 @@ static void core_load_bindings(const std::string& directory, const char* filenam
 	host_config::section entries;
 	if (host_config::read_lines(path, entries) == host_config::load_result::loaded)
 		core_apply_bindings(path, kind, entries, bindings, resolve, rumble, motion);
+}
+
+// Presentation-only settings editor. The active binding arrays remain
+// immutable throughout the worker lifetime; validated changes are saved
+// for the next application startup.
+std::string core_config_file()
+{
+	return core_config_path;
+}
+
+std::string core_keyboard_name(SDL_Scancode key)
+{
+	const char* name = SDL_GetScancodeName(key);
+	return name ? name : "";
+}
+
+std::string core_gamepad_name(unsigned control)
+{
+	if (control < core_pad_button_count)
+	{
+		const char* name = SDL_GetGamepadStringForButton(static_cast<SDL_GamepadButton>(control));
+		return name ? name : "";
+	}
+	if (control >= core_pad_control_count) return {};
+	const auto half = control - core_pad_button_count;
+	const char* name = SDL_GetGamepadStringForAxis(static_cast<SDL_GamepadAxis>(half / 2));
+	return name && *name ? std::string(name) + (half & 1 ? "+" : "-") : "";
+}
+
+std::string core_gamepad_axis_name(SDL_GamepadAxis axis, bool positive)
+{
+	if (axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT) return {};
+	if (!positive && (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
+		return {};
+	return core_gamepad_name(core_pad_axis_control(axis, positive));
+}
+
+frontend_preferences::input_settings core_get_input_settings(bool defaults)
+{
+	frontend_preferences::input_settings result;
+	const auto& keys = defaults ? core_default_key_bindings : core_key_bindings;
+	const auto& pad = defaults ? core_default_pad_bindings : core_pad_bindings;
+	for (unsigned i = 1; i < keys.size(); ++i)
+		if (keys[i]) result.keyboard[keys[i] - 1].push_back(core_keyboard_name(static_cast<SDL_Scancode>(i)));
+	for (unsigned i = 0; i < pad.size(); ++i)
+		if (pad[i]) result.gamepad[pad[i] - 1].push_back(core_gamepad_name(i));
+	result.rumble = defaults ? 50 : static_cast<int>(core_rumble_percent);
+	if (!defaults && core_motion_axes.configured())
+	{
+		result.motion_x = core_gamepad_axis_name(core_motion_axes.x, !core_motion_axes.invert_x);
+		result.motion_y = core_gamepad_axis_name(core_motion_axes.y, !core_motion_axes.invert_y);
+	}
+	return result;
+}
+
+bool core_validate_input_settings(const frontend_preferences::input_settings& input, std::string& error)
+{
+	error.clear();
+	auto section = [&](bool pad) {
+		host_config::section entries;
+		for (auto& line : frontend_preferences::input_lines(input, pad))
+			entries.push_back({static_cast<unsigned>(entries.size() + 1), std::move(line)});
+		return entries;
+	};
+	for (size_t i = 0; i < input.keyboard.size(); ++i)
+		if (input.keyboard[i].empty() || input.gamepad[i].empty())
+		{
+			error = "Each action needs at least one keyboard and one gamepad binding.";
+			return false;
+		}
+	auto keys = core_default_key_bindings;
+	auto pad = core_default_pad_bindings;
+	unsigned rumble = 50;
+	host_motion_axes axes{};
+	return core_apply_bindings("", "Keyboard", section(false), keys, core_resolve_key, nullptr, nullptr, &error) &&
+		core_apply_bindings("", "Gamepad", section(true), pad, core_resolve_pad, &rumble, &axes, &error);
 }
 
 // Shared keyboard/gamepad OR aggregation. Only the first press and the
@@ -720,7 +800,8 @@ int core_init()
 		return -1;
 
 	const std::string binding_dir = core_binding_directory();
-	const std::string config_path = binding_dir + host_config::filename;
+	core_config_path = binding_dir.empty() ? std::string{} : binding_dir + host_config::filename;
+	const auto& config_path = core_config_path;
 	host_config::document config;
 	const auto status = binding_dir.empty() ? host_config::load_result::missing : config.load(config_path);
 	if (status == host_config::load_result::loaded)

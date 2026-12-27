@@ -37,3 +37,11 @@
 # Paste SDL controller database records here, one per line.
 # Or import a separate full database (relative to this directory):
 # File = gamecontrollerdb.txt
+
+[options]
+# Normal window dimensions in pixels; WindowScale is the last LCD preset.
+# WindowWidth = 960
+# WindowHeight = 912
+# WindowScale = 6
+# RecentROM entries are maintained by GoodBoy, newest first (up to 8).
+# RecentROM = "C:\\Games\\Tetris.gb"
