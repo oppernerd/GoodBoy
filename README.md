@@ -380,73 +380,123 @@ if cartridges save persistent data, to avoid competing writes.
 | Start | Enter | Start |
 | Select | Space | Back |
 
-Keyboard and gamepad inputs can be combined. To customize them, create a
-`goodboy.keys` or `goodboy.pad` text file in the configuration directory:
+Keyboard and gamepad inputs can be combined.
 
-| Platform | Configuration directory |
+### Configuration file
+
+GoodBoy uses a single INI-style configuration file for keyboard bindings,
+gamepad bindings, rumble, motion axes and custom SDL gamepad mappings.
+The older split configuration files are obsolete.
+
+Create the file in the following location:
+
+| Platform | Configuration file |
 | --- | --- |
-| Linux | `$XDG_CONFIG_HOME/goodboy/`, or `~/.config/goodboy/` if unset or empty |
-| Windows and other platforms | Beside the executable (portable layout) |
+| Windows | `goodboy.ini` beside the executable |
+| Linux | `$XDG_CONFIG_HOME/goodboy/goodboy.conf`, or `~/.config/goodboy/goodboy.conf` if unset or empty |
+| Other platforms | `goodboy.conf` beside the executable |
 
 GoodBoy creates the Linux configuration directory automatically on startup.
 An absolute `XDG_CONFIG_HOME` is respected; relative values are ignored.
-These are standard desktop configuration paths, not GoodBoy-specific
-command-line options. If upgrading from a previous portable Linux build,
-copy your existing binding files into the new directory. Files beside the
-executable are no longer read on Linux. Missing files use built-in defaults;
-if the configuration directory is unavailable, GoodBoy still starts with
-default controls. The files are read once before starting emulation.
+The portable layout on other platforms is unchanged. The configuration is
+read once before emulation starts; restart GoodBoy after making changes.
+Copy [goodboy.conf.example](goodboy.conf.example) to the appropriate
+location and filename, or create the file yourself. If no configuration is
+available, GoodBoy starts with its built-in defaults.
 
-The format is `Action = input name`. Unspecified actions retain their defaults.
+#### Format
 
-For example, to change just the keyboard buttons:
+Use the section names `[keyboard]`, `[joypad]` and optionally
+`[gamecontrollerdb]`. Section names and action names are case-insensitive.
+Blank lines and full-line comments beginning with `#` or `;` are ignored.
+Values are not stripped at an inline comment marker, so put comments on
+their own lines. UTF-8 BOM, LF and CRLF files are supported.
+
+For example:
 
 ```ini
-# goodboy.keys
+[keyboard]
 A = Z
 B = X
-```
 
-Or to swap the controller buttons and reduce rumble strength:
-
-```ini
-# goodboy.pad
+[joypad]
 A = east
 B = south
 Rumble = 30
+MotionX = rightx
+MotionY = righty
+
+[gamecontrollerdb]
+# Optional: load a full external SDL mapping database.
+# File = gamecontrollerdb.txt
 ```
 
-The supported action names are A, B, Start, Select, Up, Down, Left and Right.
-Use SDL input names for the corresponding keys and controller controls.
-Controller axes can use a `+` or `-` suffix (for example, `leftx+`).
-Rumble strength is an integer from 0 to 100 (default 50; 0 disables it).
-Invalid or conflicting configurations fall back to the default bindings.
-MBC7 stick axes can also be selected using the optional `MotionX` and
-`MotionY` settings; see [motion controls](#mbc7-motion-controls).
+The supported action names are A, B, Start, Select, Up, Down, Left and
+Right. Use SDL input names for the corresponding keys and controller
+controls. Controller axes use a `+` or `-` suffix (for example, `leftx+`).
+Repeat an action to assign multiple distinct physical controls to it.
+Unspecified actions retain their defaults, while explicitly assigning
+an action replaces that action's default bindings. Rumble strength is an
+integer from 0 to 100 (default 50; 0 disables it). MBC7 stick axes can
+also be selected with `MotionX` and `MotionY`; see
+[motion controls](#mbc7-motion-controls).
+
+Invalid or conflicting bindings fall back to defaults for their own
+section; other valid sections are still usable. An invalid section header
+or structurally invalid file is rejected. Missing sections use built-in
+defaults. Other section names are reserved for future configuration
+features and are currently ignored; command-line options are unchanged.
+
+#### Migrating obsolete configuration files
+
+The old standalone binding files are obsolete. The automatic loading of
+a separate `gamecontrollerdb.txt` is also superseded by the unified
+configuration. Migrate existing settings as follows:
+
+| Obsolete standalone file | Replacement section |
+| --- | --- |
+| `goodboy.keys` | `[keyboard]` — copy the existing bindings. |
+| `goodboy.pad` | `[joypad]` — copy bindings, rumble and motion settings. |
+| `gamecontrollerdb.txt` | `[gamecontrollerdb]` — paste the SDL mapping records, or keep the database and reference it with `File = gamecontrollerdb.txt`. |
+
+For backward compatibility, the old files are still read if the unified
+configuration file does not exist. Once `goodboy.ini` or `goodboy.conf`
+exists, **only the unified configuration is used**, including when
+individual sections are omitted or invalid. Omitted sections use built-in
+defaults rather than inheriting settings from the obsolete files.
+
+Old files are not changed or removed automatically. After migrating and
+checking your bindings, you can delete the obsolete standalone binding
+files. A separate SDL database may still be kept as an explicitly
+imported resource; it is no longer a required companion configuration
+file.
 
 ### SDL gamepad mapping database
 
-For a controller that Windows/Linux recognizes but SDL does not identify as
-a gamepad, put an optional `gamecontrollerdb.txt` in the same configuration
-directory as `goodboy.pad` (beside the executable on Windows, under the XDG
-configuration directory on Linux). GoodBoy loads it once when initializing
-the SDL gamepad subsystem, before dispatching controller input. A restart
-applies edits to the file. No environment variable or extra switch is needed.
+For a joystick SDL does not recognize as a gamepad, put its raw SDL
+mapping directly under `[gamecontrollerdb]`, one record per line.
+These are SDL's standard controller database records:
+`GUID,name,logical:raw,...,platform:Windows,` (or `platform:Linux,`).
+Use the actual controller GUID and raw axis/button/hat indices reported
+by SDL, and include the platform field and trailing comma. A record may
+also be written as `Mapping = GUID,name,...,`.
 
-This is SDL's standard controller database format: one
-`GUID,name,logical:raw,...,platform:Windows,` (or `platform:Linux,`) line per
-controller. Use the actual controller GUID and raw axis/button/hat indices
-reported by SDL; include the platform field and its trailing comma.
-UTF-8 files with or without a byte-order mark and Windows CRLF line endings
-are supported. SDL filters mappings by the current platform, and user
-entries can supplement or override built-in mappings. Missing databases
-are silently ignored; load failures are nonfatal. The log reports the number
-of new mappings, not the number of updated mappings.
+Alternatively, use `File = gamecontrollerdb.txt` to read a complete
+community database without pasting it into the configuration.
+A relative path resolves against the configuration directory; absolute
+paths are supported. Values containing spaces do not need quotes.
+Multiple File entries are accepted; imported records are loaded first,
+then inline mappings override them. Restart GoodBoy to apply changes.
 
-`gamecontrollerdb.txt` maps raw joystick controls to SDL's standard gamepad
-controls. `goodboy.pad` still maps those standardized controls to Game Boy
-buttons; it is not the place to put a raw SDL mapping. Motion, rumble,
-keyboard bindings and existing gamepad hotplug behavior are unchanged.
+SDL filters mappings by the current platform, and user entries can
+supplement or override built-in mappings. Missing imported databases
+and mapping-load failures are nonfatal. The log reports the number of
+new mappings, not the number of updated mappings.
+
+This section maps raw joystick controls to SDL's standard gamepad
+controls. `[joypad]` maps those standard controls to the Game Boy;
+it is not the place to put a raw SDL mapping. Motion, rumble, keyboard
+bindings and existing gamepad hotplug behavior are unchanged.
 
 See [SDL's gamepad mapping documentation](https://wiki.libsdl.org/SDL3/SDL_AddGamepadMapping)
 for mapping syntax.
@@ -880,9 +930,10 @@ Existing digital bindings are unchanged. The right stick is not mapped
 to the Game Boy D-pad by default.
 
 To use the left stick for tilt instead (for example with a virtual
-controller such as V-Pad), add both settings to `goodboy.pad`:
+controller such as V-Pad), add both settings to the `[joypad]` section:
 
 ```ini
+[joypad]
 MotionX = leftx
 MotionY = lefty
 ```
@@ -903,6 +954,7 @@ If you want it to control **only** tilt, explicitly bind the four Game Boy
 directions to the physical D-pad:
 
 ```ini
+[joypad]
 MotionX = leftx
 MotionY = lefty
 Up = dpup

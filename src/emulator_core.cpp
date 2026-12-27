@@ -8,6 +8,8 @@
 #include "mbc7.h"
 #include "cartridge_infrared.h"
 #include "host_motion.h"
+#include "host_config.h"
+#include "host_path.h"
 #include "cart.h"
 #include "cpu.h"
 #include "timer.h"
@@ -98,13 +100,6 @@ static std::array<uint8_t, SDL_SCANCODE_COUNT> core_key_bindings = [] {
 }();
 static std::array<bool, SDL_SCANCODE_COUNT> core_held_keys{};
 static std::array<unsigned, core_default_keys.size()> core_held_count{};
-
-static std::string core_trim_key_name(const std::string& value)
-{
-    const auto first = value.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return {};
-    return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
-}
 
 // Buttons and the two directions of each analog axis share one physical
 // control index space. Each device owns its held bits, just like the keyboard.
@@ -216,12 +211,16 @@ static std::string core_binding_directory()
 
 // Optional SDL-standard mapping database in the existing configuration
 // directory. Let SDL interpret GUIDs, controls and platform selectors.
-static void core_load_gamepad_mappings(const std::string& directory)
+static void core_load_gamepad_mapping_file(const std::string& path, bool optional)
 {
-    if (directory.empty()) return;
-    const std::string path = directory + "gamecontrollerdb.txt";
     SDL_PathInfo info{};
-    if (!SDL_GetPathInfo(path.c_str(), &info)) return; // optional file
+    if (!SDL_GetPathInfo(path.c_str(), &info))
+    {
+        if (!optional)
+            std::fprintf(stderr, "[Input] Cannot find SDL mapping database %s: %s\n",
+                path.c_str(), SDL_GetError());
+        return;
+    }
     if (info.type != SDL_PATHTYPE_FILE)
     {
         std::fprintf(stderr, "[Input] %s is not a regular file; keeping SDL gamepad mappings.\n", path.c_str());
@@ -257,53 +256,104 @@ static void core_load_gamepad_mappings(const std::string& directory)
             path.c_str(), added, added == 1 ? "" : "s");
 }
 
+// Legacy installations keep working until a unified configuration exists.
+static void core_load_gamepad_mappings(const std::string& directory)
+{
+    if (!directory.empty())
+        core_load_gamepad_mapping_file(directory + "gamecontrollerdb.txt", true);
+}
+
+// Load optional full SDL databases, then inline records, so local
+// mappings override community entries. SDL handles platform filtering
+// and device remapping exactly as it does for the standalone database.
+static void core_load_config_mappings(const std::string& directory,
+    const std::string& path, const host_config::section& entries)
+{
+    std::string mappings;
+    for (const auto& entry : entries)
+    {
+        std::string key, value;
+        const auto equal = entry.text.find('=');
+        const auto comma = entry.text.find(',');
+        if (equal != std::string::npos && (comma == std::string::npos || equal < comma))
+        {
+            if (!host_config::assignment(entry.text, key, value) || value.empty())
+            {
+                std::fprintf(stderr, "[Input] %s:%u: expected File = path or an SDL mapping.\n",
+                    path.c_str(), entry.number);
+                continue;
+            }
+            if (!SDL_strcasecmp(key.c_str(), "File"))
+            {
+                auto file = host_path_from_utf8(value);
+                if (!file.is_absolute()) file = host_path_from_utf8(directory) / file;
+                core_load_gamepad_mapping_file(host_path_to_utf8(file), false);
+                continue;
+            }
+            if (SDL_strcasecmp(key.c_str(), "Mapping"))
+            {
+                std::fprintf(stderr, "[Input] %s:%u: unknown gamecontrollerdb setting.\n",
+                    path.c_str(), entry.number);
+                continue;
+            }
+        }
+        else
+            value = entry.text;
+
+        // A raw mapping is CSV, not a key/value action binding.
+        // Leave validation of GUIDs, controls and platform selectors to SDL.
+        if (value.find(',') == std::string::npos)
+        {
+            std::fprintf(stderr, "[Input] %s:%u: expected an SDL mapping record.\n",
+                path.c_str(), entry.number);
+            continue;
+        }
+        mappings += value;
+        mappings += '\n';
+    }
+    if (mappings.empty()) return;
+    SDL_IOStream* file = SDL_IOFromConstMem(mappings.data(), mappings.size());
+    if (!file)
+    {
+        std::fprintf(stderr, "[Input] Cannot open inline SDL mappings from %s: %s\n",
+            path.c_str(), SDL_GetError());
+        return;
+    }
+    const int added = SDL_AddGamepadMappingsFromIO(file, true);
+    if (added < 0)
+        std::fprintf(stderr, "[Input] Cannot load inline SDL mappings from %s: %s\n",
+            path.c_str(), SDL_GetError());
+    else
+        std::printf("[Input] Loaded %s [gamecontrollerdb] (%d new SDL gamepad mapping%s).\n",
+            path.c_str(), added, added == 1 ? "" : "s");
+}
+
 // Same alias/partial-override format for both input devices. Parse into
 // temporary storage, including optional rumble and motion settings,
 // before committing.
 template<size_t N, typename Resolver>
-static void core_load_bindings(const std::string& directory, const char* filename, const char* kind,
-    std::array<uint8_t, N>& bindings, Resolver resolve, unsigned* rumble = nullptr,
-    host_motion_axes* motion = nullptr)
+static void core_apply_bindings(const std::string& path, const char* kind,
+    const host_config::section& entries, std::array<uint8_t, N>& bindings,
+    Resolver resolve, unsigned* rumble = nullptr, host_motion_axes* motion = nullptr)
 {
-    if (directory.empty()) return;
-    const std::string path = directory + filename;
-    SDL_PathInfo info;
-    if (!SDL_GetPathInfo(path.c_str(), &info)) return;
-    size_t size = 0;
-    void* file = SDL_LoadFile(path.c_str(), &size);
-    if (!file)
-    {
-        std::fprintf(stderr, "[Input] Cannot read %s; using default %s.\n", path.c_str(), kind);
-        return;
-    }
-    std::string config(static_cast<const char*>(file), size);
-    SDL_free(file);
-    if (config.compare(0, 3, "\xEF\xBB\xBF") == 0) config.erase(0, 3);
-
     std::array<uint8_t, N> explicit_bindings{};
     unsigned seen = 0, line_number = 0;
     unsigned strength = rumble ? *rumble : 0;
     host_motion_axes axes{};
     unsigned motion_seen = 0;
-    std::istringstream input(config);
-    std::string line;
     auto invalid = [&](const char* reason) {
         std::fprintf(stderr, "[Input] %s:%u: %s; using default %s.\n",
             path.c_str(), line_number, reason, kind);
     };
-    while (std::getline(input, line))
+    for (const auto& entry : entries)
     {
-        ++line_number;
-        line = core_trim_key_name(line);
-        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
-        const auto equal = line.find('=');
-        if (equal == std::string::npos || line.find('\0') != std::string::npos)
+        line_number = entry.number;
+        std::string action, name;
+        if (!host_config::assignment(entry.text, action, name))
         {
             invalid("expected Action = input name");
             return;
         }
-        const auto action = core_trim_key_name(line.substr(0, equal));
-        const auto name = core_trim_key_name(line.substr(equal + 1));
         if (rumble && !SDL_strcasecmp(action.c_str(), "Rumble"))
         {
             if (name.empty() || name.size() > 3 || name.find_first_not_of("0123456789") != std::string::npos)
@@ -360,7 +410,19 @@ static void core_load_bindings(const std::string& directory, const char* filenam
     bindings = explicit_bindings;
     if (rumble) *rumble = strength;
     if (motion) *motion = axes;
-    std::printf("[Input] Loaded %s\n", path.c_str());
+    std::printf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
+}
+
+template<size_t N, typename Resolver>
+static void core_load_bindings(const std::string& directory, const char* filename, const char* kind,
+    std::array<uint8_t, N>& bindings, Resolver resolve, unsigned* rumble = nullptr,
+    host_motion_axes* motion = nullptr)
+{
+    if (directory.empty()) return;
+    const auto path = directory + filename;
+    host_config::section entries;
+    if (host_config::read_lines(path, entries) == host_config::load_result::loaded)
+        core_apply_bindings(path, kind, entries, bindings, resolve, rumble, motion);
 }
 
 // Shared keyboard/gamepad OR aggregation. Only the first press and the
@@ -643,13 +705,34 @@ int core_init()
         return -1;
 
     const std::string binding_dir = core_binding_directory();
-    core_load_bindings(binding_dir, "goodboy.keys", "keys", core_key_bindings, core_resolve_key);
-    core_load_bindings(binding_dir, "goodboy.pad", "controller bindings", core_pad_bindings,
-        core_resolve_pad, &core_rumble_percent, &core_motion_axes);
+    const std::string config_path = binding_dir + host_config::filename;
+    host_config::document config;
+    const auto status = binding_dir.empty() ? host_config::load_result::missing : config.load(config_path);
+    if (status == host_config::load_result::loaded)
+    {
+        if (const auto* keys = config.find("keyboard"))
+            core_apply_bindings(config_path, "keyboard", *keys, core_key_bindings, core_resolve_key);
+        if (const auto* pad = config.find("joypad"))
+            core_apply_bindings(config_path, "joypad", *pad, core_pad_bindings,
+                core_resolve_pad, &core_rumble_percent, &core_motion_axes);
+    }
+    else if (status == host_config::load_result::missing)
+    {
+        // Read old configurations only when the unified file is absent.
+        core_load_bindings(binding_dir, "goodboy.keys", "keys", core_key_bindings, core_resolve_key);
+        core_load_bindings(binding_dir, "goodboy.pad", "controller bindings", core_pad_bindings,
+            core_resolve_pad, &core_rumble_percent, &core_motion_axes);
+    }
+    // A malformed unified file is not an invitation to load stale settings.
     core_gamepads_available = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     if (!core_gamepads_available)
         std::fprintf(stderr, "[Input] Gamepad initialization failed; keyboard remains available.\n");
-    else
+    else if (status == host_config::load_result::loaded)
+    {
+        if (const auto* mappings = config.find("gamecontrollerdb"))
+            core_load_config_mappings(binding_dir, config_path, *mappings);
+    }
+    else if (status == host_config::load_result::missing)
         core_load_gamepad_mappings(binding_dir);
 
     if (!core_init_gfx_contexts())

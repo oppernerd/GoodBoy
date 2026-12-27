@@ -1,0 +1,39 @@
+# Copy as goodboy.ini beside GoodBoy.exe on Windows.
+# Linux: copy as goodboy.conf in $XDG_CONFIG_HOME/goodboy/
+#        (or ~/.config/goodboy/).
+# Other platforms: goodboy.conf beside the executable.
+# Omitted actions retain built-in defaults. Repeat an action for aliases.
+
+[keyboard]
+# A = Z
+# B = X
+# Select = Space
+# Start = Return
+# Right = Right
+# Left = Left
+# Up = Up
+# Down = Down
+
+[joypad]
+# A = south
+# B = east
+# Select = back
+# Start = start
+# Right = dpright
+# Right = leftx+
+# Left = dpleft
+# Left = leftx-
+# Up = dpup
+# Up = lefty-
+# Down = dpdown
+# Down = lefty+
+# Rumble = 50
+
+# To configure MBC7 stick tilt, set both axes.
+# MotionX = rightx
+# MotionY = righty
+
+[gamecontrollerdb]
+# Paste SDL controller database records here, one per line.
+# Or import a separate full database (relative to this directory):
+# File = gamecontrollerdb.txt

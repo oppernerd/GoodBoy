@@ -469,18 +469,35 @@ paths instead of starting the worker, and loads valid ROMs only once.
 Exercise normal window presentation, input and audio on a real desktop.
 Verify keyboard and gamepad bindings, including the Linux XDG user
 configuration location documented in [README.md](README.md#controls).
-Check that missing or invalid binding files leave the default mappings in
-place. For custom SDL mappings, put `gamecontrollerdb.txt` in the same
-configuration directory, start with an otherwise unrecognized joystick
-connected, and confirm the controller is opened after SDL loads its GUID
-mapping. Verify later hotplug, the current-platform filter, mapping
-overrides, optional-file startup, and UTF-8 BOM/CRLF handling. Leave
-`goodboy.pad` separate and verify its overrides still work. Close the
+Check that missing or invalid configuration sections leave the default
+mappings in place. Use `goodboy.ini` on Windows or `goodboy.conf` elsewhere.
+For custom SDL mappings, put a mapping under `[gamecontrollerdb]` or
+import a separate database with `File = gamecontrollerdb.txt`, start
+with an otherwise unrecognized joystick connected, and confirm the
+controller is opened after SDL loads its GUID mapping. Verify later
+hotplug, the current-platform filter, mapping overrides, optional-file
+startup and UTF-8 BOM/CRLF handling. Verify that `[keyboard]` and
+`[joypad]` overrides remain independent, including rumble and motion.
+With the unified file absent, check the old standalone files still work;
+with it present, check that stale standalone files are ignored. Close the
 emulator cleanly and verify cartridge persistence using a
 disposable ROM copy. If testing an installation on Linux, also run the
 installed executable from a directory unrelated to the build or source
 tree. Test both a build using an existing SDL3 installation and the pinned
 automatic dependency path when changing the build system.
+
+The unified configuration update was exercised with SDL 3.4.0 on Linux.
+The existing virtual-controller host-input harnesses passed 79 mapping
+and 125 motion assertions with the legacy files, and 80 mapping plus
+128 motion assertions with unified startup. An additional 11 startup
+scenarios (153 assertions) verified defaults, malformed files, unrelated
+sections, aliases, independent section rollback, legacy priority,
+missing imports and absolute import paths. The actual frontend was
+also compiled against SDL3 with GCC and ran Blargg's instruction timing
+ROM to its Passed result in DMG, native CGB and CGB compatibility mode
+using SDL dummy video/audio drivers. These host-input harnesses stub
+graphics and guest input endpoints; this update did not rerun the full
+hardware matrix or test a physical Windows/MSVC installation.
 
 The custom mapping loader was tested using SDL 3.4.0 with 79
 assertions. A standalone host-input harness compiled the current
