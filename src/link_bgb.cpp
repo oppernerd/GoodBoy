@@ -639,6 +639,13 @@ struct tcp_stream
 tcp_stream stream;
 enum class handshake_phase { idle, connecting, send_version, receive_version, send_status, send_timestamp };
 handshake_phase handshake = handshake_phase::idle;
+// Transport availability is independent of cartridge/guest availability.
+bool local_running = true;
+uint8_t handshake_status = status_running | status_support_reconnect;
+uint8_t local_status_flags()
+{
+	return status_support_reconnect | (local_running ? status_running : 0);
+}
 clock_type::time_point connect_deadline{}, handshake_deadline{};
 unsigned handshake_timeout_ms = 10000;
 // Endpoint policy persists between TCP sessions, never guest timing state.
@@ -945,7 +952,7 @@ struct serial_reference_acquisition
 	bool pending() const { return stage == serial_reference_stage::awaiting; }
 } serial_reference;
 bool peer_status_seen = false;
-bool paced_timestamps() { return host_frame_pacing && remote_running && !remote_paused; }
+bool paced_timestamps() { return local_running && host_frame_pacing && remote_running && !remote_paused; }
 uint32_t stamp() { return wire_stamp(clocks / 2); }
 int64_t signed_stamp_delta(uint32_t local, uint32_t remote)
 {
@@ -1219,9 +1226,12 @@ void detach(const char* reason, bool allow_reconnect = true)
 				stream.tx_count, stream.tx_offset);
 		report_state("disconnect");
 		dump_history();
-		serial_set_exchange_callback(nullptr);
-		serial_set_control_callback(nullptr);
-		serial_set_console_output(true);
+		if (local_running)
+		{
+			serial_set_exchange_callback(nullptr);
+			serial_set_control_callback(nullptr);
+			serial_set_console_output(true);
+		}
 	}
 	link_bgb_connected = false;
 	handshake = handshake_phase::idle;
@@ -1285,7 +1295,7 @@ void observe_timestamp(uint32_t value)
 	// A stopped/paused peer has no running-clock reference. Its next
 	// active epoch may start at a different guest timestamp (new ROM,
 	// reset, debugger resume). Do not carry that time into our lead.
-	if (!remote_running || remote_paused) return;
+	if (!local_running || !remote_running || remote_paused) return;
 	value &= timestamp_mask;
 	if (!have_remote_time)
 	{
@@ -1459,6 +1469,11 @@ void handle(const packet& p)
 		observe_timestamp(timestamp(p));
 		const bool fresh = have_remote_time && (!had_time || remote_elapsed > before);
 		if (trace_level) ++diag.passive_requests;
+		if (!local_running)
+		{
+			decline_passive("no local cartridge");
+			break;
+		}
 		if (deferred_passive.pending)
 		{
 			// The wire has no request ID. A master must await its
@@ -1670,6 +1685,17 @@ bool exchange_bit(bool, void*)
 	if (++master_bits == 8) master_active = false;
 	return bit;
 }
+void attach_serial()
+{
+	serial_set_console_output(false);
+	serial_set_control_callback(on_control);
+	serial_set_exchange_callback(exchange_bit);
+}
+void announce_local_status()
+{
+	if (send(make_packet(status, local_status_flags())) && local_running)
+		send(make_packet(sync3, 0, 0, stamp()));
+}
 void activate_link()
 {
 	// A new TCP handshake must negotiate the capability again.
@@ -1678,10 +1704,11 @@ void activate_link()
 	handshake = handshake_phase::idle;
 	link_bgb_connected = true;
 	delivery.immediate(clock_type::now(), clocks / 2);
-	serial_set_console_output(false);
-	serial_set_control_callback(on_control);
-	serial_set_exchange_callback(exchange_bit);
+	if (local_running) attach_serial();
 	std::fprintf(stderr, "[BGB link] connected\n");
+	// The ROM may have started while a fragmented handshake was in
+	// progress. Finish the original packet before announcing the change.
+	if (handshake_status != local_status_flags()) announce_local_status();
 }
 
 void handshake_failed(const char* reason, bool retry = true)
@@ -1731,7 +1758,7 @@ void poll_handshake()
 		}
 		case handshake_phase::send_status:
 			operation = "sending status";
-			result = stream.try_send(make_packet(status, status_running | status_support_reconnect));
+			result = stream.try_send(make_packet(status, handshake_status));
 			if (result == 1) handshake = handshake_phase::send_timestamp;
 			break;
 		case handshake_phase::send_timestamp:
@@ -1754,6 +1781,7 @@ void poll_handshake()
 bool start_handshake()
 {
 	reset_state();
+	handshake_status = local_status_flags();
 	configure_wire_timestamp_offset();
 	if (trace_level || wire_timestamp_offset)
 		std::fprintf(stderr, "[BGB link] wire_timestamp_offset=%08X (%u seconds)\n",
@@ -1910,12 +1938,39 @@ void link_bgb_cancel_listen()
 	if (stream.socket == bad_socket) link_bgb_close();
 }
 
-// Call once per frame, even when no serial callbacks are installed.
+void link_bgb_set_local_running(bool running)
+{
+	if (running == local_running) return;
+	if (!running)
+	{
+		if (link_bgb_get_state() != link_bgb_state::disconnected) link_bgb_close();
+		local_running = false;
+		return;
+	}
+	// Requests already queued before the cartridge was started cannot
+	// receive a guest byte. Service them while the endpoint is stopped.
+	for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
+		if (!pump(clock_type::now(), false)) break;
+	local_running = true;
+	if (link_bgb_connected)
+	{
+		// The stopped epoch had no guest ticks or valid peer-clock anchor.
+		invalidate_peer_reference();
+		delivery.immediate(clock_type::now(), clocks / 2);
+		attach_serial();
+		announce_local_status();
+	}
+}
+
+// Call once per frame, or from the idle frontend worker.
 void link_bgb_poll()
 {
 	if (link_bgb_connected)
 	{
-		flush_outgoing();
+		if (local_running) flush_outgoing();
+		else
+			for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
+				if (!pump(clock_type::now(), false)) break;
 		return;
 	}
 
@@ -2017,6 +2072,7 @@ bool link_bgb_open_from_options()
 // next_sync is not aligned to the 256-T poll grid.
 bool link_bgb_try_advance_quiet_clocks(uint8_t count)
 {
+	if (!local_running) return false;
 	const uint64_t end = clocks + count;
 	if (count >= 256 - (clocks & 255) ||
 		(slave_bits && end >= slave_edge) ||
@@ -2028,7 +2084,7 @@ bool link_bgb_try_advance_quiet_clocks(uint8_t count)
 
 void link_bgb_tick()
 {
-	if (!link_bgb_connected) return;
+	if (!link_bgb_connected || !local_running) return;
 	++clocks;
 	if (slave_bits && clocks >= slave_edge)
 	{
@@ -2089,7 +2145,7 @@ static void host_wait_slice(clock_type::time_point deadline)
 	{
 		if (!publish_due_timestamp(now)) return;
 	}
-	else if (link_bgb_connected && remote_running && !remote_paused &&
+	else if (link_bgb_connected && local_running && remote_running && !remote_paused &&
 		now - delivery.last_tx >= frozen_timestamp_interval)
 		if (!send(make_packet(sync3, 0, 0, stamp()))) return;
 	auto next = (std::min)(deadline, now + milliseconds(1));

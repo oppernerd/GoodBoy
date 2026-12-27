@@ -3,6 +3,7 @@
 #include "cgb_clock.h"
 #include "options.h"
 #include "host_path.h"
+#include <chrono>
 #include <cstdio>
 #include <utility>
 #include <system_error>
@@ -47,7 +48,12 @@ frontend_status frontend_session::status()
 void frontend_session::stop()
 {
 	if (!worker_.joinable()) return;
-	core_request_quit();
+	{
+		// Pair the quit predicate with the condition-variable mutex so an
+		// indefinitely sleeping empty frontend cannot miss the wakeup.
+		std::lock_guard<std::mutex> lock(mutex_);
+		core_request_quit();
+	}
 	changed_.notify_one();
 	worker_.join();
 }
@@ -55,11 +61,8 @@ void frontend_session::stop()
 void frontend_session::publish()
 {
 	if (guest_.loaded)
-	{
 		guest_.double_speed = cgb_clock.native_mode && cgb_clock.double_speed;
-		guest_.link = link_bgb_get_info();
-	}
-	else guest_.link = {};
+	guest_.link = link_bgb_get_info();
 	std::lock_guard<std::mutex> lock(mutex_);
 	// A command can arrive while a completed frame is being published.
 	guest_.busy = pending_.has_value();
@@ -161,7 +164,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
-		if (!guest_.loaded || guest_.paused) break;
+		if (guest_.paused) break;
 		options::endpoint endpoint;
 		if (!options::parse_endpoint(command.value.c_str(), endpoint))
 			guest_.error = "Enter a numeric IPv4 address and port (e.g. 127.0.0.1:8765).";
@@ -182,7 +185,16 @@ void frontend_session::execute(frontend_command command)
 
 void frontend_session::run(std::optional<prepared_cartridge> initial)
 {
+	link_bgb_set_local_running(false);
 	if (initial && !core_quitting()) launch(std::move(*initial));
+	// Startup options also apply to an empty frontend. Do not reopen
+	// that link when the first cartridge is subsequently loaded.
+	if (startup_link_ && !core_quitting())
+	{
+		startup_link_ = false;
+		if (!link_bgb_open_from_options())
+			guest_.error = "Could not start link. See console for details.";
+	}
 	publish();
 	while (!core_quitting())
 	{
@@ -190,7 +202,13 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		{
 			std::unique_lock<std::mutex> lock(mutex_);
 			if (!guest_.loaded || guest_.paused)
-				changed_.wait(lock, [&]{ return pending_.has_value() || core_quitting(); });
+			{
+				auto wake = [&]{ return pending_.has_value() || core_quitting(); };
+				if (!guest_.loaded && link_bgb_get_state() != link_bgb_state::disconnected)
+					changed_.wait_for(lock, std::chrono::milliseconds(2), wake);
+				else
+					changed_.wait(lock, wake);
+			}
 			if (core_quitting()) break;
 			command.swap(pending_);
 			if (command) cancel_link_wait_.store(false, std::memory_order_relaxed);
@@ -205,7 +223,17 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			if (!core_iterate()) break;
 			publish();
 		}
+		else if (!guest_.loaded && !core_quitting() &&
+			link_bgb_get_state() != link_bgb_state::disconnected)
+		{
+			// Service only the transport: there is no guest clock or serial
+			// hardware to advance until a cartridge has started.
+			link_bgb_poll();
+			publish();
+		}
 	}
-	close();
+	if (guest_.loaded) close();
+	else link_bgb_close();
+	link_bgb_set_wait_callback(nullptr);
 	publish();
 }

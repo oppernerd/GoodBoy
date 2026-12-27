@@ -3,7 +3,8 @@
 #include <chrono>
 
 // Optional DMG/CGB TCP link endpoint. All calls belong on the emulation thread.
-// Attach AFTER serial_init(); close BEFORE resetting the serial hardware.
+// Mark the endpoint stopped before opening a link without a cartridge.
+// Enable guest serial only AFTER serial_init(); close BEFORE resetting it.
 // Numeric IPv4 endpoints only. No listener is opened by default.
 enum class link_bgb_state { disconnected, listening, connecting, handshaking, connected };
 link_bgb_state link_bgb_get_state();
@@ -34,7 +35,13 @@ bool link_bgb_connect(const char* ip, uint16_t port, unsigned timeout_ms = 10000
 // reconnect-capable session retains this listener; deliberate close does not.
 bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout_ms = 10000);
 
-// Call once per frame, even when link_bgb_connected is false.
+// A stopped endpoint can negotiate TCP/BGB and declines byte requests.
+// The first transition to running attaches initialized guest serial hardware
+// without reopening an existing transport. Stopping a running cartridge
+// closes its link. Default running preserves direct core-only callers.
+void link_bgb_set_local_running(bool running);
+
+// Call once per frame, or regularly while stopped, even when disconnected.
 // Advances accept, outbound connect/retry and partial handshake without blocking.
 void link_bgb_poll();
 void link_bgb_poll_listener(); // compatible alias for the previous core integration

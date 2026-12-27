@@ -177,7 +177,7 @@ namespace
 		}
 		if (ImGui::BeginMenu("Link"))
 		{
-			const bool ready = free && latest.loaded && !latest.paused;
+			const bool ready = free && !latest.paused;
 			if (ImGui::MenuItem("Listen...", nullptr, false, ready && link_idle()))
 			{
 				endpoint_action = frontend_action::listen;

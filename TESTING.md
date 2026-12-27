@@ -2575,6 +2575,9 @@ control flags and timestamps. They are not a full BGB conformance suite.
 | BGB internal-clock master → GoodBoy external-clock slave | 120/120 bytes in speed sweep, including deferred passive requests. |
 | GoodBoy internal-clock master → BGB external-clock slave | 720/720 bytes in six spaced runs; all data values correct and no inactive replies. |
 | Earlier tight GoodBoy → BGB speed sweep | 26/27 replies active; third fast byte explicitly rejected (INACTIVE); connection remained alive. |
+| GoodBoy ↔ BGB connected before ROM load (DMG-B, Tetris) | **PASS** — verified in the Windows GUI; connection retained after ROM load. |
+
+**Last tested with BGB:** 27 December 2026.
 
 The successful live BGB slave sessions included a spaced four-mode
 sweep, three normal-speed fast-serial gaps, and double-fast transfers

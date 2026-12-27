@@ -980,6 +980,7 @@ void core_start(bool startup_link)
 	ppu_reset();
 	apu_reset();
 	link_bgb_set_host_frame_pacing(true);
+	link_bgb_set_local_running(true);
 	if (startup_link) link_bgb_open_from_options();
 	link_bgb_set_wait_callback(core_link_wait_events);
 	core_previous_linked = link_bgb_connected;
@@ -1074,6 +1075,7 @@ void core_shutdown()
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_host_frame_pacing(false);
 	link_bgb_close();
+	link_bgb_set_local_running(false);
 	apu_shutdown();
 
 	if (cart_has_battery())
