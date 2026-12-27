@@ -55,12 +55,16 @@ and the arrow keys for the D-pad. Use disposable copies of cartridge ROMs
 and their saves for persistence or mapper tests. For ordinary test ROMs,
 omit `-bgb-listen` and `-bgb-connect` to disable the BGB link.
 
-The repository is source-only: test ROMs, reference outputs, automated
-regression harnesses and raw test reports are not bundled. Obtain the test
-inputs from the upstream projects listed below. The desktop executable has
-no general headless test-runner switch. Automated register, memory, pixel
-or audio checks require your own instrumentation or an external harness
-attached to the core. The procedures and result conventions below apply
+The repository is source-only: test ROMs and reference outputs are not
+bundled. Obtain the test inputs from the upstream projects listed below.
+The desktop executable has no general headless test-runner switch. A
+standalone Linux/GCC test adapter is available in
+[tests/headless](tests/headless/README.md): it runs the production guest
+core with explicit clock budgets and captures terminal registers, framebuffer
+comparisons and aggregate PCM fingerprints. It also generates original
+serial-link probes and drives two localhost BGB endpoints. It does not
+replace the desktop executable or the historical source-rebuilt audit
+selection. The procedures and result conventions below apply
 also to manual checks where the suite exposes a visible result. Do not
 assume that a desktop run and a headless run exercise the same host audio,
 pacing or persistence paths.
@@ -2424,6 +2428,32 @@ remain independent of guest serial master/slave roles. Do not introduce
 extra guest clocks or guaranteed artificial inter-byte delays merely to
 work around another emulator's passive scheduling.
 
+#### DMG passive re-arm regression (release candidate)
+
+A real localhost probe exposed an inactive reply when the next master
+request reached a DMG receiver just after its eighth bit, but before the
+guest's external SC re-arm. This can occur when host scheduling bunches
+packet delivery even at slow serial speed. The transport now retains the
+existing bounded post-completion eligibility on DMG as well as CGB. It
+does not change guest serial edges, DIV timing, the reply deadline, or
+the guest/pacing credit limits. A new SC write still consumes or cancels
+the opportunity; an absent re-arm still yields an inactive reply.
+
+The original 64-byte guest probes check every incoming byte and serial
+IRQ request, in addition to the protocol trace. With a controlled 20 ms
+receiver host stall, the unmodified snapshot completed 1/12 DMG sessions
+under a fixed-deadline headless driver; the candidate completed 12/12 on
+the first run and 11/12 on a repeat (one separate peer-credit rejection).
+Under the production frame-pacer delivery floor, with zero audio recovery
+budget, the equivalent before/after comparison improved from 4/12 to
+12/12. The seven ordinary DMG/CGB clock-role and speed pairs completed
+7/7 on the candidate. A negative probe on each family confirmed that a
+slave which never re-arms cannot receive a second byte or IRQ. A scripted
+20-second Tetris multiplayer session under the capped driver recorded
+809 requests and 809 active replies. See the [headless harness instructions](tests/headless/README.md)
+for reproducibility. These are localhost headless tests, not independent
+BGB interoperability, desktop/audio tests or a completed game match.
+
 ### CGB infrared (RP)
 
 Exercise RP (`FF56`) with CGB-native hardware revisions, not just a
@@ -2565,3 +2595,64 @@ A useful regression report includes:
 - Explicit exclusions, manual observations and remaining uncertainties.
 
 A correct failure is preferable to an incorrect pass.
+
+## 27 December 2026: supplied v7 SameSuite / Wilbertpol cross-check
+
+This is a distinct, binary-specific cross-check, not a rewrite of the
+source-pinned counts above. The supplied SameSuite source archive SHA-256
+is exactly the one recorded in this document (commit
+`f15645fb049a47ea235f6d2c9a033e72d8087901`). The v7 ROM binaries
+and modern RGBDS builds are not necessarily timing-identical:
+the former encode several source `LD [rDIV], A` and early-channel
+envelope writes as `LDH`. RGBDS removed the implicit LD-to-LDH
+conversion in 0.8.0. The explicit encodings differ by one M-cycle.
+
+A diagnostic re-encoding of the nine v7 test bodies (same expected
+byte tables and harness; relocated internal code targets) established
+that this difference reverses the results of both the early extra-length
+and late square-DIV tests. On CGB-D/E, removing the two-dot DIV delay
+matches all 496/496 SameBoy readbacks with either encoding on each model:
+the short form agrees with the embedded expected tables, while the
+long form agrees with SameBoy but disagrees with 36 expected bytes.
+Do not count the long-form diagnostic as an independent suite pass.
+
+The production correction retains the early-CGB NRx4 extra-clock
+phase projection for disabled, non-triggering writes across channels
+1/2/3/4, and retains the two-dot ordinary DIV write deferral on
+CGB-0 through C only. The D/E normal-speed compatibility-mode STAT.2
+read driver retains the outgoing sampled coincidence at the relevant
+line transition without moving the comparator or IRQ timeline.
+The four previously discrepant Wilbertpol CGB-labelled LY/LYC tests
+now pass each of D/E. The six CGB-C results remain identical to
+Gambatte; do not force the late-model readout on the earlier models.
+
+The v7 standalone Blargg OAM timing defect remains separately covered
+by the passing combined ROM. Strikethrough's seven missing pixels
+remain a documented renderer/DMA difference: Gambatte and GoodBoy
+agree, whereas SameBoy retains mode-2 bus data and matches the
+published screenshot. No broad OAM DMA change was made.
+
+The supplied Linux RGBDS v1.0.4 executables then built all 78
+SameSuite ROMs from the original source and from a test-source patch
+making the timing-critical LDH writes in nine ROMs explicit.
+Exactly nine ROMs changed between the two builds. The original source
+build reproduces the previous 70-ROM APU scores (46/63/46/42/63/63).
+The three GoodBoy timing changes yield 21 raw losses on the unmodified
+build, and the same 21 raw gains on the explicit-LDH build compared
+with the preceding emulator. All 21 changes arise from the nine
+identified test bodies; no other verdict, endpoint or fingerprint
+changes on the original source-built selection. The two late models
+match SameBoy on all 496/496 bytes with each encoding, while the
+original and explicit forms respectively match 460/496 and 496/496
+of the unchanged embedded expected bytes. Treat these build-specific
+raw results separately. The explicit-LDH source correction makes
+the emitted timing unambiguous; it does not edit the expected values.
+
+A freshly rebuilt headless candidate scored 1302/1404 passes versus
+1290 baseline, with the six CGB-C Wilbertpol mismatches, the prior 95
+timeouts and one image mismatch unchanged. The expanded GPU and APU
+cross-checks, 1321 image configurations, 875 audio configurations,
+and 1366 distinct targeted numeric configurations found no new applicable
+regression. The CGB D/E runs of three DMG-labelled GPU ROMs now fail
+as expected for the wrong model, with the exact SameBoy readbacks;
+the corresponding DMG runs remain unchanged.

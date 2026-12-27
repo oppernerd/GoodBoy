@@ -335,6 +335,16 @@ static bool cgb_mode0_irq_ready = false;
 // to the oscillator reset on LCDC enable, including across KEY1.
 static bool cgb_mode2_irq_lead = false;
 static uint8_t cgb_stat_line_tail = 0;
+// CGB-D/E normal-speed compatibility-mode STAT.2 read driver.
+// Capture the outgoing sampled coincidence before the vertical
+// comparison input changes; the IRQ comparator is independent.
+static bool cgb_compat_stat_coincidence_tail = false;
+
+static inline bool cgb_late_compat_stat_read()
+{
+	return hardware_is_cgb() && current_hardware_model >= hardware_model::cgb_d &&
+		!cgb_clock.native_mode && !cgb_clock.double_speed;
+}
 // A short-lived fine-comparator input, independent of SCX storage
 // and of the tile-map address input. The first-line retention and
 // double-speed write forwarding use the same local-clock aperture.
@@ -1322,6 +1332,7 @@ void ppu_reset()
 	cgb_mode0_irq_ready = false;
 	cgb_mode2_irq_lead = false;
 	cgb_stat_line_tail = 0;
+	cgb_compat_stat_coincidence_tail = false;
 	cgb_fine_scx_until = 0;
 	dmg_modes.vbl = !boot_ly_zero; // DMG-0 and CGB have not reached LY wrap
 	ppu_clocks.bus = {};
@@ -1450,6 +1461,8 @@ void ppu_check_ly_compare()
 
 static void ppu_set_ly_compare_input(int16_t value)
 {
+	if (value != ppu_ly_compare_input && cgb_late_compat_stat_read())
+		cgb_compat_stat_coincidence_tail = ppu_clocks.lyc_source;
 	ppu_ly_compare_input = value;
 	ppu_check_ly_compare();
 }
@@ -1484,7 +1497,7 @@ static bool ppu_cgb_terminal_stat_aperture()
 	return true;
 }
 
-uint8_t ppu_read_stat()
+static uint8_t ppu_read_stat_driver()
 {
 	// On CGB-D/E, at normal speed the first line-0 CPU read aperture
 	// still sees the preceding VBlank mode. The IRQ and OAM parser
@@ -1527,6 +1540,22 @@ uint8_t ppu_read_stat()
 	if (!dmg_modes.mode3 && cgb_render_cpu_hold())
 		return (ppu_lcd_registers->status & 0xFC) | 0x83;
 	return (ppu_lcd_registers->status & 0xFC) | dmg_modes.read_mode() | 0x80;
+}
+
+uint8_t ppu_read_stat()
+{
+	uint8_t value = ppu_read_stat_driver();
+	// In the late CGB compatibility-mode read aperture, a previous
+	// high coincidence survives the first dot of the following line,
+	// or the first sampled dot of final-VBlank's 153->0 comparison.
+	// The following read sees the new flag; IRQ timing, raster and
+	// the CGB native-mode and early-model drivers remain unchanged.
+	if (cgb_late_compat_stat_read() && LCDC_ENABLE_LCD &&
+		cgb_compat_stat_coincidence_tail &&
+		((!ppu_final_vblank_line && ppu_lcd_registers->ly != 0 && ppu_scanline_dot == 0) ||
+		 (ppu_final_vblank_line && ppu_scanline_dot == 8)))
+		value |= 4;
+	return value;
 }
 
 struct ppu_bus_gates
@@ -2860,6 +2889,10 @@ static void ppu_cgb_lyc_write_irq(uint8_t value)
 
 void ppu_on_lyc_write(const uint8_t value)
 {
+	// Do not carry a natural transition's read tail across a write
+	// to the comparison register.
+	if (value != ppu_lcd_registers->lyc)
+		cgb_compat_stat_coincidence_tail = false;
 	if (hardware_is_cgb() && LCDC_ENABLE_LCD && value != ppu_lcd_registers->lyc)
 		ppu_cgb_lyc_write_irq(value);
 
@@ -3348,6 +3381,7 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	cgb_mode0_irq_ready = false;
 	cgb_mode2_irq_lead = false;
 	cgb_stat_line_tail = 0;
+	cgb_compat_stat_coincidence_tail = false;
 	cgb_fine_scx_until = 0;
 	cgb_lcd_started_double_speed = false;
 	dmg_modes.vbl = dmg_modes.mode1 = dmg_modes.stop_mode3 = false;

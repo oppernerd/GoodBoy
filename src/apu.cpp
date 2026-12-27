@@ -1386,13 +1386,13 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_raw_sample()
 	apu_tick_raw_sample_model<true>();
 }
 
-// CGB DIV writes can defer an already-running square clock by
-// half its local period. Materialize the old interval before changing
-// its terminal edge; no extra per-dot scheduling or mixer path is needed.
-// The two-dot delay is shared across CGB revisions; revision-specific
-// PCM readout remains independent of this clock event.
+// On CGB-0 through C, an ordinary DIV write can defer an already-running
+// square clock by half its local period. Materialize the old interval
+// before changing its terminal edge. CGB-D/E retain their oscillator
+// phase here; the early delay would shift their PCM readout by two dots.
 void apu_on_cgb_div_write()
 {
+	if (hardware_cgb_late_square_reload()) return;
 	if (!APU_POWER_STATUS || (!sq1_clock_enabled && !sq2_clock_enabled)) return;
 	apu_cgb_flush_quiet();
 	apu_flush_square_clocks<true>(apu_sample_clock);
@@ -2112,11 +2112,11 @@ static bool apu_length_clock_low()
 	return !(apu_frame_ripple & 1);
 }
 
-// CH3's early-CGB write-clock gate sees the incoming divider edge
+// The early-CGB write-clock gate sees the incoming divider edge
 // before the common 2 MHz frame-stage latch has sampled it. Only use
-// this projection for the unenabled-write glitch; the ordinary length
-// clock and the shared frame sequencer retain their existing phases.
-static bool apu_cgb_wave_extra_clock_low()
+// this projection for an unenabled, non-triggering NRx4 write; the
+// ordinary length clock and frame sequencer retain their existing phases.
+static bool apu_cgb_extra_clock_low()
 {
 	const bool div_falling_pending = !apu_div_latched &&
 		!(timer_internal_sysclk & cgb_clock.apu_div_mask());
@@ -2764,9 +2764,10 @@ static void apu_write_control(unsigned ch, uint8_t value)
 	// Early CGB parts can clock an unenabled length bank on an
 	// NRx4 write even when the new length-enable bit is also clear.
 	const bool early_cgb = hardware_cgb_early_length_write();
-	const bool wave_extra_clock = ch == 2 && early_cgb && !(value & 0xc0);
+	const bool extra_clock = early_cgb && !(value & 0xc0);
+	const bool wave_extra_clock = ch == 2 && extra_clock;
 	if (!length_enable_prev && ((value & 0x40) || early_cgb) &&
-		(wave_extra_clock ? apu_cgb_wave_extra_clock_low() : apu_length_clock_low()))
+		(extra_clock ? apu_cgb_extra_clock_low() : apu_length_clock_low()))
 	{
 		switch (ch)
 		{

@@ -688,9 +688,10 @@ uint8_t master_wire_control(uint8_t control)
 		((control & 2) | (cgb_clock.double_speed ? 4 : 0)) : 0));
 }
 unsigned slave_period_dots = 512;
-// Native/physical CGB high-speed bytes can complete between transport
-// polls, before the guest's serial ISR has re-armed SC. Retain the same
-// bounded turnaround opportunity just after a completed passive byte.
+// A passive byte can complete between transport polls, before the guest
+// has executed its next external SC write. This also occurs at DMG's
+// slow serial rate when host scheduling compresses packet delivery.
+// Retain a bounded turnaround opportunity after a completed passive byte.
 // This is an eligibility deadline only, never a serial clock edge.
 uint64_t slave_rearm_until = 0;
 // BGB can finish an already answered master byte while the local guest
@@ -1369,8 +1370,8 @@ bool decline_deferred_passive(const char* reason)
 }
 void defer_passive(const packet& p)
 {
-	// Called during an actual in-flight local passive byte, or (CGB
-	// only) its bounded post-completion re-arm interval. The deadline
+	// Called during an actual in-flight local passive byte, or its
+	// bounded post-completion re-arm interval. The deadline
 	// includes remaining real edges and a bounded ISR re-arm opportunity.
 	const auto now = clock_type::now();
 	deferred_passive.pending = true;
@@ -1481,11 +1482,11 @@ void handle(const packet& p)
 		if (!serial_get_external_byte(&outgoing))
 		{
 			// A new link byte can arrive after the eighth edge but
-			// before the receiving SC write. On CGB, reuse the existing
-			// deferred request machinery rather than returning FF during
-			// that tiny transport-induced hole. No pending/old byte is
+			// before the receiving SC write, including DMG when wall-time
+			// delivery bunches. Reuse deferred requests rather than returning
+			// FF during that tiny transport-induced hole. No pending/old byte is
 			// needed after the bounded post-completion interval expires.
-			if (hardware_is_cgb() && clocks < slave_rearm_until)
+			if (clocks < slave_rearm_until)
 				defer_passive(p);
 			else decline_passive("external port not armed");
 			break;
@@ -2034,7 +2035,7 @@ void link_bgb_tick()
 		if (serial_external_clock_pulse((slave_byte & 0x80) != 0))
 		{
 			slave_byte <<= 1;
-			if (!--slave_bits && hardware_is_cgb())
+			if (!--slave_bits)
 				slave_rearm_until = clocks + passive_rearm_clocks;
 			slave_edge += slave_period_dots;
 		}
