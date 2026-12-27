@@ -1,0 +1,1618 @@
+# GoodBoy architecture
+
+GoodBoy is a behavioral emulator of Game Boy and Game Boy Color hardware.
+Its organizing principle is that **time, observation and the host's delivery
+of output are different things**. The guest has hardware clocks and signals;
+a CPU bus operation observes them at particular boundaries; the host
+displays frames and plays sound at a pace determined by its own clock.
+
+The core is written in C++20. SDL3 supplies the desktop frontend and host
+devices. The physical revision and operating mode are chosen at cartridge
+load; the timing model is not switched to a less accurate one during
+gameplay. GoodBoy uses hardware research (including netlist-informed DMG
+investigations) to derive signal behavior, rather than evaluating a
+complete transistor-level netlist on each clock.
+
+For building, options and feature support see [README.md](README.md).
+For hardware-reference results, regression methodology and remaining
+uncertainties see [TESTING.md](TESTING.md). The network protocol is
+described separately in [BGB-protocol.md](BGB-protocol.md).
+
+## 1. The main execution path
+
+The application is split into host integration and the emulated machine.
+The emulation worker owns the guest state. Its CPU runs instructions,
+halts or services DMA/interrupts and requests clock windows from the
+core. Those windows advance the hardware. Memory operations are
+observations made **on that same timeline**, not an independent clock.
+
+```text
+SDL main thread / presentation / input
+         | input events                 ^ completed video frames
+         v                              |
+     emulator_core — worker, frame accounting, host delivery
+         |
+         v
+     CPU / instruction helpers
+         |                    ^
+         | clock windows      | IF / IE, bus data, DMA stalls
+         v                    |
+     phase scheduler ---------+-------------------------------+
+         |                    |                               |
+   timer / DIV          PPU / LCD                       serial hardware
+         |              |       |                           |
+         +--> APU       |       +--> VRAM DMA               +--> BGB transport
+         |              |              |                           (host TCP)
+         +--> serial    +--> STAT/IRQ  +--> memory arbitration
+         |
+         +--> IF / IRQ
+
+     CPU + DMA -> memory_bus -> mapped RAM / ROM / I/O / cartridge
+                                              |
+                                              +--> mapper / RTC / IR / EEPROM
+
+     Completed dots -> frame counter -> RTC accounting, input,
+                         frame pacing and link servicing
+     Native APU PCM -> host recovery/stretch -> SDL audio stream
+```
+
+Arrows show dependencies rather than a fixed sequence of simultaneous
+hardware actions. A timer edge, for example, can change both TIMA
+and the APU's divider-derived input. A PPU state change can both raise
+an interrupt and request VRAM DMA. The core accounts for elapsed time
+once, even when several devices observe the same edge.
+
+### Main source areas
+
+| Responsibility | Implementation |
+| --- | --- |
+| Application lifecycle, worker, presentation, input and frame accounting | [main.cpp](src/main.cpp), [emulator_core.cpp](src/emulator_core.cpp), [gfx.cpp](src/gfx.cpp), [presentation.h](src/presentation.h) |
+| CPU instruction execution, machine-cycle and bus timing | [cpu.cpp](src/cpu.cpp), [cpu_instructions.cpp](src/cpu_instructions.cpp), [cpu_routines.h](src/cpu_routines.h) |
+| Explicit clock positions, shared signal primitives, DMG scheduler | [clock_phase.h](src/clock_phase.h), [peripheral_clock.h](src/peripheral_clock.h) |
+| Physical revision and CGB clock domains | [hardware_model.h](src/hardware_model.h), [cgb_clock.h](src/cgb_clock.h), [cgb_peripheral_clock.h](src/cgb_peripheral_clock.h) |
+| Address decoding, bus restrictions and DMA | [memory_bus.cpp](src/memory_bus.cpp), [dma.cpp](src/dma.cpp) |
+| Timer, interrupt arbitration and serial | [timer.cpp](src/timer.cpp), [interrupts.cpp](src/interrupts.cpp), [serial.cpp](src/serial.cpp) |
+| Video and audio hardware | [ppu.cpp](src/ppu.cpp), [apu.cpp](src/apu.cpp), [apu_clock.h](src/apu_clock.h) |
+| Cartridge, mapper and persistent RTC | [cart.cpp](src/cart.cpp), mapper files under [src](src/), [rtc.cpp](src/rtc.cpp) |
+| Host timing, audio delivery and networking | [host_pacing.h](src/host_pacing.h), [host_audio_pacing.h](src/host_audio_pacing.h), [host_audio_stretch.h](src/host_audio_stretch.h), [link_bgb.cpp](src/link_bgb.cpp) |
+
+## 2. Clock phases: time is not the same as an observation
+
+An ordinary SM83 machine cycle is four CPU T-clocks. On DMG the
+T-clock rate is 4,194,304 Hz. Executing a whole operation and then
+advancing the peripherals by its cycle count can be inadequate: an
+I/O write or a bus sample may have to occur **inside** that window.
+
+[`clock_phase.h`](src/clock_phase.h) provides a common vocabulary:
+
+```text
+ One CPU T-clock
+ +---------------------------------------------------------------+
+ before_tick -> after_timer -> after_ppu -> after_apu
+                                      -> after_dma -> after_serial -> after_tick
+```
+
+These are ordered observation points, not extra oscillator ticks or a
+claim that the real chip's subsystems run sequentially. In CGB mode
+a dot may occur at a different point relative to the CPU edge; the
+same CPU-relative observation vocabulary is applied to the appropriate
+physical clock-domain state.
+
+A clock position contains the clock within a bounded window and the
+phase at which an action is required. `after_tick` names a completed
+clock boundary; an interior phase refers to the containing T-clock.
+The shared event runner advances the unobserved prefix, makes the
+observation, and runs the rest of the window. Events at the same
+position retain caller ordering.
+
+For example, the following schematic use of the actual timeline API
+advances exactly four CPU T-clocks, with a sample inside clock three:
+
+```cpp
+clock_execute_at(4, {3, clock_phase::after_timer}, [&] {
+    // Observe the register or signal at the required boundary.
+});
+```
+
+The observation does not add a clock. Ordinary before/after-clock
+observations and windows without internal observations can use bulk
+paths. Only the necessary T-clock goes through the explicit interior
+phase dispatcher.
+
+`clock_execute_events` and the event-cursor helpers support multiple
+sorted actions, including independent actions at coincident positions.
+`clock_window<N>` tracks a partly consumed window so a retained fetch
+tail can be handed to the next owner without counting it twice.
+
+### Local hardware state
+
+The phase vocabulary is distinct from the **local** primitives in the
+same header: retained and transparent latches, precharged buses,
+pulse and data latches, one-shots, delayed events, ripple counters,
+edge detectors and quiet certificates.
+
+These primitives do not advance guest time themselves. Their owner
+decides which edge clocks a counter, which gate opens a latch, which
+condition resets it and in what order coincident events are consumed.
+A held signal must not be substituted by a consuming pulse. This is
+especially important for interrupt sources, DMA ownership, OAM
+selection and pixel/PCM latches.
+
+## 3. From an instruction to hardware and back
+
+The CPU is responsible for instruction execution and the point at
+which an operand or interrupt becomes observable. The memory bus is
+responsible for decoding the address and returning or committing the
+data that the hardware allows at that point. The peripheral
+scheduler is responsible for moving all live clock domains to it.
+
+### Opcode fetch, operands and bus writes
+
+1. The CPU fetch logic in `cpu.cpp` selects the fetch window and
+   samples pending interrupt pins where the CPU would observe them.
+   Some fetch tails remain pending until the next operation; the
+   window owner must flush or hand them off exactly once.
+2. The instruction handlers use machine-cycle helpers, including
+   `cpu_read_pc_mcycle`, `cpu_read_mcycle`, `cpu_write_mcycle`,
+   IDU cycles and idle M-cycles. A hardware-sensitive read or write
+   has an explicit sample, commit or strobe position.
+3. The clock-position runner calls `core_advance_cpu_clocks` for
+   ordinary spans or `core_advance_cpu_clock_phased` for an interior
+   observation. The core chooses the physical DMG or CGB scheduler.
+4. The memory-bus operation runs at the requested position.
+   `memory_bus.cpp` handles banking, device register decoding,
+   VRAM/OAM accessibility, DMA bus conflicts and undriven regions.
+   The access therefore sees the state of the peripherals at that
+   instant, rather than their state at instruction entry or exit.
+5. The remaining clocks advance, and the CPU consumes the sampled
+   data or continues the instruction. A DMA grant or interrupt at an
+   eligible boundary can alter the next step.
+
+An ordinary ROM fetch can use a cached ROM-window pointer. A write to
+an LCD register, by contrast, may affect a pending PPU latch and
+invalidate a drawing certificate. Both use the same timeline; the
+faster mapping does not bypass CPU/PPU/DMA access rules.
+
+### Example: the timer, APU and interrupt controller
+
+The guest timer's divider is not a host timer. DIV advances on
+the appropriate physical CPU clock. The selected TAC tap's transition
+can increment TIMA; an overflow has its own reload/interrupt
+lifetime. A write to DIV can change the input abruptly and therefore
+supply an edge as well as clearing a counter.
+
+The same divider also supplies serial and APU-related timing.
+`timer.cpp` coordinates DIV writes with `apu_on_cgb_div_write`,
+serial divider-reset handling and the dedicated CGB speed-switch reset
+path. A quiet timer interval must therefore exclude relevant shared
+divider events even if no game is currently polling TIMA.
+
+When a timer reload, STAT condition, VBlank, serial completion or
+joypad event raises an interrupt, the interrupt controller updates IF.
+The CPU samples the enabled pending requests at its own fetch/HALT
+observation points, not at an arbitrary host frame boundary. IRQ
+acknowledgement has revision/domain-specific behavior where necessary,
+including the CGB ACK release tail. Interrupt acceptance and the
+device's interrupt generation are two different operations.
+
+### Example: PPU, OAM DMA and VRAM DMA
+
+The PPU scans OAM, reads tile map/bitplane data, shifts pixels and
+drives LCD timing. Changes in LCD mode and coincidence conditions
+also drive STAT interrupt logic and affect memory access apertures.
+
+OAM DMA has its own startup, running and release events. The CPU,
+PPU and DMA can observe different bus ownership signals; CPU bus
+blocking is not a substitute for the PPU's DMA-run latch. Physical
+DMG also models OAM corruption associated with bus/IDU activity.
+CGB does not inherit the DMG OAM bug.
+
+Native CGB VRAM DMA has a separate controller from OAM DMA.
+The PPU's HBlank request is generated at the appropriate raster
+aperture, then the CPU captures the request and grants the transfer
+at its applicable boundary. The controller handles GDMA, HDMA,
+HALT/STOP and speed switching, VRAM ownership and simultaneous OAM
+DMA interactions. A live or pending transfer can therefore veto a
+CPU quiet span or a fused PPU span. Memory mapping and DMA arbitration
+remain separate: the decoded source bank still matters when the
+bus is granted.
+
+### HALT and STOP are not host sleeps
+
+Once the CPU is settled in HALT, it no longer issues an
+ordinary opcode fetch or bus access every M-cycle. Its wake
+flip-flop must nevertheless observe pending interrupt
+requests at the original M-cycle aperture, and the timer,
+PPU, APU, serial and DMA logic continue to run as appropriate.
+This creates a particularly useful opportunity to widen
+the scheduler window without changing the CPU's behavior.
+
+#### Interrupt generation, HALT wake and interrupt entry
+
+These are three different events:
+
+1. A peripheral produces a request at its own hardware
+   aperture. For example, the timer raises IF when its
+   overflow/reload pipeline reaches the request edge, not
+   simply when TIMA first wraps to zero. A rising STAT
+   source drives the STAT request; a held STAT line does
+   not repeatedly regenerate it.
+2. The CPU samples the five enabled request pins,
+   `IE & IF & 0x1f`, at the HALT wake aperture. This is
+   independent of IME: an enabled request can leave HALT
+   with IME clear.
+3. Interrupt entry, if enabled by IME and the appropriate
+   CPU boundary, uses its separate fetch, vector selection,
+   acknowledge/reset and stack-write phases. An IF update
+   does not itself execute an interrupt handler.
+
+The settled HALT loop (`cpu_halt_count == 1`) invokes
+`cpu_sample_halt_wake()` for an ordinary four-T-clock
+machine cycle. Its observation point depends on the
+physical hardware and operating speed:
+
+| CPU path | Wake sample for a full, already-halted M-cycle | Cycle completion |
+| --- | --- | --- |
+| DMG | End of T4, after the peripheral steps and core clock accounting. | T4 |
+| Physical CGB, normal speed (including compatibility) | T3, at `clock_phase::after_timer`, before the PPU step. | T4 |
+| Native CGB, double speed | T4, at `clock_phase::after_timer`, before any coincident PPU step. | T4 |
+
+The CGB sample is an interior event in that T-clock, not
+an extra clock. In normal speed the entire M-cycle is
+still retired after the T3 sample. This matters when an
+interrupt source asserts at the sample's timestamp: a
+timer request raised by that T-clock's timer step can
+already be visible to CGB, while a request raised by a
+subsequent coincident PPU step cannot. The latter remains
+pending for a later CPU observation.
+
+HALT decode and the first M-cycle after decoding HALT
+are intentionally excluded from the settled-loop shortcut.
+The decode observes the wake latch using its retained
+fetch tail; an already-pending request can inhibit the
+overlapping PC increment (the HALT bug). The next
+opcode-prefetch cycle observes requests at the T2
+data-phase handoff and carries that result to the closing
+M-clock edge. A request appearing after T2 must not be
+substituted for the previously sampled result at T4.
+These special paths also retain the real opcode-bus/OAM
+observations and native CGB HDMA sleep/wake interactions.
+
+#### How the safe HALT window is calculated
+
+The optimization in `cpu_try_halt_quiet()` does not predict
+the exact future interrupt-service timestamp. Instead, it
+proves that every wake observation in a bounded prefix
+would return zero. Since each of those full M-cycles would
+leave the CPU in the same halted state, their individual
+CPU dispatches can be removed.
+
+Admission first rejects a current enabled interrupt, an
+active BGB link, non-idle OAM DMA (including pending startup
+or release events), or an insufficient frame budget. On
+physical CGB it also rejects CPU holds, pending interrupt
+ACK release, and pending/requested/running VRAM DMA.
+This is deliberately conservative; it does not try to
+deduce from IE that a particular peripheral event can
+safely be ignored.
+
+The remaining bounds come from the already-maintained
+hardware certificates. Let `d` be the opening internal
+16-bit DIV coordinate, `P` the serial-divider latch period,
+`B` the remaining guest-frame budget in dots, `L` the PPU's
+certified HALT-safe dot count, and `s` the speed shift (1 only
+for physical CGB double speed, otherwise 0).
+
+| Boundary | Maximum candidate CPU T-clocks |
+| --- | --- |
+| Host/input frame boundary | `min(B - 1, 252) << s` |
+| PPU observation boundary | `L << s` |
+| Timer/divider certificate | `uint16_t(timer_quiet_through - d)` |
+| Next serial divider-latch edge | `P - 1 - (d & (P - 1))` |
+| Eight-bit scheduler-window limit | 252 |
+
+Take the minimum and round **down** to a whole CPU
+M-cycle (a multiple of four). In condensed form,
+with the admission checks omitted:
+
+```cpp
+unsigned span = std::min(dot_budget - 1, 252u) << shift;
+span = std::min(span, unsigned(ppu_halt_quiet_dots()) << shift);
+span = std::min(span, unsigned(uint16_t(timer_quiet_through - div)));
+span = std::min(span, period - 1 - unsigned(div & (period - 1)));
+span = std::min(span, 252u) & ~3u;
+```
+
+The actual function uses at least eight clocks for a DMG
+batch and four for CGB; below that threshold it returns
+false and the ordinary HALT M-cycle runs. The frame
+boundary is excluded because `core_on_frame()` applies
+queued joypad input and can create a guest interrupt.
+A connected BGB transport is excluded rather than
+assuming that no external serial observation can arrive.
+
+The timer bound is especially inexpensive. Its last quiet
+DIV coordinate is already available in `timer_quiet_through`.
+When rearming, the timer uses the bit mask for the next
+possible physical event:
+
+- Mask 255 for the next DIV byte wrap, or a slower TAC
+  selection which cannot precede that wrap.
+- Mask 15 or 63 for the faster enabled TAC selections
+  with periods 16 or 64 CPU clocks.
+- Mask 3 when a pending timer reload/MSB sample needs its
+  next four-clock aperture, even with TAC disabled.
+
+OR-ing the current DIV with the appropriate mask gives
+the last quiet coordinate; the next increment is live.
+The bounded 16-bit subtraction also retains correct wrap
+semantics. No separate HALT timer or speculation about
+how many TIMA increments remain before overflow is needed.
+Similarly, the serial latch is bounded even when the
+serial transfer is inactive: the period is 256 CPU clocks
+in the normal case, or eight with native CGB fast serial
+selected.
+
+The PPU bound is a distinct certificate, not a request
+to skip rendering. In settled scan/blank intervals
+`ppu_halt_quiet_dots()` returns the remaining outer raster
+span. Physical DMG does not admit drawing through this
+HALT shortcut. CGB can additionally admit a conservative
+prefix of Mode 3 with no pending window shift/write aperture
+and no stop-mode-3 state. It takes half of the smaller
+remaining distance to X=157 or H=166, clamped to the
+outer raster span. That permits even a worst-case
+two-position retirement in one dot while staying before
+the possible terminal STAT, H-position decode and HDMA request
+apertures. For example, with X=100 and H=108 and
+at least 28 certified raster dots remaining, this bound
+is `min(157-100,166-108)/2 = 28` dots. It makes no
+assumption that a tile fetch is quiet or that a pixel
+cannot stall.
+
+#### Worked example: an enabled timer overflow during HALT
+
+Consider an illustrative already-settled HALT state with
+normal CPU speed, timer IE enabled, no pending enabled IF
+requests, TAC enabled on bit 3 (16-T period), TIMA=$FF
+with the prior high MSB already sampled, and no active
+DMA or link. Fix the opening divider phase at $1202.
+Assume 96 dots remain before the input/frame boundary
+and at least 48 HALT-safe PPU dots remain.
+
+The timer deadline is `$1202 | $000F = $120F`.
+The next serial latch is at $1300, so its quiet bound is
+253 T-clocks. With the frame bound of 95 dots and PPU
+bound of 48 dots, the timer is the limiting source:
+`$120F - $1202 = 13` clocks. Rounded down to complete
+M-cycles, the HALT window admits **12 T-clocks**.
+
+| Elapsed CPU T-clocks | DIV after tick | Event |
+| ---: | --- | --- |
+| 0 | $1202 | Settled HALT; enabled request pins are zero. |
+| 4, 8, 12 | $1206, $120A, $120E | Closing boundaries of three M-cycles whose wake samples (at their original T3 or T4 apertures) can be omitted. |
+| 13 | $120F | Last certified timer coordinate. |
+| 14 | $1210 | TAC falling edge increments TIMA from $FF to $00; the next reload sample becomes pending. |
+| 15 / 16 | $1211 / $1212 | CGB normal T3 / DMG T4 wake sample finds no request yet; the fourth M-cycle completes. |
+| 17 | $1213 | Last coordinate before the pending reload sample. |
+| 18 | $1214 | Timer samples the falling TIMA MSB, reloads TMA and raises IF during the timer phase. |
+| 19 / 20 | $1215 / $1216 | CGB normal T3 / DMG T4 wake sample sees the pending enabled request; the fifth M-cycle completes and HALT is left. |
+
+Only the first three M-cycles were batched. At their
+endpoint the next timer bound is one T-clock, so it
+cannot admit another whole M-cycle. Following the overflow,
+the reload-pending mask tightens the deadline further.
+The existing timer and CPU paths perform the two live
+M-cycles. They retain both the IF assertion at elapsed T18
+and the CPU's own subsequent sample; no interrupt is
+injected by the HALT optimizer.
+
+A request becoming pending at T18 is not a request to
+resume the CPU at T18. Likewise the earlier TIMA wrap
+at T14 is not a wake-up event. If the PPU, rather than the
+timer, had raised IF after the CGB T3 sample of the last
+M-cycle, the next M-cycle would still have to observe it.
+
+With native CGB double speed, the same 12 CPU-clock
+prefix corresponds to six PPU/APU dots and twelve master
+periods. The timer/serial limits are already CPU-clock
+distances and are not doubled. The dot-based limits are
+converted, then the result is rounded down to a four-CPU-
+clock boundary. CGB fast serial could shorten this same
+example further: from $1202, its eight-clock latch period
+permits only five quiet CPU clocks before $1208, hence a
+four-clock batch. The next live wake sample uses the
+double-speed T4 aperture rather than the normal-speed T3
+one.
+
+#### A wider CPU window is not a hardware shortcut
+
+After admitting the span, `cpu_try_halt_quiet()` simply
+calls `core_advance_cpu_clocks(uint8_t(span))` and returns
+to the core loop. That is the same scheduler used for
+ordinary instruction clocks. Each peripheral may apply
+its own independent optimizations; any necessary PPU
+fetch/shift, APU oscillator/filter, mapper time accounting
+or other local work still occurs. On returning, the next
+CPU tick reevaluates the certificates from their current
+state and uses the ordinary wake path if batching is no
+longer possible.
+
+This is why the HALT optimization can save much more
+than just a repeated test of IF: it removes repeated
+CPU-loop entry and four-clock dispatch, giving the
+peripheral scheduler larger uninterrupted windows in
+which its own phase-preserving optimizations can operate.
+It never reanchors the guest clock, skips an IRQ aperture
+that could produce a different result, or treats a
+hardware HALT as a host thread sleep.
+
+Relevant implementation: `cpu_try_halt_quiet()`,
+`cpu_sample_halt_wake()`, `cpu_halt()` and `cpu_tick()`
+in `src/cpu.cpp`; `ppu_halt_quiet_dots()` in
+`src/ppu.cpp`; `timer_rearm_deadline()` in `src/timer.cpp`;
+and the ordinary clock-position and peripheral-window
+machinery in `src/clock_phase.h`, `src/peripheral_clock.h`
+and `src/cgb_peripheral_clock.h`.
+
+STOP is handled through the actual hardware clock gates. Native
+CGB KEY1 speed switching has a settling stage, a dedicated divider
+reset and a CPU hold; it is not equivalent to executing the next
+instruction at twice the speed immediately. Host waiting in the
+frame pacer or during a network stall is different again: waiting
+does not by itself advance any guest oscillator counters.
+
+## 4. Physical hardware and clock domains
+
+Physical revision is fixed for the loaded ROM. The model enumerations
+group DMG-0/A/B/C and CGB-0/A/B/C/D/E so the common hardware-family
+predicate is cheap. DMG-B and CGB-C are defaults. Model-specific
+boot state is reconstructed at cartridge entry; the emulator does
+not execute a substituted test-oriented boot ROM as part of normal
+startup. Physical revision and the cartridge's CGB operating mode
+are separate.
+
+| Clock coordinate | Physical DMG | CGB normal speed | CGB double speed |
+| --- | ---: | ---: | ---: |
+| Master oscillator coordinate | T-clock domain | 8,388,608 Hz | 8,388,608 Hz |
+| CPU / DIV clock (when enabled) | 4,194,304 Hz | 4,194,304 Hz | 8,388,608 Hz |
+| PPU / base APU dot clock | 4,194,304 Hz | 4,194,304 Hz | 4,194,304 Hz |
+| Guest frame accounting | 70,224 T-clocks | 70,224 dots | 70,224 dots |
+
+[`cgb_clock.h`](src/cgb_clock.h) keeps independent master, CPU-edge
+and dot-edge coordinates, dot phase and the clock-selection/hold
+state. DIV remains a resettable hardware register/counter; it is
+not the monotonically advancing master oscillator coordinate.
+At double speed two CPU clocks correspond to one LCD dot. A frame
+continues to represent 140,448 CGB master periods. APU waveform
+timing remains tied to its base domain, with CGB divider-derived
+events and CPU-clock-dependent read/write apertures preserved.
+
+### Three specialized execution paths
+
+- **Physical DMG:** The original shared T-clock scheduler in
+  `peripheral_clock.h` invokes the DMG peripheral paths. No CGB
+  master-period loop is inserted into the DMG scheduler.
+- **Native CGB:** The CGB scheduler handles this separate CPU/dot
+  coordinate system, CPU holds, both speed modes, CGB IRQ and DMA
+  interactions, RGB555 output and native-only hardware.
+- **CGB compatibility:** The CGB scheduler and PPU are specialized
+  for monochrome operation on Color hardware. Locked KEY1 means
+  normal speed and an aligned dot phase; native-only fast serial
+  and VRAM DMA paths are absent from this specialization, and
+  native-only register access remains restricted. The physical
+  CGB timer, LCD, APU, IRQ and OAM-DMA behavior remains. Its renderer
+  uses monochrome palette/priority rules with the compatibility
+  RGB555 palettes supplied by the reconstructed boot state.
+
+Templates select native and compatibility paths at the scheduler
+boundary (and normal versus double-speed aligned CGB windows).
+The hot loops need not repeatedly decide whether an unavailable
+native feature is enabled. Shared implementation is retained where
+the hardware actually shares the same semantics, without making
+compatibility mode behave as a DMG CPU revision.
+
+## 5. Quiet intervals and fast paths
+
+GoodBoy's quiet intervals are **local bounded safety certificates**.
+They are not a second approximate hardware model, nor do they
+require the whole machine to be idle. If a hardware signal is
+known to remain settled until a specific coordinate, reevaluating
+that signal on every clock is unnecessary. Other domains can be
+active during the very same interval.
+
+A certificate is valid only in the clock domain and state for which
+it was established. Writes, latch changes, selected divider edges,
+mode transitions, FIFO refills or a new observer can shorten it,
+invalidate it or require fallback. Quiet spans stop before an event
+which must be executed in detail.
+
+The typical sequence is:
+
+1. CPU offers a window with no internal observation.
+2. The scheduler checks whether skipping repeated cross-domain
+   work can be safe: no live DMA ownership/start/release, required
+   serial edge, pending link event or relevant timer transition.
+3. Each local domain admits its own span or reports an eligible
+   prefix.
+4. Accumulate the corresponding counters, retain settled state and
+   evaluate genuinely active work at its original boundaries.
+5. Execute the remainder in an appropriate specialized or scalar
+   path; account for the original elapsed clocks exactly once.
+
+### Establishing and invalidating a certificate
+
+A certificate is established by its **hardware owner**, usually while
+executing the detailed path at a known sampling edge. That is the
+point at which it knows the current latches, inputs and pending
+events are consistent. The scheduler/consumer checks this recorded
+evidence cheaply rather than recomputing it on every clock. There is
+no global "everything is quiet" flag.
+
+Two reusable primitives in [`clock_phase.h`](src/clock_phase.h) express
+different lifetimes:
+
+| Certificate | Meaning | Expiry or invalidation |
+| --- | --- | --- |
+| `clock_quiet_interval<Clock>` | Every coordinate in the local half-open interval up to an exclusive endpoint is certified. `covers(now, count)` checks that the entire proposed span fits. | Reaching the endpoint, a changed assumption, or a reset/wrap of the coordinate. The owner calls `invalidate()` before reset/wrap; zero disarms it. |
+| `clock_quiet_input<Key>` | A nonzero captured input key qualifies a settled control state. | Input changes or another wake source invalidate the key. Using `armed()` rather than comparing the key is safe only when every relevant input change explicitly revokes it. |
+
+Specialized domains can also use simpler representations, such as a
+retained divider endpoint or a bounded count of safe dots. None of
+these primitives moves a clock by itself. Each domain must still
+advance its own counter, retain its phase and perform any work that
+was not certified as redundant.
+
+**Timer: derive the endpoint from the actual divider.**
+`timer_rearm_deadline()` in [`timer.cpp`](src/timer.cpp) considers the
+pending TIMA reload sample and the currently selected TAC input, as
+well as the next visible DIV-byte boundary. These boundaries are
+power-of-two subdivisions of the same binary counter. The last
+safe coordinate is represented as
+
+```cpp
+timer_quiet_through = timer_internal_sysclk | mask;
+```
+
+Here the timer's endpoint is **inclusive**, unlike the general
+half-open primitive. With a pending reload sample the mask is 3
+(the last coordinate before an M-clock boundary); otherwise it is
+chosen from the TAC-dependent masks. A window of `n` clocks is
+accepted only if `n <= uint16_t(through - divider)`. It advances
+the live divider by `n` without executing a redundant timer
+evaluation. The next excluded edge is handled by the detailed
+timer tick, which can update TIMA, visible DIV, the APU divider
+input or interrupt latches and establish a new endpoint. DIV/TAC
+writes and relevant TIMA changes recompute the deadline. The serial
+divider supplies another bound even if no transfer is in progress:
+its physical clock latch still has edges.
+
+**PPU: certify settled control, then separately certify drawing.**
+The outer `ppu_quiet_span` is armed after the actual HCLK sampling
+edge, when the raw LCD mode and bus gates, coincidence source and
+STAT input agree with their settled state. Pending mode/coincidence
+events, window shifts or palette transitions can prevent admission.
+The interval ends before the relevant scan/line/startup boundary.
+In mode 2, the quiet scan implementation still performs its OAM
+samples; in mode 3, a quiet control interval is not by itself a
+certificate that all drawing can be fused.
+
+The inner `ppu_bg_quiet_span` is established by
+`ppu_try_arm_bg_quiet()`. For horizontal coordinate `h`, the end
+is the next potentially relevant sprite X or earlier window
+comparison (including an active window's second WX comparison).
+A pending scroll discard, sprite fetch, window selection/refill
+or nonempty visible OBJ payload can prevent admission. The fused
+drawing entry additionally checks both certificates, pixel/raster
+limits and the ability of the fetcher/FIFO to supply the entire
+span: refills that fit the proven fetch timing are executed, not
+omitted. A changed WX/WY, LCDC, LYC, STAT or palette value, for
+example, invalidates the outer span at the register-write handler
+and leaves the normal sampler to observe the new value. The next
+outer certificate clears the old inner certificate before
+re-establishing the drawing proof. The code also avoids repeatedly
+scanning the sprite queue across short gaps: it retains a next-probe
+coordinate instead of retrying at every intervening pixel.
+
+**APU: qualify the control state and count safe local progress.**
+After executing the control-transition path, the APU can arm
+`apu_control_quiet` with its divider key if sweep, restart,
+trigger and wave-control latches no longer need service.
+`apu_certify_raw_quiet()` also limits the raw-sample certificate
+by the next resampler output-bin boundary and audible square
+frequency edges. Local wave and noise terminal counts further
+limit the safe dot prefix. A write to an APU register, an external
+APU observation or a divider transition must be handled at its
+actual aperture. On CGB double speed, consumed quiet credit is
+materialized **before** the edge/read/write is handled. Writes
+invalidate the raw-sample and control certificates and, where
+applicable, the mixer cache. A read flushes deferred progress so
+it can see the right channel state without claiming that time
+has advanced beyond the read.
+
+An invalidated certificate means only that the old proof is no
+longer sufficient. It does not roll back elapsed time or force
+every unrelated peripheral onto a detailed path. The next window
+can receive a fresh certificate after the owner has processed the
+change, while other still-valid domains may remain eligible.
+
+### DMG admission
+
+`clock_peripheral_window` combines serial quiet, complete DMA idle
+(including delayed events) and BGB link admission before attempting
+the timer window. The PPU may then accept the interval and the APU
+may accept a shorter prefix. If the PPU fails admission, the necessary
+PPU/APU work still runs while a settled divider can be advanced in
+bulk. If the initial cross-domain checks fail, the normal ordered
+peripheral tick remains available. This ensures active transfers and
+phase-sensitive observations are not silently omitted.
+
+### CGB admission and accounting
+
+`cgb_cpu_window_quiet` excludes unsafe CPU-domain events such as DMA,
+IRQ ACK release, speed transitions and an active transport. It
+combines independent wake-source checks and uses the intersection of
+the timer and serial quiet endpoints. The aligned path specializes
+one or two CPU clocks per dot, avoiding reconstruction of the
+master/CPU/dot mapping on every local observation.
+
+An admitted PPU span can run using its own timing certificate;
+the APU can separately accept a prefix. Where the PPU has already
+retired the whole span (and cannot request HDMA inside it), native
+CGB handles only the remaining APU tail without redispatching the
+PPU. Live dots retain their original CPU, DIV and master coordinates.
+The unaligned path reconstructs those coordinates explicitly; it
+does not round time to an aligned dot boundary. The scalar path
+handles edge/observation cases outside the certificates.
+
+The frame clock is accounted at the completed CPU window or phased
+tick boundary. Both aligned and unaligned paths return the number
+of dots actually elapsed, independent of CPU speed.
+
+### Worked example: advancing independent domains on CGB
+
+Consider an illustrative native CGB double-speed window of eight
+CPU T-clocks with no internal CPU observation. This is a worked
+application of the production scheduler's rules, not a captured
+trace or a claim that every eight-clock window has these conditions.
+Assume the opening dot phase is zero, the master coordinate is
+10,000, the CPU-edge coordinate is 8,000 and the dot coordinate is
+5,000. The current DIV is `1204` (hex).
+
+1. **CPU-domain admission.** Suppose TAC selects the fastest enabled
+   timer tap with no pending reload sample. The timer mask is
+   `0F`, so its inclusive quiet endpoint is `120F`. Normal serial
+   mode has a 256-CPU-clock divider-latch period, giving serial
+   endpoint `12FF`. `cgb_cpu_window_quiet` intersects them:
+   `120F & 12FF = 120F`, leaving 11 quiet CPU clocks. Eight fits.
+   Assume DMA, pending IRQ acknowledgement, speed switching and
+   the network transport are also inactive/settled as required
+   by the admission predicate. No shared CPU-domain event may be
+   skipped within this window.
+2. **Convert the window, not the hardware.** Double speed consumes
+   one master period per CPU T-clock and two master periods per
+   LCD dot. Eight CPU clocks therefore contain four dots.
+   `cgb_advance_aligned_quiet_window<true>` is entered with
+   `dots = 4` and `cpu_per_dot = 2`.
+3. **Independent PPU progress.** Assume both PPU certificates and
+   all other fused-drawing conditions cover these four dots.
+   For example, the drawing certificate may end at horizontal
+   coordinate 48 while the next four horizontal positions are
+   40–43. The PPU can execute one fixed-size four-dot fused
+   chunk, preserving fetcher, shifter, palette and output latch
+   behavior at the original local apertures. The fused routine
+   temporarily advances its fetcher-facing master time for
+   those apertures and restores the shared master coordinate
+   before returning. It cannot cover the HDMA request aperture.
+   All four PPU dots are now logically completed; the scheduler
+   has not yet retired all four shared dot coordinates.
+4. **Independent APU prefix.** Assume only two more dots of
+   double-speed APU quiet credit remain, with nothing previously
+   consumed but unmaterialized. `apu_cgb_double_quiet_prefix(4)`
+   returns 2, consuming that credit and recording two elapsed
+   local dots. The packed credit uses its low byte for remaining
+   dots and high byte for consumed, not-yet-materialized dots:
+   `0002 + 2 * 00FF = 0200` (hex). It need not immediately
+   mutate every oscillator counter. The remaining two dots are the APU tail; the PPU
+   does not need to be invoked again.
+5. **Account and finish the tail.** The scheduler advances the
+   shared master, CPU-edge, dot and DIV coordinates arithmetically
+   through the two-dot quiet prefix. Before each subsequent APU
+   tail call, it advances the same coordinates by one dot. At
+   dot three, `apu_cgb_double_clock_live()` materializes the
+   already consumed two dots against the old state and executes
+   the ordinary APU dot at its correct coordinate. The remaining
+   dot is also visited; that call may use newly armed credit if
+   it is safe. Completion is reported to the caller as four dots,
+   and frame accounting charges four, not eight.
+
+The table shows the *logical guest timeline*, independent of the
+C++ order in which the admitted work was evaluated:
+
+| Boundary | Master periods | CPU edges | LCD/APU dots | DIV (hex) | APU work |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Opening | 10000 | 8000 | 5000 | 1204 | Two safe local dots remain |
+| Dot 1 | 10002 | 8002 | 5001 | 1206 | Consume quiet credit |
+| Dot 2 | 10004 | 8004 | 5002 | 1208 | Consume quiet credit |
+| Dot 3 | 10006 | 8006 | 5003 | 120A | Materialize prefix; execute live dot |
+| Dot 4 | 10008 | 8008 | 5004 | 120C | Visit APU tail; possibly new credit |
+
+```text
+Logical dot index           1       2       3       4
+CPU / master edges       1--2    3--4    5--6    7--8
+Timer / DIV              +2      +2      +2      +2
+PPU                      [----- fused four-dot work -----]
+APU                      [ quiet prefix ] [ per-dot tail ]
+Shared dot accounting    +1      +1      +1      +1
+
+Host execution order:    PPU span -> APU prefix credit -> bulk
+                         coordinate update -> APU tail visits
+```
+
+It is safe for these **host operations** to run in a different
+order only because admission excludes cross-domain observations
+inside the compressed portions. The CPU cannot read the PPU
+early, the PPU cannot start a transfer that samples APU state
+inside the admitted drawing span, and the APU cannot see a
+new DIV input within the certified CPU-domain interval. If
+any of those dependencies becomes possible, the scheduler
+must decline that optimization. It is not equivalent to
+letting separate devices run freely to unrelated times.
+
+For instance, had native fast serial been selected instead,
+its divider-latch period would be 8 CPU clocks, giving end
+`1207`; only three CPU clocks would be quiet. The same eight-clock
+proposal would fail the CPU-domain admission and run via the
+ordered scalar path. Similarly, a pending timer reload sample
+at the opening coordinate gives mask 3/end `1207`. A changed
+WX or palette input could instead invalidate **only the PPU**
+certificate, and a live APU write could shorten or revoke the APU
+prefix, without implying an extra guest clock or a different
+frame length.
+
+#### Unaligned windows retain the half-dot phase
+
+Native CGB cannot assume every CPU window starts on a dot edge.
+The general unaligned path saves the opening master, CPU, dot
+and divider coordinates and computes where each actual dot edge
+falls. For opening half-dot phase `p` (0 or 1) and master-period
+count `M`, the number of dots is `(p + M) / 2`, using integer
+division, and the final half-dot phase is `(p + M) & 1`.
+Dot number `i` (one-based) occurs at master offset `2*i - p`.
+
+For example, four double-speed CPU clocks beginning at phase 1
+retire two dots at offsets 1 and 3, not offsets 2 and 4:
+
+| Master offset | CPU clocks elapsed | Dots elapsed | Dot phase |
+| ---: | ---: | ---: | ---: |
+| 0 | 0 | 0 | 1 |
+| 1 | 1 | 1 | 0 |
+| 3 | 3 | 2 | 0 |
+| 4 (window end) | 4 | 2 | 1 |
+
+The unaligned scheduler reconstructs each live dot's absolute
+master coordinate and corresponding CPU/DIV position; it then
+restores the full endpoint, including the leftover half-dot.
+At normal speed there are two master periods per CPU clock,
+so CPU offset within that general calculation is obtained
+by dividing the master offset by two. An intermediate dot
+may precede the closing CPU edge. This is why merely ticking
+the PPU and APU for the right *number* of dots, after
+advancing the CPU divider to the window's end, would not
+preserve the hardware phase relationships.
+
+The aligned and unaligned cases together illustrate the central
+invariant: the optimized path may reduce evaluations or defer
+materialization, but it must produce the same state and
+observations at the same **logical** coordinates as the detailed
+path.
+
+### Why checking the certificate matters
+
+An expensive admission test executed constantly can cost more than
+the work it avoids. GoodBoy uses cached evidence, combined tests,
+bounded spans, fixed-size common cases and delayed re-probing rather
+than rescanning every candidate on every pixel. A failed admission
+should leave enough information to choose the correct fallback, not
+force the hot path to redo the same test repeatedly.
+
+The objective is to optimize representative games while retaining
+the full timing behavior at the boundaries that tests deliberately
+stress.
+
+## 6. PPU: the fetcher, shifter and pixel latches
+
+The PPU is a pipeline rather than a whole-scanline renderer.
+OAM search, fetcher map/attribute/bitplane reads, BG and OBJ
+queues, sprite selection, window comparisons, shifter position,
+palette sample and final LCD output each have their own state and
+observation apertures. Mode lengths can vary with live rendering
+behavior and writes.
+
+A quiet control interval can omit repeated settled mode/bus checks
+without skipping the OAM samples or pixels that still need to occur.
+Mode 3 also admits certified BG/window-only fused spans. A certificate
+is constrained by the next candidate sprite X, window equality
+(including the second comparison), pending window/refill/scroll
+state and relevant register/mode apertures. The retained sprite
+queue must not contain visible OBJ data. Short gaps are normally
+cheaper to handle through the general path than to certify again.
+
+The fused path still executes tile fetch/refill and shifter work;
+it does not draw an approximate version of the line. The compact
+ring FIFO retains color/palette data, and a chunk can cross an
+eligible refill while maintaining the physical fetch phase.
+Already-retired pixels are resolved directly when their inputs
+are certified; the necessary trailing output latches are rebuilt
+for the next ordinary dot.
+
+Physical DMG has its own fused drawing implementation. CGB
+compatibility and native CGB share a templated CGB-specific
+refill-aware implementation, with specialized pixel resolution.
+Compatibility uses a cached combined monochrome shade and RGB555
+lookup; native CGB retains tile attributes, actual palette entries
+and priority semantics, including pending OBJ payloads at the
+output apertures. Native common two- and four-dot chunks have
+fixed-size specializations. Fused drawing stops before apertures
+such as the native CGB HDMA request at the end of drawing.
+
+### What makes a refill safe to fuse?
+
+A BG FIFO refill is not necessarily a pause in drawing. The
+fetcher and shifter normally overlap: the shifter consumes
+the pixels of one tile while the fetcher obtains the next
+tile's index and two bitplanes. Once the next row is complete,
+the fetcher can hold it until the FIFO is empty. The next dot
+then inserts eight pixels and can retire the first of them
+on that same dot.
+
+The fused path exploits this relationship rather than requiring
+the entire proposed interval to be free of FIFO refills.
+
+The relevant fetcher phases, numbered **before** the dot on
+which they execute, are:
+
+| Phase | BG fetcher operation |
+| ---: | --- |
+| 0 | Establish the next tile-map address. |
+| 1 | Capture the tile index (and attributes in native CGB mode). |
+| 2 | Advance the fetch phase without a data capture. |
+| 3 | Sample the tile-data address and read the low bitplane. |
+| 4 | Sample the high-plane address/selection; preserve the CGB-specific selection aperture. |
+| 5 | Capture the high bitplane and push the completed row if permitted. |
+| 6 (held) | The completed row waits until the FIFO can accept it. |
+
+The ordinary path contains additional behaviors for sprite
+interference, window startup/refill and register-write
+apertures. The fused BG certificate specifically excludes
+such interference. The table therefore describes the
+uninterrupted fetch/shift sequence, not every possible Mode 3
+transition.
+
+Given a certified drawing span, let:
+
+- `n` be the requested number of PPU dots.
+- `q` be the current BG FIFO occupancy.
+- `f` be the current fetcher phase.
+
+If `q >= n`, the FIFO already contains enough pixels for
+the span. The fetcher must still perform any remaining live
+map and plane operations; it cannot push another row while
+the queue remains nonempty.
+
+If `q < n`, the first empty FIFO dot will arrive after
+`q` pixels have retired. The admission check is:
+
+```cpp
+if (initial < clocks &&
+    unsigned(ppu_fetcher_internal_clock) + initial < 5)
+    return false;
+```
+
+This is the actual refill readiness condition in
+`ppu_try_advance_cgb_fused_drawing()`. Phase 5 can complete
+and insert the row on the first empty dot; phase 6 already
+has a completed row waiting. If the sum is below 5, a
+fetch-induced shifter stall is possible and the continuous
+fused drawing path must decline. The normal PPU machinery can
+still execute that interval, including the stall.
+
+For physical DMG, the equivalent admission also excludes the
+special blank insertion detected by
+`ppu_fetcher_blank_at()`. An ordinary completed tile refill
+and a window-related blank insertion are not interchangeable.
+
+### Worked refill: four dots, two old pixels, one new tile
+
+Consider a certified, aligned four-dot native CGB drawing
+window. The following coordinates are illustrative, not a
+captured hardware trace.
+
+At the opening of the interval:
+
+- The master clock is at 10000 (two master periods per PPU dot).
+- Horizontal position H is 40, and shifter X is 32.
+- The BG FIFO has two pixels left: A0 and A1.
+- The cursor is 14 in the 16-entry ring, so those pixels
+  occupy slots 14 and 15.
+- The fetcher is at phase 3 of fetching the next tile B:
+  the map data has been obtained but the two bitplane
+  captures have not yet completed.
+
+The refill admission condition succeeds: `3 + 2 = 5`.
+The scheduler therefore knows that it can retire a pixel
+on each of the next four dots without eliminating the
+fetcher's intermediate operations.
+
+| Dot | Master coordinate | Fetcher operation | Shifter retirement | Fetcher phase after | FIFO occupancy after | Cursor after |
+| ---: | ---: | --- | --- | ---: | ---: | ---: |
+| 1 | 10002 | Phase 3: capture B's low bitplane | A0 | 4 | 1 | 15 |
+| 2 | 10004 | Phase 4: sample B's high-plane address | A1 | 5 | 0 | 0 |
+| 3 | 10006 | Phase 5: capture B's high bitplane, insert B0–B7 | B0 | 0 | 7 | 1 |
+| 4 | 10008 | Phase 0: establish the following tile's map address | B1 | 1 | 6 | 2 |
+
+Notice that FIFO occupancy is zero **between** dots 2 and
+3. There is nevertheless no shifter stall: the fetcher
+supplies B0 before the shifter retires a pixel on dot 3.
+Drawing four pixels does not mean drawing from a FIFO which
+was nonempty at every opening boundary.
+
+The CGB implementation divides this chunk into three
+transport segments:
+
+1. **Nonempty prefix** (two dots). In
+   `ppu_advance_cgb_nonempty()`, the fetcher sees the
+   original master coordinates and the original pre-retirement
+   H/X positions. Only live fetch phases need to be executed;
+   a phase-2 idle step just advances the phase, and a phase-6
+   hold needs no further fetch work. At the end of the
+   prefix the cursor, occupancy and H/X are transported to
+   the corresponding endpoint.
+2. **Refill dot** (one dot). The local master clock reaches
+   10006. The normal `ppu_fetcher_step_bg()` executes the
+   phase-5 capture and performs the usual eight-pixel push,
+   including the original tile/attribute and fetch-address
+   bookkeeping. H/X are then incremented, occupancy reduced
+   from eight to seven, and the cursor advanced from zero
+   to one. The refill dot is not an extra elapsed dot.
+3. **Nonempty suffix** (one dot). The following map setup
+   sees master coordinate 10008 and H=43, X=35, after the
+   first B pixel has retired. It therefore sees the original
+   phase relationship between fetcher and shifter.
+
+The result is master coordinate 10008, H=44, X=36, fetch
+phase 1, FIFO occupancy 6, and cursor 2 — precisely the
+endpoint of the ordinary four-dot execution for these
+inputs. Fetch phases are not derived from the number of
+pixels drawn: the fetcher state travels independently and
+is synchronized at its own apertures.
+
+If the opening phase had instead been 2, the sum would
+have been 4. On the first empty dot the fetcher would still
+be sampling the high-plane address, with the high data
+capture a dot away. The exact same four-dot request must
+then be rejected as a continuously shifting fused span.
+The scheduler must not advance the shifter by four
+pixels just because four oscillator dots elapsed.
+
+### Why keep a 16-slot ring and two output latches?
+
+The ring also makes it possible to fuse the LCD output work
+without copying both the old and new tile into a temporary
+pixel array. In the example above the old two pixels
+occupy slots 14–15. Refill writes eight pixels into slots
+0–7. The physical storage of the two retired old pixels
+remains intact even though they are no longer logically
+in the FIFO.
+
+```text
+Slot:   0  1  2  3  4  5  6  7  8 ... 13 14 15
+Data:  B0 B1 B2 B3 B4 B5 B6 B7  - ...  - A0 A1
+              ^
+              cursor after four dots
+
+Live FIFO:      B2 B3 B4 B5 B6 B7
+Retired pixels: A0 A1 B0 B1     (logical order)
+```
+
+The dashes denote irrelevant slots; retired entries need
+not be zeroed solely because they are no longer live.
+The complete four-pixel retirement sequence is still
+accessible as `fifo[(opening_cursor + i) & 15]`. Since a
+CGB fused chunk is at most eight dots and can contain at
+most one eight-pixel refill, the refill cannot overwrite
+the old entries needed by that chunk. Longer CGB spans
+are split into chunks of two to eight dots (avoiding a
+one-dot tail). Native CGB has dedicated fixed-size
+common two- and four-dot cases as well.
+
+There is a second important distinction: **retirement from
+the FIFO is not the final LCD palette/output aperture.**
+Two pending LCD payloads survive across the entrance and
+exit of the optimized span.
+
+Suppose the opening palette sample contains pixel P, and
+the opening output latch contains the subsequent pixel Q.
+With the four retirements above, the LCD pipeline evolves
+as follows:
+
+| Dot | Resolved LCD pixel | Palette sample after dot | Output latch after dot |
+| ---: | --- | --- | --- |
+| Opening | — | P | Q |
+| 1 | P | Q | A0 |
+| 2 | Q | A0 | A1 |
+| 3 | A0 | A1 | B0 |
+| 4 | A1 | B0 | B1 |
+
+A fused chunk can resolve the two opening payloads through
+the ordinary mixer logic, and resolve the interior pixels
+directly because the absence of an intervening palette or
+control write has been certified. It reconstructs the
+two trailing payloads, B0 and B1, in their original
+`lcd_palette_sample` and `ppu_output_latch` stages.
+Their screen indices, color, palette and applicable
+control signals are retained. The next detailed dot can
+therefore observe the normal pipeline state, including
+the effect of a subsequent register write on the appropriate
+sample aperture.
+
+In native CGB mode this also means the optimized interior
+pixels retain their per-tile palette selection and color;
+the two opening payloads can contain OBJ data which must
+still be processed by the normal native mixer. Compatibility
+mode uses its specialized shade/RGB555 cache instead.
+Physical DMG uses its own two- and four-dot templates, with
+the same principle of preserving the two output stages
+but DMG-specific fetch address and palette semantics.
+
+### Returning from the fused path to the scheduler
+
+The local CGB transport projects the master coordinate onto
+the real fetch apertures, rather than evaluating all the
+fetches at the endpoint of the interval. The native path
+also accounts for the opening half-dot phase: a nonzero
+opening phase means the first dot is one master period away,
+not two. On return it restores the caller's master coordinate
+and dot phase; the enclosing scheduler accounts for the
+shared elapsed time once. The PPU advances its local total
+dot and raster counters by the executed span.
+
+The same admission boundaries still apply to sprites,
+window comparisons, pending writes and end-of-drawing
+events. No CPU, DMA or other conflicting observer may be
+silently passed over merely because the FIFO can refill.
+The certificate is what allows intermediate state to be
+transported locally instead of materializing it globally
+on each dot.
+
+This is why the fused renderer is neither a scanline
+approximation nor a shortcut that prefetches tile data.
+It combines a bounded sequence of already-proven operations,
+performs the remaining live fetches at their actual phases,
+and retains the state needed to return to the detailed
+pipeline at the next boundary. It removes repetitive
+dispatch, bookkeeping and pixel-pipeline work rather than
+removing the hardware's time or its observable behavior.
+
+Relevant implementation in `src/ppu.cpp`:
+`ppu_fetcher_step_bg()`, `ppu_fetcher_push_bg_row()`,
+`ppu_fetcher_advance_bg_nonempty()`,
+`ppu_advance_fused_drawing()`,
+`ppu_advance_cgb_nonempty()`,
+`ppu_advance_cgb_fused_chunk()` and
+`ppu_try_advance_cgb_fused_drawing()`.
+
+## 7. APU: waveform production, local clocks and host audio
+
+The APU models pulse duty/frequency and sweep, wave RAM/channel
+timing, noise LFSR, envelope and length units, frame sequencer,
+DAC and mixer state. CGB adds revision-specific timing and PCM
+readback; these are not derived from the host sample stream.
+A CPU register write can invalidate cached local control state or
+force materialization of deferred oscillator progress before it
+is observed.
+
+### Separate the guest clocks from the audio output rate
+
+The APU has its own local oscillator phase, period counters,
+divider sampling apertures and four-dot raw-sample clock.
+The internal raw-sample rate is 4,194,304 / 4 = 1,048,576 Hz.
+The normal output is 48,000 Hz stereo. A raw sample is a
+digital-channel/DAC/mixer observation at the original guest
+coordinate; it is not an output PCM sample.
+
+The following optimizations operate at different boundaries:
+
+- **Control quiet:** trigger propagation, length/envelope/frame
+  sequencer and sweep logic need not be reevaluated while
+  their sampled inputs and retained latch state are settled.
+- **Oscillator quiet:** transport local counters and phases
+  arithmetically up to the next live edge, or reconstruct
+  deferred channel state before an observation.
+- **Raw-sample quiet:** a known constant mixer input lets the
+  resampler advance its coordinate without evaluating each
+  four-dot sample.
+- **Analytical high-pass filter (HPF):** integrate the changing
+  capacitor state and the actual filtered values over a
+  constant-input run, without a per-raw-sample recurrence.
+
+These are separate proofs, not a single test for silence.
+An audible constant waveform segment is just as eligible
+for the analytical filter as a constant zero input. Conversely,
+a silent channel can still have running oscillator state which
+matters when the CPU next writes to or observes it.
+
+### Establishing and revoking the quiet intervals
+
+The control certificate (`apu_control_quiet`) is armed after
+the ordinary control path has processed the trigger and period
+latches. It requires the sweep clock to be settled, no
+pending start/write/restart propagation, the wave trigger
+control to be settled, and the sampled divider level to
+agree with the current input. The modulo-eight local APU
+phase keeps advancing even when those control checks sleep.
+
+The individual oscillators retain their own boundaries:
+
+- CH1/CH2 retain the period, duty position and PWM latch.
+  The square clock checkpoint records the last materialized
+  raw-sample and sub-sample coordinates. The elapsed period
+  counts are reconstructed before a control change, a CPU
+  write or a required raw sample. A silent square can even
+  cross multiple reload edges using quotient/remainder
+  arithmetic while retaining its final duty phase.
+- CH3 may transport only its frequency countdown when its
+  SRAM fetch, access, CPU port and restart state are settled.
+  The terminal counter edge still opens the ordinary wave
+  fetch pipeline. A live wave pipeline cannot be skipped.
+- DMG CH4 retains a mask of live local phases, so quiet spans
+  end before the next relevant noise-clock operation. When
+  its settled oscillator has a silent output, the model can
+  additionally defer its periodic prescaler/ripple/LFSR state
+  and reconstruct the feedback/shifts on materialization.
+  CGB instead bounds the span by its dot-based noise
+  countdown and leaves terminal reloads to the normal path.
+
+The raw-sample certificate is established separately in
+`apu_certify_raw_quiet()`. It requires a valid mixer cache
+(no changing DAC decay) and settled control while powered.
+For an audible, running square, it conservatively ends
+before the next possible duty edge, even if the resulting
+code might happen to be unchanged. Wave/noise and control
+events can revoke it before the next raw observation.
+
+With resampler accumulator `A`, output rate `R` and internal
+rate `F`, the maximum number of complete future raw samples
+before an output boundary is:
+
+```text
+q = (F - 1 - A) / R         (integer division)
+```
+
+For each audible enabled square oscillator, this count is
+also limited by `(counter - 1) / 4`, with a zero counter
+treated conservatively as permitting no further quiet
+samples. The result is retained in `apu_raw_quiet_samples`.
+
+A scheduler request of `n` dots can then use at most
+`min(n, 3 - apu_sample_clock + 4*q)` before the next
+uncertified raw boundary. Here `apu_sample_clock` is the
+number of dots already elapsed in the current four-dot
+interval (0–3). The local wave/noise terminal conditions and
+control certificate further restrict this prefix. Short
+prefixes are left to the ordinary tick path when batching
+is not worthwhile.
+
+These certificates are invalidated at their actual input
+boundaries. For example, the timer notifies the APU of
+divider-input transitions (including resets); a register
+write first materializes the deferred clock state, revokes
+the quiet certificates and invalidates the mixer key. The
+next local sampling aperture processes the changed inputs.
+CGB speed-switch divider effects retain their own sampling
+semantics rather than converting the old-speed edge into an
+immediate frame-sequencer tick.
+
+### Constant input does not mean constant filtered output
+
+The high-pass stage models the coupling capacitor separately
+for left and right mixer outputs. Its decay coefficient for
+one four-dot raw sample is initialized as
+
+```text
+a = 0.999958^(4194304 / 1048576)
+  = 0.999958^4
+  ≈ 0.9998320105837
+```
+
+Let `x` be a constant mixer input and `c_0` the capacitor
+state at the beginning of a run. With a connected DAC/mixer,
+the modeled recurrence is
+
+```text
+y_k     = x - c_k
+c_(k+1) = x - a*y_k
+```
+
+Even though the mixer input does not change, every
+high-pass output and capacitor state generally changes.
+Repeating a cached **filtered** sample throughout the
+interval would therefore be incorrect.
+
+The recurrence has a geometric solution. For a run of
+`n` raw samples, define
+
+```text
+d   = x - c_0
+S_n = 1 + a + a^2 + ... + a^(n-1)
+    = (1 - a^n) / (1 - a)
+
+c_n = c_0 + d*(1 - a^n)
+sum of y_0 ... y_(n-1) = d*S_n
+y_(n-1) = d*a^(n-1)
+```
+
+GoodBoy precomputes the three coefficients needed by
+`apu_flush_analog_run<OutputBoundary>()`:
+
+| Coefficient | Meaning |
+| --- | --- |
+| `charge = S_n * (1-a)` | Total capacitor-state change per unit initial difference. |
+| `weighted_sum = S_n * R` | Contribution of all full raw samples to the integer-weighted resampling bin. |
+| `last = a^(n-1)` | Filtered value of the last raw sample per unit initial difference. |
+
+The initialization builds the geometric sum incrementally,
+rather than evaluating exponentials or dividing by a
+small `1-a` on the hot path. The table only needs to cover
+`ceil(F/R)` raw samples (22 at 48 kHz), because a run is
+closed at the output boundary. Each channel settles as
+one capacitor update and one weighted-sum accumulation
+per run. The boundary specialization also returns the
+last filtered value for the fractional carry.
+
+The calculation preserves the mathematical recurrence
+of the existing four-dot HPF, up to ordinary floating-point
+rounding differences. It is not a new output-rate high-pass
+filter and does not presume the analog model itself is
+an exact electrical simulation of every hardware revision.
+
+### How the quiet path feeds the analytical filter
+
+The combination is particularly useful because the
+resampler coordinate already tells the APU how many raw
+samples have elapsed. There is no need to maintain a
+separate filter tick counter on the hot path.
+
+The actual raw-quiet operation in `apu_clock.h`, excluding
+debug accounting, is just:
+
+```cpp
+inline void apu_advance_raw_quiet(unsigned samples)
+{
+    apu_raw_quiet_samples -= uint8_t(samples);
+    apu_out_accumulator += samples * APU_SAMPLE_RATE;
+}
+```
+
+The cache holds the actual analog mixer levels and
+connection state, and `analog_run_start` marks the first
+unsettled resampler coordinate. Consequently,
+`(apu_out_accumulator - analog_run_start) / R` is the
+number of full raw samples whose filter contribution is
+still outstanding. Skipping a raw visit does not remove
+that sample from the filter.
+
+If a live raw visit produces the same digital codes,
+the mixer cache can avoid the DAC/routing calculation too.
+Even if the key changes, the recomputed mixer may produce
+the same analog input; equal levels may stay in the same
+filter run. If the level or connection state changes,
+the previous run is flushed using the **old** cached pins
+before the cache is replaced. DAC shutdown decay keeps the
+key invalid while the analog level is changing and therefore
+prevents incorrectly admitting a constant-input run. With
+the capacitors disconnected, their charge is retained.
+
+Thus analytical HPF runs also benefit from constant inputs
+encountered on the detailed path. The raw quiet certificate
+is a stronger optimization: it avoids discovering that
+constancy again at every four-dot boundary.
+
+### Worked example: one 48 kHz output interval
+
+Take an illustrative interval beginning at resampler
+coordinate zero, with a stable connected mixer input.
+After the first ordinary raw sample, suppose its mixer
+certificate is armed, no local oscillator/control deadline
+shortens the span, and the left input is `x = 0.5` with
+initial capacitor charge `c_0 = 0.1`.
+
+At 48 kHz each raw sample adds 48,000 integer units to the
+accumulator. An output interval closes at 1,048,576 units.
+The first sample has already advanced the coordinate to
+48,000, so the raw certificate can admit
+
+```text
+q = (1048576 - 1 - 48000) / 48000 = 20
+```
+
+future whole samples. These may be consumed in several
+scheduler windows, with no change to the number or position
+of the guest dots. The next uncertified raw sample must
+execute the ordinary boundary path.
+
+| Step | Elapsed raw samples in bin | Accumulator | Filter work |
+| --- | ---: | ---: | --- |
+| First ordinary raw sample | 1 | 48,000 | Establish mixer input. |
+| Certified quiet samples | 21 | 1,008,000 | Advance coordinate (+960,000); retain filter run. |
+| Ordinary boundary sample | 22 | 1,056,000 | Flush the 22-sample run and close the output bin. |
+| Start next bin | — | 7,424 | Carry the fractional final raw sample. |
+
+The 22nd sample spans the output boundary: only 40,576
+of its 48,000 units belong to the closing interval. The
+remaining 7,424 belong to the next interval. The analytic
+run must include the final whole raw capacitor update,
+but the resampler must not include the full last
+filtered value in both output intervals.
+
+With `n = 22`, the coefficient table returns the equivalent
+of 22 sequential capacitor updates, their weighted sum
+and their final output. For the left channel in this example:
+
+```text
+c_22             ≈ 0.1014757022
+last filtered y  ≈ 0.3985912569
+weighted sum     ≈ 421655.7671
+excess           = 1056000 - 1048576 = 7424
+carry            = last filtered y * excess
+                 ≈ 2959.1415
+
+output PCM = (weighted sum - carry) / 1048576
+           ≈ 0.3993002182
+```
+
+The next bin starts with accumulator and analog-run
+start both equal to 7,424, and the mix sum initialized
+to the carry. The capacitor retains the fully updated
+`c_22`, because the last raw sample has already been
+processed. Its fractional contribution is carried as
+a held filtered value, not as another capacitor update.
+
+The right channel uses independent input and charge
+with the same run duration. The ordinary output-rate
+low-pass filter remains downstream, and host PCM
+delivery/stretching is separate again.
+
+This example isolates the arithmetic of a constant run;
+it is not a measurement of how frequently real games
+admit a full twenty-sample quiet interval. Actual oscillator
+and observation boundaries may split the window, while
+the analytical run can still continue across those splits
+if its analog inputs remain unchanged.
+
+### CGB double-speed quiet credit
+
+At double speed a CPU scheduling window often supplies
+only one or two local APU dots. Reestablishing the same
+quiet argument at each visit would give back much of
+the saving. The CGB double-speed path therefore retains
+a bounded local certificate across CPU windows.
+
+`cgb_quiet_credit` packs remaining certified dots into
+the low byte and consumed but unmaterialized dots into
+the high byte. Its total is limited to 255. Adding
+`0xff` for one consumed dot simultaneously subtracts
+one unit of remaining credit and adds one to the deferred
+dot count. A scheduler prefix can consume several at once.
+
+The certificate ends before the first uncertified raw
+sample or active wave/noise terminal and cannot cover
+unsettled control or SRAM work. On exhaustion or before an
+external input/observation, `apu_cgb_materialize_quiet()`
+discards unused credit and transports **only the dots
+already consumed**: the wave/noise countdowns where
+applicable, local APU phase, partial four-dot sample
+phase and completed raw-sample coordinate. The next
+live edge retains the original absolute guest timing.
+
+In particular, CPU-visible PCM reads on native CGB are
+digital channel observations upstream of the mixer and
+HPF. They flush the double-speed credit and reconstruct
+the applicable square PWM state at the read aperture,
+including the revision-specific readback behavior.
+They do not require a fictitious host audio sample or
+an advance of the coupling capacitor.
+
+The ability to defer these local coordinates is independent
+of both the CPU speed and host audio scheduling. In the
+same way that the fused PPU path retains its fetcher phase
+and final pixel latches, the APU can retain (or reconstruct)
+its oscillator phases, digital observations, capacitor
+charge and fractional resampling state without materializing
+every intermediate operation. The optimization removes work,
+not elapsed guest time or guest-observable behavior.
+
+Relevant implementation in `src/apu.cpp` and
+`src/apu_clock.h`:
+`apu_control_transition()`, `apu_certify_raw_quiet()`,
+`apu_try_advance_quiet_clocks()`, `apu_advance_raw_quiet()`,
+`apu_flush_square_clocks()`, `apu_update_mixer()`,
+`apu_flush_analog_run()`, `apu_complete_analog_interval()`,
+`apu_cgb_double_quiet_prefix()` and
+`apu_cgb_materialize_quiet()`.
+
+Cartridge-generated sound is distinct from console sound. The
+HuC3 model can mix an approximate buzzer overlay into the host
+PCM path after console filtering. Native APU samples, channel
+readouts and the console filter state remain unchanged.
+
+## 8. Bus, cartridge and persistence boundaries
+
+The memory bus owns address decoding and access rights; individual
+mapper implementations own their control registers and mapped
+device semantics. MBC1/MBC1M, MBC2, MBC3/MBC30, MBC5, MBC7,
+HuC1 and HuC3 share this pattern. Register writes that change
+mapping refresh derived windows; ordinary ROM reads can index
+the already mapped 16 KiB region rather than decoding cartridge
+type and bank selection repeatedly.
+
+The external cartridge window retains its selected base, offset
+mask, read/write limits or selected device register. RTC register
+values themselves are not cached as RAM. SRAM, EEPROM, sensor and
+optical or MCU register devices can therefore share the bus mapping
+structure without sharing unrelated semantics. CPU and DMA decode
+the current mapping subject to their own hardware restrictions.
+
+The cartridge loader owns ROM metadata and ordinary battery-backed
+storage. MBC7 has its own serial EEPROM and latch behavior; host
+motion is supplied through the input abstraction. Native CGB RP and
+the Hudson shared cartridge optical endpoint are separate devices.
+The cartridge endpoint is advanced by the guest coordinate and
+not by the host sampling rate; it provides digital light input
+and timestamped LED output. It does not imply a physical/network
+IR transport.
+
+### One shared RTC implementation
+
+[`rtc.cpp`](src/rtc.cpp) owns the live time, divider remainder,
+calendar rollover, host persistence anchor and RTC file I/O for all
+RTC-equipped supported controllers. The implementation is an
+extension of the original MBC3 timing, not a second timebase:
+
+```text
+Core completed guest dots / original frame counter
+                       |
+                       v
+            RTC synchronize / fractional seconds
+                       |
+              generalized counter carry
+                  /             \
+         MBC3/MBC30          HuC3 calendar
+         register outputs   -> MCU calendar outputs / alarm events
+                             <- accepted timestamp-write request
+
+           RTC checkpoint -> persistence timestamp
+           RTC load       -> offline wall-time progression
+           RTC save       -> versioned .rtc file
+```
+
+Frame-counter synchronization consumes elapsed ticks before a frame
+counter wrap, and retains the already-accounted overshoot. That same
+4,194,304 Hz divider serves either console family at either speed.
+MBC3 retains its halt/latch and invalid binary-counter behavior.
+For HuC3 the shared rollover logic produces minutes and 12-bit
+day carries. The MCU can request synchronization and supply a
+timestamp write; its own master timestamps order command/alarm
+events within an already-accounted interval. The MCU neither
+accumulates RTC clocks nor holds a duplicate live calendar.
+
+Runtime host-clock sampling records an anchor for persistence only.
+No wall-clock difference drives guest calendar advancement while
+running. Offline elapsed time is applied when a versioned RTC file
+is loaded. A backward wall adjustment cannot rewind the RTC. Only
+RTC code encodes/decodes RTC save fields, including the legacy
+HuC3 calendar slots; the mapper provides its own MCU state as data.
+Existing GBR v1/v2 and HUC3 v1 formats remain supported.
+Future persistent layout changes must be versioned and retain
+backward-compatible readers.
+
+## 9. The host boundary: frame pacing, audio and serial networking
+
+The emulation worker advances the guest frame counter by the
+elapsed dots regardless of whether all devices ran scalar steps
+or a certified quiet path. At a frame boundary it settles
+relevant RTC and cartridge state, applies queued input, publishes
+the frame and handles host pacing and serial transport servicing.
+Presentation and device audio can run independently from the guest
+instruction path.
+
+### Frame pacing
+
+[`host_pacing.h`](src/host_pacing.h) advances the frame target by
+the exact 70,224 / 4,194,304-second period, carrying fractional
+nanoseconds. One frame of guest time is always the same length.
+The host delivery deadline is a separate constraint on when the
+next frame may be released. Host lateness creates recoverable time
+debt, not a reason to reset the guest timeline. Multiple guest
+frames can be executed in recovery, subject to the actual delivery
+cadence, audio budget and permitted overspeed. The default cap is
+115% of nominal speed; `-max-recovery-overspeed` specifies the
+percentage points above 100. No burst credit accumulates during
+a stall. Link connect/disconnect establishes a new host epoch
+so an unrelated session's debt is not carried forward.
+
+### Audio delivery
+
+Raw guest PCM is generated independently of the host pacer. The
+host audio layer buffers stereo PCM, estimates production rate
+and uses waveform-similarity overlap/add (WSOLA) to adapt tempo
+while approximately preserving pitch. Crossfaded recovery joins
+buffered samples where needed at higher recovery speeds. This is
+a host-output policy: changing consumption rate or recovering
+from a network wait cannot alter DIV, channel frequency, PCM
+registers or the PPU's clocks.
+
+### Serial networking
+
+[`serial.cpp`](src/serial.cpp) implements SB/SC, divider-derived
+bit timing, internal/external clock selection and serial IRQs.
+Native CGB supports fast serial and retains the selected
+master's transfer timing independently of the receiver's CPU
+speed. [`link_bgb.cpp`](src/link_bgb.cpp) is the TCP transport and
+peer synchronization layer, not a second serial hardware clock.
+
+The BGB wire timestamp uses 2,097,152 ticks per second (guest
+LCD dots divided by two), remaining invariant when either
+CPU changes speed. Peer clocks may have different origins and
+wrap; GoodBoy maintains a relative reference, distinguishes
+continuous clock reports from serial-event timestamps and can
+reacquire a usable reference around serial events. A network
+packet supplies link information; the guest serial controller
+retains its own transfer boundaries.
+
+Peer lead limits extra catch-up at the default two-frame allowance.
+A separate six-frame threshold can stall frame delivery, and
+bounded turnaround allows deferred serial work required for a
+peer reply. The ordinary frame pacer remains in use. Repeated
+clock reports during reply waits represent liveness without
+inventing guest time. These mechanisms do not guarantee an
+exact lead under every transport condition; the transport includes
+qualification and no-progress handling. See
+[BGB-protocol.md](BGB-protocol.md) for wire protocol findings and
+the historical stress tests.
+
+## 10. Developing and changing the emulator
+
+The architecture works because its boundaries are explicit. In
+particular:
+
+- Keep the same total guest clocks and defined observation ordering
+  on every path. Do not tailor a clock position to the name of a
+  test.
+- Distinguish model, operating mode, CPU speed, clock domain and
+  local signal polarity. A compatibility renderer still runs on CGB
+  hardware.
+- A quiet certificate needs a reason why every omitted transition or
+  observation is irrelevant until its endpoint. Invalidate it on
+  state changes and keep a correct detailed fallback.
+- Only the subsystem that owns a latch, bus arbiter, calendar or
+  persistent format should mutate that state. Derived caches can
+  be optimized without moving their source of truth.
+- Do not use host timing to change guest hardware clocks. The
+  intentional offline RTC progression is a separate persistence
+  operation, not a runtime clock.
+- Measure performance on representative game workloads and compare
+  candidate guest results with the same model, clock budget and
+  instrumentation. Debug rendering and tracing can disable some
+  optimized paths.
+- Keep hardware-reference accuracy distinct from differential
+  stability. The 27 December 2026 integrated replay retained all
+  26,522 recorded endpoints; that is evidence of no new differential
+  regressions across the selected matrix, not a claim of hardware
+  perfection. See [TESTING.md](TESTING.md#latest-integrated-regression)
+  for raw reference results and focused tests.
+
+The phase model, local quiet intervals and specialized fast paths
+are complementary. A detailed boundary makes it possible to prove
+where work is necessary — and where ordinary execution can safely
+avoid it.

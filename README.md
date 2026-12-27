@@ -41,12 +41,12 @@ produce different results on CGB-0.
 | APU | Two pulse channels, wave and noise, frame sequencer, sweep, envelopes, wave RAM, stereo mixing and filtering; CGB PCM12/PCM34, speed-domain timing and revision-dependent channel behavior |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
-| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3/MBC30 (up to 4 MiB ROM / 64 KiB SRAM with MBC30), MBC5 and MBC7 (tilt sensor and serial EEPROM) |
-| Persistence | Battery-backed cartridge RAM, MBC7 serial EEPROM, MBC3/MBC30 real-time clock with persistent RTC state |
+| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC7, HuC1 and HuC3 |
+| Persistence | Battery-backed cartridge RAM, serial EEPROM and versioned persistent RTC state (MBC3/MBC30 and HuC3) |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol |
-| Infrared | Native CGB RP register, LED, receiver envelope, self-reception and core hooks for optical input/output |
-| Audio output | 48 kHz stereo output, adaptive pitch-preserving playback and crossfaded catch-up recovery |
+| Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared with core optical input/output hooks |
+| Audio output | 48 kHz stereo output, adaptive pitch-preserving playback, crossfaded catch-up recovery and approximate HuC3 cartridge alarm/buzzer output |
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, configurable bindings, accelerometer and configurable analog-stick tilt for MBC7 |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
@@ -66,41 +66,18 @@ produce different results on CGB-0.
   calibrated analog optical simulation. The core exposes optical input
   and output hooks; there is no IR network transport or user-facing IR
   device setting. BGB networking carries the serial link, not infrared.
-- Cartridge controllers beyond the supported list, including
-  MBC6 and HuC1/HuC3, are not implemented. SGB enhancements and GBA
-  hardware/timing are not supported targets.
+- Specialty cartridge behavior is modeled within available hardware
+  evidence: MBC7 sensor calibration and EEPROM programming time,
+  Hudson optical behavior, HuC3 MCU service latency and buzzer output
+  have not been comprehensively measured. Custom HuC3 tone playback
+  and extended calendar alarms are not implemented.
+- Cartridge controllers beyond the supported list (including MBC6,
+  MMM01, Pocket Camera and TAMA5) are not implemented. SGB enhancements
+  and GBA hardware/timing are not supported targets.
 
-### MBC30 and MBC7 cartridge support
-
-**MBC30** extends MBC3 banking, as used by the Japanese release of
-Pokémon Crystal. GoodBoy detects it automatically from an MBC3-family
-cartridge with more than 128 physical ROM banks (2 MiB) or more than
-four declared RAM banks (32 KiB). It supports up to 256 ROM banks
-(4 MiB) and eight SRAM banks (64 KiB), including battery-backed saves
-and RTC persistence where the cartridge has a timer. ROM bank zero
-selects bank one before physical mirroring. No model or command-line
-override is required; ordinary MBC3 retains its existing behavior.
-
-**MBC7** (cartridge type 0x22), used by Kirby Tilt 'n' Tumble, supports
-128 ROM banks (up to 2 MiB), including bank zero, two independent
-register gates, a latched two-axis accelerometer and a 256-byte
-Microwire EEPROM (128 × 16-bit words). EEPROM write protection, serial
-commands and busy intervals are modeled using emulated time, independent
-of CPU double speed or host pacing. EEPROM contents persist in a
-256-byte `.sav` file rather than conventional banked SRAM.
-
-SDL3 gamepad accelerometers provide motion input when available, with
-the right analog stick as the default fallback. Choose either stick's
-axes and polarity in `goodboy.pad`, or select the input source using
-`-motion`. An optional `gamecontrollerdb.txt` supplies SDL mappings for
-otherwise unrecognized controllers. See [motion controls](#mbc7-motion-controls)
-and [controller configuration](#controls).
-
-The EEPROM's nominal 4/8/16 ms programming intervals follow the
-datasheet; physical sensor noise, PHI-dependent behavior, exact
-accelerometer gain and physical cartridge programming timing remain
-unverified. See [MBC30 validation](TESTING.md#mbc30-cartridge-banking)
-and [MBC7 validation](TESTING.md#mbc7-cartridge-device).
+For cartridge-specific behavior, validation and known limitations, see
+[the integration tests](TESTING.md#integration-tests). The same
+cartridge-loading interface is used for every supported mapper.
 
 ## Getting started
 
@@ -389,7 +366,7 @@ the boot identity even if the native hardware features are disabled;
 Use ROMs you are entitled to use. Games are not included with the emulator.
 
 When applicable, GoodBoy stores battery-backed RAM or MBC7 EEPROM in a `.sav` file and
-MBC3/MBC30 clock state in a `.rtc` file alongside the ROM, using the same base
+MBC3/MBC30 or HuC3 clock state in a `.rtc` file alongside the ROM, using the same base
 filename. Use separate ROM directories for simultaneous emulator instances
 if cartridges save persistent data, to avoid competing writes.
 
@@ -476,6 +453,11 @@ for mapping syntax.
 
 ## Architecture
 
+See **[ARCHITECTURE.md](ARCHITECTURE.md)** for an implementation-oriented
+guide to clock positions, physical domains, quiet-window admission,
+fused drawing, memory arbitration, cartridge peripherals and the
+guest/host split. The following is an overview.
+
 ### Explicit clock phases and hardware clock domains
 
 The DMG runs at 4,194,304 T-clocks per second. A complete LCD frame spans
@@ -539,18 +521,40 @@ audio rate. CGB-specific bus arbitration handles the interaction of
 VRAM DMA, OAM DMA and CPU access. CGB register latches, timing and APU
 revision branches are separate where the hardware differs.
 
-The mature DMG quiet-window scheduler remains the DMG execution path.
-Model selection occurs at existing CPU windows/observations and does not
-introduce a CGB master-oscillator loop into DMG emulation. The current
-CGB cross-domain scheduler is a detailed scalar path; CGB-wide
-quiet-interval coalescing is an opportunity for further optimization,
-not a completed feature. Existing subsystem optimizations are reused
-where their timing assumptions remain valid.
+The mature DMG quiet-window scheduler remains the physical DMG execution
+path. Model selection occurs at existing CPU windows/observations;
+DMG does not enter a CGB master-oscillator loop. CGB now has its own
+cross-domain quiet-window scheduler. It combines CPU-domain admission
+checks, specializes aligned normal-speed and double-speed windows,
+and retains a general unaligned path. Eligible PPU spans and APU quiet
+prefixes can be advanced together; outstanding live events retain their
+original clock coordinates. CPU HALT quiet windows also work on DMG
+and CGB.
+
+CGB compatibility mode has a separately specialized scheduler and
+renderer. Native-only features such as double speed, VRAM DMA and
+fast serial selection are excluded from its execution path, while
+CGB timer, interrupt, OAM DMA, LCD and APU behavior remains physical
+CGB behavior. Both native and compatibility renderers have their own
+refill-aware fused drawing paths. Scalar phase-specific execution
+remains the fallback for observations and unsafe windows.
 
 The infrared receiver illustrates the same approach: it has no
 autonomous interrupt or DMA output, so its envelope is settled lazily
 on RP access or light changes using elapsed master periods. It need not
 be polled on every CPU clock, and double speed does not alter its timing.
+
+### Cartridge peripherals and shared RTC
+
+All cartridge controllers feed the same cached memory-bus mapping.
+Peripheral registers, including the RTC, EEPROM, tilt sensor and
+cartridge infrared, are accessed through the decoded cartridge
+window. MBC3/MBC30 and HuC3 reuse the original emulated-time RTC
+divider and frame-clock accounting; only `rtc.cpp` owns the calendar,
+offline progression, wall timestamps and RTC file serialization.
+HuC3 consumes calendar outputs and submits timestamp writes without
+maintaining its own clock. See [ARCHITECTURE.md](ARCHITECTURE.md) and
+[RTC validation](TESTING.md#shared-rtc-implementation-and-persistence).
 
 ### Host pacing and audio
 
@@ -657,9 +661,9 @@ parts of the machine are actively working. For example:
 
 | Subsystem | Optimized common case | Timing that must be preserved |
 | --- | --- | --- |
-| CPU and scheduler | Advance ordinary clock windows in bulk; invoke the phased path only for interior observations. | Bus accesses, interrupt sampling and the order of peripheral events. |
+| CPU and scheduler | Advance ordinary clock windows in bulk; batch certified HALT M-cycles; use aligned CGB quiet windows and separate live tails. | Bus accesses, interrupt sampling, host/input boundaries and the order of peripheral events. |
 | Timer | Advance the divider across a certified quiet interval. | Divider edges, TIMA changes, reloads and interrupt requests. |
-| PPU | Retain settled LCD control state, coalesce eligible non-drawing intervals, and fuse certified BG drawing spans on DMG and CGB compatibility hardware. | OAM entry sampling, live pixel generation, palette sampling and LCD mode transitions. |
+| PPU | Retain settled LCD control state, coalesce eligible non-drawing intervals, and fuse certified BG drawing spans on DMG, CGB compatibility and native CGB hardware. | OAM entry sampling, live pixel generation, palette sampling and LCD mode transitions. |
 | APU | Retain stable control state and coalesce short spans between relevant local events. | Wave and noise transitions, divider-driven events and every raw audio sample boundary. |
 | Memory bus | Reuse derived ROM and external RAM mappings. | Bank changes, RAM enables, RTC selection and hardware access restrictions. |
 | DMA and serial | Avoid unnecessary per-clock dispatch when the respective paths are inactive or quiet. | DMA ownership and transfers, serial clock edges, and scheduled link events. |
@@ -685,8 +689,14 @@ preserving CGB master-clock map and bitplane fetch apertures, rather
 than borrowing the DMG timing shortcut. The compatibility palette
 resolver is specialized at the scheduler dispatch and uses a combined
 shade/RGB555 cache for settled palette inputs. Transient palette writes
-retain their original timing. Native CGB and physical DMG keep their
-existing execution paths.
+retain their original timing. Native CGB has a separate fused
+implementation using the actual tile attributes and RGB555 palettes,
+with fixed-size common chunks and retained pixel-output latches;
+it does not substitute the compatibility mixer. The scheduler can
+retire the already completed PPU span and handle just the live APU
+tail when admission permits. The physical DMG renderer retains its
+own timing. All three are timing-preserving optimized paths, not
+user-selectable accuracy reductions.
 
 ### Measured performance
 
@@ -713,10 +723,10 @@ pooling both runs yielded 89.2%, illustrating the variability of the
 shared test host. The benchmark is not evidence that reducing GoodBoy's
 sample rate reliably improves throughput.
 
-These are historical DMG measurements, not a fresh benchmark of the CGB
-branch or the current desktop executable. The clock-domain foundation
-preserves the DMG scheduler, but CGB adds workload and has not been
-benchmarked here against competing CGB cores. Hardware and audio models
+These are historical DMG measurements, not a fresh benchmark of the
+current desktop executable or the subsequently optimized CGB scheduler.
+The clock-domain foundation preserves the DMG scheduler, but native
+CGB adds workload. Hardware and audio models
 differ between emulators; the ratios do not isolate the cost of the
 phase architecture alone.
 
@@ -1064,8 +1074,11 @@ there updates the generated project; keep standalone test programs outside
 | [src/memory_bus.cpp](src/memory_bus.cpp), [src/cart.cpp](src/cart.cpp) | Memory map, cached cartridge windows and battery persistence |
 | [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
 | [src/mbc7.cpp](src/mbc7.cpp), [src/mbc7.h](src/mbc7.h) | MBC7 serial EEPROM and accelerometer register device |
+| [src/huc1.h](src/huc1.h), [src/huc3.cpp](src/huc3.cpp), [src/huc3.h](src/huc3.h) | Hudson cartridge banking, SRAM/IR selection, HuC3 MCU and alarms |
+| [src/cartridge_infrared.cpp](src/cartridge_infrared.cpp), [src/cartridge_infrared.h](src/cartridge_infrared.h) | Shared cartridge optical endpoint, independent of CGB RP |
 | [src/host_motion.h](src/host_motion.h) | SDL gamepad sensor selection, unit conversion and analog tilt mapping |
-| [src/timer.cpp](src/timer.cpp), [src/dma.cpp](src/dma.cpp), [src/rtc.cpp](src/rtc.cpp) | Timer, OAM/VRAM DMA and RTC |
+| [src/timer.cpp](src/timer.cpp), [src/dma.cpp](src/dma.cpp) | Guest divider/timer and OAM/VRAM DMA |
+| [src/rtc.cpp](src/rtc.cpp), [src/rtc.h](src/rtc.h), [src/rtc_clock.h](src/rtc_clock.h) | Shared cartridge RTC, calendar progression, emulated-time accounting and versioned persistence |
 | [src/cgb_infrared.h](src/cgb_infrared.h) | CGB RP optical envelope and lazy timing |
 | [src/serial.cpp](src/serial.cpp), [src/link_bgb.cpp](src/link_bgb.cpp) | Guest serial hardware and BGB-compatible network transport |
 | [src/host_pacing.h](src/host_pacing.h), [src/host_audio_pacing.h](src/host_audio_pacing.h), [src/host_audio_stretch.h](src/host_audio_stretch.h) | Host frame pacing and adaptive audio |
@@ -1098,8 +1111,9 @@ defective.
 ### Test suite results
 
 The latest integrated regression replay, completed on **27 December 2026**,
-includes MBC30, MBC7, SDL3 controller mappings and configurable motion
-axes, followed by the behavior-preserving boolean warning cleanup.
+includes MBC30, MBC7, controller mappings and configurable motion axes,
+HuC1/HuC3 banking and cartridge infrared, HuC3 MCU/alarm/buzzer behavior,
+and the shared RTC implementation based on the original MBC3 RTC.
 
 | Operating mode | Configurations | Unchanged |
 | --- | ---: | ---: |
@@ -1109,11 +1123,13 @@ axes, followed by the behavior-preserving boolean warning cleanup.
 | **Total** | **26,522** | **26,522** |
 
 All configurations retained their recorded guest state, framebuffer,
-native PCM and clock fingerprints. The integrated frontend changes
-were checked against the preceding core and the subsequent warning
-cleanup was freshly replayed against the integrated build. There were
-**no new differential regressions**. The latest optimized Linux builds
-before and after the warning cleanup were also byte-for-byte identical.
+native PCM and clock fingerprints. The HuC1, HuC3 and subsequent
+RTC/MCU/alarm revisions were independently replayed against their
+preceding integrated baselines. The final RTC revision had **zero
+new differential regressions**. A separate 20,000-operation comparison
+against the original pre-HuC3 MBC3 RTC also produced an identical
+digest, including non-wall-clock persistence fields. The Linux GCC
+Release SDL3 desktop build succeeded.
 
 These are differential stability comparisons, not 26,522 independently
 passing hardware oracles. They include repeated ROM/model combinations,
@@ -1140,6 +1156,11 @@ host/link and infrared verification is recorded separately.
 | Motion input to actual MBC7 registers | **178/178** focused assertions |
 | Virtual-controller stress | **40,000** frames; **136,234** assertions, motion on/off |
 | CPU/APU boolean flag packing | **4,096/4,096** exhaustive cases |
+| HuC1 banking, SRAM and cartridge IR (initial integration) | **450,851** direct assertions; **20/20** guest configurations |
+| HuC3 banking, MCU, RTC and persistence (latest revision) | **450,453** direct assertions; **20/20** guest configurations |
+| HuC3 alarms, repeat periods, deferred commands and host PCM overlay | **88,667** direct assertions; **20/20** alarm guest configurations |
+| Shared RTC dispatch, legacy saves and clock ownership | **347** direct assertions |
+| Original versus extended MBC3 RTC | **20,000** mixed operations; identical result digest |
 
 The original mapper tests cover ROM and SRAM banking, RTC selection and
 persistence, EEPROM commands and busy timing, sensor latching and mapper
@@ -1151,9 +1172,15 @@ Kirby Tilt 'n' Tumble was previously exercised in native CGB double
 speed with equivalent sensor and stick input producing identical
 sampled game state and rendered frames.
 
-These are separate checks, not additive hardware-oracle scores, and the
-automated virtual controller tests do not establish physical sensor
-calibration or controller compatibility on every desktop.
+The HuC1/HuC3 direct diagnostics cover 22 model/mode configurations
+and supplementary persistence/mirroring cases. Earlier scripted smoke
+tests of Pocket Bomber Man (HuC1) and Robopon Star (HuC3) matched
+their preceding implementation at captured frame and state checkpoints.
+The final RTC regression also included targeted tests that prove MCU
+master timestamps and host pacing anchors cannot advance calendar
+time on their own. These are separate checks, not additive hardware-oracle
+scores. Physical Hudson cartridge behavior, custom alarm audio and
+physical controller calibration remain verification opportunities.
 
 #### DMG-CPU B
 

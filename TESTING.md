@@ -704,9 +704,11 @@ be silently substituted for the original test suite.
 
 ## Latest integrated regression
 
-**27 December 2026 — MBC30/MBC7, SDL controller mappings, configurable
-motion axes and boolean bitwise-warning cleanup.** The current integrated
-source was built in Linux Release mode using GCC, C++20 and SDL 3.4.0.
+**27 December 2026 — HuC1/HuC3, cartridge infrared, HuC3 MCU/alarm
+support and the shared original-baseline RTC.** This includes the earlier
+MBC30/MBC7, SDL controller mappings, configurable motion axes and
+boolean bitwise-warning cleanup. The final integrated source was built
+in Linux Release mode using GCC, C++20 and SDL 3.4.0.
 The regression selection consists of 26,419 available ROM/model
 configurations plus 103 supplemental source-built AGE configurations.
 
@@ -717,12 +719,15 @@ configurations plus 103 supplemental source-built AGE configurations.
 | Native CGB (0/A/B/C/D/E) | 21,277 | 21,277 |
 | **Total** | **26,522** | **26,522** |
 
-The initial integration run freshly compared both the integrated core and
-the preceding pre-motion core. The subsequent warning cleanup freshly
-executed all 26,522 candidate configurations against the recorded
-endpoints of that integrated build. All comparisons were exact in both
-runs. The totals describe one regression selection, not the combined
-number of program launches.
+The initial input/mapper integration and warning cleanup replayed this
+matrix; subsequent HuC1, HuC3, alarm and RTC integration revisions
+also replayed it against their preceding integrated baselines. The
+final RTC candidate freshly executed all 26,522 configurations and
+matched their recorded results exactly. The totals describe one
+regression selection, not the combined number of program launches.
+The final shared RTC restores the original emulated frame-clock
+accounting and divider; see [shared RTC validation](#shared-rtc-implementation-and-persistence)
+for its additional direct original-versus-candidate check.
 
 ### Coverage by suite
 
@@ -802,9 +807,14 @@ additive with this one.
 | Configurable motion axes | 125/125 assertions |
 | Actual MBC7 register bridge | 178/178 assertions, including unchanged EEPROM contents |
 | Virtual-controller stress, motion disabled/enabled | 20,000 frames per mode; 68,117 assertions and 2,604 logical joypad edges per mode |
-| Latest boolean cleanup: CPU F and APU NR52 | 4,096/4,096 exhaustive flag/status packing cases |
-| Latest boolean cleanup: MBC7 EEPROM | 28,534/28,534 direct checks across 22 physical-model/mode configurations |
-| Latest boolean cleanup: separate MBC7 latch diagnostics | 20/20 unchanged guest endpoints |
+| Earlier boolean cleanup: CPU F and APU NR52 | 4,096/4,096 exhaustive flag/status packing cases |
+| Earlier boolean cleanup: MBC7 EEPROM | 28,534/28,534 direct checks across 22 physical-model/mode configurations |
+| Earlier boolean cleanup: separate MBC7 latch diagnostics | 20/20 unchanged guest endpoints |
+| HuC1 initial integration | 450,851 direct checks across 22 model/mode configurations; 20/20 guest configurations |
+| Latest HuC3 banking, MCU and RTC | 450,453 direct checks across 22 configurations plus persistence and mirrors; 20/20 guest configurations |
+| HuC3 alarms and cartridge speaker | 88,667 direct checks across 22 configurations plus repeats, deferred commands and offline alarms; 20/20 alarm guest configurations |
+| Shared RTC/legacy persistence/clock ownership | 347 direct checks |
+| MBC3 original RTC vs. extended RTC | 20,000 deterministic mixed operations; identical digest |
 
 The three focused SDL harnesses also passed with AddressSanitizer and
 UndefinedBehaviorSanitizer. The randomized virtual-controller stress
@@ -1929,6 +1939,212 @@ References:
 - [Microchip 93LC46/56/66 datasheet](https://datasheet.ersaelectronics.com/static/datasheets/microchip-technology/microchip-technology-93lc56-p.pdf) (legacy LC family)
 - [Game Boy Hardware Database: MBC7](https://gbhwdb.gekkio.fi/cartridges/mbc7.html)
 
+### HuC1 and cartridge infrared
+
+HuC1 (type `FF`) decodes six ROM and two SRAM bank bits, with bank
+zero valid in the switchable ROM window. The fixed window stays at
+bank zero. GoodBoy follows the published HuC1 research's IR/SRAM
+distinction: low-nibble selector `E` selects infrared, with writable
+SRAM in the remaining selections. The low-nibble aliasing and reset
+state are modeled assumptions; HuC3's documented read-only mode 0
+is not evidence for the same behavior on HuC1.
+
+In the initial HuC1 validation, synthetic guest ROMs initialized SRAM
+to `35`, wrote `6A` after selecting a bank/device mode, and read the
+external window. The 32 selector values were `00–0F` and `F0–FF`.
+Results grouped by their low nibble (hexadecimal):
+
+| Selector | GoodBoy | SameBoy 1.0.2 | Gambatte (local core) |
+| --- | ---: | ---: | ---: |
+| 0 | 6A | 6A | 35 |
+| A | 6A | 6A | 6A |
+| E (dark IR) | C0 | C0 | C0 |
+| Other | 6A | 6A | A0 |
+
+GoodBoy and SameBoy matched the documented-model expectation in all
+32 cases; Gambatte matched four selections and aliases (A/E).
+Gambatte treats selector 0 as read-only and other non-A/E selectors
+as disabled. Its `A0` is a result of this specific bus sequence,
+not a universal open-bus constant. This is a comparison of
+implementations against published research, not a new physical
+HuC1 truth-table measurement.
+
+The initial HuC1 direct test passed **450,851 assertions** across
+22 configurations (four physical DMG models, six CGB compatibility,
+six native CGB normal-speed, six native CGB double-speed) plus
+supplementary small ROM/SRAM mirroring, no-SRAM and persistence cases.
+It covered all 256 ROM selector bytes and all 256 mode/RAM selector
+bytes, every offset of the infrared register window in dark/light,
+CPU and DMA-decoded reads, independent built-in CGB RP state,
+transmitter edge timestamps, duplicate suppression, detach and the
+full 32 KiB disk save/reload. The independent guest diagnostic passed
+20/20 ROM/model configurations, including double-speed transitions
+in the CGB-aware diagnostic.
+
+The common cartridge IR interface uses separate incident-light and
+LED state; HuC1 reads `C0` for dark and `C1` for light, and writes bit
+0 to drive the LED. The interface timestamps output transitions in
+8,388,608 Hz master periods on either console family. It is not the
+built-in CGB RP device and does not automatically self-reflect. No
+physical optical accessory or real optical transport was tested.
+
+Reference basis:
+- [HuC1 cartridge research (2015)](https://jrra.zone/blog/huc1.html)
+- [Game Boy Complete Technical Reference](https://gekkio.fi/files/gb-docs/gbctr.pdf),
+  cartridge controller chapter.
+
+### HuC3 MCU, RTC and alarms
+
+HuC3 (type `FE`) has 7-bit ROM and 4-bit RAM bank selectors, with
+bank zero permitted. Compare read-only mode `0`, writable mode
+`A`, mailbox modes `B–D` and infrared mode `E`. The external mirror
+must route accesses to the cartridge device rather than conventional
+SRAM. The MCU includes separate command/response latches, an address
+counter, 256 nibbles of storage, non-incrementing and incrementing
+read/write commands, busy/ready semaphore, guarded time writes and
+time latching.
+
+The nominal MCU command completion is four 32,768 Hz crystal periods
+after the next crystal phase. This is a modeled service interval,
+not a cycle-verified execution of the original MCU firmware. The RTC
+provides minute-of-day and day count; stored invalid minute values
+retain the observed/modelled write behavior until advancement.
+The HuC3 calendar normalizes at 1440 minutes and wraps at 4096 days.
+It uses the original shared RTC divider and frame-clock accounting
+described below.
+
+Nine focused protocol probes were compared at the initial HuC3
+integration with the local Gambatte and SameBoy 1.0.2 builds.
+Subsequent HuC3 work retained GoodBoy's observed results. Values
+below are hexadecimal; the non-reselect handshake's `DD` is the
+diagnostic timeout marker, not a mapper register value.
+
+| Probe | GoodBoy | Gambatte | SameBoy |
+| --- | ---: | ---: | ---: |
+| Non-incrementing write | 05 | 00 | 00 |
+| Read-only RAM | 35 | 35 | 35 |
+| Polling handshake without reselect | E1 | DD | 01 |
+| ROM bank zero | 00 | 00 | 00 |
+| Invalid RTC set | 00 | 02 | 00 |
+| Valid RTC set | 02 | 02 | 00 |
+| Status does not protect scratch | 09 | 00 | 01 |
+| Status after mode reselect | E1 | E1 | 01 |
+| Uncommitted response | E0 | E2 | 01 |
+
+These narrow probes compare implementations and the published
+cartridge protocol, not hardware-certified scores for the other
+emulators. Eight initial clock boundary comparisons with Gambatte
+also matched (zero, last minute, just before/after minute rollover,
+before/after midnight, 4096-day rollover and a longer multi-day
+interval). The final GoodBoy direct clock checks retain these results.
+
+#### Alarm behavior and speaker
+
+HuC3 ordinary alarm records contain a minute, day and tone selector.
+The model uses the published later cartridge investigation:
+- Enabled one-time alarms compare the full 12-bit day.
+- Repeating `9xx–Fxx` day encodings compare the low eight day bits
+  and advance by one to seven days while preserving the upper flag
+  nibble. A terminating record can repeat.
+- Powered alarms require MCU register `07` bit 0; offline progression
+  updates alarm records and scratch state without replaying old sound.
+- Triggering clears scratch `00–06` and updates the last-alarm
+  pointer. Two armed extended-E commands preview the first alarm.
+- Automatic sound does not lower an idle semaphore; a new command
+  waits behind the tone. Manual preview keeps the semaphore busy
+  until the tone completes.
+- Time setting does not automatically shift programmed alarms.
+
+The cartridge speaker is a bounded host PCM overlay after the
+console's filtering, before stretching/recovery. The native APU
+state and PCM are untouched. Built-in tones use generic approximate
+beeps, custom pointers and header readback are recognized but custom
+tone playback and unknown extended/calendar alarm records are not
+implemented. Exact firmware command latency, crystal phase following
+a time write, tone waveform, pitch, duration, level, overlapping tone
+priority and some extended register/list semantics are unmeasured.
+The prolonged busy period inherits the approximate duration of the
+tone. No actual cartridge buzzer or physical MCU fixture was tested.
+
+The final original-baseline RTC revision passed:
+- **450,453** HuC3 banking, MCU, RTC and persistence assertions over 22
+  hardware/mode configurations plus supplementary persistence/mirroring.
+- **88,667** alarm assertions over 22 configurations, including
+  all seven repeat periods, offline alarm effects, deferred commands,
+  audio overlay at 48,000 and 32,768 Hz, and unmodified native PCM.
+- **20/20** original MCU guest diagnostic configurations and **20/20**
+  separate preview/semaphore alarm guest configurations. The two
+  header variants were exercised across all ten physical models,
+  including actual KEY1/STOP transitions into native double speed.
+
+Reference basis:
+- [HuC3 mapper and MCU protocol](https://eldred.fr/pandocs/HuC3.html).
+- [HuC3 physical-cartridge investigation](https://gbdev.gg8.se/forums/viewtopic.php?id=744)
+  and [later register/alarm investigation](https://gbdev.gg8.se/forums/viewtopic.php?id=744&p=2).
+- [Game Boy Complete Technical Reference](https://gekkio.fi/files/gb-docs/gbctr.pdf).
+
+#### Commercial cartridge smoke tests
+
+During the preceding HuC3 alarm and ownership work, five paired
+scripted runs of 1,801 frames each (about 30 emulated seconds) compared
+the candidate with its preceding revision. Robopon Star (HuC3) ran
+on DMG-B and native CGB-C; Japanese Pocket Bomber Man (HuC1) ran on
+DMG-B and CGB compatibility; US Bomberman (MBC5) was an additional
+native CGB control. All 25 captured framebuffer checkpoints and
+recorded final endpoints matched within the same model. The Japanese
+Bomberman supplied SRAM was also loaded explicitly in two earlier
+paired smoke runs; all hashes/checkpoints matched. These are
+historical headless runs, not full playthroughs, direct verification
+of commercial alarm menus, or a fresh gameplay replay of the final
+RTC baseline restoration. Commercial ROMs, save data and captured
+artwork are not bundled.
+
+### Shared RTC implementation and persistence
+
+The final RTC integration is based on the original pre-HuC3
+implementation, not a separate wall-clock or cartridge-oscillator
+timebase. MBC3/MBC30 and HuC3 use the existing core frame counter,
+4,194,304 Hz fractional-second accumulator, checkpoint and pacing
+anchor. Normal and double-speed CGB both advance this domain by
+LCD dots, not raw CPU T-clocks. HuC3 adds a whole-second remainder
+to generate minute carries, using the original generalized counter
+rollover arithmetic. MCU timestamps are used only to order service
+and alarm events in already-accounted guest clock windows. The
+mapper receives calendar outputs and returns accepted time-setting
+requests; it neither mirrors the live calendar nor handles RTC files.
+
+`rtc.cpp` alone owns RTC serialization, wall-time timestamps,
+offline progression, fractional state and the live calendar.
+Existing MBC3 halt, rollover/carry, latch, masks, fractional
+second reset and wall anchor logic are retained. The final build
+was compared directly with the pre-HuC3 RTC through **20,000**
+deterministic mixed operations: register writes, divider updates,
+frame boundaries, halt, latches, host pacing and checkpointing.
+The live/latched state and all non-wall-clock save fields contributed
+to an identical digest in both builds.
+
+The final shared-RTC test passed **347 assertions**, including
+legacy-file loading, timestamp writes, rollover without an MCU live
+mirror, frame-boundary and explicit RTC clock advancement, and
+changing host or MCU timestamps without advancing the RTC.
+It explicitly moved the MCU timestamp ahead by three minutes with
+the frame clock unchanged and confirmed the calendar did not advance.
+
+| GoodBoy RTC format | Size | Compatibility |
+| --- | ---: | --- |
+| MBC3/MBC30 GBR v1 | 23 bytes | Read; upgraded to v2 on save |
+| MBC3/MBC30 GBR v2 | 31 bytes | Read/write; Q0.32 fractional seconds |
+| HuC3 HUC3 v1 | 279 bytes | Read/write; MCU persistent data, calendar, fractional minute and Unix timestamp |
+
+The HUC3 v1 calendar nibbles are encoded/decoded by RTC itself,
+not kept as duplicate live MCU RAM. Existing HuC3 legacy fractional
+minute values in master periods are converted to the original RTC
+whole-T-clock resolution, losing at most half a T-cycle of precision.
+No new on-disk fields or version bump were needed. A future format
+extension should increment its version and retain backwards-compatible
+loaders. The format is GoodBoy-specific; do not assume interchange
+with other emulators.
+
 ### RTC and cartridge persistence
 
 Run `rtc3test` on a disposable cartridge copy. Select and complete Basic
@@ -1949,9 +2165,11 @@ For the current emulated-clock implementation, additionally:
 - Repeat short clean shutdown/restart cycles, including different fractional
   second phases. Check that offline time is included once and that restarting
   does not cause cumulative drift. Include a longer offline interval.
-- Check both legacy v1 (23 bytes) and v2 (31 bytes) `.rtc` files, upgrading v1
-  to v2 on a subsequent save. Check the fractional phase and wall timestamp
-  together, including second-boundary crossing and the halted-clock case.
+- Check both MBC3/MBC30 GBR v1 (23 bytes) and v2 (31 bytes) `.rtc` files,
+  upgrading v1 to v2 on a subsequent save, and HuC3 HUC3 v1 (279 bytes).
+  Check the fractional phase and wall timestamp together, including
+  second/minute-boundary crossing, the MBC3 halted-clock case, and
+  HuC3 alarm effects across a reload.
 - Test missing, truncated, invalid and future-dated RTC files on disposable
   data. Verify validation before live-state mutation; a backward host
   adjustment must not rewind the cartridge clock.
