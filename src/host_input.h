@@ -1,0 +1,187 @@
+#pragma once
+
+#include <SDL3/SDL.h>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+// Host-only physical controls. The worker exclusively owns the pressed
+// state and the active map; SDL/UI events cross the existing input queue.
+inline constexpr unsigned core_pad_button_count = SDL_GAMEPAD_BUTTON_COUNT;
+inline constexpr unsigned core_pad_control_count = core_pad_button_count + 2 * SDL_GAMEPAD_AXIS_COUNT;
+inline constexpr unsigned core_pad_axis_control(unsigned axis, bool positive)
+{
+	return core_pad_button_count + axis * 2 + positive;
+}
+
+struct host_input_maps
+{
+	std::array<uint8_t, SDL_SCANCODE_COUNT> keys{};
+	std::array<uint8_t, core_pad_control_count> pad{};
+	bool operator==(const host_input_maps&) const = default;
+};
+
+enum class core_input_kind { key, pad_button, pad_axis, pad_connected, pad_removed, bindings };
+struct core_input_event
+{
+	core_input_kind kind;
+	unsigned control;
+	int value;
+	SDL_JoystickID device = 0;
+};
+
+class host_input_state
+{
+	struct pad_input
+	{
+		SDL_JoystickID id;
+		std::array<bool, core_pad_control_count> held{};
+	};
+	host_input_maps maps_;
+	std::array<bool, SDL_SCANCODE_COUNT> keys_{};
+	std::array<unsigned, 8> counts_{};
+	std::vector<pad_input> pads_;
+
+	template<typename Notify>
+	void set_source(unsigned action, bool& held, bool down, Notify& notify)
+	{
+		if (!action || held == down) return;
+		held = down;
+		auto& count = counts_[action - 1];
+		if (down)
+		{
+			if (count++ == 0) notify(action, true);
+		}
+		else if (--count == 0) notify(action, false);
+	}
+
+public:
+	explicit host_input_state(const host_input_maps& maps) : maps_(maps) {}
+
+	// New cartridge: the guest joypad is separately initialized as before.
+	void reset(const host_input_maps& maps)
+	{
+		maps_ = maps;
+		keys_ = {};
+		counts_ = {};
+		pads_.clear();
+	}
+
+	template<typename Notify>
+	void replace(const host_input_maps& maps, Notify& notify)
+	{
+		if (maps_ == maps) return;
+		// Capture is not guest input. Release changed physical bindings
+		// without reinterpreting a stale held key/button as a new press.
+		// On resume the existing gamepad snapshot supplies actual state.
+		for (std::size_t i = 0; i < keys_.size(); ++i)
+			if (maps_.keys[i] != maps.keys[i]) keys_[i] = false;
+		for (auto& pad : pads_)
+			for (std::size_t i = 0; i < pad.held.size(); ++i)
+				if (maps_.pad[i] != maps.pad[i]) pad.held[i] = false;
+		maps_ = maps;
+
+		std::array<unsigned, 8> next{};
+		for (std::size_t i = 0; i < keys_.size(); ++i)
+			if (keys_[i] && maps_.keys[i]) ++next[maps_.keys[i] - 1];
+		for (const auto& pad : pads_)
+			for (std::size_t i = 0; i < pad.held.size(); ++i)
+				if (pad.held[i] && maps_.pad[i]) ++next[maps_.pad[i] - 1];
+
+		// A held alias on another key/device must not pulse the guest
+		// joypad. Only real changes to the aggregate logical state notify.
+		for (unsigned i = 0; i < next.size(); ++i)
+			if (counts_[i] && !next[i]) notify(i + 1, false);
+		for (unsigned i = 0; i < next.size(); ++i)
+			if (!counts_[i] && next[i]) notify(i + 1, true);
+		counts_ = next;
+	}
+
+	template<typename Notify>
+	void apply(const core_input_event& event, Notify& notify)
+	{
+		if (event.kind == core_input_kind::key)
+		{
+			if (event.control > SDL_SCANCODE_UNKNOWN && event.control < keys_.size())
+				set_source(maps_.keys[event.control], keys_[event.control], event.value != 0, notify);
+			return;
+		}
+		auto it = pads_.begin();
+		while (it != pads_.end() && it->id != event.device) ++it;
+		if (event.kind == core_input_kind::pad_connected)
+		{
+			if (it == pads_.end()) pads_.push_back({event.device});
+			return;
+		}
+		if (it == pads_.end()) return;
+		auto& held = it->held;
+		auto set = [&](unsigned control, bool down) {
+			set_source(maps_.pad[control], held[control], down, notify);
+		};
+		if (event.kind == core_input_kind::pad_removed)
+		{
+			for (unsigned i = 0; i < core_pad_control_count; ++i) set(i, false);
+			pads_.erase(it);
+		}
+		else if (event.kind == core_input_kind::pad_button)
+		{
+			if (event.control < core_pad_button_count) set(event.control, event.value != 0);
+		}
+		else if (event.kind == core_input_kind::pad_axis && event.control < SDL_GAMEPAD_AXIS_COUNT)
+		{
+			const unsigned negative = core_pad_axis_control(event.control, false);
+			const unsigned positive = negative + 1;
+			const bool neg = -event.value >= (held[negative] ? 11000 : 16000);
+			const bool pos = event.value >= (held[positive] ? 11000 : 16000);
+			if (maps_.pad[negative] == maps_.pad[positive])
+			{
+				// Alias handoff must not release the logical button.
+				if (neg) set(negative, true);
+				if (pos) set(positive, true);
+			}
+			if (!neg) set(negative, false);
+			if (!pos) set(positive, false);
+			if (neg) set(negative, true);
+			if (pos) set(positive, true);
+		}
+	}
+};
+
+// Binding changes are ordered alongside physical events, not applied
+// retroactively to a batch that was already queued under the old map.
+// Only rare remaps store a full map; ordinary events remain small.
+struct host_input_batch
+{
+	std::vector<core_input_event> events;
+	std::vector<host_input_maps> changes;
+
+	void remap(const host_input_maps& maps)
+	{
+		events.push_back({core_input_kind::bindings, static_cast<unsigned>(changes.size()), 0});
+		changes.push_back(maps);
+	}
+
+	void swap(host_input_batch& other)
+	{
+		events.swap(other.events);
+		changes.swap(other.changes);
+	}
+
+	void clear()
+	{
+		events.clear();
+		changes.clear();
+	}
+
+	template<typename Notify>
+	void apply(host_input_state& state, Notify notify) const
+	{
+		for (const auto& event : events)
+		{
+			if (event.kind == core_input_kind::bindings)
+				state.replace(changes[event.control], notify);
+			else state.apply(event, notify);
+		}
+	}
+};

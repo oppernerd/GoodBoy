@@ -34,6 +34,7 @@ public:
 	bool start(std::optional<prepared_cartridge> initial = {});
 	bool submit(frontend_command command);
 	frontend_status status();
+	void notify_host_change();
 	void stop();
 private:
 	void run(std::optional<prepared_cartridge> initial);

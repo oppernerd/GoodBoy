@@ -5,6 +5,7 @@
 #include <vector>
 #include <mutex>
 #include <cstdio>
+#include <cstring>
 #include <algorithm>
 #include <utility>
 
@@ -78,14 +79,22 @@ struct debug_presentation_frame
 	std::vector<uint8_t> pixels;
 	std::vector<label> labels;
 
-	void begin(unsigned w, unsigned h, SDL_Color bg)
+	void begin(unsigned w, unsigned h, SDL_Color bg, bool opaque = false)
 	{
 		width = w;
 		height = h;
 		background = bg;
 		color = {255, 255, 255, 255};
 		pixels.resize(w * h * 4);
-		std::fill(pixels.begin(), pixels.end(), uint8_t(0));
+		if (opaque)
+		{
+			const uint32_t packed = (uint32_t(bg.r) << 24) | (uint32_t(bg.g) << 16) |
+				(uint32_t(bg.b) << 8) | bg.a;
+			for (size_t i = 0; i < pixels.size(); i += sizeof(packed))
+				std::memcpy(pixels.data() + i, &packed, sizeof(packed));
+		}
+		else
+			std::fill(pixels.begin(), pixels.end(), uint8_t(0));
 		labels.clear();
 	}
 
@@ -107,6 +116,14 @@ struct debug_presentation_frame
 };
 
 inline presentation_mailbox<debug_presentation_frame>& debug_presentation()
+{
+	static presentation_mailbox<debug_presentation_frame> frames;
+	return frames;
+}
+
+
+// Independent consumers: the optional APU build-time viewer can coexist.
+inline presentation_mailbox<debug_presentation_frame>& ppu_debug_presentation()
 {
 	static presentation_mailbox<debug_presentation_frame> frames;
 	return frames;

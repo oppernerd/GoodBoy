@@ -2,6 +2,8 @@
 
 #include "host_config.h"
 #include "host_display.h"
+#include "host_input.h"
+#include "host_motion.h"
 #include "host_pacing.h"
 #include "host_path.h"
 #include <algorithm>
@@ -511,9 +513,19 @@ namespace frontend_preferences
 }
 
 // Main-thread access to the effective startup bindings and the same
-// resolver/validator used by the configuration loader.
+// resolver/validator used by the configuration loader. Resolve once before
+// persisting, then publish the validated host-only settings.
 std::string core_config_file();
 frontend_preferences::input_settings core_get_input_settings(bool defaults = false);
+struct prepared_input_settings
+{
+	host_input_maps maps{};
+	unsigned rumble = 50;
+	host_motion_axes motion{};
+};
+bool core_prepare_input_settings(const frontend_preferences::input_settings& input,
+	prepared_input_settings& prepared, std::string& error);
+void core_apply_input_settings(const prepared_input_settings& prepared);
 bool core_validate_input_settings(const frontend_preferences::input_settings& input, std::string& error);
 std::string core_keyboard_name(SDL_Scancode key);
 std::string core_gamepad_name(unsigned control);

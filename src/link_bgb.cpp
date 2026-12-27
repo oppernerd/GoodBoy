@@ -1394,7 +1394,7 @@ void defer_passive(const packet& p)
 	// Use the existing mandatory reply timeout rather than aborting a
 	// real pending byte after only 50 ms of host scheduling delay. The
 	// guest deadline and the six-frame/turnaround limits are unchanged;
-	// the original DMG host deferral is unchanged as well.
+	// the original DMG host deferral is unchanged as well.	
 	deferred_passive.deadline = now + (hardware_is_cgb() ?
 		milliseconds(reply_timeout_ms) : passive_deferral_window);
 	if (trace_level)

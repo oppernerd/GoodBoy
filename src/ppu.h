@@ -122,6 +122,12 @@ bool ppu_vram_write_blocked();
 bool ppu_vram_read_blocked();
 void render_frame();
 void render_debug();
+// Main thread request; all remaining operations belong to the emulation worker.
+void ppu_debug_request(bool enabled);
+bool ppu_debug_request_pending();
+void ppu_debug_sync_request(bool loaded);
+void ppu_debug_clear_presentation();
+void ppu_debug_session_started();
 void ppu_debug_capture_scroll_write(uint16_t addr);
 
 

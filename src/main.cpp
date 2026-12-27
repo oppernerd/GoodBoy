@@ -310,6 +310,8 @@ namespace
 		if (!persist(change, error)) ui_error = std::move(error);
 	}
 
+	bool input_editable() { return !latest.busy && (!latest.loaded || latest.paused); }
+
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
 		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed)
@@ -322,9 +324,12 @@ namespace
 		const bool pad_changed = input.gamepad != configured_input.gamepad ||
 			input.rumble != configured_input.rumble || input.motion_x != configured_input.motion_x ||
 			input.motion_y != configured_input.motion_y;
+		std::optional<prepared_input_settings> prepared_input;
 		if (keyboard_changed || pad_changed)
 		{
-			if (!core_validate_input_settings(input, error)) return error;
+			if (!input_editable()) return "Pause an offline game or close the ROM before changing input settings.";
+			prepared_input.emplace();
+			if (!core_prepare_input_settings(input, *prepared_input, error)) return error;
 			if (keyboard_changed) change.keyboard = frontend_preferences::input_lines(input, false);
 			if (pad_changed) change.joypad = frontend_preferences::input_lines(input, true);
 		}
@@ -347,8 +352,8 @@ namespace
 		auto_hide_bars = hide_bars;
 		recovery_overspeed = overspeed;
 		core_host_set_recovery_overspeed(recovery_overspeed);
+		if (prepared_input) core_apply_input_settings(*prepared_input);
 		configured_input = input;
-		if (keyboard_changed || pad_changed) ui_error = "Controls saved. Restart GoodBoy to use them.";
 		return {};
 	}
 
@@ -443,6 +448,13 @@ namespace
 				toggle_fullscreen();
 			if (ImGui::MenuItem("Auto-hide menu and status bars", nullptr, auto_hide_bars))
 				auto_hide_bars = !auto_hide_bars;
+			if (ImGui::MenuItem("PPU diagnostics", nullptr, core_ppu_debug_visible()))
+			{
+				if (!core_set_ppu_debug_visible(!core_ppu_debug_visible()))
+					ui_error = "Could not open PPU diagnostics.";
+				else
+					session.notify_host_change();
+			}
 			ImGui::Separator();
 			for (int scale = 2; scale <= 6; ++scale)
 			{
@@ -518,7 +530,7 @@ namespace
 			if (cancel) ImGui::CloseCurrentPopup();
 			ImGui::EndPopup();
 		}
-		settings_ui.draw(!latest.loaded || latest.paused, window_chrome(), apply_settings);
+		settings_ui.draw(input_editable(), window_chrome(), apply_settings);
 		if (!ui_error.empty() && !settings_ui.active()) ImGui::OpenPopup("GoodBoy message");
 		if (ImGui::BeginPopupModal("GoodBoy message", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 		{
@@ -800,7 +812,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 
 SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 {
-	if (event->type == SDL_EVENT_QUIT || event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+	if (event->type == SDL_EVENT_QUIT)
 	{
 		core_request_quit();
 		return SDL_APP_CONTINUE;
@@ -812,6 +824,42 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 			copy.text = event->text.text;
 		std::lock_guard<std::mutex> lock(event_mutex);
 		deferred_events.push_back(std::move(copy));
+		return SDL_APP_CONTINUE;
+	}
+	// A diagnostic window is not the application window. Its close button
+	// only stops that viewer, and its keyboard/mouse events must never be
+	// sent to ImGui or the guest. Keep global events (e.g. gamepads) intact.
+	const SDL_WindowID main_id = gfx_render_ctx ? SDL_GetWindowID(gfx_render_ctx->window) : 0;
+	if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+	{
+		if (main_id && event->window.windowID == main_id)
+			core_request_quit();
+		else if (core_close_debug_window(event->window.windowID))
+			session.notify_host_change();
+		return SDL_APP_CONTINUE;
+	}
+	SDL_WindowID event_id = 0;
+	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST)
+		event_id = event->window.windowID;
+	else
+	{
+		switch (event->type)
+		{
+		case SDL_EVENT_KEY_DOWN:
+		case SDL_EVENT_KEY_UP: event_id = event->key.windowID; break;
+		case SDL_EVENT_TEXT_INPUT: event_id = event->text.windowID; break;
+		case SDL_EVENT_TEXT_EDITING: event_id = event->edit.windowID; break;
+		case SDL_EVENT_MOUSE_MOTION: event_id = event->motion.windowID; break;
+		case SDL_EVENT_MOUSE_BUTTON_DOWN:
+		case SDL_EVENT_MOUSE_BUTTON_UP: event_id = event->button.windowID; break;
+		case SDL_EVENT_MOUSE_WHEEL: event_id = event->wheel.windowID; break;
+		default: break;
+		}
+	}
+	if (event_id && event_id != main_id)
+	{
+		if (event->type == SDL_EVENT_WINDOW_EXPOSED)
+			core_handle_event(*event);
 		return SDL_APP_CONTINUE;
 	}
 	// Restore immediately on the main thread, including mouse button/
@@ -833,7 +881,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	default:
 		break;
 	}
-	if (settings_ui.active() && settings_ui.event(*event, !latest.loaded || latest.paused))
+	if (settings_ui.active() && settings_ui.event(*event, input_editable()))
 		return SDL_APP_CONTINUE;
 	if (imgui_platform) ImGui_ImplSDL3_ProcessEvent(event);
 	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST)

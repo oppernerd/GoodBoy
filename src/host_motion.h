@@ -14,6 +14,7 @@ struct host_motion_axes
 	SDL_GamepadAxis y = SDL_GAMEPAD_AXIS_INVALID;
 	bool invert_x = false;
 	bool invert_y = false;
+	bool operator==(const host_motion_axes&) const = default;
 	bool configured() const { return x != SDL_GAMEPAD_AXIS_INVALID && y != SDL_GAMEPAD_AXIS_INVALID; }
 };
 

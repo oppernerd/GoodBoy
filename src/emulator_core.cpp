@@ -38,6 +38,7 @@
 
 uint16_t host_sync_dots;
 gfx_context* gfx_debug_ctx = nullptr;
+static gfx_context* gfx_ppu_debug_ctx = nullptr;
 gfx_context* gfx_render_ctx = nullptr;
 extern uint8_t cpu_halt_count;
 
@@ -45,14 +46,6 @@ extern uint8_t cpu_halt_count;
 // them at the same frame boundary as the old event loop.
 static std::atomic<bool> core_quit_requested{false};
 static std::atomic<bool> core_redraw_requested{false};
-enum class core_input_kind { key, pad_button, pad_axis, pad_connected, pad_removed };
-struct core_input_event
-{
-	core_input_kind kind;
-	unsigned control;
-	int value;
-	SDL_JoystickID device = 0;
-};
 struct core_pad_device_event
 {
 	Uint32 type;
@@ -66,14 +59,13 @@ static host_motion_mode core_motion_mode = host_motion_mode::automatic;
 static host_motion_axes core_motion_axes{}; // main-thread configuration
 static host_motion_sample core_pending_motion{};
 static host_motion_sample core_host_motion{}; // main-thread copy
-static std::vector<core_input_event> core_pending_input;
-static std::vector<core_input_event> core_frame_input;
+static host_input_batch core_pending_input, core_frame_input;
 // Device handles belong exclusively to the presentation thread.
 static std::vector<core_pad_device_event> core_pending_devices;
 static std::vector<core_pad_device_event> core_frame_devices;
 
-// Host configuration only. Read before the emulation worker starts, then
-// keep the bindings immutable. No changes to the joypad or its clocking.
+// Host configuration only. The UI owns the configured map, while the
+// worker consumes ordered snapshots at its existing input boundary.
 struct core_key_binding
 {
 	const char* name;
@@ -100,19 +92,9 @@ static const auto core_default_key_bindings = [] {
 		keys[core_default_keys[i].scancode] = static_cast<uint8_t>(i + 1);
 	return keys;
 }();
-static auto core_key_bindings = core_default_key_bindings;
-static std::array<bool, SDL_SCANCODE_COUNT> core_held_keys{};
-static std::array<unsigned, core_default_keys.size()> core_held_count{};
 
 // Buttons and the two directions of each analog axis share one physical
 // control index space. Each device owns its held bits, just like the keyboard.
-static constexpr unsigned core_pad_button_count = SDL_GAMEPAD_BUTTON_COUNT;
-static constexpr unsigned core_pad_control_count =
-	core_pad_button_count + 2 * SDL_GAMEPAD_AXIS_COUNT;
-static constexpr unsigned core_pad_axis_control(unsigned axis, bool positive)
-{
-	return core_pad_button_count + axis * 2 + positive;
-}
 static const auto core_default_pad_bindings = [] {
 	std::array<uint8_t, core_pad_control_count> bindings{};
 	bindings[SDL_GAMEPAD_BUTTON_SOUTH] = 1;
@@ -129,7 +111,11 @@ static const auto core_default_pad_bindings = [] {
 	bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTY, true)] = 8;
 	return bindings;
 }();
-static auto core_pad_bindings = core_default_pad_bindings;
+static const host_input_maps core_default_input_maps{core_default_key_bindings, core_default_pad_bindings};
+// UI reads/writes; the worker reads the latest map only under the
+// input mutex when preparing a brand-new cartridge.
+static host_input_maps core_configured_maps = core_default_input_maps;
+static host_input_state core_active_input(core_default_input_maps);
 static unsigned core_rumble_percent = 50;
 static std::string core_config_path;
 
@@ -430,9 +416,8 @@ static void core_load_bindings(const std::string& directory, const char* filenam
 		core_apply_bindings(path, kind, entries, bindings, resolve, rumble, motion);
 }
 
-// Presentation-only settings editor. The active binding arrays remain
-// immutable throughout the worker lifetime; validated changes are saved
-// for the next application startup.
+// Presentation-only settings editor. Resolve and validate the draft
+// before writing configuration or publishing a worker update.
 std::string core_config_file()
 {
 	return core_config_path;
@@ -468,8 +453,8 @@ std::string core_gamepad_axis_name(SDL_GamepadAxis axis, bool positive)
 frontend_preferences::input_settings core_get_input_settings(bool defaults)
 {
 	frontend_preferences::input_settings result;
-	const auto& keys = defaults ? core_default_key_bindings : core_key_bindings;
-	const auto& pad = defaults ? core_default_pad_bindings : core_pad_bindings;
+	const auto& keys = defaults ? core_default_key_bindings : core_configured_maps.keys;
+	const auto& pad = defaults ? core_default_pad_bindings : core_configured_maps.pad;
 	for (unsigned i = 1; i < keys.size(); ++i)
 		if (keys[i]) result.keyboard[keys[i] - 1].push_back(core_keyboard_name(static_cast<SDL_Scancode>(i)));
 	for (unsigned i = 0; i < pad.size(); ++i)
@@ -483,7 +468,8 @@ frontend_preferences::input_settings core_get_input_settings(bool defaults)
 	return result;
 }
 
-bool core_validate_input_settings(const frontend_preferences::input_settings& input, std::string& error)
+bool core_prepare_input_settings(const frontend_preferences::input_settings& input,
+	prepared_input_settings& prepared, std::string& error)
 {
 	error.clear();
 	auto section = [&](bool pad) {
@@ -498,79 +484,18 @@ bool core_validate_input_settings(const frontend_preferences::input_settings& in
 			error = "Each action needs at least one keyboard and one gamepad binding.";
 			return false;
 		}
-	auto keys = core_default_key_bindings;
-	auto pad = core_default_pad_bindings;
-	unsigned rumble = 50;
-	host_motion_axes axes{};
-	return core_apply_bindings("", "Keyboard", section(false), keys, core_resolve_key, nullptr, nullptr, &error) &&
-		core_apply_bindings("", "Gamepad", section(true), pad, core_resolve_pad, &rumble, &axes, &error);
+	prepared_input_settings next{core_default_input_maps, 50, {}};
+	if (!core_apply_bindings("", "Keyboard", section(false), next.maps.keys, core_resolve_key, nullptr, nullptr, &error) ||
+		!core_apply_bindings("", "Gamepad", section(true), next.maps.pad, core_resolve_pad, &next.rumble, &next.motion, &error))
+		return false;
+	prepared = next;
+	return true;
 }
 
-// Shared keyboard/gamepad OR aggregation. Only the first press and the
-// last release reach the emulated joypad.
-static void core_set_input_source(unsigned action, bool& held, bool down)
+bool core_validate_input_settings(const frontend_preferences::input_settings& input, std::string& error)
 {
-	if (!action || held == down) return;
-	held = down;
-	auto& count = core_held_count[action - 1];
-	if (down)
-	{
-		if (count++ == 0) core_default_keys[action - 1].set_pressed(true);
-	}
-	else
-	{
-		if (--count == 0) core_default_keys[action - 1].set_pressed(false);
-	}
-}
-struct core_pad_input
-{
-	SDL_JoystickID id;
-	std::array<bool, core_pad_control_count> held{};
-};
-static std::vector<core_pad_input> core_input_pads;
-
-static void core_apply_pad_input(const core_input_event& event)
-{
-	auto it = core_input_pads.begin();
-	while (it != core_input_pads.end() && it->id != event.device) ++it;
-	if (event.kind == core_input_kind::pad_connected)
-	{
-		if (it == core_input_pads.end()) core_input_pads.push_back({event.device});
-		return;
-	}
-	if (it == core_input_pads.end()) return;
-	auto& held = it->held;
-	auto set = [&](unsigned control, bool down) {
-		core_set_input_source(core_pad_bindings[control], held[control], down);
-	};
-	if (event.kind == core_input_kind::pad_removed)
-	{
-		for (unsigned i = 0; i < core_pad_control_count; ++i) set(i, false);
-		core_input_pads.erase(it);
-	}
-	else if (event.kind == core_input_kind::pad_button)
-	{
-		if (event.control < core_pad_button_count) set(event.control, event.value != 0);
-	}
-	else if (event.kind == core_input_kind::pad_axis && event.control < SDL_GAMEPAD_AXIS_COUNT)
-	{
-		// Hysteresis prevents noise near the digital threshold from
-		// repeatedly pressing/releasing a direction. Int avoids -32768 overflow.
-		const unsigned negative = core_pad_axis_control(event.control, false);
-		const unsigned positive = negative + 1;
-		const bool neg = -event.value >= (held[negative] ? 11000 : 16000);
-		const bool pos = event.value >= (held[positive] ? 11000 : 16000);
-		if (core_pad_bindings[negative] == core_pad_bindings[positive])
-		{
-			// Alias handoff must not release the logical button.
-			if (neg) set(negative, true);
-			if (pos) set(positive, true);
-		}
-		if (!neg) set(negative, false);
-		if (!pos) set(positive, false);
-		if (neg) set(negative, true);
-		if (pos) set(positive, true);
-	}
+	prepared_input_settings prepared;
+	return core_prepare_input_settings(input, prepared, error);
 }
 
 struct core_host_pad
@@ -599,7 +524,7 @@ static void core_snapshot_pad(const core_host_pad& pad)
 		snapshot[index++] = {core_input_kind::pad_axis, a,
 			SDL_GetGamepadAxis(pad.handle, static_cast<SDL_GamepadAxis>(a)), pad.id};
 	std::lock_guard<std::mutex> lock(core_input_mutex);
-	core_pending_input.insert(core_pending_input.end(), snapshot.begin(), snapshot.end());
+	core_pending_input.events.insert(core_pending_input.events.end(), snapshot.begin(), snapshot.end());
 }
 
 static void core_close_pad(core_host_pad& pad)
@@ -795,7 +720,6 @@ static std::chrono::nanoseconds core_rtc_frame_phase()
 
 
 bool core_init_gfx_contexts();
-void core_on_key_press(SDL_Scancode sym, bool down);
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime);
 
 // Main thread only: SDL video, input and renderer creation.
@@ -813,18 +737,19 @@ int core_init()
 	if (status == host_config::load_result::loaded)
 	{
 		if (const auto* keys = config.find("keyboard"))
-			core_apply_bindings(config_path, "keyboard", *keys, core_key_bindings, core_resolve_key);
+			core_apply_bindings(config_path, "keyboard", *keys, core_configured_maps.keys, core_resolve_key);
 		if (const auto* pad = config.find("joypad"))
-			core_apply_bindings(config_path, "joypad", *pad, core_pad_bindings,
+			core_apply_bindings(config_path, "joypad", *pad, core_configured_maps.pad,
 				core_resolve_pad, &core_rumble_percent, &core_motion_axes);
 	}
 	else if (status == host_config::load_result::missing)
 	{
 		// Read old configurations only when the unified file is absent.
-		core_load_bindings(binding_dir, "goodboy.keys", "keys", core_key_bindings, core_resolve_key);
-		core_load_bindings(binding_dir, "goodboy.pad", "controller bindings", core_pad_bindings,
+		core_load_bindings(binding_dir, "goodboy.keys", "keys", core_configured_maps.keys, core_resolve_key);
+		core_load_bindings(binding_dir, "goodboy.pad", "controller bindings", core_configured_maps.pad,
 			core_resolve_pad, &core_rumble_percent, &core_motion_axes);
 	}
+	core_active_input.reset(core_configured_maps);
 	// A malformed unified file is not an invitation to load stale settings.
 	core_gamepads_available = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
 	if (!core_gamepads_available)
@@ -843,6 +768,43 @@ int core_init()
 		return -1;
 	}
 	return 0;
+}
+
+void core_apply_input_settings(const prepared_input_settings& next)
+{
+	// Main thread only. Publish the binding change in event order, even
+	// if the worker is paused, idle or stalled in a serial wait.
+	{
+		std::lock_guard<std::mutex> lock(core_input_mutex);
+		if (core_configured_maps != next.maps)
+		{
+			core_pending_input.remap(next.maps);
+			core_configured_maps = next.maps;
+		}
+	}
+	if (core_rumble_percent != next.rumble)
+	{
+		core_rumble_percent = next.rumble;
+		core_rumble_observing = false;
+		for (auto& pad : core_host_pads)
+			if (pad.rumble_strength)
+			{
+				if (!SDL_RumbleGamepad(pad.handle, 0, 0, 0)) pad.can_rumble = false;
+				pad.rumble_strength = 0;
+				pad.next_refresh = 0;
+			}
+	}
+	if (core_motion_axes != next.motion)
+	{
+		core_motion_axes = next.motion;
+		if (core_motion_enabled)
+		{
+			for (auto& pad : core_host_pads)
+				if (SDL_GamepadConnected(pad.handle))
+					pad.motion.configure(pad.handle, core_motion_mode, core_motion_axes);
+			core_service_motion();
+		}
+	}
 }
 
 void core_prepare_cartridge_input(bool mbc7)
@@ -879,8 +841,8 @@ void core_frontend_input_release()
 {
 	// Release keyboard sources even when ImGui consumes subsequent key-downs.
 	std::lock_guard<std::mutex> lock(core_input_mutex);
-	for (unsigned i = 1; i < core_key_bindings.size(); ++i)
-		if (core_key_bindings[i]) core_pending_input.push_back({core_input_kind::key, i, 0});
+	for (unsigned i = 1; i < core_configured_maps.keys.size(); ++i)
+		if (core_configured_maps.keys[i]) core_pending_input.events.push_back({core_input_kind::key, i, 0});
 }
 
 void core_request_quit()
@@ -903,8 +865,11 @@ void core_present()
 	core_service_gamepads();
 	const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed);
 	ppu_present_frame(redraw);
-#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-	gfx_present_debug(gfx_debug_ctx, redraw);
+	if (gfx_ppu_debug_ctx)
+		if (const auto* frame = ppu_debug_presentation().consume(redraw))
+			gfx_present_debug_frame(gfx_ppu_debug_ctx, frame);
+#if CORE_RENDER_APU_DEBUG
+	if (gfx_debug_ctx) gfx_present_debug(gfx_debug_ctx, redraw);
 #endif
 	presenting = false;
 }
@@ -915,10 +880,52 @@ bool core_frontend_present(bool force_redraw)
 	core_service_gamepads();
 	const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed) || force_redraw;
 	const bool updated = ppu_upload_frame(redraw);
-#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-	gfx_present_debug(gfx_debug_ctx, redraw);
+	if (gfx_ppu_debug_ctx)
+		if (const auto* frame = ppu_debug_presentation().consume(redraw))
+			gfx_present_debug_frame(gfx_ppu_debug_ctx, frame);
+#if CORE_RENDER_APU_DEBUG
+	if (gfx_debug_ctx) gfx_present_debug(gfx_debug_ctx, redraw);
 #endif
 	return updated;
+}
+
+// These functions only run on the SDL main thread.
+bool core_ppu_debug_visible()
+{
+	return gfx_ppu_debug_ctx != nullptr;
+}
+
+bool core_set_ppu_debug_visible(bool visible)
+{
+	if (visible == core_ppu_debug_visible()) return true;
+	if (visible)
+	{
+		gfx_ppu_debug_ctx = gfx_init(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT,
+			"GoodBoy - PPU diagnostics", VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, true);
+		if (!gfx_ppu_debug_ctx) return false;
+		gfx_present_debug_frame(gfx_ppu_debug_ctx, nullptr);
+		core_redraw_requested.store(true, std::memory_order_relaxed);
+	}
+	else
+	{
+		gfx_destroy(gfx_ppu_debug_ctx);
+		gfx_ppu_debug_ctx = nullptr;
+	}
+	ppu_debug_request(visible);
+	return true;
+}
+
+bool core_close_debug_window(SDL_WindowID id)
+{
+	if (gfx_ppu_debug_ctx && SDL_GetWindowID(gfx_ppu_debug_ctx->window) == id)
+		return core_set_ppu_debug_visible(false);
+	if (gfx_debug_ctx && SDL_GetWindowID(gfx_debug_ctx->window) == id)
+	{
+		gfx_destroy(gfx_debug_ctx);
+		gfx_debug_ctx = nullptr;
+		return true;
+	}
+	return false;
 }
 
 // After the worker has joined, or after partial host initialization.
@@ -928,10 +935,9 @@ void core_release_host()
 	core_host_pads.clear();
 	gfx_destroy(gfx_render_ctx);
 	gfx_render_ctx = nullptr;
-#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
+	core_set_ppu_debug_visible(false);
 	gfx_destroy(gfx_debug_ctx);
 	gfx_debug_ctx = nullptr;
-#endif
 	SDL_Quit();
 }
 
@@ -942,22 +948,24 @@ void core_handle_event(const SDL_Event& event)
 	case SDL_EVENT_KEY_DOWN:
 	case SDL_EVENT_KEY_UP:
 	{
+		// Auto-repeat is not a new physical press after focus release/remap.
+		if (event.type == SDL_EVENT_KEY_DOWN && event.key.repeat) break;
 		std::lock_guard<std::mutex> lock(core_input_mutex);
-		core_pending_input.push_back({core_input_kind::key, static_cast<unsigned>(event.key.scancode), event.type == SDL_EVENT_KEY_DOWN});
+		core_pending_input.events.push_back({core_input_kind::key, static_cast<unsigned>(event.key.scancode), event.type == SDL_EVENT_KEY_DOWN});
 		break;
 	}
 	case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 	case SDL_EVENT_GAMEPAD_BUTTON_UP:
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
-		core_pending_input.push_back({core_input_kind::pad_button, event.gbutton.button,
+		core_pending_input.events.push_back({core_input_kind::pad_button, event.gbutton.button,
 			event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, event.gbutton.which});
 		break;
 	}
 	case SDL_EVENT_GAMEPAD_AXIS_MOTION:
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
-		core_pending_input.push_back({core_input_kind::pad_axis, event.gaxis.axis,
+		core_pending_input.events.push_back({core_input_kind::pad_axis, event.gaxis.axis,
 			event.gaxis.value, event.gaxis.which});
 		break;
 	}
@@ -968,7 +976,7 @@ void core_handle_event(const SDL_Event& event)
 		std::lock_guard<std::mutex> lock(core_input_mutex);
 		core_pending_devices.push_back({event.type, event.gdevice.which});
 		if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
-			core_pending_input.push_back({core_input_kind::pad_removed, 0, 0, event.gdevice.which});
+			core_pending_input.events.push_back({core_input_kind::pad_removed, 0, 0, event.gdevice.which});
 		break;
 	}
 	case SDL_EVENT_WINDOW_FOCUS_GAINED:
@@ -999,13 +1007,9 @@ static void core_apply_input()
 		if (motion_enabled) motion = core_pending_motion;
 	}
 	if (motion_enabled) mbc7_set_acceleration(motion.x, motion.y);
-	for (const auto& event : core_frame_input)
-	{
-		if (event.kind == core_input_kind::key)
-			core_on_key_press(static_cast<SDL_Scancode>(event.control), event.value != 0);
-		else
-			core_apply_pad_input(event);
-	}
+	core_frame_input.apply(core_active_input, [](unsigned action, bool down) {
+		core_default_keys[action - 1].set_pressed(down);
+	});
 	core_frame_input.clear();
 }
 
@@ -1021,11 +1025,10 @@ static bool core_link_wait_events(void*)
 // Worker thread: all device initialization, guest clocks and persistence.
 void core_prepare_new_session()
 {
-	core_held_keys = {};
-	core_held_count = {};
-	core_input_pads.clear();
+	ppu_debug_clear_presentation();
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
+		core_active_input.reset(core_configured_maps);
 		core_pending_input.clear();
 		core_pending_motion = {};
 	}
@@ -1049,7 +1052,9 @@ void core_start(bool startup_link)
 	cart_print_info();
 	memset(memory, 0, MEMORY_SIZE);
 	memory_bus_init_wram();
-	core_cartridge_has_rumble = core_rumble_percent && memory_bus_bind_rumble_clock(frame_clock_counter);
+	// Track host motor duty even at 0% so enabling rumble later does
+	// not require a cartridge restart. The UI alone controls amplitude.
+	core_cartridge_has_rumble = memory_bus_bind_rumble_clock(frame_clock_counter);
 	memory[ADDR_IO_IF] = 0x01;
 	cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
 	joypad_init();
@@ -1061,6 +1066,7 @@ void core_start(bool startup_link)
 
 	cpu_reset();
 	ppu_reset();
+	ppu_debug_session_started();
 	apu_reset();
 	link_bgb_set_host_frame_pacing(true);
 	link_bgb_set_local_running(true);
@@ -1174,6 +1180,7 @@ void core_shutdown()
 			host_wait::sleep_until(rtc_exit_deadline);
 		rtc_save();
 	}
+	ppu_debug_clear_presentation();
 	cart_close(); // zeroes current_rom
 	core_cartridge_has_rtc = false;
 	core_cartridge_has_mbc7 = false;
@@ -1341,26 +1348,11 @@ bool core_init_gfx_contexts()
 {
 	const SDL_Color COLOR_BLACK = { 0, 0, 0, 0 };
 
-#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-
-#if CORE_RENDER_PPU_DEBUG
-	gfx_debug_ctx = gfx_init(
-		VRAM_DEBUG_WIDTH,
-		PPU_DEBUG_HEIGHT,
-		"Debug"
-	);
-#else
-	gfx_debug_ctx = gfx_init(
-		VRAM_DEBUG_WIDTH,
-		VRAM_DEBUG_HEIGHT,
-		"Debug"
-	);
-#endif
-
+#if CORE_RENDER_APU_DEBUG
+	gfx_debug_ctx = gfx_init(VRAM_DEBUG_WIDTH, VRAM_DEBUG_HEIGHT, "GoodBoy - APU diagnostics");
 	if (!gfx_debug_ctx) return false;
 	gfx_clear(gfx_debug_ctx, COLOR_BLACK);
 	gfx_update(gfx_debug_ctx);
-
 #endif
 
 	gfx_render_ctx = gfx_init(
@@ -1375,14 +1367,12 @@ bool core_init_gfx_contexts()
 	if (!gfx_render_ctx) return false;
 	gfx_clear(gfx_render_ctx, COLOR_BLACK);
 	gfx_update(gfx_render_ctx);
+#if CORE_RENDER_PPU_DEBUG
+	if (!core_set_ppu_debug_visible(true))
+		std::fprintf(stderr, "Could not open PPU diagnostics.\n");
+#endif
 	return true;
 }	
-
-void core_on_key_press(SDL_Scancode sym, bool down)
-{
-	if (sym <= SDL_SCANCODE_UNKNOWN || sym >= SDL_SCANCODE_COUNT) return;
-	core_set_input_source(core_key_bindings[sym], core_held_keys[sym], down);
-}
 
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime)
 {

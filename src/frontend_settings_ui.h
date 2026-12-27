@@ -6,7 +6,7 @@
 #include <cstdio>
 
 // The dialog edits a draft. Bindings are validated by the existing
-// configuration parser and saved for the next start, not mutated live.
+// configuration parser and published on Save at the worker's input boundary.
 class frontend_settings_ui
 {
 	using input_settings = frontend_preferences::input_settings;
@@ -82,8 +82,7 @@ class frontend_settings_ui
 			}
 			ImGui::EndTable();
 		}
-		if (!can_capture) ImGui::TextWrapped("Pause or close the game before capturing controls.");
-		else ImGui::TextWrapped("Set replaces an action's bindings; Add keeps the existing ones.");
+		if (can_capture) ImGui::TextWrapped("Set replaces an action's bindings; Add keeps the existing ones.");
 		if (ImGui::Button(pad ? "Default gamepad bindings" : "Default keyboard bindings"))
 		{
 			const auto defaults = core_get_input_settings(true);
@@ -98,6 +97,12 @@ class frontend_settings_ui
 			capture.reset();
 			error.clear();
 		}
+	}
+
+	static void input_lock_notice(bool can_capture)
+	{
+		if (!can_capture)
+			ImGui::TextWrapped("Input settings are locked while a game is running to avoid interrupting active controls or link play. Pause an offline game or close the ROM to edit them.");
 	}
 
 	void axis_combo(const char* label, std::string& value)
@@ -179,11 +184,12 @@ public:
 			request = false;
 		}
 		if (!opened) return;
+		if (!can_capture) capture.reset();
 		const auto viewport = ImGui::GetMainViewport();
 		ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
 			(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
 		if (!ImGui::BeginPopupModal("Settings", &opened)) return;
-		ImGui::TextWrapped("Display, audio and host pacing changes apply on Save. Saved input changes take effect after restarting GoodBoy.");
+		ImGui::TextWrapped("Changes apply on Save.");
 		if (capture)
 		{
 			ImGui::TextWrapped("Press a %s for %s (Esc cancels).",
@@ -243,17 +249,23 @@ public:
 				}
 				if (ImGui::BeginTabItem("Keyboard"))
 				{
+					input_lock_notice(can_capture);
+					ImGui::BeginDisabled(!can_capture);
 					bindings_table(false, can_capture);
+					ImGui::EndDisabled();
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Gamepad"))
 				{
+					input_lock_notice(can_capture);
+					ImGui::BeginDisabled(!can_capture);
 					bindings_table(true, can_capture);
 					ImGui::Separator();
 					ImGui::SliderInt("Rumble strength", &draft_input.rumble, 0, 100, "%d%%");
 					axis_combo("MBC7 motion X", draft_input.motion_x);
 					axis_combo("MBC7 motion Y", draft_input.motion_y);
 					ImGui::TextWrapped("Use Automatic for both axes, or select two distinct stick axes.");
+					ImGui::EndDisabled();
 					ImGui::EndTabItem();
 				}
 				ImGui::EndTabBar();

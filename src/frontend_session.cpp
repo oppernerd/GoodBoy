@@ -1,5 +1,6 @@
 #include "frontend_session.h"
 #include "emulator_core.h"
+#include "ppu.h"
 #include "cgb_clock.h"
 #include "options.h"
 #include "host_path.h"
@@ -43,6 +44,13 @@ frontend_status frontend_session::status()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return snapshot_;
+}
+
+void frontend_session::notify_host_change()
+{
+	// Pair the request with the sleeping worker's condition-variable mutex.
+	std::lock_guard<std::mutex> lock(mutex_);
+	changed_.notify_one();
 }
 
 void frontend_session::stop()
@@ -203,7 +211,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			std::unique_lock<std::mutex> lock(mutex_);
 			if (!guest_.loaded || guest_.paused)
 			{
-				auto wake = [&]{ return pending_.has_value() || core_quitting(); };
+				auto wake = [&]{ return pending_.has_value() || core_quitting() || ppu_debug_request_pending(); };
 				if (!guest_.loaded && link_bgb_get_state() != link_bgb_state::disconnected)
 					changed_.wait_for(lock, std::chrono::milliseconds(2), wake);
 				else
@@ -218,6 +226,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			execute(std::move(*command));
 			publish();
 		}
+		if (!core_quitting()) ppu_debug_sync_request(guest_.loaded);
 		if (guest_.loaded && !guest_.paused && !core_quitting())
 		{
 			if (!core_iterate()) break;

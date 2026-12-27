@@ -4,9 +4,9 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-// Keep the LCD texture's four-byte, eight-bit RGB representation. In
+// Keep the opaque texture's four-byte, eight-bit RGB representation. In
 // particular, do not choose a 565, indexed, YUV or HDR texture format.
-static SDL_PixelFormat gfx_lcd_texture_format(SDL_Renderer* renderer, SDL_Window* window)
+static SDL_PixelFormat gfx_opaque_texture_format(SDL_Renderer* renderer, SDL_Window* window)
 {
 	const auto* formats = static_cast<const SDL_PixelFormat*>(SDL_GetPointerProperty(
 		SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_TEXTURE_FORMATS_POINTER, nullptr));
@@ -59,9 +59,9 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 		return NULL;
 	}
 
-	// Debug textures still use their original RGBA8888 packing.
+	// Alpha-blended debug textures keep their original RGBA8888 packing.
 	const SDL_PixelFormat format = opaque ?
-		gfx_lcd_texture_format(ctx->renderer, ctx->window) : SDL_PIXELFORMAT_RGBA8888;
+		gfx_opaque_texture_format(ctx->renderer, ctx->window) : SDL_PIXELFORMAT_RGBA8888;
 	ctx->texture = SDL_CreateTexture(ctx->renderer, format, SDL_TEXTUREACCESS_STREAMING, texture_width, texture_height);
 	if (!ctx->texture && format != SDL_PIXELFORMAT_RGBA8888)
 		ctx->texture = SDL_CreateTexture(ctx->renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_STREAMING, texture_width, texture_height);
@@ -72,7 +72,7 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 		return NULL;
 	}
 	SDL_SetTextureScaleMode(ctx->texture, SDL_SCALEMODE_NEAREST);
-	// Only the fully opaque LCD framebuffer opts out of alpha blending.
+	// Fully opaque framebuffers opt out of alpha blending.
 	if (opaque && !SDL_SetTextureBlendMode(ctx->texture, SDL_BLENDMODE_NONE))
 		printf("GFX Unable to disable texture blending: %s\n", SDL_GetError());
 	//SDL_SetRenderVSync(ctx->renderer, 1);
@@ -139,8 +139,24 @@ void gfx_destroy(gfx_context* ctx)
 // main thread. The published CPU-side snapshot cannot be changed here.
 void gfx_present_debug(gfx_context* ctx, bool redraw)
 {
-	const auto* frame = debug_presentation().consume(redraw);
-	if (!frame || !ctx) return;
+	if (const auto* frame = debug_presentation().consume(redraw))
+		gfx_present_debug_frame(ctx, frame);
+}
+
+void gfx_present_debug_frame(gfx_context* ctx, const debug_presentation_frame* frame)
+{
+	if (!ctx) return;
+	if (!frame || !frame->width || !frame->height)
+	{
+		gfx_clear(ctx, {16, 16, 16, 255});
+		SDL_SetRenderDrawColor(ctx->renderer, 255, 255, 255, 255);
+		SDL_RenderDebugTextFormat(ctx->renderer, 8, 8, "%s", "Waiting for PPU capture");
+		gfx_update(ctx);
+		return;
+	}
+	if (frame->width > (unsigned)ctx->texture->w || frame->height > (unsigned)ctx->texture->h ||
+		frame->pixels.size() != size_t(frame->width) * frame->height * 4)
+		return;
 	const SDL_Rect region{0, 0, (int)frame->width, (int)frame->height};
 	void* pixels = nullptr;
 	int pitch = 0;
@@ -151,14 +167,25 @@ void gfx_present_debug(gfx_context* ctx, bool redraw)
 		SDL_UnlockTexture(ctx->texture);
 		return;
 	}
-	for (unsigned y = 0; y < frame->height; ++y)
-		memcpy(static_cast<uint8_t*>(pixels) + y * pitch,
-			frame->pixels.data() + y * row_bytes, row_bytes);
+	bool uploaded = true;
+	if (ctx->texture->format == SDL_PIXELFORMAT_RGBA8888)
+	{
+		for (unsigned y = 0; y < frame->height; ++y)
+			memcpy(static_cast<uint8_t*>(pixels) + y * pitch,
+				frame->pixels.data() + y * row_bytes, row_bytes);
+	}
+	else
+		uploaded = SDL_ConvertPixels(frame->width, frame->height, SDL_PIXELFORMAT_RGBA8888,
+			frame->pixels.data(), row_bytes, ctx->texture->format, pixels, pitch);
 	SDL_UnlockTexture(ctx->texture);
+	if (!uploaded) return;
 
-	const auto& bg = frame->background;
-	SDL_SetRenderDrawColor(ctx->renderer, bg.r, bg.g, bg.b, bg.a);
-	if (!SDL_RenderClear(ctx->renderer)) return;
+	if (!gfx_covers_output(ctx, frame->width, frame->height))
+	{
+		const auto& bg = frame->background;
+		SDL_SetRenderDrawColor(ctx->renderer, bg.r, bg.g, bg.b, bg.a);
+		if (!SDL_RenderClear(ctx->renderer)) return;
+	}
 	const SDL_FRect rect{0, 0, (float)frame->width, (float)frame->height};
 	if (!SDL_RenderTexture(ctx->renderer, ctx->texture, &rect, &rect)) return;
 	for (const auto& label : frame->labels)

@@ -19,3 +19,6 @@ void gfx_putpixel(gfx_context* context, unsigned int x, unsigned int y, SDL_Colo
 void gfx_update(gfx_context* context);
 void gfx_destroy(gfx_context* context);
 void gfx_present_debug(gfx_context* context, bool redraw);
+
+struct debug_presentation_frame;
+void gfx_present_debug_frame(gfx_context* context, const debug_presentation_frame* frame);

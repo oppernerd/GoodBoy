@@ -15,6 +15,7 @@
 #include <stdarg.h>
 #include <bit>
 #include <algorithm>
+#include <atomic>
 #include "host_codegen.h"
 
 extern uint16_t timer_internal_sysclk;
@@ -551,10 +552,6 @@ struct sprite_fifo_data
 	uint8_t oam_id;
 };
 
-#if CORE_RENDER_PPU_DEBUG
-enum class ppu_debug_source : uint8_t;
-#endif
-
 // Arbitration metadata (sprite X and OAM index) belongs to the OBJ FIFO,
 // not the LCD output stages. Both stages carry the same compact signals;
 // DMG enable pins and the debug source are sampled at the second stage.
@@ -569,13 +566,8 @@ struct ppu_output_latch_data
 	// BG palette bits 0..2, BG priority bit 3, OBJ palette bits 4..6.
 	// The byte was padding in the non-debug DMG latch.
 	uint8_t attributes = 0;
-#if CORE_RENDER_PPU_DEBUG
-	ppu_debug_source source;
-#endif
 };
-#if !CORE_RENDER_PPU_DEBUG
 static_assert(sizeof(ppu_output_latch_data) == 4, "LCD signal payload must fit in four bytes");
-#endif
 
 // A frame coordinate needs only 15 bits. Retain the ST/CP selection
 // alongside it from the actual shifter coordinate, through both stages.
@@ -676,7 +668,11 @@ void ppu_host_set_dmg_palette(host_display::palette_id palette)
 	host_dmg_palette = palette;
 }
 
-#if CORE_RENDER_PPU_DEBUG
+// The UI only requests a change; the worker owns the active mode.
+static std::atomic<bool> ppu_debug_requested{false};
+static bool ppu_debug_active = false;
+static bool ppu_debug_partial_capture = true;
+
 const SDL_Color ppu_gb_colors_grey[4] = {
 	{ 200, 200, 200, 255 },
 	{ 145, 145, 145, 255 },
@@ -709,6 +705,7 @@ struct ppu_debug_pixel
 // Track the source of each BG FIFO slot, independently of emulation.
 static ppu_debug_source ppu_debug_fifo_sources[16] = {};
 static ppu_debug_source ppu_debug_latch_source = ppu_debug_source::unseen;
+static ppu_debug_source ppu_debug_palette_source = ppu_debug_source::unseen;
 static ppu_debug_pixel ppu_debug_frame[LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT] = {};
 // Zero means unobserved, 1..4 correspond to internal modes 0..3.
 static uint8_t ppu_debug_modes[154][456] = {};
@@ -761,7 +758,7 @@ static void ppu_debug_clear_capture()
 	memset(ppu_debug_fifo_sources, 0,
 		sizeof(ppu_debug_fifo_sources));
 
-	ppu_debug_latch_source = ppu_debug_source::unseen;
+	ppu_debug_latch_source = ppu_debug_palette_source = ppu_debug_source::unseen;
 }
 
 static uint8_t ppu_debug_physical_line(uint8_t mode)
@@ -826,7 +823,7 @@ static void ppu_debug_capture_dot(uint8_t mode)
 
 void ppu_debug_capture_scroll_write(uint16_t addr)
 {
-	if (!LCDC_ENABLE_LCD ||
+	if (!ppu_debug_active || !LCDC_ENABLE_LCD ||
 		(addr != 0xFF42 && addr != 0xFF43))
 		return;
 
@@ -858,7 +855,48 @@ void ppu_debug_capture_scroll_write(uint16_t addr)
 	++count;
 }
 
-#endif
+void ppu_debug_request(bool enabled)
+{
+	ppu_debug_requested.store(enabled, std::memory_order_relaxed);
+}
+
+bool ppu_debug_request_pending()
+{
+	return ppu_debug_requested.load(std::memory_order_relaxed) != ppu_debug_active;
+}
+
+void ppu_debug_clear_presentation()
+{
+	auto& mailbox = ppu_debug_presentation();
+	mailbox.write().begin(0, 0, {16, 16, 16, 255});
+	mailbox.publish();
+}
+
+// The worker calls this between scheduler slices, never inside a fused
+// span. Invalidate only host optimization certificates, not guest latches.
+void ppu_debug_sync_request(bool loaded)
+{
+	const bool next = ppu_debug_requested.load(std::memory_order_relaxed);
+	if (next == ppu_debug_active) return;
+	ppu_debug_active = next;
+	ppu_quiet_span.invalidate();
+	ppu_bg_quiet_span.invalidate();
+	if (next && loaded)
+	{
+		ppu_debug_clear_capture();
+		ppu_debug_partial_capture = true;
+		render_debug();
+	}
+	else
+		ppu_debug_clear_presentation();
+}
+
+void ppu_debug_session_started()
+{
+	if (ppu_debug_active)
+		render_debug();
+}
+
 void ppu_oam_search_tick();
 void ppu_fetcher_tick();
 void ppu_shifter_tick(bool write_aperture = false);
@@ -1097,10 +1135,11 @@ static inline void ppu_resolve_cgb_pixel(const ppu_output_latch_data& pixel)
 	cgb_frame_pixels[screen] = (use_obj ? cgb_obj_palette : cgb_bg_palette).color(select);
 	// Keep a raw index for the legacy diagnostic buffer; RGB555 is authoritative.
 	frame_pixels[screen] = uint8_t(use_obj ? obj : bg);
-#if CORE_RENDER_PPU_DEBUG
-	ppu_debug_frame[screen].shade = frame_pixels[screen];
-	ppu_debug_frame[screen].source = use_obj ? ppu_debug_source::obj : pixel.source;
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		ppu_debug_frame[screen].shade = frame_pixels[screen];
+		ppu_debug_frame[screen].source = use_obj ? ppu_debug_source::obj : ppu_debug_palette_source;
+	}
 }
 
 template<bool quiet_palette, bool Compat = false>
@@ -1129,7 +1168,7 @@ static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 			(unsigned(first_pixel) << 10);
 		decoded = ppu_priority_decode.entries[key];
 	}
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+#if !CORE_PPU_PIXEL_TRACE
 	if constexpr (quiet_palette)
 		if (cgb)
 		{
@@ -1140,10 +1179,6 @@ static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 		}
 #endif
 	const unsigned bank = decoded >> 2;
-#if CORE_RENDER_PPU_DEBUG
-	const bool use_sprite = bank >= 2;
-	const bool bg_enable = bank == 1 && (!hardware_is_cgb() || (pixel.signals & 0x40));
-#endif
 	uint8_t shade;
 	if constexpr (quiet_palette)
 		shade = ppu_palette_shades[decoded];
@@ -1165,11 +1200,14 @@ static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 	frame_pixels[screen_index] = shade;
 	if (cgb)
 		cgb_frame_pixels[screen_index] = cgb_compat_colors[(bank << 2) | shade];
-#if CORE_RENDER_PPU_DEBUG
-	ppu_debug_frame[screen_index].shade = shade;
-	ppu_debug_frame[screen_index].source = use_sprite ? ppu_debug_source::obj :
-		(bg_enable ? pixel.source : ppu_debug_source::blank);
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		const bool use_sprite = bank >= 2;
+		const bool bg_enable = bank == 1 && (!hardware_is_cgb() || (pixel.signals & 0x40));
+		ppu_debug_frame[screen_index].shade = shade;
+		ppu_debug_frame[screen_index].source = use_sprite ? ppu_debug_source::obj :
+			(bg_enable ? ppu_debug_palette_source : ppu_debug_source::blank);
+	}
 #if CORE_PPU_PIXEL_TRACE
 	const uint16_t addr = bank ? uint16_t(0xFF46 + bank) : 0;
 	const uint8_t color = decoded & 3;
@@ -1202,9 +1240,10 @@ static void ppu_output_latch_tick()
 	if (!Compat && !hardware_is_cgb())
 		pixel.signals = uint8_t((pixel.signals & 0x3F) |
 			((ppu_lcd_registers->control & 3) << 6));
-#if CORE_RENDER_PPU_DEBUG
-	pixel.source = ppu_debug_latch_source;
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		ppu_debug_palette_source = ppu_debug_latch_source;
+	}
 	lcd_palette_sample.capture(pixel);
 }
 
@@ -1348,9 +1387,11 @@ void ppu_reset()
 	cgb_stat_irq_boundary_pending = false;
 	cgb_stat_irq_aperture_enables = 0;
 
-#if CORE_RENDER_PPU_DEBUG
-	ppu_debug_clear_capture();
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		ppu_debug_clear_capture();
+		ppu_debug_partial_capture = true;
+	}
 	ppu_output_latch = {};
 	ppu_pending_window_shift = {};
 	lcd_palette_sample = {};
@@ -2224,10 +2265,10 @@ static void ppu_advance_mode_signals()
 		interrupt_raise_flag(INTERRUPT_FLAG_VBLANK);
 }
 
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+#if !CORE_PPU_PIXEL_TRACE
 static bool ppu_try_advance_drawing_span(uint8_t clocks);
 #endif
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+#if !CORE_PPU_PIXEL_TRACE
 static inline void ppu_advance_quiet_scan_blank(uint8_t clocks)
 {
 	ppu_total_clocks += clocks;
@@ -2254,7 +2295,8 @@ static inline void ppu_advance_quiet_scan_blank(uint8_t clocks)
 #endif
 uint16_t ppu_halt_quiet_dots()
 {
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+	if (ppu_debug_active) return 0;
+#if !CORE_PPU_PIXEL_TRACE
 	if (!ppu_quiet_drawing)
 		return ppu_quiet_span.remaining(ppu_scanline_dot);
 	if (hardware_is_cgb() && !dmg_modes.stop_mode3 &&
@@ -2279,7 +2321,8 @@ uint16_t ppu_halt_quiet_dots()
 
 bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 {
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+	if (ppu_debug_active) return false;
+#if !CORE_PPU_PIXEL_TRACE
 	if (ppu_quiet_span.covers(ppu_scanline_dot, clocks))
 	{
 		// The caller has already certified timer, DMA, serial and link.
@@ -2299,7 +2342,8 @@ bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 // aligned compatibility scheduler uses a separate CGB drawing path.
 bool ppu_try_advance_cgb_quiet_clocks(uint8_t clocks)
 {
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+	if (ppu_debug_active) return false;
+#if !CORE_PPU_PIXEL_TRACE
 	if (!ppu_quiet_drawing && ppu_quiet_span.covers(ppu_scanline_dot, clocks))
 	{
 		ppu_advance_quiet_scan_blank(clocks);
@@ -2337,11 +2381,11 @@ static inline void ppu_cgb_retire_lyc_irq_edge()
 template<bool Compat>
 static void ppu_advance_clocks_impl()
 {
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+#if !CORE_PPU_PIXEL_TRACE
 	// Skip only settled control work; keep each live raster data path.
 	// WX/WY writes, like the other relevant control inputs, revoke
 	// this certificate at the CPU write aperture. Sampling is unchanged.
-	if (ppu_quiet_span.quiet(ppu_scanline_dot) &&
+	if (!ppu_debug_active && ppu_quiet_span.quiet(ppu_scanline_dot) &&
 		(!ppu_quiet_drawing || !ppu_pending_window_shift.pending()))
 	{
 		++ppu_total_clocks;
@@ -2416,11 +2460,12 @@ static void ppu_advance_clocks_impl()
 
 	uint8_t ppu_mode = LCDS_PPU_MODE;
 
-#if CORE_RENDER_PPU_DEBUG
-	// Record the internal mode that actually handles this dot, not a
-	// reconstructed interval or the delayed CPU-visible STAT mode.
-	ppu_debug_capture_dot(ppu_mode);
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		// Record the internal mode that actually handles this dot, not a
+		// reconstructed interval or the delayed CPU-visible STAT mode.
+		ppu_debug_capture_dot(ppu_mode);
+	}
 
 	// VCLK updates the vertical ripple counter before HRESET.
 	// Only the two possible line-end positions can drive this input.
@@ -2471,13 +2516,9 @@ static void ppu_advance_clocks_impl()
 			// If the sampled source and combined wire are unchanged,
 			// there is no STAT mux edge. The source mask also catches
 			// the initial post-boot evaluation (mask not yet driven).
-#if CORE_RENDER_PPU_DEBUG
-			ppu_check_stat_signal();
-#else
-			if (bool(ppu_clocks.source_pins & 0x40) != (cgb ? cgb_lyc_irq.source : ppu_clocks.lyc_source) ||
+			if (ppu_debug_active || bool(ppu_clocks.source_pins & 0x40) != (cgb ? cgb_lyc_irq.source : ppu_clocks.lyc_source) ||
 				bool(ppu_clocks.source_pins & ppu_stat_irq_enable_pins()) != interrupt_stat_signal)
 				ppu_check_stat_signal();
-#endif
 		}
 	}
 
@@ -2660,15 +2701,18 @@ static void ppu_advance_clocks_impl()
 
 					render_frame();
 
-#if CORE_RENDER_PPU_DEBUG
-					render_debug();
-#endif
+					if (ppu_debug_active) [[unlikely]]
+					{
+						render_debug();
+					}
 				}
 
-#if CORE_RENDER_PPU_DEBUG
-				// Also discard the inherited boot-ROM VBlank tail.
-				ppu_debug_clear_capture();
-#endif
+				if (ppu_debug_active) [[unlikely]]
+				{
+					// Also discard the inherited boot-ROM VBlank tail.
+					ppu_debug_clear_capture();
+					ppu_debug_partial_capture = false;
+				}
 
 				ppu_set_lcd_mode(LCDS_MODE_2_OAM_SEARCH);
 
@@ -2692,7 +2736,7 @@ static void ppu_advance_clocks_impl()
 	}
 
 	ppu_cgb_retire_lyc_irq_edge();
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+#if !CORE_PPU_PIXEL_TRACE
 	// Certify only after the actual HCLK sampling edge. Raw bus and
 	// mode control stages must be settled. Mode 2 retains its own data
 	// aperture; Mode 3 retains all pixel pipeline edges, including
@@ -2712,7 +2756,7 @@ static void ppu_advance_clocks_impl()
 		!dmg_modes.mode1 && !dmg_modes.oam_parsing;
 	// A pending coincidence release is itself a scheduled STAT edge.
 	// Keep the ordinary control path until that aperture closes.
-	if (!cgb_lyc_irq.deadline && (quiet_scan || quiet_blank || quiet_draw) &&
+	if (!ppu_debug_active && !cgb_lyc_irq.deadline && (quiet_scan || quiet_blank || quiet_draw) &&
 		ppu_hclk_phase() == ppu_clocks.hclk_reset_phase &&
 		!dmg_modes.events.any_pending() && dmg_modes.mode3 == quiet_draw &&
 		ppu_clocks.bus.render_before_dot == quiet_draw &&
@@ -2797,11 +2841,12 @@ void ppu_check_stat_signal()
 	ppu_clocks.source_pins = sources;
 	const bool current = (ppu_clocks.source_pins & ppu_stat_irq_enable_pins()) != 0;
 
-#if CORE_RENDER_PPU_DEBUG
-	// Record at the actual signal evaluation, including CPU register writes
-	// and the independent STAT handoff phases within PPU clocks.
-	ppu_debug_capture_stat(interrupt_stat_signal, current);
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		// Record at the actual signal evaluation, including CPU register writes
+		// and the independent STAT handoff phases within PPU clocks.
+		ppu_debug_capture_stat(interrupt_stat_signal, current);
+	}
 
 	// A retained STAT wire does not clock the IF latch.
 	if (current == interrupt_stat_signal)
@@ -2957,9 +3002,10 @@ void ppu_set_lcd_mode(uint8_t new_mode)
 			ppu_window_blank_suppressed = false;
 
 			memset(ppu_pixel_fifo, 0, sizeof(ppu_pixel_fifo));
-#if CORE_RENDER_PPU_DEBUG
-			memset(ppu_debug_fifo_sources, 0, sizeof(ppu_debug_fifo_sources));
-#endif
+			if (ppu_debug_active) [[unlikely]]
+			{
+				memset(ppu_debug_fifo_sources, 0, sizeof(ppu_debug_fifo_sources));
+			}
 			memset(ppu_sprite_fifo, 0, sizeof(ppu_sprite_fifo));
 
 			ppu_fetcher_last_sprite_x = -32768;
@@ -3102,9 +3148,10 @@ void ppu_on_scx_write(uint8_t value)
 		cgb_scx_map_ready_at = cgb_clock.master_ticks + (cgb_clock.double_speed ? 2 : 5);
 	}
 	ppu_lcd_registers->scx = value;
-#if CORE_RENDER_PPU_DEBUG
-	ppu_debug_capture_scroll_write(0xFF43);
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		ppu_debug_capture_scroll_write(0xFF43);
+	}
 }
 static void ppu_cgb_observe_scy(uint8_t value)
 {
@@ -3344,10 +3391,12 @@ void ppu_on_lcd_control_write(const uint8_t value)
 	if (!new_lcd_enabled && cgb_clock.native_mode)
 		cgb_vram_dma_lcd_off();
 
-#if CORE_RENDER_PPU_DEBUG
-	// Never carry an incomplete frame or stale timing across LCD power changes.
-	ppu_debug_clear_capture();
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		// Never carry an incomplete frame or stale timing across LCD power changes.
+		ppu_debug_clear_capture();
+		ppu_debug_partial_capture = true;
+	}
 	// LCD power transitions discard any pending output
 	// or pending STAT source / frame-start handoff.
 	ppu_output_latch = {};
@@ -3422,9 +3471,10 @@ void ppu_on_lcd_control_write(const uint8_t value)
 		// The coincidence flip-flop holds; recompute the combinational STAT wire.
 		ppu_check_stat_signal();
 		render_frame();
-#if CORE_RENDER_PPU_DEBUG
-		render_debug();
-#endif
+		if (ppu_debug_active) [[unlikely]]
+		{
+			render_debug();
+		}
 		return;
 	}
 
@@ -3745,9 +3795,10 @@ void ppu_fetcher_reset()
 	ppu_fetcher_last_sprite_x = -32768;
 	memset(ppu_fetcher_tile_data, 0, sizeof(ppu_fetcher_tile_data));
 	memset(ppu_pixel_fifo, 0, sizeof(ppu_pixel_fifo));
-#if CORE_RENDER_PPU_DEBUG
-	memset(ppu_debug_fifo_sources, 0, sizeof(ppu_debug_fifo_sources));
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		memset(ppu_debug_fifo_sources, 0, sizeof(ppu_debug_fifo_sources));
+	}
 	memset(ppu_sprite_fifo, 0, sizeof(ppu_sprite_fifo));
 	ppu_pixel_fifo_occupancy = 0;
 	ppu_pixel_fifo_cursor = 0;
@@ -4148,9 +4199,10 @@ static void ppu_fetcher_push_bg()
 	{
 		ppu_pixel_fifo[ppu_pixel_fifo_cursor].color = 0;
 		ppu_pixel_fifo[ppu_pixel_fifo_cursor].from_sprite = false;
-#if CORE_RENDER_PPU_DEBUG
-		ppu_debug_fifo_sources[ppu_pixel_fifo_cursor] = ppu_debug_source::blank;
-#endif
+		if (ppu_debug_active) [[unlikely]]
+		{
+			ppu_debug_fifo_sources[ppu_pixel_fifo_cursor] = ppu_debug_source::blank;
+		}
 
 		ppu_pixel_fifo_occupancy = 1;
 
@@ -4184,12 +4236,13 @@ static void ppu_fetcher_push_bg_row(unsigned cursor)
 		ppu_fetcher_copy_bg_group(cursor, uint8_t(row.pixels));
 		ppu_fetcher_copy_bg_group((cursor + 4) & 15, uint8_t(row.pixels >> 8));
 	}
-#if CORE_RENDER_PPU_DEBUG
-	const auto source = ppu_fetcher_window_pixels
-		? ppu_debug_source::window : ppu_debug_source::bg;
-	for (unsigned i = 0; i < 8; ++i)
-		ppu_debug_fifo_sources[(cursor + i) & 15] = source;
-#endif
+	if (ppu_debug_active) [[unlikely]]
+	{
+		const auto source = ppu_fetcher_window_pixels
+			? ppu_debug_source::window : ppu_debug_source::bg;
+		for (unsigned i = 0; i < 8; ++i)
+			ppu_debug_fifo_sources[(cursor + i) & 15] = source;
+	}
 	ppu_pixel_fifo_occupancy = 8;
 
 	if (ppu_fetcher_internal_x_pos <= 1)
@@ -4394,9 +4447,10 @@ static void ppu_fetcher_tick_impl()
 			else
 			{
 				memset(ppu_pixel_fifo, 0, sizeof(ppu_pixel_fifo));
-#if CORE_RENDER_PPU_DEBUG
-				memset(ppu_debug_fifo_sources, 0, sizeof(ppu_debug_fifo_sources));
-#endif
+				if (ppu_debug_active) [[unlikely]]
+				{
+					memset(ppu_debug_fifo_sources, 0, sizeof(ppu_debug_fifo_sources));
+				}
 				ppu_pixel_fifo_occupancy = 0;
 			}
 			// Keep the cursor and pending OBJ pixels across the switch.
@@ -4563,17 +4617,19 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 		{
 			ppu_pixel_fifo[(ppu_pixel_fifo_cursor + i) % 16] =
 				ppu_pixel_fifo[(ppu_pixel_fifo_cursor + i - 1) % 16];
-#if CORE_RENDER_PPU_DEBUG
-			ppu_debug_fifo_sources[(ppu_pixel_fifo_cursor + i) % 16] =
-				ppu_debug_fifo_sources[(ppu_pixel_fifo_cursor + i - 1) % 16];
-#endif
+			if (ppu_debug_active) [[unlikely]]
+			{
+				ppu_debug_fifo_sources[(ppu_pixel_fifo_cursor + i) % 16] =
+					ppu_debug_fifo_sources[(ppu_pixel_fifo_cursor + i - 1) % 16];
+			}
 		}
 
 		ppu_pixel_fifo[ppu_pixel_fifo_cursor].color = 0;
 		ppu_pixel_fifo[ppu_pixel_fifo_cursor].from_sprite = false;
-#if CORE_RENDER_PPU_DEBUG
-		ppu_debug_fifo_sources[ppu_pixel_fifo_cursor] = ppu_debug_source::blank;
-#endif
+		if (ppu_debug_active) [[unlikely]]
+		{
+			ppu_debug_fifo_sources[ppu_pixel_fifo_cursor] = ppu_debug_source::blank;
+		}
 
 		ppu_pixel_fifo_occupancy++;
 	}
@@ -4656,9 +4712,10 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 		ppu_shifter_pixel_x < LCD_PIXELS_WIDTH &&
 		ppu_lcd_registers->ly < LCD_PIXELS_HEIGHT)
 	{
-#if CORE_RENDER_PPU_DEBUG
-		ppu_debug_latch_source = ppu_debug_fifo_sources[ppu_pixel_fifo_cursor];
-#endif
+		if (ppu_debug_active) [[unlikely]]
+		{
+			ppu_debug_latch_source = ppu_debug_fifo_sources[ppu_pixel_fifo_cursor];
+		}
 		const auto& obj = ppu_sprite_fifo[ppu_pixel_fifo_cursor];
 		ppu_output_latch.capture({
 			ppu_output_screen_index(ppu_lcd_registers->ly, ppu_shifter_pixel_x),
@@ -4668,9 +4725,6 @@ static void ppu_shifter_tick_impl(bool write_aperture)
 				(hardware_is_cgb() ? (ppu_lcd_registers->control & 3) << 6 : 0)),
 			uint8_t((ppu_pixel_fifo[ppu_pixel_fifo_cursor].color >> 2) |
 				(background_only ? 0 : (obj.palette << 4)))
-#if CORE_RENDER_PPU_DEBUG
-			, ppu_debug_source::unseen
-#endif
 		});
 
 	}
@@ -4851,7 +4905,7 @@ static inline void ppu_retire_shifter_edge(bool write_aperture)
 	ppu_retire_exceptional_pixel(write_aperture);
 }
 
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+#if !CORE_PPU_PIXEL_TRACE
 // Given a non-empty FIFO throughout, a held fetch at phase 6 cannot
 // push a row. Its H address setup, low/high data captures and phase-4
 // address sample can therefore run directly, in original phase order.
@@ -5008,7 +5062,7 @@ static inline void ppu_advance_fused_drawing()
 // During this isolated window no DMA or CPU observer is present, and
 // the fetcher observes master ticks, H/X and its own phase, not DIV,
 // CPU edges, total PPU clocks or the raster-dot count.
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+#if !CORE_PPU_PIXEL_TRACE
 static inline void ppu_advance_cgb_nonempty(unsigned clocks)
 {
 	const unsigned begin = ppu_fetcher_internal_clock;
@@ -5114,8 +5168,8 @@ static inline void ppu_advance_cgb_fused_chunk(unsigned count)
 template<bool Native>
 static bool ppu_try_advance_cgb_fused_drawing(uint8_t clocks, unsigned opening_phase)
 {
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
-	if (clocks < 2 || !ppu_quiet_drawing ||
+#if !CORE_PPU_PIXEL_TRACE
+	if (ppu_debug_active || clocks < 2 || !ppu_quiet_drawing ||
 		!ppu_quiet_span.covers(ppu_scanline_dot, clocks) ||
 		!ppu_bg_quiet_span.covers(ppu_horizontal.count, clocks) ||
 		ppu_pending_window_shift.pending() || ppu_horizontal.write_aperture_edge ||
@@ -5196,7 +5250,7 @@ bool ppu_try_advance_native_fused_drawing(uint8_t clocks, unsigned opening_phase
 	return ppu_try_advance_cgb_fused_drawing<true>(clocks, opening_phase);
 }
 
-#if !CORE_RENDER_PPU_DEBUG && !CORE_PPU_PIXEL_TRACE
+#if !CORE_PPU_PIXEL_TRACE
 
 static bool ppu_try_advance_drawing_span(uint8_t clocks)
 {
@@ -5245,7 +5299,6 @@ static bool ppu_try_advance_drawing_span(uint8_t clocks)
 }
 #endif
 
-#if CORE_RENDER_PPU_DEBUG
 // All debug panels write through a pitch-aware, bounds-checked helper.
 static void ppu_debug_put_pixel(
 	void* pixels,
@@ -5506,9 +5559,9 @@ static void render_debug_timing(void* pixels, int pitch)
 
 void render_debug()
 {
-	auto& mailbox = debug_presentation();
+	auto& mailbox = ppu_debug_presentation();
 	auto& frame = mailbox.write();
-	frame.begin(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, {16, 16, 16, 255});
+	frame.begin(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, {16, 16, 16, 255}, true);
 	void* pixels = frame.pixels.data();
 	const int pitch = VRAM_DEBUG_WIDTH * 4;
 
@@ -5577,6 +5630,9 @@ void render_debug()
 	frame.set_color(225, 180, 90, 255);
 	frame.text(424, 162, "Blank");
 
+	if (ppu_debug_partial_capture)
+		frame.text(424, 180, "Partial");
+
 	// PPU mode legend.
 	frame.set_color(128, 128, 128, 255);
 	frame.text(0, 444, "0 HBlank");
@@ -5626,4 +5682,3 @@ void render_debug()
 
 	mailbox.publish();
 }
-#endif
