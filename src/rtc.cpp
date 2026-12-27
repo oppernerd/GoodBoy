@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include "cart.h"
 	
 uint8_t live[5] = {};
@@ -40,6 +41,8 @@ struct rtc_wall_time
 // Emulated RTC wall-time anchor, paired with the current divider phase.
 static rtc_wall_time last_walltime{};
 static bool rtc_stamp_pending = false;
+// Never replace an existing RTC file that could not be loaded.
+static bool rtc_save_blocked = false;
 
 static rtc_wall_time wall_time_now(rtc_clock::duration offset = {})
 {
@@ -215,6 +218,7 @@ static bool rtc_halted()
 
 void rtc_init()
 {
+    rtc_save_blocked = false;
     rtc_is_huc3 = cartridge_loaded && cartridge_header->cartridge_type == 0xFE;
     cartridge_calendar = {};
     huc3_seconds = 0;
@@ -387,6 +391,11 @@ static uint64_t read_le(const uint8_t* in, unsigned bytes)
 bool rtc_save()
 {
     if (cart_rom_path().empty()) return false;
+    if (rtc_save_blocked)
+    {
+        fprintf(stderr, "RTC save skipped: existing RTC file was not loaded.\n");
+        return false;
+    }
     auto rtc_path = cart_rom_path();
     rtc_path += ".rtc";
     printf("Saving RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
@@ -429,21 +438,64 @@ bool rtc_load()
     rtc_path += ".rtc";
     uint8_t data[rtc_v3_max_size] = {};
     printf("Loading RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
+    errno = 0;
     std::ifstream file(rtc_path, std::ios::binary);
+    const int open_error = errno;
+
+    // Missing files may be created. Any other read failure, including
+    // unexpected headers and sizes, must leave the existing file intact.
+    // Mark the file protected until the full load succeeds.
+    rtc_save_blocked = true;
+    if (!file)
+    {
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(rtc_path, ec);
+        if (status.type() == std::filesystem::file_type::not_found &&
+            (!ec || ec == std::errc::no_such_file_or_directory))
+        {
+            rtc_save_blocked = false;
+            printf("RTC file does not exist yet; a new file will be created on save.\n");
+        }
+        else
+        {
+            const auto reason = ec ? ec.message() :
+                open_error ? std::error_code(open_error, std::generic_category()).message() :
+                std::string("unable to open existing file");
+            fprintf(stderr, "RTC load failed (%s): %s; existing RTC file will not be overwritten.\n",
+                host_path_to_utf8(rtc_path).c_str(), reason.c_str());
+        }
+        return false;
+    }
+
+    const auto reject = [&](const std::string& reason) {
+        fprintf(stderr, "RTC file rejected (%s): %s; existing RTC file will not be overwritten.\n",
+            host_path_to_utf8(rtc_path).c_str(), reason.c_str());
+        return false;
+    };
 
     // One reader and one validation/commit path. Decode older payloads
     // into the same local representation; never create a second RTC.
-    if (!file.read(reinterpret_cast<char*>(data), 4) ||
-        std::memcmp(data, "GBR", 3) != 0) return false;
+    if (!file.read(reinterpret_cast<char*>(data), 4))
+        return reject(file.bad() ? "I/O error reading header" :
+            "truncated header (expected 4 bytes, read " + std::to_string(file.gcount()) + ")");
+    if (std::memcmp(data, "GBR", 3) != 0)
+        return reject("invalid signature (expected GBR)");
     const uint8_t version = data[3];
     const unsigned size = version == 1 ? rtc_v1_size :
         version == 2 ? rtc_v2_size : version == 3 ? rtc_v3_size() : 0;
-    if (!size || !file.read(reinterpret_cast<char*>(data + 4), size - 4) ||
-        file.peek() != std::char_traits<char>::eof() || file.bad())
-        return false;
+    if (!size)
+        return reject("unsupported GBR version " + std::to_string(version));
+    if (!file.read(reinterpret_cast<char*>(data + 4), size - 4))
+        return reject(file.bad() ? "I/O error reading RTC payload" :
+            "truncated file (expected " + std::to_string(size) + " bytes, read " +
+            std::to_string(4 + file.gcount()) + ")");
+    if (file.peek() != std::char_traits<char>::eof())
+        return reject("unexpected trailing data (expected exactly " + std::to_string(size) + " bytes)");
+    if (file.bad())
+        return reject("I/O error checking end of file");
     file.close();
 
-    if (rtc_is_huc3 && version != 3) return false;
+    if (rtc_is_huc3 && version != 3) return reject("GBR version does not contain HuC3 RTC registers");
     uint8_t restored_live[5]{}, restored_latched[5]{};
     uint8_t restored_latch = 0xFF;
     rtc_calendar calendar{};
@@ -456,14 +508,16 @@ bool rtc_load()
     phase = version >= 2 ? uint32_t(read_le(data + 23, 4)) : 0;
     stamp = {read_le(data + 15, 8),
         version >= 2 ? uint32_t(read_le(data + 27, 4)) : 0};
-    if (stamp.nanoseconds >= nanoseconds_per_second) return false;
+    if (stamp.nanoseconds >= nanoseconds_per_second)
+        return reject("invalid timestamp nanoseconds: " + std::to_string(stamp.nanoseconds));
 
     if (!rtc_is_huc3)
     {
         constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
         for (unsigned i = 0; i < 5; ++i)
             if ((data[4 + i] & ~masks[i]) || (data[9 + i] & ~masks[i]))
-                return false;
+                return reject("invalid bits in MBC3 RTC register " + std::to_string(8 + i) +
+                    (data[4 + i] & ~masks[i] ? " (live)" : " (latched)"));
         memcpy(restored_live, data + 4, 5);
         memcpy(restored_latched, data + 9, 5);
         restored_latch = data[14];
@@ -477,16 +531,20 @@ bool rtc_load()
         seconds = data[8];
         clock_latch = {uint16_t(read_le(data + 9, 2)),
             uint16_t(read_le(data + 11, 2))};
-        if (calendar.minutes >= 4096 || calendar.days >= 4096 || seconds >= 60 ||
-            clock_latch.minutes >= 4096 || clock_latch.days >= 4096 ||
-            data[13] || data[14] != 0xFF)
-            return false;
+        if (calendar.minutes >= 4096 || calendar.days >= 4096)
+            return reject("HuC3 live calendar exceeds its 12-bit register width");
+        if (seconds >= 60)
+            return reject("invalid HuC3 seconds: " + std::to_string(seconds));
+        if (clock_latch.minutes >= 4096 || clock_latch.days >= 4096)
+            return reject("HuC3 latched calendar exceeds its 12-bit register width");
+        if (data[13] || data[14] != 0xFF)
+            return reject("invalid HuC3 reserved latch bytes");
     }
 
     // Restore the actual RTC alarm registers before offline advancement.
     // The setter validates its entire payload before applying it.
     if (rtc_is_huc3 && !huc3_write_rtc_registers(data + rtc_v3_base_size))
-        return false;
+        return reject("invalid HuC3 RTC alarm registers");
 
     // Commit the validated live and latched calendar data.
     memcpy(live, restored_live, 5);
@@ -518,5 +576,6 @@ bool rtc_load()
     fractional_clocks = phase_to_clocks(remainder);
     last_walltime = now;
     rtc_stamp_pending = false;
+    rtc_save_blocked = false;
     return true;
 }
