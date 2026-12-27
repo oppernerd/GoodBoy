@@ -2,7 +2,6 @@
 #include "timing_debug.h"
 #include <stdio.h>
 #include "ppu.h"
-#include "host_display.h"
 #include "cart.h"
 #include "cgb_boot.h"
 #include "emulator_core.h"
@@ -668,14 +667,13 @@ static bool ppu_wy_before_hclk = false;
 // are independent during the final VBlank scanline.
 static constexpr int16_t ppu_ly_compare_invalid = -1;
 static int16_t ppu_ly_compare_input = 0;
-// Host thread only; no palette selection is visible to the emulated PPU.
-static host_display::palette_id host_dmg_palette = host_display::palette_id::original;
-
-void ppu_host_set_dmg_palette(host_display::palette_id palette)
-{
-	host_dmg_palette = palette;
-}
-
+const SDL_Color ppu_lcd_color_lit = { 223, 230, 179, 255 };
+const SDL_Color ppu_gb_colors[4] = {
+	{ 185, 200, 90, 255 },
+	{ 131, 145, 0, 255 },
+	{ 74, 82, 4, 255 },
+	{ 40, 44, 4, 255 },
+};
 #if CORE_RENDER_PPU_DEBUG
 const SDL_Color ppu_gb_colors_grey[4] = {
 	{ 200, 200, 200, 255 },
@@ -3565,12 +3563,11 @@ bool ppu_upload_frame(bool redraw)
 	// Map the four opaque colors to the actual packed texture format.
 	const SDL_PixelFormatDetails* format = SDL_GetPixelFormatDetails(texture->format);
 	uint32_t palette[4];
-	const auto& selected = host_display::palette(host_dmg_palette);
 
 	for (uint8_t i = 0; i < 4; i++)
 	{
-		const auto color = selected.shades[i];
-		palette[i] = SDL_MapRGBA(format, nullptr, color.r, color.g, color.b, 255);
+		const SDL_Color& color = ppu_gb_colors[i];
+		palette[i] = SDL_MapRGBA(format, nullptr, color.r, color.g, color.b, color.a);
 	}
 
 	const uint16_t* color_src = frame->colors.data();
@@ -3584,8 +3581,8 @@ bool ppu_upload_frame(bool redraw)
 
 		if (frame->blank)
 		{
-			const auto clear = frame->cgb_color ? host_display::rgb{255,255,255} : selected.blank;
-			std::fill_n(row, LCD_PIXELS_WIDTH, SDL_MapRGBA(format, nullptr, clear.r, clear.g, clear.b, 255));
+			const SDL_Color clear = frame->cgb_color ? SDL_Color{255,255,255,255} : ppu_lcd_color_lit;
+			std::fill_n(row, LCD_PIXELS_WIDTH, SDL_MapRGBA(format, nullptr, clear.r, clear.g, clear.b, clear.a));
 		}
 		else if (frame->cgb_color)
 		{
