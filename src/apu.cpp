@@ -1386,22 +1386,6 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_raw_sample()
 	apu_tick_raw_sample_model<true>();
 }
 
-// On CGB-0 through C, an ordinary DIV write can defer an already-running
-// square clock by half its local period. Materialize the old interval
-// before changing its terminal edge. CGB-D/E retain their oscillator
-// phase here; the early delay would shift their PCM readout by two dots.
-void apu_on_cgb_div_write()
-{
-	if (hardware_cgb_late_square_reload()) return;
-	if (!APU_POWER_STATUS || (!sq1_clock_enabled && !sq2_clock_enabled)) return;
-	apu_cgb_flush_quiet();
-	apu_flush_square_clocks<true>(apu_sample_clock);
-	apu_raw_quiet_samples = 0;
-	apu_control_quiet.invalidate();
-	if (sq1_clock_enabled) sq1_freq_counter += 2;
-	if (sq2_clock_enabled) sq2_freq_counter += 2;
-}
-
 void apu_on_div12_transition(bool falling, bool natural)
 {
 	apu_cgb_flush_quiet();
