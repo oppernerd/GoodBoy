@@ -2,6 +2,7 @@
 
 #include "host_config.h"
 #include "host_display.h"
+#include "host_pacing.h"
 #include "host_path.h"
 #include <algorithm>
 #include <array>
@@ -149,6 +150,7 @@ namespace frontend_preferences
 		window_settings window;
 		output_settings output;
 		bool auto_hide_bars = false;
+		uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
 		std::vector<std::string> recent;
 	};
 
@@ -172,6 +174,9 @@ namespace frontend_preferences
 				else if (key == "mute") result.output.muted = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "dmgpalette") result.output.palette = host_display::palette_from_key(host_config::section_name(value));
 				else if (key == "autohidebars") result.auto_hide_bars = integer(value, 0, 1).value_or(0) != 0;
+				else if (key == "maxrecoveryoverspeed")
+					result.recovery_overspeed = host_frame_pacer::parse_recovery_overspeed(value).
+						value_or(host_frame_pacer::default_recovery_overspeed);
 				else if (key == "recentrom")
 				{
 					const auto path = decode_path(value);
@@ -350,6 +355,7 @@ namespace frontend_preferences
 		std::optional<window_settings> window;
 		std::optional<output_settings> output;
 		std::optional<bool> auto_hide_bars;
+		std::optional<uint64_t> recovery_overspeed;
 		std::optional<std::string> recent_rom;
 		bool clear_recent = false;
 		std::optional<std::vector<std::string>> keyboard, joypad;
@@ -465,6 +471,12 @@ namespace frontend_preferences
 				saved.auto_hide_bars = change.auto_hide_bars.value_or(saved.auto_hide_bars);
 				replace(text, "options", {"autohidebars"},
 					{"AutoHideBars = " + std::to_string(saved.auto_hide_bars)});
+			}
+			if (change.recovery_overspeed.has_value() || status == host_config::load_result::missing)
+			{
+				saved.recovery_overspeed = change.recovery_overspeed.value_or(saved.recovery_overspeed);
+				replace(text, "options", {"maxrecoveryoverspeed"},
+					{"MaxRecoveryOverspeed = " + std::to_string(saved.recovery_overspeed)});
 			}
 			if (change.clear_recent || change.recent_rom)
 			{

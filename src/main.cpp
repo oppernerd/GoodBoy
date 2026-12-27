@@ -34,6 +34,7 @@ namespace
 	frontend_preferences::output_settings output_settings, saved_output;
 	bool redraw_lcd = false;
 	bool auto_hide_bars = false, saved_auto_hide_bars = false;
+	uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
 	frontend_chrome chrome;
 	frontend_cursor cursor;
 	bool cursor_hidden = false, cursor_activity = true;
@@ -311,7 +312,7 @@ namespace
 
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
-		const frontend_preferences::output_settings& output, bool hide_bars)
+		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed)
 	{
 		if (!frontend_preferences::valid_window(window))
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
@@ -332,6 +333,9 @@ namespace
 		change.window = window;
 		if (output != saved_output) change.output = output;
 		if (hide_bars != saved_auto_hide_bars) change.auto_hide_bars = hide_bars;
+		// Compare with the effective runtime value so an unrelated Save
+		// never writes a one-launch command-line override into the file.
+		if (overspeed != recovery_overspeed) change.recovery_overspeed = overspeed;
 		const auto previous_window = window_settings;
 		if (window != previous_window && !resize_window(window)) return "Could not change the window size or mode.";
 		if (!persist(change, error))
@@ -341,6 +345,8 @@ namespace
 		}
 		apply_output(output);
 		auto_hide_bars = hide_bars;
+		recovery_overspeed = overspeed;
+		core_host_set_recovery_overspeed(recovery_overspeed);
 		configured_input = input;
 		if (keyboard_changed || pad_changed) ui_error = "Controls saved. Restart GoodBoy to use them.";
 		return {};
@@ -477,7 +483,7 @@ namespace
 			{
 				read_window_size();
 				core_frontend_input_release();
-				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars);
+				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed);
 			}
 			ImGui::EndMenu();
 		}
@@ -697,8 +703,15 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		window_settings = settings.window;
 		output_settings = settings.output;
 		auto_hide_bars = settings.auto_hide_bars;
+		recovery_overspeed = settings.recovery_overspeed;
 		recent_roms = settings.recent;
 	}
+	// CLI takes precedence for this launch only; a preference edit can
+	// still replace it live and persist the new value.
+	if (const char* override_value = options::get("max-recovery-overspeed"))
+		recovery_overspeed = host_frame_pacer::parse_recovery_overspeed(override_value).
+			value_or(host_frame_pacer::default_recovery_overspeed);
+	core_host_set_recovery_overspeed(recovery_overspeed);
 	saved_window = window_settings;
 	saved_output = output_settings;
 	saved_auto_hide_bars = auto_hide_bars;

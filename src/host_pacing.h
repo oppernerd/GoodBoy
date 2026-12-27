@@ -1,6 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <optional>
+#include <string_view>
 #include <stdint.h>
 
 // Host-only frame pacing. Hardware clocks are never added, removed or scaled.
@@ -18,28 +21,28 @@ public:
 	// Nonnegative decimal percentage points above nominal speed.
 	// Extremely large values saturate safely; the clock cannot represent
 	// a delivery interval shorter than one nanosecond.
+	static std::optional<uint64_t> parse_recovery_overspeed(std::string_view value)
+	{
+		if (value.empty()) return std::nullopt;
+		uint64_t percent = 0;
+		for (char c : value)
+		{
+			if (c < '0' || c > '9') return std::nullopt;
+			const uint64_t digit = static_cast<uint64_t>(c - '0');
+			if (percent > (UINT64_MAX - digit) / 10)
+				percent = UINT64_MAX;
+			else
+				percent = percent * 10 + digit;
+		}
+		return percent;
+	}
+
 	bool configure_recovery_overspeed(const char* value)
 	{
-		uint64_t percent = default_recovery_overspeed;
-		if (value && *value)
-		{
-			percent = 0;
-			for (const char* c = value; *c; ++c)
-			{
-				if (*c < '0' || *c > '9')
-				{
-					set_recovery_overspeed(default_recovery_overspeed);
-					return false;
-				}
-				const uint64_t digit = static_cast<uint64_t>(*c - '0');
-				if (percent > (UINT64_MAX - digit) / 10)
-					percent = UINT64_MAX;
-				else
-					percent = percent * 10 + digit;
-			}
-		}
-		set_recovery_overspeed(percent);
-		return true;
+		const auto percent = value && *value ? parse_recovery_overspeed(value) :
+			std::optional<uint64_t>(default_recovery_overspeed);
+		set_recovery_overspeed(percent.value_or(default_recovery_overspeed));
+		return percent.has_value();
 	}
 
 	void set_recovery_overspeed(uint64_t percent)
@@ -136,4 +139,23 @@ private:
 	time_point delivery_deadline_{};
 	time_point last_release_{};
 	uint64_t remainder_ = 0;
+};
+
+
+// One host preference crosses the UI/worker boundary. The UI never
+// touches delivery state; the worker samples it at completed frames
+// (and at cartridge start). Updating the cap does not reset the epoch.
+class host_recovery_setting
+{
+public:
+	void publish(uint64_t percent) { value_.store(percent, std::memory_order_relaxed); }
+
+	void apply(host_frame_pacer& pacer) const
+	{
+		const auto percent = value_.load(std::memory_order_relaxed);
+		if (percent != pacer.recovery_overspeed()) pacer.set_recovery_overspeed(percent);
+	}
+
+private:
+	std::atomic<uint64_t> value_{host_frame_pacer::default_recovery_overspeed};
 };

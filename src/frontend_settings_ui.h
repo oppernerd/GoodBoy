@@ -3,6 +3,7 @@
 #include <imgui.h>
 #include "frontend_preferences.h"
 #include <cmath>
+#include <cstdio>
 
 // The dialog edits a draft. Bindings are validated by the existing
 // configuration parser and saved for the next start, not mutated live.
@@ -20,6 +21,14 @@ class frontend_settings_ui
 	input_settings draft_input;
 	output_settings draft_output;
 	bool draft_auto_hide_bars = false;
+	// Enough for every uint64_t decimal, including pasted larger values.
+	char draft_recovery_overspeed[64]{};
+
+	void set_recovery_draft(uint64_t percent)
+	{
+		std::snprintf(draft_recovery_overspeed, sizeof(draft_recovery_overspeed),
+			"%llu", static_cast<unsigned long long>(percent));
+	}
 
 	void receive_binding(std::string name)
 	{
@@ -106,12 +115,13 @@ class frontend_settings_ui
 public:
 	bool active() const { return opened || request; }
 
-	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars)
+	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed)
 	{
 		draft_window = window;
 		draft_input = input;
 		draft_output = output;
 		draft_auto_hide_bars = auto_hide_bars;
+		set_recovery_draft(recovery_overspeed);
 		capture.reset();
 		error.clear();
 		request = opened = true;
@@ -173,7 +183,7 @@ public:
 		ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
 			(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
 		if (!ImGui::BeginPopupModal("Settings", &opened)) return;
-		ImGui::TextWrapped("Display and audio changes apply on Save. Saved input changes take effect after restarting GoodBoy.");
+		ImGui::TextWrapped("Display, audio and host pacing changes apply on Save. Saved input changes take effect after restarting GoodBoy.");
 		if (capture)
 		{
 			ImGui::TextWrapped("Press a %s for %s (Esc cancels).",
@@ -218,6 +228,19 @@ public:
 					ImGui::Checkbox("Mute", &draft_output.muted);
 					ImGui::EndTabItem();
 				}
+				if (ImGui::BeginTabItem("Emulation"))
+				{
+					ImGui::TextUnformatted("Maximum host catch-up overspeed");
+					const auto percent = host_frame_pacer::parse_recovery_overspeed(draft_recovery_overspeed);
+					int quick = static_cast<int>((std::min)(percent.value_or(0), uint64_t{100}));
+					if (ImGui::SliderInt("Quick range", &quick, 0, 100, "+%d%%", ImGuiSliderFlags_NoInput))
+						set_recovery_draft(static_cast<uint64_t>(std::clamp(quick, 0, 100)));
+					ImGui::InputText("Overspeed (%)", draft_recovery_overspeed, sizeof(draft_recovery_overspeed));
+					ImGui::TextWrapped("0 disables overspeed; 15 allows up to 115%% of normal speed. "
+						"Enter a larger nonnegative integer for values above the slider range. "
+						"Audio and link limits still apply.");
+					ImGui::EndTabItem();
+				}
 				if (ImGui::BeginTabItem("Keyboard"))
 				{
 					bindings_table(false, can_capture);
@@ -240,7 +263,11 @@ public:
 		ImGui::BeginDisabled(capture.has_value());
 		if (ImGui::Button("Save", ImVec2(90, 0)))
 		{
-			error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars);
+			const auto percent = host_frame_pacer::parse_recovery_overspeed(draft_recovery_overspeed);
+			if (!percent)
+				error = "Maximum recovery overspeed must be a nonnegative whole number.";
+			else
+				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent);
 			if (error.empty())
 			{
 				opened = false;

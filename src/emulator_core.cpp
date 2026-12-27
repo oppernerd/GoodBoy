@@ -764,6 +764,12 @@ static void core_service_gamepads()
 // Frame boundary and all guest state are owned by the worker.
 static bool core_frame_completed = false;
 static host_frame_pacer core_frame_pacer;
+static host_recovery_setting core_recovery_setting;
+
+void core_host_set_recovery_overspeed(uint64_t percent)
+{
+	core_recovery_setting.publish(percent);
+}
 static bool core_previous_linked = false;
 // Cartridge hardware is fixed for the duration of a run.
 static bool core_cartridge_has_rtc = false;
@@ -1035,12 +1041,8 @@ void core_start(bool startup_link)
 {
 	frame_clock_counter = 0;
 	core_frame_completed = false;
-	// Host-only configuration, read once per worker start. Link epoch
-	// resets retain the same configured speed limit.
-	const bool valid_recovery_option = core_frame_pacer.configure_recovery_overspeed(
-		options::get("max-recovery-overspeed"));
-	if (!valid_recovery_option)
-		std::fprintf(stderr, "[Host pacing] invalid -max-recovery-overspeed; using 15\n");
+	// Host-only configuration survives cartridge and link epoch resets.
+	core_recovery_setting.apply(core_frame_pacer);
 	std::fprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
 		static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
 	if (cart_has_battery()) cart_load_sram();
@@ -1181,6 +1183,7 @@ void core_shutdown()
 
 void core_on_frame()
 {
+	core_recovery_setting.apply(core_frame_pacer);
 	if (core_cartridge_has_rumble)
 		memory_bus_rumble_frame_boundary(host_frame_pacer::clocks_per_frame);
 	if (core_cartridge_has_rtc) rtc_checkpoint();

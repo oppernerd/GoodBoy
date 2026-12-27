@@ -15,6 +15,7 @@ int core_init();
 void core_prepare_cartridge_input();
 void core_prepare_cartridge_input(bool mbc7);
 void core_frontend_input_release();
+void core_host_set_recovery_overspeed(uint64_t percent);
 bool core_frontend_present(bool force_redraw = false);
 void core_release_host();
 void core_present();
