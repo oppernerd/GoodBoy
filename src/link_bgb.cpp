@@ -49,7 +49,8 @@ namespace {
 using clock_type = std::chrono::steady_clock;
 using milliseconds = std::chrono::milliseconds;
 using packet = std::array<uint8_t, 8>;
-constexpr uint8_t sync1 = 104, sync2 = 105, sync3 = 106, status = 108;
+constexpr uint8_t sync1 = 104, sync2 = 105, sync3 = 106, status = 108, wantdisconnect = 109;
+constexpr uint8_t status_running = 0x01, status_paused = 0x02, status_support_reconnect = 0x04;
 constexpr unsigned default_io_timeout = 250;
 unsigned reply_timeout_ms = default_io_timeout;
 unsigned send_timeout_ms = default_io_timeout;
@@ -199,7 +200,7 @@ const char* command_name(const packet& p)
 	case sync2: return "SYNC2";
 	case sync3: return p[1] == 0 ? "TIMESTAMP" : "INACTIVE";
 	case status: return "STATUS";
-	case 109: return "DISCONNECT";
+	case wantdisconnect: return "WANTDISCONNECT";
 	default: return "UNKNOWN";
 	}
 }
@@ -441,6 +442,14 @@ struct tcp_stream
 	{
 		sockaddr_in addr{};
 		if (!prepare_socket(ip, port, addr)) return false;
+#ifndef _WIN32
+		// A deliberate close may leave an accepted connection in TIME_WAIT.
+		// Let the user explicitly listen again on the same address/port;
+		// this does not allow a second live TCP listener on that endpoint.
+		int one = 1;
+		if (setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0)
+			return fail("setsockopt(SO_REUSEADDR)", "failed", socket_error());
+#endif
 		if (::bind(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
 			return fail("bind", "failed", socket_error());
 		if (::listen(socket, 1) != 0)
@@ -631,6 +640,14 @@ enum class handshake_phase { idle, connecting, send_version, receive_version, se
 handshake_phase handshake = handshake_phase::idle;
 clock_type::time_point connect_deadline{}, handshake_deadline{};
 unsigned handshake_timeout_ms = 10000;
+// Endpoint policy persists between TCP sessions, never guest timing state.
+// Only an established peer that advertised reconnect can initiate a retry.
+std::string connect_address;
+uint16_t connect_port = 0;
+bool reconnecting = false;
+clock_type::time_point retry_at{};
+constexpr auto reconnect_interval = milliseconds(1000);
+bool peer_supports_reconnect = false, peer_wants_disconnect = false;
 const packet version_packet = {{1, 1, 4, 0, 0, 0, 0, 0}};
 uint64_t next_sync = frame_clocks;
 bool master_active = false, master_waiting = false;
@@ -1136,11 +1153,53 @@ void reset_state()
 	remote_running = remote_paused = false;
 	invalidate_peer_reference();
 	peer_status_seen = false;
+	peer_supports_reconnect = peer_wants_disconnect = false;
 	delivery = {};
 	timestamp_wait_margin = {};
 }
-void detach(const char* reason, bool keep_listener = true)
+// A failed write can be observed before reading an already queued
+// WANTDISCONNECT. Look for an intention/capability in complete buffered
+// packets before choosing the transport policy, without accepting any
+// more guest serial events. Never wait here.
+void observe_final_intent()
 {
+	const auto failure = stream.failure;
+	for (unsigned i = 0; i < 64; ++i)
+	{
+		packet p{};
+		const auto before = stream.used;
+		const int result = stream.try_receive(p);
+		if (result < 0 || (!result && stream.used == before)) break;
+		if (result != 1) continue;
+		if (p[0] == status)
+		{
+			peer_status_seen = true;
+			peer_supports_reconnect = peer_supports_reconnect || (p[1] & status_support_reconnect) != 0;
+		}
+		else if (p[0] == wantdisconnect)
+			peer_wants_disconnect = true;
+	}
+	stream.failure = failure;
+}
+
+void detach(const char* reason, bool allow_reconnect = true)
+{
+	const bool established = link_bgb_connected;
+	const bool version_validated = handshake == handshake_phase::send_status ||
+		handshake == handshake_phase::send_timestamp;
+	if ((established || version_validated) && allow_reconnect && !peer_wants_disconnect)
+		observe_final_intent();
+	// Even a final handshake write can race a peer's STATUS/WANTDISCONNECT.
+	// Use new-session negotiation once seen; do not inherit old capability.
+	const bool session = established || (version_validated && peer_status_seen);
+	const bool resume = allow_reconnect && !peer_wants_disconnect &&
+		(session ? peer_supports_reconnect : reconnecting);
+	// A listener can continue accepting during initial handshake failures,
+	// but after a real session it must obey the same negotiated policy.
+	const bool keep_listener = allow_reconnect && !peer_wants_disconnect &&
+		stream.listener != bad_socket && (!session || resume);
+	const bool retry_client = resume && stream.listener == bad_socket &&
+		!connect_address.empty() && connect_port != 0;
 	if (link_bgb_connected)
 	{
 		std::fprintf(stderr, "[BGB link] %s\n", reason);
@@ -1163,7 +1222,7 @@ void detach(const char* reason, bool keep_listener = true)
 	}
 	link_bgb_connected = false;
 	handshake = handshake_phase::idle;
-	if (keep_listener && stream.listener != bad_socket)
+	if (keep_listener)
 	{
 		stream.close_peer();
 		std::fprintf(stderr, "[BGB link] waiting for next client\n");
@@ -1171,6 +1230,19 @@ void detach(const char* reason, bool keep_listener = true)
 	else stream.close();
 	stream.failure = {};
 	reset_state();
+
+	reconnecting = retry_client;
+	if (reconnecting)
+	{
+		retry_at = clock_type::now() + reconnect_interval;
+		std::fprintf(stderr, "[BGB link] reconnect scheduled in 1000 ms\n");
+	}
+	else
+	{
+		connect_address.clear();
+		connect_port = 0;
+		retry_at = {};
+	}
 }
 int flush_outgoing()
 {
@@ -1359,8 +1431,10 @@ void handle(const packet& p)
 	{
 		const bool was_active = remote_running && !remote_paused;
 		peer_status_seen = true;
-		remote_running = (p[1] & 1) != 0;
-		remote_paused = (p[1] & 2) != 0;
+		remote_running = (p[1] & status_running) != 0;
+		remote_paused = (p[1] & status_paused) != 0;
+		// Negotiation is sticky for this TCP session, not a running flag.
+		peer_supports_reconnect = peer_supports_reconnect || (p[1] & status_support_reconnect) != 0;
 		const bool is_active = remote_running && !remote_paused;
 		if (was_active != is_active)
 		{
@@ -1372,7 +1446,7 @@ void handle(const packet& p)
 		}
 		if (trace_level)
 			std::fprintf(stderr, "[BGB trace] peer status=0x%02X running=%d paused=%d reconnect=%d\n",
-				unsigned(p[1]), int(remote_running), int(remote_paused), int((p[1] & 4) != 0));
+				unsigned(p[1]), int(remote_running), int(remote_paused), int(peer_supports_reconnect));
 		break;
 	}
 	case sync1:
@@ -1445,8 +1519,11 @@ void handle(const packet& p)
 		}
 		else if (p[1] == 1 && trace_level) ++diag.unexpected_replies;
 		break;
-	case 109:
-		detach("peer requested disconnect (command 109)");
+	case wantdisconnect:
+		// This is an intention, not a serial event or a disconnect ACK.
+		// Honor the TCP close when it arrives; never reconnect afterward.
+		peer_wants_disconnect = true;
+		std::fprintf(stderr, "[BGB link] peer requested no reconnect (command 109)\n");
 		break;
 	default:
 		// Includes optional joypad / unknown command.
@@ -1582,7 +1659,7 @@ bool exchange_bit(bool, void*)
 		if (!service_reply(0)) break;
 		if (host_wait_callback && !host_wait_callback(host_wait_context))
 		{
-			detach("reply wait cancelled by host", false);
+			link_bgb_close();
 			return true;
 		}
 		service_reply(max_reply_slice_ms);
@@ -1595,6 +1672,9 @@ bool exchange_bit(bool, void*)
 }
 void activate_link()
 {
+	// A new TCP handshake must negotiate the capability again.
+	reconnecting = false;
+	retry_at = {};
 	handshake = handshake_phase::idle;
 	link_bgb_connected = true;
 	delivery.immediate(clock_type::now(), clocks / 2);
@@ -1604,8 +1684,9 @@ void activate_link()
 	std::fprintf(stderr, "[BGB link] connected\n");
 }
 
-void handshake_failed(const char* reason)
+void handshake_failed(const char* reason, bool retry = true)
 {
+	if (!retry) reconnecting = false;
 	std::fprintf(stderr, "[BGB link] handshake failed: %s\n", reason);
 	print_failure(stream.failure);
 	if (stream.used)
@@ -1643,14 +1724,14 @@ void poll_handshake()
 			result = stream.try_receive(peer);
 			if (result == 1)
 			{
-				if (peer != version_packet) { handshake_failed("protocol version mismatch"); return; }
+				if (peer != version_packet) { handshake_failed("protocol version mismatch", false); return; }
 				handshake = handshake_phase::send_status;
 			}
 			break;
 		}
 		case handshake_phase::send_status:
 			operation = "sending status";
-			result = stream.try_send(make_packet(status, 1));
+			result = stream.try_send(make_packet(status, status_running | status_support_reconnect));
 			if (result == 1) handshake = handshake_phase::send_timestamp;
 			break;
 		case handshake_phase::send_timestamp:
@@ -1701,7 +1782,70 @@ void connect_failed(const char* reason)
 	std::fprintf(stderr, "[BGB link] connect failed: %s\n", reason);
 	print_failure(stream.failure);
 	dump_history();
-	detach("connect failed", false);
+	detach("connect failed", reconnecting);
+}
+
+// A clean local stop sends exactly one all-zero WANTDISCONNECT payload
+// after any previously queued bytes. Use the existing FIFO and its
+// partial-write handling. This is the only new positive host wait and
+// occurs only on explicit close; never execute guest clocks here.
+void notify_disconnect()
+{
+	if (!link_bgb_connected || !peer_supports_reconnect) return;
+	const auto deadline = clock_type::now() + milliseconds((std::min)(send_timeout_ms, 250u));
+	bool queued = false;
+	while (clock_type::now() < deadline)
+	{
+		if (!queued && stream.tx_count < tcp_stream::tx_capacity)
+		{
+			if (!stream.enqueue(make_packet(wantdisconnect))) break;
+			queued = true;
+		}
+		if (stream.flush_tx() < 0) break;
+		if (queued && !stream.tx_count)
+		{
+			// FIN after the final packet, then discard incoming transport
+			// data until the peer closes (or the same deadline expires).
+			// Avoid a TCP reset from closing with unread incoming data.
+#ifdef _WIN32
+			if (::shutdown(stream.socket, SD_SEND) != 0) break;
+#else
+			if (::shutdown(stream.socket, SHUT_WR) != 0) break;
+#endif
+			while (clock_type::now() < deadline)
+			{
+				if (ready(stream.socket, false, deadline, stream.failure) != 1) break;
+				char discarded[512];
+				const int n = ::recv(stream.socket, discarded, static_cast<int>(sizeof(discarded)), 0);
+				if (n > 0) continue;
+				if (n == 0) break;
+				const int error = socket_error();
+				if (!pending(error) && !interrupted(error)) break;
+			}
+			return;
+		}
+		if (ready(stream.socket, true, deadline, stream.failure) != 1) break;
+	}
+	std::fprintf(stderr, "[BGB link] could not finish sending WANTDISCONNECT\n");
+}
+
+// Shared by the initial connect and subsequent reconnect attempts.
+// Each attempt gets its own connect and handshake deadlines.
+bool start_connect_attempt()
+{
+	connect_deadline = clock_type::now() + milliseconds(handshake_timeout_ms);
+	const int r = stream.start_connect(connect_address.c_str(), connect_port);
+	if (r < 0)
+	{
+		connect_failed("could not start endpoint");
+		return false;
+	}
+	std::fprintf(stderr, "[BGB link] %s to %s:%u (connect/handshake %u ms each)\n",
+		reconnecting ? "reconnecting" : "connecting", connect_address.c_str(),
+		unsigned(connect_port), handshake_timeout_ms);
+	if (r == 1) return start_handshake();
+	handshake = handshake_phase::connecting;
+	return true;
 }
 } // namespace
 
@@ -1717,18 +1861,9 @@ bool link_bgb_connect(const char* ip, uint16_t port, unsigned timeout)
 		return false;
 	}
 	handshake_timeout_ms = timeout;
-	connect_deadline = clock_type::now() + milliseconds(timeout);
-	int r = stream.start_connect(ip, port);
-	if (r < 0)
-	{
-		connect_failed("could not start endpoint");
-		return false;
-	}
-	std::fprintf(stderr, "[BGB link] connecting to %s:%u (connect/handshake %u ms each)\n",
-		ip, unsigned(port), timeout);
-	if (r == 1) return start_handshake(); // no handshake I/O until frame poll
-	handshake = handshake_phase::connecting;
-	return true;
+	connect_address = ip;
+	connect_port = port;
+	return start_connect_attempt(); // no handshake I/O until frame poll
 }
 
 bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout)
@@ -1751,7 +1886,8 @@ bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout)
 link_bgb_state link_bgb_get_state()
 {
 	if (link_bgb_connected) return link_bgb_state::connected;
-	if (handshake == handshake_phase::connecting) return link_bgb_state::connecting;
+	if (handshake == handshake_phase::connecting || (reconnecting && handshake == handshake_phase::idle))
+		return link_bgb_state::connecting;
 	if (handshake != handshake_phase::idle) return link_bgb_state::handshaking;
 	if (stream.listener != bad_socket) return link_bgb_state::listening;
 	return link_bgb_state::disconnected;
@@ -1763,6 +1899,12 @@ void link_bgb_poll()
 	if (link_bgb_connected)
 	{
 		flush_outgoing();
+		return;
+	}
+
+	if (reconnecting && handshake == handshake_phase::idle)
+	{
+		if (clock_type::now() >= retry_at) start_connect_attempt();
 		return;
 	}
 
@@ -1831,7 +1973,12 @@ void link_bgb_set_wait_callback(link_bgb_wait_callback callback, void* context)
 	host_wait_context = callback ? context : nullptr;
 }
 
-void link_bgb_close() { detach("closed", false); }
+void link_bgb_close()
+{
+	notify_disconnect();
+	// Also cancels a pending retry or an unaccepted listener.
+	detach("closed", false);
+}
 
 bool link_bgb_open_from_options()
 {

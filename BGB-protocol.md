@@ -82,6 +82,71 @@ SYNC1 and SYNC3(0) use the same timestamp units and modular clock domain; there 
 
 This is a receiver-side interpretation motivated by observed traffic, not a new packet type, new clock frequency, or negotiated BGB feature. Do not equate packet silence with a duplicate heartbeat. Equally, a serial master can send frequent SYNC1 requests without sending any SYNC3(0); those serial requests still must be processed correctly.
 
+### 2.2 Intentional disconnect and automatic reconnect
+
+The reconnect extension introduced in BGB 1.5.2 is part of protocol 1.4
+feature negotiation, not a new protocol version. GoodBoy now implements both
+the advertised capability and its transport behavior. A running endpoint
+sends the following STATUS immediately after validating VERSION:
+
+```text
+6C 05 00 00 00 00 00 00    running + supports reconnect
+6D 00 00 00 00 00 00 00    intentional disconnect notice
+```
+
+The latter packet is sent only on an explicit local close if the peer has
+previously advertised STATUS bit 2 in this TCP session. Remember the
+capability even if later STATUS packets omit it. Do not send STATUS in
+response to STATUS, or acknowledge WANTDISCONNECT with a serial response.
+Reserved payload bytes in a received WANTDISCONNECT are ignored.
+
+A received WANTDISCONNECT records the peer's intent pending actual TCP
+closure. It is not a new clock sample, serial event, or instruction to
+rewind the emulator. On unexpected transport failure, check any immediately
+available complete packets for a final notice before deciding to retry.
+A new TCP handshake must negotiate the capability again.
+
+| Established session ends because of… | Outgoing connection | Listening endpoint |
+|---|---|---|
+| Local deliberate close / application quit | Send WANTDISCONNECT if negotiated; cancel retry | Send WANTDISCONNECT if negotiated; close listener |
+| Peer sent WANTDISCONNECT before losing connection | Do not reconnect | Do not re-listen |
+| Transport loss, peer advertised reconnect | Retry original destination | Retain listener for another client |
+| Transport loss, peer did not advertise reconnect | Do not retry | Close listener |
+
+These are GoodBoy's local transport policies implementing the
+[official reconnect rules](https://bgb.bircd.org/bgblink.html).
+The additional one-second interval between outgoing attempts is a
+GoodBoy host policy, not a protocol timing requirement. Each attempt is
+nonblocking, uses the existing separate connect and handshake deadlines,
+and is serviced by ordinary frame polling. An initial failed connection
+without a negotiated session retains the original behavior. A retry in
+progress can be cancelled by an explicit close; incompatible VERSION
+stops outgoing retry attempts. An initial malformed incoming handshake
+does not destroy the listener.
+
+On a negotiated local close, queue the notice behind any unfinished
+packet using the existing TCP FIFO. Complete the write, shut down the
+send direction, and drain incoming transport data without processing
+guest serial events. The entire graceful-close operation is bounded by
+the smaller of the send timeout and 250 ms. A failed transport cannot
+guarantee delivery of the notice; never wait indefinitely for it.
+POSIX listeners use address reuse to permit an explicit re-listen on the
+same port following a clean close.
+
+Transport teardown removes the serial callbacks and discards any
+unanswered master request, deferred slave request, partial packet,
+serial reference, continuous-clock authority, and timestamp-delivery
+state. It does not reset guest serial registers, CPU clocks, or the
+cartridge RTC. On a new connection, VERSION/STATUS and the first
+timestamp establish a new session. The existing frame-pacer link
+transition resets the host pacing epoch, so no recovery debt is carried
+from a previous connection. The APU and serial clock periods are
+unchanged.
+
+Automatic reconnect restores the cable transport, **not** a game-specific
+multiplayer session. Games that have already timed out or left their
+link state may still require the players to restart the link procedure.
+
 ## 3. Clock arithmetic
 
 A protocol timestamp counts half of a normal-speed DMG T-clock:

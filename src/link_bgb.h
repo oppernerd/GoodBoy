@@ -10,19 +10,23 @@ link_bgb_state link_bgb_get_state();
 
 // Initiates an outgoing connection, returns immediately. true means the
 // attempt started, NOT that the handshake completed. timeout_ms bounds TCP
-// connect and, separately, the subsequent protocol handshake.
+// connect and, separately, the subsequent protocol handshake. An unexpected
+// loss of a session that advertised reconnect schedules a fresh attempt.
 bool link_bgb_connect(const char* ip, uint16_t port, unsigned timeout_ms = 10000);
 
 // Starts listening and returns immediately. No timeout while waiting for a client.
 // timeout_ms bounds each accepted client's handshake, not the listener.
-// true means bound/listening, NOT connected.
+// true means bound/listening, NOT connected. Unexpected loss of a negotiated
+// reconnect-capable session retains this listener; deliberate close does not.
 bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout_ms = 10000);
 
 // Call once per frame, even when link_bgb_connected is false.
-// Advances accept, outbound connect and partial handshake without blocking.
+// Advances accept, outbound connect/retry and partial handshake without blocking.
 void link_bgb_poll();
 void link_bgb_poll_listener(); // compatible alias for the previous core integration
 bool link_bgb_open_from_options(); // true also means intentionally disabled
+// Explicitly close and cancel automatic reconnect/listen. If negotiated,
+// send WANTDISCONNECT in FIFO order before closing (bounded host-only wait).
 void link_bgb_close();
 
 // At a safe CPU instruction boundary, returns true iff CPU execution
