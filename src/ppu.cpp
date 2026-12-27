@@ -203,6 +203,11 @@ struct ppu_bus_clock_samples
 	// OAM has a two-byte data latch shared by scanning, OBJ fetching
 	// and CPU reads. Its render address mux retains the selected pair.
 	uint8_t render_pair = 0x9E;
+	// Mode 2 position inputs retain their last sampled values when
+	// the DMA run pin disables the OAM read strobe. The tile input
+	// shares the Y data path during an OBJ fetch.
+	uint8_t obj_y_data = 0xFF;
+	uint8_t obj_x_data = 0xFF;
 	bool release_read_latched = false;
 	uint8_t release_data[2] = { 0xFF, 0xFF };
 
@@ -2226,13 +2231,13 @@ static inline void ppu_advance_quiet_scan_blank(uint8_t clocks)
 	ppu_total_clocks += clocks;
 	// The scheduler has excluded DMA, serial and CPU observations
 	// inside this window. Sample each odd-dot OAM entry in order,
-	// using the original parser/data-latch path. Once ten entries
-	// have been selected the original parser is already gated off.
-	if (ppu_scanline_dot < ppu_quiet_scan_end && ppu_oam_buffer_count < 10)
+	// using the parser/data-latch path. The ten-entry limit gates
+	// selection, not the retained position bus.
+	if (ppu_scanline_dot < ppu_quiet_scan_end)
 	{
 		const unsigned end = ppu_scanline_dot + clocks;
 		for (ppu_scanline_dot |= 1;
-			 ppu_scanline_dot < end && ppu_oam_buffer_count < 10;
+			 ppu_scanline_dot < end;
 			 ppu_scanline_dot += 2)
 			ppu_oam_search_tick();
 		ppu_scanline_dot = end;
@@ -3655,46 +3660,46 @@ void extract_palette(uint16_t address, uint8_t* palette)
 void ppu_oam_search_tick()
 {
 	const uint16_t dot = ppu_scanline_dot;
-	if (dot % 2 == 0 ||
-		ppu_oam_buffer_count == 10)
+	if (dot % 2 == 0)
 		return;
 
-	// ACYL/BOGE disables the OAM parsing data latch when DMA owns
-	// OAM, but scan addresses continue to follow the odd-dot slots.
-	if (dma_ppu_owns_oam_bus())
+	// Mode 2 advances its address counter on the same odd-dot
+	// slots whether DMA owns OAM or not. DMA disables the data
+	// read strobe, not the comparison/selection of retained data.
+	const uint8_t attribute_data_index = (dot >> 1) * 4;
+	auto& bus = ppu_clocks.bus;
+	if (!dma_ppu_owns_oam_bus())
+	{
+		bus.obj_y_data = memory[OBJECT_ATTRIBUTE_ADDRESS + attribute_data_index];
+		bus.obj_x_data = memory[OBJECT_ATTRIBUTE_ADDRESS + attribute_data_index + 1];
+	}
+	else if (!cpu_data_clock_running() || cgb_vram_dma_running)
+	{
+		// Halted/stopped OAM DMA and simultaneous VRAM DMA have
+		// additional arbitration rules; retain the existing gate.
 		return;
-	const uint8_t* oam_sprite_data =
-		memory + OBJECT_ATTRIBUTE_ADDRESS;
+	}
+
+	// The ten-entry limit prevents further selection, but the
+	// position bus still samples each slot with no DMA conflict.
+	if (ppu_oam_buffer_count == 10)
+		return;
 
 	const uint8_t sprite_height =
 		(ppu_obj_size_pin.level() || cgb_obj_scan_large_dot == dot) ? 16 : 8;
-
-	// Mode 2 starts at dot zero and has one address slot on each odd
-	// dot, even when DMA gates the data latch. The ten-entry limit
-	// prevents further reads, so no independent address state is needed.
-	const uint8_t attribute_data_index =
-		(dot >> 1) * 4;
-
-	const object_attribute_data* sprite =
-		(object_attribute_data*)
-		(oam_sprite_data + attribute_data_index);
-
-
-	const int16_t pos_y = sprite->pos_y;
+	const int16_t pos_y = bus.obj_y_data;
 	const uint8_t ly = ppu_lcd_registers->ly + 16;
 
 	if (ly >= pos_y && ly < pos_y + sprite_height)
 	{
-
-		ppu_oam_buffer[ppu_oam_buffer_count].oam_id =
-			attribute_data_index;
-
+		auto& selected = ppu_oam_buffer[ppu_oam_buffer_count];
+		selected.oam_id = attribute_data_index;
 		// SAVE_SPRITE_X/Y retain the selected X and the four-bit
 		// line offset; later DMA writes to OAM cannot change them.
-		ppu_oam_buffer[ppu_oam_buffer_count].x = sprite->pos_x;
-		ppu_obj_x_candidates.add(ppu_oam_buffer[ppu_oam_buffer_count].x);
-		ppu_oam_buffer[ppu_oam_buffer_count].row = uint8_t(ly - pos_y) & 0x0F;
-		ppu_oam_buffer[ppu_oam_buffer_count].drawn = false;
+		selected.x = bus.obj_x_data;
+		ppu_obj_x_candidates.add(selected.x);
+		selected.row = uint8_t(ly - pos_y) & 0x0F;
+		selected.drawn = false;
 		ppu_oam_buffer_count++;
 	}
 }
@@ -4025,10 +4030,15 @@ static inline void ppu_fetcher_read_bg_plane(bool high_byte, bool held = false)
 static inline void ppu_fetcher_read_obj_attributes()
 {
 	const auto& selected = ppu_oam_buffer[ppu_oam_sprite_fetcher_index];
-	const object_attribute_data* sprite =
-		(object_attribute_data*)(memory + OBJECT_ATTRIBUTE_ADDRESS + selected.oam_id);
-	ppu_fetcher_tile_no = sprite->tile_id;
-	ppu_fetcher_sprite_flags = sprite->flags;
+	// The PPU's requested pair and the DMA-selected SRAM word
+	// are different signals. Preserve the former for the CPU
+	// release aperture, but sample tile/flags through the mux.
+	uint16_t pair = OBJECT_ATTRIBUTE_ADDRESS + selected.oam_id + 2;
+	if (dma_ppu_owns_oam_bus())
+		pair = dma_ppu_oam_word_address(pair);
+	ppu_fetcher_tile_no = memory[pair];
+	ppu_fetcher_sprite_flags = memory[pair + 1];
+	ppu_clocks.bus.obj_y_data = ppu_fetcher_tile_no;
 	ppu_clocks.bus.render_pair = selected.oam_id + 2;
 }
 

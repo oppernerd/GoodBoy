@@ -200,6 +200,17 @@ uint8_t dma_ppu_vram_read(uint16_t addr)
 	return memory[addr];
 }
 
+// During ordinary OAM DMA the physical OAM address mux selects the
+// DMA counter's aligned word for a mode-3 OBJ attribute fetch. Keep
+// the previous final-release and simultaneous VRAM-DMA policies.
+uint16_t dma_ppu_oam_word_address(uint16_t requested)
+{
+	if (!dma_ppu_owns_oam_bus() || dma_transfer_index >= dma_transfer_bytes ||
+		cgb_vram_dma_running)
+		return requested;
+	return uint16_t(0xFE00 + (dma_transfer_index & ~1u));
+}
+
 bool dma_cpu_bus_blocked(uint16_t addr)
 {
 	if (!dma_active) return false;
