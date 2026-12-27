@@ -1140,7 +1140,82 @@ The common CGB-C images have three raw mismatches, each eight pixels
 different: `scx_attrib_during_m3_spx2_ds`, `scx_during_m3_spx2` and
 `scx_during_m3_spx2_ds`. The uninitialized OBJ palette explains these
 cases (see below). CGB-D/E disagree with another 25 CGB-04C image
-expectations each; late-silicon captures are needed to classify them.
+expectations each because of the revision-specific SCY row sample
+(see the next subsection); finer double-speed comparisons still need
+late-silicon references.
+
+#### CGB-D/E SCY row sampling
+
+The 43 Gambatte SCY image ROMs (including the six in `scx3/`)
+have CGB-04C reference images; 24 also have DMG-08 images. In the
+runtime-fixed build, all 43 match on CGB-0/A/B/C; 18 match and 25
+differ on each of D/E. All 24 applicable DMG images match on each
+GoodBoy DMG model. Gambatte's generic CGB model matches all 43 early
+CGB images; it is not a D/E-specific reference. SameBoy 1.0.5
+matches GoodBoy D/E on 33/43 images each (21/25 of the differing
+images and 12/18 of the shared-image matches). The remaining
+differential observations are all double-speed cases.
+
+The test matrix was replayed at 1,123,584 guest dots after handoff:
+354 GoodBoy and 349 reference-emulator executions, using GoodBoy's
+documented skip-boot state and the supplied original boot firmware
+in the reference cores. Native CGB image comparisons use the existing
+Gambatte RGB555 conversion and quantization; GoodBoy/reference
+differential comparisons use unfiltered expanded RGB555 pixels.
+Gambatte DMG-B matches 22/24 of the DMG references; the two differing
+sprite-position cases still pass in GoodBoy. The DMG-08 images are
+shared references, not individual DMG-0/A/B/C hardware captures.
+
+The cause of the 50 shared-image mismatches is the existing
+`cgb_retains_map_y()` predicate in `src/ppu.cpp`. The PPU research
+in [Matt Currie's SCY documentation](https://github.com/mattcurrie/mealybug-tearoom-tests/blob/master/the-comprehensive-game-boy-ppu-documentation.md#scy-ff42)
+describes the CGB-D boundary: earlier revisions read SCY at the
+tile-map and both bitplane fetch stages, whereas D and newer
+retain the tile-map Y sample. SameBoy's `Core/display.c` implements
+the same revision distinction. Gambatte's generic CGB path
+re-samples Y in both bitplane readers.
+
+A diagnostic build changed only `cgb_retains_map_y()` to return
+false. This restored all 50 CGB-04C image matches without altering
+the 36 already-matching D/E frames or any of the 268 CGB-0/A/B/C
+and DMG frames, state/PCM fingerprints or raw frame buffers.
+However, it breaks the independently revision-labelled Mealybug
+`m3_scy_change` reference on late CGB:
+
+| Model / independent Mealybug reference | Current (different shade pixels) | Forced re-sampling |
+| --- | ---: | ---: |
+| CGB-C / CGB-C | 0 | 0 |
+| CGB-D / CGB-D | 0 | 6,217 |
+| CGB-E / CGB-D | 0 | 6,217 |
+| DMG-B / DMG | 0 | 0 |
+
+All four GoodBoy DMG models match the DMG-labelled image; SameBoy
+and Gambatte both match the CGB-C image, and SameBoy D/E match the
+CGB-D image. GoodBoy CGB-0/A/B/C also match the separately supplied
+CGB-C `m3_scy_change2` image. These comparisons use 3,000,000 guest
+dots and normalized 2-bit shades for the compatibility-mode ROMs,
+not a modified screenshot. No distinct CGB-E image or physical
+hardware measurement was available for this investigation.
+
+Four of the original 25 mismatching ROMs still differ from SameBoy
+D/E (`scy_during_m3_spx08_ds_4`, `spx09_ds_1`, `spx09_ds_2`,
+and `spx09_ds_4` in the same family). A separate diagnostic sweep
+varied only the double-speed SCY write-to-adder aperture at 0–4
+master ticks. The current two-tick setting agrees with Gambatte
+on all 15 double-speed CGB-C ROMs; three ticks behaves identically.
+Four ticks instead agrees with SameBoy in 11/15 D/E cases (up from
+5/15), including all four listed ROMs and two of the controls,
+but changes CGB-C from 15/15 to 7/15 Gambatte matches. The four
+remaining SameBoy differences are non-sprite double-speed cases.
+This isolates an effective one-dot timing difference in six
+sprite-position tests, not proof of a later-silicon write-aperture
+change. The only supplied images for these tests are CGB-04C.
+
+The shared-reference disagreements are explained by the retained
+Y sample; they are not 50 demonstrated GoodBoy defects. The fine
+double-speed comparisons remain open pending D/E-labelled
+measurements. Retain the current hardware-model paths and raw
+scores. No emulator code change or test-specific override is made.
 
 #### Native CGB OBJ palette power-up
 
@@ -1833,10 +1908,12 @@ retained.
 
 - **Native RGB images:** the three common OBJ-palette-dependent
   failures are explained by the boot experiments above. The other
-  25 CGB-D/E image differences per model require corresponding
-  hardware references; the CGB-D Acid Hell mismatch is separately
-  reproduced by the model-specific SameBoy comparison. No image
-  post-processing is used to turn these into passes.
+  25 CGB-D/E image differences per model are caused by the documented
+  [late-CGB SCY row sample](#cgb-de-scy-row-sampling); the finer
+  double-speed timing differences still require matching silicon
+  references. The CGB-D Acid Hell mismatch is separately reproduced
+  by the model-specific SameBoy comparison. No image post-processing
+  is used to turn these into passes.
 - **SameSuite:** explicit revision suffixes are filtered only in
   the separate reported row. Generic PCM, envelope, sweep and
   volume tests can still encode revision-dependent behavior. Early
