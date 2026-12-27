@@ -5,6 +5,6 @@
 // The RTC remains the sole owner of the counters.
 struct rtc_calendar
 {
-    uint16_t minutes;
-    uint16_t days;
+	uint16_t minutes;
+	uint16_t days;
 };

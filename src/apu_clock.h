@@ -65,7 +65,7 @@ namespace apu_clock_detail
 	void apu_tick_cgb_noise();
 	extern uint8_t cgb_noise_countdown;
 	void apu_tick_raw_sample();
-    void apu_tick_cgb_raw_sample();
+	void apu_tick_cgb_raw_sample();
 	inline void apu_advance_raw_quiet(unsigned samples)
 	{
 		apu_raw_quiet_samples -= uint8_t(samples);
@@ -144,9 +144,9 @@ inline void apu_clock_tick_model()
 			apu_tick_channels<Cgb>(false);
 		}
 		else if constexpr (Cgb)
-            apu_tick_cgb_control_transition(uint16_t((timer_internal_sysclk & cgb_clock.apu_div_mask() ? 0x1000 : 0) | 1));
+			apu_tick_cgb_control_transition(uint16_t((timer_internal_sysclk & cgb_clock.apu_div_mask() ? 0x1000 : 0) | 1));
 		else
-            apu_tick_control_transition(uint16_t((timer_internal_sysclk & cgb_clock.apu_div_mask() ? 0x1000 : 0) | 1));
+			apu_tick_control_transition(uint16_t((timer_internal_sysclk & cgb_clock.apu_div_mask() ? 0x1000 : 0) | 1));
 	}
 
 	if (++apu_sample_clock == 4)
@@ -157,9 +157,9 @@ inline void apu_clock_tick_model()
 			apu_advance_raw_quiet(1);
 		}
 		else if constexpr (Cgb)
-            apu_tick_cgb_raw_sample();
-        else
-            apu_tick_raw_sample();
+			apu_tick_cgb_raw_sample();
+		else
+			apu_tick_raw_sample();
 	}
 }
 
@@ -168,34 +168,34 @@ inline void apu_cgb_clock_tick() { apu_clock_tick_model<true>(); }
 
 namespace apu_clock_detail
 {
-    // At double speed the CPU normally offers only one or two APU dots.
-    // Retain a local certificate across CPU windows instead of advancing
-    // every oscillator coordinate separately at each visit. The low byte
-    // is the remaining certified dots, the high byte is consumed dots
-    // not yet materialized. Their sum never exceeds 255.
-    extern uint16_t cgb_quiet_credit;
-    void apu_cgb_double_clock_live();
+	// At double speed the CPU normally offers only one or two APU dots.
+	// Retain a local certificate across CPU windows instead of advancing
+	// every oscillator coordinate separately at each visit. The low byte
+	// is the remaining certified dots, the high byte is consumed dots
+	// not yet materialized. Their sum never exceeds 255.
+	extern uint16_t cgb_quiet_credit;
+	void apu_cgb_double_clock_live();
 
-    // Called before any input edge or external APU observation. This
-    // coordinate counts completed APU dots, not CPU or master edges:
-    // a DIV notification can arrive before the current dot's APU phase.
-    void apu_cgb_materialize_quiet();
-    inline void apu_cgb_flush_quiet()
-    {
-        if (cgb_quiet_credit) apu_cgb_materialize_quiet();
-    }
+	// Called before any input edge or external APU observation. This
+	// coordinate counts completed APU dots, not CPU or master edges:
+	// a DIV notification can arrive before the current dot's APU phase.
+	void apu_cgb_materialize_quiet();
+	inline void apu_cgb_flush_quiet()
+	{
+		if (cgb_quiet_credit) apu_cgb_materialize_quiet();
+	}
 }
 
 inline void apu_cgb_double_clock_tick()
 {
-    using namespace apu_clock_detail;
+	using namespace apu_clock_detail;
 #if CORE_TIMING_DEBUG
-    apu_cgb_clock_tick();
+	apu_cgb_clock_tick();
 #else
-    if (uint8_t(cgb_quiet_credit))
-        cgb_quiet_credit += 0xff; // one dot: remaining--, consumed++
-    else
-        apu_cgb_double_clock_live();
+	if (uint8_t(cgb_quiet_credit))
+		cgb_quiet_credit += 0xff; // one dot: remaining--, consumed++
+	else
+		apu_cgb_double_clock_live();
 #endif
 }
 
@@ -204,14 +204,14 @@ inline void apu_cgb_double_clock_tick()
 // next terminal edge using its original absolute clock coordinates.
 inline uint8_t apu_cgb_double_quiet_prefix(uint8_t dots)
 {
-    using namespace apu_clock_detail;
+	using namespace apu_clock_detail;
 #if CORE_TIMING_DEBUG
-    return 0;
+	return 0;
 #else
-    const uint8_t credit = uint8_t(cgb_quiet_credit);
-    const uint8_t span = credit < dots ? credit : dots;
-    cgb_quiet_credit += uint16_t(span) * 0xff;
-    return span;
+	const uint8_t credit = uint8_t(cgb_quiet_credit);
+	const uint8_t span = credit < dots ? credit : dots;
+	cgb_quiet_credit += uint16_t(span) * 0xff;
+	return span;
 #endif
 }
 
@@ -232,18 +232,18 @@ inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 	if (APU_POWER_STATUS)
 	{
 		if (!apu_control_quiet.armed()) return 0;
-        if constexpr (Cgb)
-        {
-            // The CGB prescaler counts dots, not CPU edges. Its terminal
-            // reload observes the absolute dot coordinate and may change LFSR.
-            if (APU_STATUS_NOISE && cgb_noise_countdown)
-            {
-                if (cgb_noise_countdown <= 2) return 0;
-                if (span >= cgb_noise_countdown) span = cgb_noise_countdown - 1;
-            }
-        }
-        else
-        {
+		if constexpr (Cgb)
+		{
+			// The CGB prescaler counts dots, not CPU edges. Its terminal
+			// reload observes the absolute dot coordinate and may change LFSR.
+			if (APU_STATUS_NOISE && cgb_noise_countdown)
+			{
+				if (cgb_noise_countdown <= 2) return 0;
+				if (span >= cgb_noise_countdown) span = cgb_noise_countdown - 1;
+			}
+		}
+		else
+		{
 		// Duplicate the eight-bit mask to include a wrapped phase.
 		const unsigned live = (unsigned(noise_live_phases) |
 			(unsigned(noise_live_phases) << 8)) >> (apu_phase + 1);
@@ -254,7 +254,7 @@ inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 			if (span > quiet) span = quiet;
 		}
 
-        }
+		}
 		if (wave_counter_quiet)
 		{
 			if (wave_freq_counter <= 2) return 0;
@@ -264,9 +264,9 @@ inline uint8_t apu_try_advance_quiet_clocks(uint8_t clocks)
 		else if (wave_clock_pending)
 			return 0;
 
-        if constexpr (Cgb)
-            if (APU_STATUS_NOISE && cgb_noise_countdown)
-                cgb_noise_countdown -= span;
+		if constexpr (Cgb)
+			if (APU_STATUS_NOISE && cgb_noise_countdown)
+				cgb_noise_countdown -= span;
 		apu_phase = (apu_phase + span) & 7;
 	}
 

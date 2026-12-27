@@ -267,25 +267,25 @@ void cart_print_info()
 
 bool cart_load(const char* filename, hardware_request request, compatibility_request compatibility)
 {
-    if (!valid_hardware_request(request, compatibility))
-    {
-        std::fprintf(stderr, "Compatibility override requires CGB hardware; omit the explicit DMG model.\n");
-        return false;
-    }
+	if (!valid_hardware_request(request, compatibility))
+	{
+		std::fprintf(stderr, "Compatibility override requires CGB hardware; omit the explicit DMG model.\n");
+		return false;
+	}
 	if (filename == nullptr || !*filename)
 		return false;
 
 	// SDL passes UTF-8 paths, including on Windows. Do not truncate paths.
 	std::filesystem::path rom_path;
-    try
-    {
-        rom_path = host_path_from_utf8(filename);
-    }
-    catch (const std::filesystem::filesystem_error& error)
-    {
-        std::fprintf(stderr, "Invalid ROM path: %s (%s)\n", filename, error.what());
-        return false;
-    }
+	try
+	{
+		rom_path = host_path_from_utf8(filename);
+	}
+	catch (const std::filesystem::filesystem_error& error)
+	{
+		std::fprintf(stderr, "Invalid ROM path: %s (%s)\n", filename, error.what());
+		return false;
+	}
 	std::error_code ec;
 	rom_path = std::filesystem::absolute(rom_path, ec);
 	if (ec) { std::fprintf(stderr, "Invalid ROM path: %s\n", filename); return false; }
@@ -426,10 +426,10 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 
 	current_rom = std::move(rom_path);
 
-    // Resolve only after the ROM has been successfully read and validated.
-    current_hardware_model = resolve_hardware(request, cartridge_header->cgb_flag, compatibility);
-    current_compatibility_request = compatibility;
-    cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
+	// Resolve only after the ROM has been successfully read and validated.
+	current_hardware_model = resolve_hardware(request, cartridge_header->cgb_flag, compatibility);
+	current_compatibility_request = compatibility;
+	cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
 
 	// MBC30 shares MBC3 header types but exposes an eighth ROM-bank bit
 	// and a third RAM-bank bit. Infer its wiring once from the capacity.
@@ -466,9 +466,9 @@ void cart_close()
 	huc1_reset();
 	memory_bus_reset_rumble();
 	current_rom.clear();
-    current_hardware_model = default_dmg_model;
-    current_compatibility_request = compatibility_request::automatic;
-    cgb_clock.reset(false);
+	current_hardware_model = default_dmg_model;
+	current_compatibility_request = compatibility_request::automatic;
+	cgb_clock.reset(false);
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
 	mbc7_detach();

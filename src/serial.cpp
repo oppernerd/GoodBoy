@@ -28,145 +28,145 @@ static void* serial_control_context = nullptr;
 
 void serial_init()
 {
-    serial_transfer_active = false;
-    serial_cgb_period = cgb_clock.native_mode && (memory[serial_sc] & 2) ? 8 : 256;
-    serial_bits_remaining = serial_byte_bits;
-    // Reconstruct the post-boot serial clock latch.
-    serial_clock.sample(true);
-    serial_exchange = nullptr;
-    serial_exchange_context = nullptr;
-    serial_console_output = true;
-    serial_control = nullptr;
-    serial_control_context = nullptr;
+	serial_transfer_active = false;
+	serial_cgb_period = cgb_clock.native_mode && (memory[serial_sc] & 2) ? 8 : 256;
+	serial_bits_remaining = serial_byte_bits;
+	// Reconstruct the post-boot serial clock latch.
+	serial_clock.sample(true);
+	serial_exchange = nullptr;
+	serial_exchange_context = nullptr;
+	serial_console_output = true;
+	serial_control = nullptr;
+	serial_control_context = nullptr;
 }
 
 void serial_set_exchange_callback(serial_exchange_bit_callback callback,
-    void* context)
+	void* context)
 {
-    serial_exchange = callback;
-    serial_exchange_context = callback ? context : nullptr;
+	serial_exchange = callback;
+	serial_exchange_context = callback ? context : nullptr;
 }
 
 void serial_set_control_callback(serial_control_callback callback, void* context)
 {
-    serial_control = callback;
-    serial_control_context = callback ? context : nullptr;
+	serial_control = callback;
+	serial_control_context = callback ? context : nullptr;
 }
 
 bool serial_get_external_byte(uint8_t* outgoing)
 {
-    if (!serial_transfer_active || (memory[serial_sc] & 1) || serial_bits_remaining != serial_byte_bits)
-        return false;
-    if (outgoing)
-        *outgoing = memory[serial_sb];
-    return true;
+	if (!serial_transfer_active || (memory[serial_sc] & 1) || serial_bits_remaining != serial_byte_bits)
+		return false;
+	if (outgoing)
+		*outgoing = memory[serial_sb];
+	return true;
 }
 
 void serial_set_console_output(bool enabled)
 {
-    serial_console_output = enabled;
+	serial_console_output = enabled;
 }
 
 static void serial_shift_bit(bool incoming);
 
 static void serial_internal_falling_edge()
 {
-    if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
-        return;
+	if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
+		return;
 
-    const bool outgoing = (memory[serial_sb] & 0x80) != 0;
-    // A disconnected receiver reads high, as in the original code.
-    const bool incoming = serial_exchange ?
-        serial_exchange(outgoing, serial_exchange_context) : true;
+	const bool outgoing = (memory[serial_sb] & 0x80) != 0;
+	// A disconnected receiver reads high, as in the original code.
+	const bool incoming = serial_exchange ?
+		serial_exchange(outgoing, serial_exchange_context) : true;
 
-    serial_shift_bit(incoming);
+	serial_shift_bit(incoming);
 }
 
 void serial_on_sc_write(uint8_t value)
 {
-    // Reset the bit counter, then force the serial clock latch low.
-    // If it was high, the falling edge sees the OLD SC/transfer state.
-    // This can shift one bit of an active internal transfer before the
-    // new SC value is stored. DIV itself continues running.
-    serial_bits_remaining = serial_byte_bits;
-    if (serial_clock.sample_falling(false))
-        serial_internal_falling_edge();
+	// Reset the bit counter, then force the serial clock latch low.
+	// If it was high, the falling edge sees the OLD SC/transfer state.
+	// This can shift one bit of an active internal transfer before the
+	// new SC value is stored. DIV itself continues running.
+	serial_bits_remaining = serial_byte_bits;
+	if (serial_clock.sample_falling(false))
+		serial_internal_falling_edge();
 
-    memory[serial_sc] = value | (cgb_clock.native_mode ? 0x7C : 0x7E);
-    serial_cgb_period = cgb_clock.native_mode && (value & 2) ? 8 : 256;
-    serial_transfer_active = (value & 0x80) != 0;
+	memory[serial_sc] = value | (cgb_clock.native_mode ? 0x7C : 0x7E);
+	serial_cgb_period = cgb_clock.native_mode && (value & 2) ? 8 : 256;
+	serial_transfer_active = (value & 0x80) != 0;
 
-    // Preserve the existing debug convention: print the initially written
-    // byte only for an internally clocked transfer, not for each bit.
-    if (serial_transfer_active && (value & 0x01) && serial_console_output)
-        printf("%c", (char)memory[serial_sb]);
+	// Preserve the existing debug convention: print the initially written
+	// byte only for an internally clocked transfer, not for each bit.
+	if (serial_transfer_active && (value & 0x01) && serial_console_output)
+		printf("%c", (char)memory[serial_sb]);
 
-    if (serial_control)
-        serial_control(memory[serial_sc], memory[serial_sb], serial_control_context);
+	if (serial_control)
+		serial_control(memory[serial_sc], memory[serial_sb], serial_control_context);
 }
 
 // Both clock modes share the same shift, completion and IRQ path.
 static void serial_shift_bit(bool incoming)
 {
-    memory[serial_sb] = static_cast<uint8_t>(
-        (memory[serial_sb] << 1) | (incoming ? 1 : 0));
+	memory[serial_sb] = static_cast<uint8_t>(
+		(memory[serial_sb] << 1) | (incoming ? 1 : 0));
 
-    if (clock_countdown_edge(serial_bits_remaining))
-    {
-        serial_transfer_active = false;
-        memory[serial_sc] &= 0x7F;
-        interrupt_raise_flag(INTERRUPT_FLAG_SERIAL);
-    }
+	if (clock_countdown_edge(serial_bits_remaining))
+	{
+		serial_transfer_active = false;
+		memory[serial_sc] &= 0x7F;
+		interrupt_raise_flag(INTERRUPT_FLAG_SERIAL);
+	}
 }
 
 bool serial_external_clock_pulse(bool incoming, bool* outgoing)
 {
-    if (!serial_transfer_active || (memory[serial_sc] & 0x01))
-        return false;
+	if (!serial_transfer_active || (memory[serial_sc] & 0x01))
+		return false;
 
-    if (outgoing)
-        *outgoing = (memory[serial_sb] & 0x80) != 0;
+	if (outgoing)
+		*outgoing = (memory[serial_sb] & 0x80) != 0;
 
-    serial_shift_bit(incoming);
-    return true;
+	serial_shift_bit(incoming);
+	return true;
 }
 
 // Read-only scheduling hint; never changes the hardware divider.
 uint16_t serial_clocks_until_internal_edge()
 {
-    if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
-        return 0;
-    const unsigned period = serial_cgb_period;
-    return period - (timer_internal_sysclk & (period - 1)) + (serial_clock.level() ? 0 : period);
+	if (!serial_transfer_active || !(memory[serial_sc] & 0x01))
+		return 0;
+	const unsigned period = serial_cgb_period;
+	return period - (timer_internal_sysclk & (period - 1)) + (serial_clock.level() ? 0 : period);
 }
 
 static void serial_toggle_clock()
 {
-    if (serial_clock.sample_falling(!serial_clock.level()))
-        serial_internal_falling_edge();
+	if (serial_clock.sample_falling(!serial_clock.level()))
+		serial_internal_falling_edge();
 }
 
 static void serial_on_div_change(uint16_t previous, uint16_t current)
 {
-    // DIV writes (including STOP) can also produce this falling edge.
-    const unsigned tap = serial_cgb_period >> 1;
-    if (clock_falling_edge(previous & tap, current & tap))
-        serial_toggle_clock();
+	// DIV writes (including STOP) can also produce this falling edge.
+	const unsigned tap = serial_cgb_period >> 1;
+	if (clock_falling_edge(previous & tap, current & tap))
+		serial_toggle_clock();
 }
 
 void serial_advance_clocks()
 {
-    // On an ordinary divider increment the bit-7 falling edge is
-    // exactly the low-byte wrap. Preserve the free-running serial
-    // latch even with no active transfer or with external clock selected.
-    if (timer_internal_sysclk & (serial_cgb_period - 1))
-        return;
+	// On an ordinary divider increment the bit-7 falling edge is
+	// exactly the low-byte wrap. Preserve the free-running serial
+	// latch even with no active transfer or with external clock selected.
+	if (timer_internal_sysclk & (serial_cgb_period - 1))
+		return;
 
-    serial_toggle_clock();
+	serial_toggle_clock();
 }
 
 void serial_on_div_reset(uint16_t previous)
 {
-    // Handle a CPU DIV write immediately, not at the next ordinary T-clock.
-    serial_on_div_change(previous, timer_internal_sysclk);
+	// Handle a CPU DIV write immediately, not at the next ordinary T-clock.
+	serial_on_div_change(previous, timer_internal_sysclk);
 }

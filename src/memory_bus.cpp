@@ -38,27 +38,27 @@ static std::atomic<uint64_t> rumble_published{0};
 
 memory_bus_rumble_sample memory_bus_rumble_snapshot()
 {
-    const uint64_t sample = rumble_published.load(std::memory_order_relaxed);
-    return {static_cast<uint32_t>(sample >> 32), static_cast<uint32_t>(sample)};
+	const uint64_t sample = rumble_published.load(std::memory_order_relaxed);
+	return {static_cast<uint32_t>(sample >> 32), static_cast<uint32_t>(sample)};
 }
 
 void memory_bus_reset_rumble()
 {
-    rumble_frame_clock = nullptr;
-    rumble_active = false;
-    rumble_cursor = 0;
-    rumble_on_clocks = 0;
-    rumble_frames = 0;
-    rumble_published.store(0, std::memory_order_relaxed);
+	rumble_frame_clock = nullptr;
+	rumble_active = false;
+	rumble_cursor = 0;
+	rumble_on_clocks = 0;
+	rumble_frames = 0;
+	rumble_published.store(0, std::memory_order_relaxed);
 }
 
 static void memory_bus_rumble_set(bool active)
 {
-    if (!rumble_frame_clock || rumble_active == active) return;
-    const uint32_t now = *rumble_frame_clock;
-    if (rumble_active) rumble_on_clocks += now - rumble_cursor;
-    rumble_cursor = now;
-    rumble_active = active;
+	if (!rumble_frame_clock || rumble_active == active) return;
+	const uint32_t now = *rumble_frame_clock;
+	if (rumble_active) rumble_on_clocks += now - rumble_cursor;
+	rumble_cursor = now;
+	rumble_active = active;
 }
 
 // Called at the existing frame boundary. Only settle the completed
@@ -66,12 +66,12 @@ static void memory_bus_rumble_set(bool active)
 // accounted for by its first transition or boundary.
 void memory_bus_rumble_frame_boundary(uint32_t frame_clocks)
 {
-    if (!rumble_frame_clock) return;
-    if (rumble_active) rumble_on_clocks += frame_clocks - rumble_cursor;
-    rumble_cursor = 0;
-    ++rumble_frames;
-    rumble_published.store((uint64_t(rumble_frames) << 32) | rumble_on_clocks,
-        std::memory_order_relaxed);
+	if (!rumble_frame_clock) return;
+	if (rumble_active) rumble_on_clocks += frame_clocks - rumble_cursor;
+	rumble_cursor = 0;
+	++rumble_frames;
+	rumble_published.store((uint64_t(rumble_frames) << 32) | rumble_on_clocks,
+		std::memory_order_relaxed);
 }
 
 uint16_t rom_bank_number = 1;
@@ -96,41 +96,41 @@ static memory_bus_ir_output_callback infrared_output_callback = nullptr;
 
 void memory_bus_reset_infrared()
 {
-    const bool led_was_on = (memory[0xFF56] & 1) != 0;
-    infrared_receiver.reset();
-    memory[0xFF56] = 0;
-    if (led_was_on && infrared_output_callback)
-        infrared_output_callback(false, cgb_clock.master_ticks);
+	const bool led_was_on = (memory[0xFF56] & 1) != 0;
+	infrared_receiver.reset();
+	memory[0xFF56] = 0;
+	if (led_was_on && infrared_output_callback)
+		infrared_output_callback(false, cgb_clock.master_ticks);
 }
 
 void memory_bus_set_infrared_input(bool light)
 {
-    if (cgb_clock.native_mode)
-        infrared_receiver.set_input(cgb_clock.master_ticks, memory[0xFF56], light);
+	if (cgb_clock.native_mode)
+		infrared_receiver.set_input(cgb_clock.master_ticks, memory[0xFF56], light);
 }
 
 bool memory_bus_infrared_led()
 {
-    return cgb_clock.native_mode && (memory[0xFF56] & 1);
+	return cgb_clock.native_mode && (memory[0xFF56] & 1);
 }
 
 void memory_bus_set_infrared_output_callback(memory_bus_ir_output_callback callback)
 {
-    infrared_output_callback = callback;
+	infrared_output_callback = callback;
 }
 
 
 void memory_bus_write_vram_dma(uint16_t addr, uint8_t value)
 {
-    // Dedicated DMA write port, not the CPU's mode-3 access gate.
-    cpu_vram_window[addr & 0x1FFF] = value;
+	// Dedicated DMA write port, not the CPU's mode-3 access gate.
+	cpu_vram_window[addr & 0x1FFF] = value;
 }
 
 void memory_bus_init_vram()
 {
-    memset(cgb_vram_bank1, 0, sizeof(cgb_vram_bank1));
-    cgb_vbk = 0;
-    cpu_vram_window = memory + 0x8000;
+	memset(cgb_vram_bank1, 0, sizeof(cgb_vram_bank1));
+	cgb_vbk = 0;
+	cpu_vram_window = memory + 0x8000;
 }
 uint8_t eram[ERAM_SIZE] = { 0x00 };
 extern size_t cartridge_ram_size;
@@ -139,71 +139,71 @@ uint32_t sram_write_count[8] = {};
 // Derived ROM address decoder outputs, not additional MBC register state.
 // A null window is undriven. The cartridge buffer has a stable address.
 static const uint8_t* rom_windows[2] = {
-    cartridge_data, cartridge_data + 0x4000
+	cartridge_data, cartridge_data + 0x4000
 };
 
 static void memory_bus_refresh_rom_mapping()
 {
-    const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
-    // Preserve unbanked and unsupported-controller mappings even when
-    // no cartridge is loaded, just like the original decoder.
-    rom_windows[0] = cartridge_data;
-    rom_windows[1] = type == CART_TYPE::NO_MBC
-        ? cartridge_data + 0x4000 : nullptr;
+	const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
+	// Preserve unbanked and unsupported-controller mappings even when
+	// no cartridge is loaded, just like the original decoder.
+	rom_windows[0] = cartridge_data;
+	rom_windows[1] = type == CART_TYPE::NO_MBC
+		? cartridge_data + 0x4000 : nullptr;
 
-    if (type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
-        type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::MBC7 &&
-        type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3)
-        return;
+	if (type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
+		type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::MBC7 &&
+		type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3)
+		return;
 
-    const uint16_t num_banks = cart_get_rom_bank_count();
-    if (!num_banks)
-    {
-        rom_windows[0] = nullptr;
-        return;
-    }
+	const uint16_t num_banks = cart_get_rom_bank_count();
+	if (!num_banks)
+	{
+		rom_windows[0] = nullptr;
+		return;
+	}
 
-    uint16_t lower = 0;
-    uint16_t upper = rom_bank_number;
-    if (type == CART_TYPE::MBC1)
-        mbc1_rom_banks(lower, upper);
-    else if (type == CART_TYPE::MBC7)
-        upper = mbc7_rom_bank();
-    else if (type == CART_TYPE::HUC1)
-        upper = huc1_rom_bank;
-    else if (type == CART_TYPE::HUC3)
-        upper = huc3_rom_bank();
-    rom_windows[0] = cartridge_data + 0x4000u * (lower % num_banks);
-    rom_windows[1] = cartridge_data + 0x4000u * (upper % num_banks);
+	uint16_t lower = 0;
+	uint16_t upper = rom_bank_number;
+	if (type == CART_TYPE::MBC1)
+		mbc1_rom_banks(lower, upper);
+	else if (type == CART_TYPE::MBC7)
+		upper = mbc7_rom_bank();
+	else if (type == CART_TYPE::HUC1)
+		upper = huc1_rom_bank;
+	else if (type == CART_TYPE::HUC3)
+		upper = huc3_rom_bank();
+	rom_windows[0] = cartridge_data + 0x4000u * (lower % num_banks);
+	rom_windows[1] = cartridge_data + 0x4000u * (upper % num_banks);
 }
 
 void memory_bus_init_wram()
 {
-    memory_bus_reset_rumble();
-    // The CGB post-boot SVBK readback is F8; zero maps to bank one.
-    cgb_svbk = 0;
-    wram_windows[1] = memory + 0xD000;
-    // Deterministic cold RAM, not an assertion about CGB power-on contents.
-    for (auto& bank : cgb_wram_extra)
-        for (unsigned offset = 0; offset < sizeof bank; ++offset)
-            bank[offset] = (offset & 0x100) ? 0x00 : 0xFF;
+	memory_bus_reset_rumble();
+	// The CGB post-boot SVBK readback is F8; zero maps to bank one.
+	cgb_svbk = 0;
+	wram_windows[1] = memory + 0xD000;
+	// Deterministic cold RAM, not an assertion about CGB power-on contents.
+	for (auto& bank : cgb_wram_extra)
+		for (unsigned offset = 0; offset < sizeof bank; ++offset)
+			bank[offset] = (offset & 0x100) ? 0x00 : 0xFF;
 	// Deterministic DMG cold-power WRAM profile. Real SRAM power-on
 	// bits vary by chip; this represents the observed A8 polarity
 	// bias rather than assuming RAM was cleared by the boot ROM.
 	for (uint16_t offset = 0; offset < 0x2000; ++offset)
 		memory[0xC000 + offset] = (offset & 0x0100) ? 0x00 : 0xFF;
 
-    if (hardware_is_cgb())
-        cgb_boot_ram(cgb_wram_extra[0], memory + 0xFF80,
-            cgb_boot_profile_for(*cartridge_header), current_hardware_model,
-            hardware_native_cgb(cartridge_header->cgb_flag));
-    else
-        dmg_boot_stack(memory + 0xFF80, current_hardware_model);
+	if (hardware_is_cgb())
+		cgb_boot_ram(cgb_wram_extra[0], memory + 0xFF80,
+			cgb_boot_profile_for(*cartridge_header), current_hardware_model,
+			hardware_native_cgb(cartridge_header->cgb_flag));
+	else
+		dmg_boot_stack(memory + 0xFF80, current_hardware_model);
 }
 
 const uint8_t* memory_bus_boot_compat_palettes()
 {
-    return cgb_boot_selected_palette(cgb_wram_extra[0]);
+	return cgb_boot_selected_palette(cgb_wram_extra[0]);
 }
 
 // Physical CGB revisions have different auxiliary OAM row decoders.
@@ -212,16 +212,16 @@ const uint8_t* memory_bus_boot_compat_palettes()
 // CGB-E has no writable auxiliary cell; its address nibble is read back.
 static inline uint16_t cgb_aux_oam_address(uint16_t addr)
 {
-    if (current_hardware_model == hardware_model::cgb_d)
-        return addr >= 0xFEC0 ? uint16_t(addr | 0x0030) : addr;
-    return uint16_t(addr & 0xFFE7); // CGB-0/A/B/C
+	if (current_hardware_model == hardware_model::cgb_d)
+		return addr >= 0xFEC0 ? uint16_t(addr | 0x0030) : addr;
+	return uint16_t(addr & 0xFFE7); // CGB-0/A/B/C
 }
 
 static inline uint8_t cgb_aux_oam_read(uint16_t addr)
 {
-    if (current_hardware_model == hardware_model::cgb_e)
-        return uint8_t((addr & 0xF0) | ((addr & 0xF0) >> 4));
-    return memory[cgb_aux_oam_address(addr)];
+	if (current_hardware_model == hardware_model::cgb_e)
+		return uint8_t((addr & 0xF0) | ((addr & 0xF0) >> 4));
+	return memory[cgb_aux_oam_address(addr)];
 }
 
 // In addition to ordinary OAM writes, the HDMA overlap can select
@@ -229,10 +229,10 @@ static inline uint8_t cgb_aux_oam_read(uint16_t addr)
 // SRAM write, not a CPU access (the caller owns the write strobe).
 void memory_bus_write_cgb_oam(uint16_t addr, uint8_t value)
 {
-    if (addr < 0xFEA0)
-        memory[addr] = value;
-    else if (current_hardware_model != hardware_model::cgb_e)
-        memory[cgb_aux_oam_address(addr)] = value;
+	if (addr < 0xFEA0)
+		memory[addr] = value;
+	else if (current_hardware_model != hardware_model::cgb_e)
+		memory[cgb_aux_oam_address(addr)] = value;
 }
 
 static inline bool memory_bus_oam_blocked()
@@ -244,10 +244,10 @@ static inline bool memory_bus_oam_blocked()
 
 bool memory_bus_bind_rumble_clock(const uint32_t& counter)
 {
-    if (!mbc5_has_rumble()) return false;
-    rumble_frame_clock = &counter;
-    rumble_cursor = counter;
-    return true;
+	if (!mbc5_has_rumble()) return false;
+	rumble_frame_clock = &counter;
+	rumble_cursor = counter;
+	return true;
 }
 
 
@@ -255,141 +255,141 @@ bool memory_bus_bind_rumble_clock(const uint32_t& counter)
 // MBC2 drives only four data bits; force_high describes its open high bits.
 struct eram_window_mapping
 {
-    uint8_t* base = nullptr;
-    uint32_t* write_counter = nullptr;
-    uint16_t mask = 0x1FFF;
-    uint16_t limit = 0;
-    uint16_t write_limit = 0;
-    uint8_t force_high = 0;
-    // 0: memory/undriven, 08-0C: RTC, FD: HuC3, FE: HuC1 IR, FF: MBC7.
-    uint8_t device_register = 0;
+	uint8_t* base = nullptr;
+	uint32_t* write_counter = nullptr;
+	uint16_t mask = 0x1FFF;
+	uint16_t limit = 0;
+	uint16_t write_limit = 0;
+	uint8_t force_high = 0;
+	// 0: memory/undriven, 08-0C: RTC, FD: HuC3, FE: HuC1 IR, FF: MBC7.
+	uint8_t device_register = 0;
 };
 static eram_window_mapping eram_window;
 
 static void memory_bus_refresh_eram_mapping()
 {
-    eram_window = {};
-    const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
+	eram_window = {};
+	const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
 
-    // MBC7 has a peripheral register window rather than byte-addressed RAM.
-    if (type == CART_TYPE::MBC7)
-    {
-        if (mbc7_registers_enabled()) eram_window.device_register = mbc7_register_window;
-        return;
-    }
+	// MBC7 has a peripheral register window rather than byte-addressed RAM.
+	if (type == CART_TYPE::MBC7)
+	{
+		if (mbc7_registers_enabled()) eram_window.device_register = mbc7_register_window;
+		return;
+	}
 
-    if (type == CART_TYPE::HUC1 && huc1_ir_selected)
-    {
-        eram_window.device_register = huc1_ir_window;
-        return;
-    }
+	if (type == CART_TYPE::HUC1 && huc1_ir_selected)
+	{
+		eram_window.device_register = huc1_ir_window;
+		return;
+	}
 
-    if (type == CART_TYPE::HUC3 && huc3_mode() != 0 && huc3_mode() != 0x0A)
-    {
-        if (huc3_mode() >= 0x0B && huc3_mode() <= 0x0E)
-            eram_window.device_register = huc3_register_window;
-        return;
-    }
+	if (type == CART_TYPE::HUC3 && huc3_mode() != 0 && huc3_mode() != 0x0A)
+	{
+		if (huc3_mode() >= 0x0B && huc3_mode() <= 0x0E)
+			eram_window.device_register = huc3_register_window;
+		return;
+	}
 
-    // RTC selection precedes physical RAM size/availability. It can exist
-    // even on cartridges with no external RAM. Never cache RTC data.
-    if (mbc3_rtc_selected())
-    {
-        if (ram_enabled)
-            eram_window.device_register = static_cast<uint8_t>(ram_bank_number);
-        return;
-    }
+	// RTC selection precedes physical RAM size/availability. It can exist
+	// even on cartridges with no external RAM. Never cache RTC data.
+	if (mbc3_rtc_selected())
+	{
+		if (ram_enabled)
+			eram_window.device_register = static_cast<uint8_t>(ram_bank_number);
+		return;
+	}
 
-    // MBC2 has its own 512 four-bit cells independently of the RAM header.
-    if (type == CART_TYPE::MBC2)
-    {
-        if (ram_enabled)
-        {
-            eram_window.base = eram;
-            eram_window.mask = mbc2_ram_mask;
-            eram_window.limit = eram_window.write_limit = mbc2_ram_size;
-            eram_window.force_high = mbc2_force_high;
-        }
-        return;
-    }
+	// MBC2 has its own 512 four-bit cells independently of the RAM header.
+	if (type == CART_TYPE::MBC2)
+	{
+		if (ram_enabled)
+		{
+			eram_window.base = eram;
+			eram_window.mask = mbc2_ram_mask;
+			eram_window.limit = eram_window.write_limit = mbc2_ram_size;
+			eram_window.force_high = mbc2_force_high;
+		}
+		return;
+	}
 
-    const uint16_t ram_banks = cart_get_ram_bank_count();
-    if (!ram_banks || (type != CART_TYPE::NO_MBC && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && !ram_enabled))
-        return;
+	const uint16_t ram_banks = cart_get_ram_bank_count();
+	if (!ram_banks || (type != CART_TYPE::NO_MBC && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && !ram_enabled))
+		return;
 
-    uint16_t bank = 0;
-    switch (type)
-    {
-    case CART_TYPE::NO_MBC:
-        break;
-    case CART_TYPE::MBC1:
-        bank = mbc1_ram_bank(ram_banks);
-        break;
-    case CART_TYPE::MBC3:
-        if (!mbc3_ram_bank_valid(ram_banks)) return;
-        bank = ram_bank_number % ram_banks;
-        break;
-    case CART_TYPE::MBC5:
-        bank = ram_bank_number % ram_banks;
-        break;
-    case CART_TYPE::HUC1:
-        bank = huc1_ram_bank % ram_banks;
-        break;
-    case CART_TYPE::HUC3:
-        bank = huc3_ram_bank() % ram_banks;
-        break;
-    default:
-        return;
-    }
+	uint16_t bank = 0;
+	switch (type)
+	{
+	case CART_TYPE::NO_MBC:
+		break;
+	case CART_TYPE::MBC1:
+		bank = mbc1_ram_bank(ram_banks);
+		break;
+	case CART_TYPE::MBC3:
+		if (!mbc3_ram_bank_valid(ram_banks)) return;
+		bank = ram_bank_number % ram_banks;
+		break;
+	case CART_TYPE::MBC5:
+		bank = ram_bank_number % ram_banks;
+		break;
+	case CART_TYPE::HUC1:
+		bank = huc1_ram_bank % ram_banks;
+		break;
+	case CART_TYPE::HUC3:
+		bank = huc3_ram_bank() % ram_banks;
+		break;
+	default:
+		return;
+	}
 
-    uint32_t offset = bank * 0x2000u;
-    if (cartridge_header->ram_size == 0x01)
-    {
-        // Legacy 2 KiB SRAM mirrors throughout the window, including
-        // the bank bits, just as in the original address decoder.
-        eram_window.mask = 0x07FF;
-        offset = 0;
-    }
+	uint32_t offset = bank * 0x2000u;
+	if (cartridge_header->ram_size == 0x01)
+	{
+		// Legacy 2 KiB SRAM mirrors throughout the window, including
+		// the bank bits, just as in the original address decoder.
+		eram_window.mask = 0x07FF;
+		offset = 0;
+	}
 
-    const size_t size = cartridge_ram_size < ERAM_SIZE ? cartridge_ram_size : ERAM_SIZE;
-    if (offset >= size) return;
-    const size_t remaining = size - offset;
-    const uint16_t span = eram_window.mask + 1;
-    eram_window.base = eram + offset;
-    eram_window.limit = static_cast<uint16_t>(remaining < span ? remaining : span);
-    eram_window.write_limit = (type == CART_TYPE::HUC3 && huc3_mode() == 0) ? 0 : eram_window.limit;
+	const size_t size = cartridge_ram_size < ERAM_SIZE ? cartridge_ram_size : ERAM_SIZE;
+	if (offset >= size) return;
+	const size_t remaining = size - offset;
+	const uint16_t span = eram_window.mask + 1;
+	eram_window.base = eram + offset;
+	eram_window.limit = static_cast<uint16_t>(remaining < span ? remaining : span);
+	eram_window.write_limit = (type == CART_TYPE::HUC3 && huc3_mode() == 0) ? 0 : eram_window.limit;
 
-    // Keep diagnostic write counts indexed by the selected register,
-    // not the physical bank after mirroring/modulo.
-    if (type == CART_TYPE::MBC3)
-        eram_window.write_counter = &sram_write_count[ram_bank_number];
+	// Keep diagnostic write counts indexed by the selected register,
+	// not the physical bank after mirroring/modulo.
+	if (type == CART_TYPE::MBC3)
+		eram_window.write_counter = &sram_write_count[ram_bank_number];
 }
 
 void memory_bus_refresh_cartridge_mapping()
 {
-    memory_bus_refresh_rom_mapping();
-    memory_bus_refresh_eram_mapping();
+	memory_bus_refresh_rom_mapping();
+	memory_bus_refresh_eram_mapping();
 }
 
 bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	cpu_bus_write_plan& plan)
 {
-    // A normal-speed FF55 cancel closes the enable latch at the
-    // issued bus aperture. A raster request already latched remains
-    // eligible for retirement's grant. Writing a new GDMA request
-    // here still cannot grant until the instruction retires.
-    if (addr == 0xFF55 && cgb_clock.native_mode &&
-        !cgb_clock.double_speed && !(value & 0x80))
-    {
-        plan = cpu_bus_write_plan::commit({ 0 }, value);
-        return true;
-    }
-    // Native double-speed FF55 commits before the coincident DMA grant.
-    if (addr == 0xFF55 && cgb_clock.native_mode && cgb_clock.double_speed)
-    {
-        plan = cpu_bus_write_plan::commit({ 3 }, value);
-        return true;
-    }
+	// A normal-speed FF55 cancel closes the enable latch at the
+	// issued bus aperture. A raster request already latched remains
+	// eligible for retirement's grant. Writing a new GDMA request
+	// here still cannot grant until the instruction retires.
+	if (addr == 0xFF55 && cgb_clock.native_mode &&
+		!cgb_clock.double_speed && !(value & 0x80))
+	{
+		plan = cpu_bus_write_plan::commit({ 0 }, value);
+		return true;
+	}
+	// Native double-speed FF55 commits before the coincident DMA grant.
+	if (addr == 0xFF55 && cgb_clock.native_mode && cgb_clock.double_speed)
+	{
+		plan = cpu_bus_write_plan::commit({ 3 }, value);
+		return true;
+	}
 	// DIV reset is asserted during the T2 write aperture. All consumers
 	// observe the same divider transition, not an APU-specific early edge.
 	if (addr == 0xFF04)
@@ -403,10 +403,10 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	// step, so a coincident request can be cleared by the CPU write.
 	if (addr == ADDR_IO_IF)
 	{
-        if (cgb_clock.native_mode && cgb_clock.double_speed)
-            plan = cpu_bus_write_plan::commit({ 4 }, value);
-        else
-		    plan = cpu_bus_write_plan::commit({ 3 }, value);
+		if (cgb_clock.native_mode && cgb_clock.double_speed)
+			plan = cpu_bus_write_plan::commit({ 4 }, value);
+		else
+			plan = cpu_bus_write_plan::commit({ 3 }, value);
 		return true;
 	}
 
@@ -415,37 +415,37 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 	if (addr >= 0xFF10 && addr <= 0xFF3F)
 		return apu_plan_cpu_write(addr, value, plan);
 	if (addr >= 0xFF40 && addr <= 0xFF4B)
-        return ppu_plan_cpu_write(addr, value, plan);
-    if (addr >= 0xFF68 && addr <= 0xFF6C &&
-        (cgb_clock.native_mode || (hardware_is_cgb() && (addr == 0xFF68 || addr == 0xFF6A))))
-    {
-        plan = cpu_bus_write_plan::commit({ 3 }, value);
-        return true;
-    }
+		return ppu_plan_cpu_write(addr, value, plan);
+	if (addr >= 0xFF68 && addr <= 0xFF6C &&
+		(cgb_clock.native_mode || (hardware_is_cgb() && (addr == 0xFF68 || addr == 0xFF6A))))
+	{
+		plan = cpu_bus_write_plan::commit({ 3 }, value);
+		return true;
+	}
 	return false;
 }
 
 bool memory_bus_oam_read_needs_aperture(uint16_t addr)
 {
-    return ppu_oam_cpu_read_needs_aperture(addr);
+	return ppu_oam_cpu_read_needs_aperture(addr);
 }
 
 void memory_bus_open_cpu_read(uint16_t addr)
 {
-    if (dma_cpu_bus_blocked(addr))
-        return;
-    if (addr >= 0xFE00 && addr <= 0xFEFF)
-        ppu_open_cpu_oam_read(addr);
-    else if (addr >= 0xFF30 && addr <= 0xFF3F)
-        apu_open_wave_cpu_read(addr);
+	if (dma_cpu_bus_blocked(addr))
+		return;
+	if (addr >= 0xFE00 && addr <= 0xFEFF)
+		ppu_open_cpu_oam_read(addr);
+	else if (addr >= 0xFF30 && addr <= 0xFF3F)
+		apu_open_wave_cpu_read(addr);
 }
 
 void memory_bus_close_cpu_read(uint16_t addr)
 {
-    if (addr >= 0xFE00 && addr <= 0xFEFF)
-        ppu_close_cpu_oam_read();
-    else if (addr >= 0xFF30 && addr <= 0xFF3F)
-        apu_close_wave_cpu_read();
+	if (addr >= 0xFE00 && addr <= 0xFEFF)
+		ppu_close_cpu_oam_read();
+	else if (addr >= 0xFF30 && addr <= 0xFF3F)
+		apu_close_wave_cpu_read();
 }
 
 uint8_t memory_bus_read(
@@ -459,46 +459,46 @@ uint8_t memory_bus_read(
 		return dma_cpu_conflict_read(addr);
 
 	if (addr <= 0x7FFF)
-    {
-        // Both CPU and DMA sample the current decoded window, after
-        // normal bus arbitration. No bank arithmetic on the read path.
-        const uint8_t* window = rom_windows[addr >> 14];
-        return window ? window[addr & 0x3FFF] : 0xFF;
-    }
+	{
+		// Both CPU and DMA sample the current decoded window, after
+		// normal bus arbitration. No bank arithmetic on the read path.
+		const uint8_t* window = rom_windows[addr >> 14];
+		return window ? window[addr & 0x3FFF] : 0xFF;
+	}
 
 	if (addr <= 0x9FFF) // VRAM
 		return (!dma_access && ppu_vram_read_blocked() &&
-            !((cgb_vram_dma_pending_edge || cgb_vram_dma_request) &&
-              cgb_vram_dma_vram_read_aperture()))
+			!((cgb_vram_dma_pending_edge || cgb_vram_dma_request) &&
+			  cgb_vram_dma_vram_read_aperture()))
 		? 0xFF : cpu_vram_window[addr & 0x1FFF];
 
 	if (addr <= 0xBFFF) // External RAM / RTC
-    {
-        if (eram_window.device_register)
-        {
-            if (eram_window.device_register == mbc7_register_window) return mbc7_read_register(addr);
-            if (eram_window.device_register == huc1_ir_window) return huc1_read_ir();
-            if (eram_window.device_register == huc3_register_window) return huc3_read_register();
-            return rtc_read(eram_window.device_register);
-        }
+	{
+		if (eram_window.device_register)
+		{
+			if (eram_window.device_register == mbc7_register_window) return mbc7_read_register(addr);
+			if (eram_window.device_register == huc1_ir_window) return huc1_read_ir();
+			if (eram_window.device_register == huc3_register_window) return huc3_read_register();
+			return rtc_read(eram_window.device_register);
+		}
 
-        const uint16_t offset = addr & eram_window.mask;
-        if (offset >= eram_window.limit) return 0xFF;
-        return eram_window.base[offset] | eram_window.force_high;
-    }
+		const uint16_t offset = addr & eram_window.mask;
+		if (offset >= eram_window.limit) return 0xFF;
+		return eram_window.base[offset] | eram_window.force_high;
+	}
 
-    if (addr <= 0xFDFF) // WRAM and its echo have the same decoded windows.
-        return wram_windows[(addr >> 12) & 1][addr & 0xFFF];
+	if (addr <= 0xFDFF) // WRAM and its echo have the same decoded windows.
+		return wram_windows[(addr >> 12) & 1][addr & 0xFFF];
 
 	if (addr <= 0xFE9F) // OAM
 		return dma_access ? memory[addr] : ppu_read_cpu_oam(addr);
 
 	if (addr <= 0xFEFF)
-    {
-        if (hardware_is_cgb())
-            return ppu_oam_read_blocked() ? 0xFF : cgb_aux_oam_read(addr);
-        return memory_bus_oam_blocked() ? 0xFF : 0x00;
-    }
+	{
+		if (hardware_is_cgb())
+			return ppu_oam_read_blocked() ? 0xFF : cgb_aux_oam_read(addr);
+		return memory_bus_oam_blocked() ? 0xFF : 0x00;
+	}
 
 	if (addr <= 0xFF7F)
 	{
@@ -509,25 +509,25 @@ uint8_t memory_bus_read(
 		{
 		case 0xFF00: return joypad_read_input();
 		case 0xFF02: return memory[addr] | (cgb_clock.native_mode ? 0x7C : 0x7E);
-        case 0xFF4D: return cgb_clock.key1();
-        case 0xFF4F: return hardware_is_cgb() ? uint8_t(0xFE | cgb_vbk) : 0xFF;
-        case 0xFF55: return cgb_clock.native_mode ? cgb_vram_dma_status() : 0xFF;
-        case 0xFF56:
-            return cgb_clock.native_mode ? infrared_receiver.read(
-                cgb_clock.master_ticks, memory[addr], current_hardware_model == hardware_model::cgb_e) : 0xFF;
-        case 0xFF70: return cgb_clock.native_mode ? uint8_t(0xF8 | cgb_svbk) : 0xFF;
-        case 0xFF72: case 0xFF73:
-            return hardware_is_cgb() ? memory[addr] : 0xFF;
-        case 0xFF74:
-            return cgb_clock.native_mode ? memory[addr] : 0xFF;
-        case 0xFF76: case 0xFF77:
-            return hardware_is_cgb() ? apu_read_pcm(addr) : 0xFF;
-        case 0xFF75:
-            return hardware_is_cgb() ? uint8_t(0x8F | (memory[addr] & 0x70)) : 0xFF;
-        case 0xFF68: case 0xFF6A:
-            return hardware_is_cgb() ? ppu_read_cgb_color_register(addr) : 0xFF;
-        case 0xFF69: case 0xFF6B: case 0xFF6C:
-            return cgb_clock.native_mode ? ppu_read_cgb_color_register(addr) : 0xFF;
+		case 0xFF4D: return cgb_clock.key1();
+		case 0xFF4F: return hardware_is_cgb() ? uint8_t(0xFE | cgb_vbk) : 0xFF;
+		case 0xFF55: return cgb_clock.native_mode ? cgb_vram_dma_status() : 0xFF;
+		case 0xFF56:
+			return cgb_clock.native_mode ? infrared_receiver.read(
+				cgb_clock.master_ticks, memory[addr], current_hardware_model == hardware_model::cgb_e) : 0xFF;
+		case 0xFF70: return cgb_clock.native_mode ? uint8_t(0xF8 | cgb_svbk) : 0xFF;
+		case 0xFF72: case 0xFF73:
+			return hardware_is_cgb() ? memory[addr] : 0xFF;
+		case 0xFF74:
+			return cgb_clock.native_mode ? memory[addr] : 0xFF;
+		case 0xFF76: case 0xFF77:
+			return hardware_is_cgb() ? apu_read_pcm(addr) : 0xFF;
+		case 0xFF75:
+			return hardware_is_cgb() ? uint8_t(0x8F | (memory[addr] & 0x70)) : 0xFF;
+		case 0xFF68: case 0xFF6A:
+			return hardware_is_cgb() ? ppu_read_cgb_color_register(addr) : 0xFF;
+		case 0xFF69: case 0xFF6B: case 0xFF6C:
+			return cgb_clock.native_mode ? ppu_read_cgb_color_register(addr) : 0xFF;
 		case 0xFF07: return timer_registers->timer_tac | 0xF8;
 
 		case 0xFF03:
@@ -546,8 +546,8 @@ uint8_t memory_bus_read(
 		case 0xFF41:
 			return ppu_read_stat();
 
-        case 0xFF44:
-            return hardware_is_cgb() ? ppu_read_ly() : memory[addr];
+		case 0xFF44:
+			return hardware_is_cgb() ? ppu_read_ly() : memory[addr];
 
 		default:
 			if (addr >= 0xFF4C && addr <= 0xFF7F)
@@ -573,43 +573,43 @@ void memory_bus_write(uint16_t addr,
 	// Existing memory mapping continues here.
 	if (addr <= 0x7FFF) {
 		const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
-        switch (cart_info.type)
-        {
-        case CART_TYPE::MBC1:
-            mbc1_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping,
-                memory_bus_refresh_cartridge_mapping>(addr, value);
-            break;
-        case CART_TYPE::MBC2:
-            mbc2_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
-            break;
-        case CART_TYPE::MBC3:
-            mbc3_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
-            break;
-        case CART_TYPE::MBC5:
-            mbc5_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping,
-                memory_bus_rumble_set>(addr, value);
-            break;
-        case CART_TYPE::HUC1:
-            huc1_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
-            break;
-        case CART_TYPE::HUC3:
-            switch (huc3_write_control(addr, value))
-            {
-            case huc3_mapping_change::rom: memory_bus_refresh_rom_mapping(); break;
-            case huc3_mapping_change::external: memory_bus_refresh_eram_mapping(); break;
-            default: break;
-            }
-            break;
-        case CART_TYPE::MBC7:
-            switch (mbc7_write_control(addr, value))
-            {
-            case mbc7_mapping_change::rom: memory_bus_refresh_rom_mapping(); break;
-            case mbc7_mapping_change::registers: memory_bus_refresh_eram_mapping(); break;
-            default: break;
-            }
-            break;
-        default: break;
-        }
+		switch (cart_info.type)
+		{
+		case CART_TYPE::MBC1:
+			mbc1_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping,
+				memory_bus_refresh_cartridge_mapping>(addr, value);
+			break;
+		case CART_TYPE::MBC2:
+			mbc2_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
+			break;
+		case CART_TYPE::MBC3:
+			mbc3_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
+			break;
+		case CART_TYPE::MBC5:
+			mbc5_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping,
+				memory_bus_rumble_set>(addr, value);
+			break;
+		case CART_TYPE::HUC1:
+			huc1_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
+			break;
+		case CART_TYPE::HUC3:
+			switch (huc3_write_control(addr, value))
+			{
+			case huc3_mapping_change::rom: memory_bus_refresh_rom_mapping(); break;
+			case huc3_mapping_change::external: memory_bus_refresh_eram_mapping(); break;
+			default: break;
+			}
+			break;
+		case CART_TYPE::MBC7:
+			switch (mbc7_write_control(addr, value))
+			{
+			case mbc7_mapping_change::rom: memory_bus_refresh_rom_mapping(); break;
+			case mbc7_mapping_change::registers: memory_bus_refresh_eram_mapping(); break;
+			default: break;
+			}
+			break;
+		default: break;
+		}
 		return;
 	}
 	if (addr <= 0x9FFF) // VRAM
@@ -618,35 +618,35 @@ void memory_bus_write(uint16_t addr,
 		return;
 	}
 	if (addr <= 0xBFFF) // External RAM / RTC
-    {
-        if (eram_window.device_register)
-        {
-            if (eram_window.device_register == mbc7_register_window)
-                mbc7_write_register(addr, value);
-            else if (eram_window.device_register == huc1_ir_window)
-                huc1_write_ir(value);
-            else if (eram_window.device_register == huc3_register_window)
-                huc3_write_register(value);
-            else
-                rtc_write(eram_window.device_register, value);
-            return;
-        }
+	{
+		if (eram_window.device_register)
+		{
+			if (eram_window.device_register == mbc7_register_window)
+				mbc7_write_register(addr, value);
+			else if (eram_window.device_register == huc1_ir_window)
+				huc1_write_ir(value);
+			else if (eram_window.device_register == huc3_register_window)
+				huc3_write_register(value);
+			else
+				rtc_write(eram_window.device_register, value);
+			return;
+		}
 
-        const uint16_t offset = addr & eram_window.mask;
-        if (offset < eram_window.write_limit)
-        {
-            if (eram_window.write_counter)
-                ++*eram_window.write_counter;
-            eram_window.base[offset] = value & ~eram_window.force_high;
-        }
-        return;
-    }
+		const uint16_t offset = addr & eram_window.mask;
+		if (offset < eram_window.write_limit)
+		{
+			if (eram_window.write_counter)
+				++*eram_window.write_counter;
+			eram_window.base[offset] = value & ~eram_window.force_high;
+		}
+		return;
+	}
 
-    if (addr <= 0xFDFF) // WRAM and echo
-    {
-        wram_windows[(addr >> 12) & 1][addr & 0xFFF] = value;
-        return;
-    }
+	if (addr <= 0xFDFF) // WRAM and echo
+	{
+		wram_windows[(addr >> 12) & 1][addr & 0xFFF] = value;
+		return;
+	}
 
 	if (addr <= 0xFE9F) // OAM
 	{
@@ -654,11 +654,11 @@ void memory_bus_write(uint16_t addr,
 		return;
 	}
 	if (addr <= 0xFEFF)
-    {
-        if (hardware_is_cgb() && !ppu_oam_write_blocked())
-            memory_bus_write_cgb_oam(addr, value);
-        return;
-    }
+	{
+		if (hardware_is_cgb() && !ppu_oam_write_blocked())
+			memory_bus_write_cgb_oam(addr, value);
+		return;
+	}
 	if (addr <= 0xFF7F)
 	{
 		if (addr >= 0xFF10 && addr <= 0xFF3F)
@@ -672,65 +672,65 @@ void memory_bus_write(uint16_t addr,
 		case 0xFF02:
 			serial_on_sc_write(value);
 			return;
-        case 0xFF4D:
-            if (hardware_is_cgb()) cgb_clock.write_key1(value);
-            else memory[addr] = value; // retain the original DMG backing-byte behavior
-            return;
-        case 0xFF4F:
-            if (cgb_clock.native_mode)
-            {
-                cgb_vbk = value & 1;
-                cpu_vram_window = cgb_vbk ? cgb_vram_bank1 : memory + 0x8000;
-            }
-            else memory[addr] = value; // preserve the DMG backing byte
-            return;
-        case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: case 0xFF55:
-            if (cgb_clock.native_mode) cgb_vram_dma_write(addr, value);
-            else memory[addr] = value;
-            return;
-        case 0xFF56:
-            if (cgb_clock.native_mode)
-            {
-                const uint8_t old = memory[addr];
-                infrared_receiver.settle(cgb_clock.master_ticks, old);
-                memory[addr] = value & 0xC1;
-                if (((old ^ value) & 1) && infrared_output_callback)
-                    infrared_output_callback((value & 1) != 0, cgb_clock.master_ticks);
-            }
-            else memory[addr] = value; // preserve the original backing-byte behavior
-            return;
-        case 0xFF70:
-            if (cgb_clock.native_mode)
-            {
-                cgb_svbk = value & 7;
-                wram_windows[1] = cgb_svbk <= 1 ? memory + 0xD000 : cgb_wram_extra[cgb_svbk - 2];
-            }
-            else memory[addr] = value;
-            return;
-        case 0xFF68: case 0xFF6A:
-            if (hardware_is_cgb()) ppu_write_cgb_color_register(addr, value);
-            else memory[addr] = value;
-            return;
-        case 0xFF69: case 0xFF6B: case 0xFF6C:
-            if (cgb_clock.native_mode) ppu_write_cgb_color_register(addr, value);
-            else memory[addr] = value;
-            return;
-        case 0xFF72: case 0xFF73: case 0xFF74:
-            memory[addr] = value;
-            return;
-        case 0xFF76: case 0xFF77:
-            if (!hardware_is_cgb()) memory[addr] = value;
-            return;
-        case 0xFF75:
-            memory[addr] = hardware_is_cgb() ? uint8_t(value & 0x70) : value;
-            return;
-        case 0xFF04: timer_on_div_write(value); return;
+		case 0xFF4D:
+			if (hardware_is_cgb()) cgb_clock.write_key1(value);
+			else memory[addr] = value; // retain the original DMG backing-byte behavior
+			return;
+		case 0xFF4F:
+			if (cgb_clock.native_mode)
+			{
+				cgb_vbk = value & 1;
+				cpu_vram_window = cgb_vbk ? cgb_vram_bank1 : memory + 0x8000;
+			}
+			else memory[addr] = value; // preserve the DMG backing byte
+			return;
+		case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: case 0xFF55:
+			if (cgb_clock.native_mode) cgb_vram_dma_write(addr, value);
+			else memory[addr] = value;
+			return;
+		case 0xFF56:
+			if (cgb_clock.native_mode)
+			{
+				const uint8_t old = memory[addr];
+				infrared_receiver.settle(cgb_clock.master_ticks, old);
+				memory[addr] = value & 0xC1;
+				if (((old ^ value) & 1) && infrared_output_callback)
+					infrared_output_callback((value & 1) != 0, cgb_clock.master_ticks);
+			}
+			else memory[addr] = value; // preserve the original backing-byte behavior
+			return;
+		case 0xFF70:
+			if (cgb_clock.native_mode)
+			{
+				cgb_svbk = value & 7;
+				wram_windows[1] = cgb_svbk <= 1 ? memory + 0xD000 : cgb_wram_extra[cgb_svbk - 2];
+			}
+			else memory[addr] = value;
+			return;
+		case 0xFF68: case 0xFF6A:
+			if (hardware_is_cgb()) ppu_write_cgb_color_register(addr, value);
+			else memory[addr] = value;
+			return;
+		case 0xFF69: case 0xFF6B: case 0xFF6C:
+			if (cgb_clock.native_mode) ppu_write_cgb_color_register(addr, value);
+			else memory[addr] = value;
+			return;
+		case 0xFF72: case 0xFF73: case 0xFF74:
+			memory[addr] = value;
+			return;
+		case 0xFF76: case 0xFF77:
+			if (!hardware_is_cgb()) memory[addr] = value;
+			return;
+		case 0xFF75:
+			memory[addr] = hardware_is_cgb() ? uint8_t(value & 0x70) : value;
+			return;
+		case 0xFF04: timer_on_div_write(value); return;
 		case 0xFF05: timer_on_tima_write(value); return;
 		case 0xFF06: timer_on_tma_write(value); return;
 		case 0xFF07: timer_on_tac_write(value); return;
 		case 0xFF0F: interrupt_flag_write(value); return;
 		case 0xFF40: ppu_on_lcd_control_write(value); return;
-        case 0xFF43: ppu_on_scx_write(value); return;
+		case 0xFF43: ppu_on_scx_write(value); return;
 		case 0xFF41: ppu_on_lcd_status_write(value); return;
 		case 0xFF44: return; // LY is read-only.
 		case 0xFF45: ppu_on_lyc_write(value); return;

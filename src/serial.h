@@ -10,15 +10,15 @@ void serial_advance_clocks();
 static constexpr unsigned serial_divider_bits = 8;
 inline bool serial_clock_quiet(uint16_t divider, uint8_t clocks)
 {
-    constexpr unsigned period = 1u << serial_divider_bits;
-    return unsigned(divider & (period - 1)) + clocks < period;
+	constexpr unsigned period = 1u << serial_divider_bits;
+	return unsigned(divider & (period - 1)) + clocks < period;
 }
 // CGB selects a shorter free-running period even when no byte is active.
 extern unsigned serial_cgb_period;
 inline bool serial_cgb_clock_quiet(uint16_t divider, uint8_t clocks)
 {
-    const unsigned period = serial_cgb_period;
-    return unsigned(divider & (period - 1)) + clocks < period;
+	const unsigned period = serial_cgb_period;
+	return unsigned(divider & (period - 1)) + clocks < period;
 }
 // An explicit divider reset can cause a serial edge without a T-clock.
 void serial_on_div_reset(uint16_t previous);
@@ -33,7 +33,7 @@ void serial_on_sc_write(uint8_t value);
 // Call and configure this on the emulation thread; do not reenter serial.
 using serial_exchange_bit_callback = bool (*)(bool outgoing, void* context);
 void serial_set_exchange_callback(serial_exchange_bit_callback callback,
-    void* context = nullptr);
+	void* context = nullptr);
 
 // External clock: one completed incoming bit. Returns false if the port
 // isn't armed in external-clock mode; outgoing is untouched in that case.

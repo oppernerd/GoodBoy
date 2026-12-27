@@ -51,24 +51,24 @@ static bool cpu_stop_irq_pending = false;
 
 static uint8_t cpu_take_fetch_tail()
 {
-    const uint8_t clocks = cpu_pending_fetch_clocks.level();
-    cpu_pending_fetch_clocks.sample(0);
-    return clocks;
+	const uint8_t clocks = cpu_pending_fetch_clocks.level();
+	cpu_pending_fetch_clocks.sample(0);
+	return clocks;
 }
 
 static void cpu_complete_read_window(cpu_mcycle_window window, bool retain_tail)
 {
-    if (retain_tail)
-        cpu_pending_fetch_clocks.sample(window.remaining());
-    else
-        window.finish();
+	if (retain_tail)
+		cpu_pending_fetch_clocks.sample(window.remaining());
+	else
+		window.finish();
 }
 
 // BELU gates the CPU data clock using the SM83 HALT output.
 // HALT decode is pending until the next bus M-cycle closes (ynkw).
 bool cpu_data_clock_running()
 {
-    return cpu_halt_count == 0 || cpu_halt_decode_pending.pending();
+	return cpu_halt_count == 0 || cpu_halt_decode_pending.pending();
 }
 static bool cpu_decode_fetched_opcode(cpu_mcycle_window window);
 
@@ -84,11 +84,11 @@ void cpu_idu_mcycle(const uint16_t addr)
 
 void cpu_wait_vram_dma()
 {
-    if (!cgb_vram_dma_request || cpu_dma_retiring_prefetch || cgb_clock.cpu_held() || cpu_halt_count != 0)
-        return;
-    cgb_vram_dma_begin();
-    while (cgb_vram_dma_running)
-        core_advance_cpu_clocks(cpu_machine_cycle_clocks);
+	if (!cgb_vram_dma_request || cpu_dma_retiring_prefetch || cgb_clock.cpu_held() || cpu_halt_count != 0)
+		return;
+	cgb_vram_dma_begin();
+	while (cgb_vram_dma_running)
+		core_advance_cpu_clocks(cpu_machine_cycle_clocks);
 }
 
 // DMA grants at an instruction boundary retain the next bus opcode.
@@ -96,15 +96,15 @@ void cpu_wait_vram_dma()
 // Mid-instruction grants retain the existing operand-cycle path.
 static void cpu_wait_vram_dma_at_boundary()
 {
-    if (!cgb_vram_dma_request || cpu_halt_count != 0 || cgb_clock.cpu_held()) return;
-    if (!cpu_dma_prefetch_pending && !cpu_crashed)
-    {
-        cpu_dma_prefetched = cgb_vram_dma_prefetch_read(cpu_registers.pc);
-        cpu_dma_prefetch_pending = true;
-        cpu_dma_prefetch_credit = false;
-        cpu_dma_prefetch_advance_pc = !cpu_halt_bug;
-    }
-    cpu_wait_vram_dma();
+	if (!cgb_vram_dma_request || cpu_halt_count != 0 || cgb_clock.cpu_held()) return;
+	if (!cpu_dma_prefetch_pending && !cpu_crashed)
+	{
+		cpu_dma_prefetched = cgb_vram_dma_prefetch_read(cpu_registers.pc);
+		cpu_dma_prefetch_pending = true;
+		cpu_dma_prefetch_credit = false;
+		cpu_dma_prefetch_advance_pc = !cpu_halt_bug;
+	}
+	cpu_wait_vram_dma();
 }
 
 // A native normal-speed HBlank request is acknowledged at instruction
@@ -112,8 +112,8 @@ static void cpu_wait_vram_dma_at_boundary()
 // reissued after DMA. Double speed retains its earlier per-cycle grants.
 void cpu_wait_vram_dma_mid_instruction()
 {
-    if (cgb_clock.double_speed)
-        cpu_wait_vram_dma();
+	if (cgb_clock.double_speed)
+		cpu_wait_vram_dma();
 }
 
 void cpu_flush_pending_clocks()
@@ -122,11 +122,11 @@ void cpu_flush_pending_clocks()
 
 	if (clocks)
 		core_advance_cpu_clocks(clocks);
-    if (cgb_vram_dma_request) [[unlikely]]
-    {
-        if (!clocks || !cgb_vram_dma_request_during_fetch_tail(clocks))
-            cpu_wait_vram_dma_mid_instruction();
-    }
+	if (cgb_vram_dma_request) [[unlikely]]
+	{
+		if (!clocks || !cgb_vram_dma_request_during_fetch_tail(clocks))
+			cpu_wait_vram_dma_mid_instruction();
+	}
 }
 
 // PC advances at the bus sample, never at the start of the M-cycle.
@@ -157,12 +157,12 @@ static inline uint8_t cpu_execute_read_mcycle(
 	if (mcycles > 1)
 	{
 		prefix_clocks = (mcycles - 1) * cpu_machine_cycle_clocks;
-        if (cgb_clock.native_mode)
-        {
-            cpu_advance_mcycles(mcycles - 1);
-            if (cgb_vram_dma_request) cpu_wait_vram_dma_mid_instruction();
-            prefix_clocks = 0;
-        }
+		if (cgb_clock.native_mode)
+		{
+			cpu_advance_mcycles(mcycles - 1);
+			if (cgb_vram_dma_request) cpu_wait_vram_dma_mid_instruction();
+			prefix_clocks = 0;
+		}
 		else if (kind == cpu_bus_read_kind::data || oam)
 		{
 			core_advance_cpu_clocks(prefix_clocks);
@@ -181,36 +181,36 @@ static inline uint8_t cpu_execute_read_mcycle(
 
 	const auto plan = memory_bus_plan_cpu_read(
 		addr, kind, cpu_early_ppu_write_phase);
-    const clock_position sample = plan.sample.offset(prefix_clocks);
-    uint8_t value = 0;
-    // The VRAM data bus can already be driven when the renderer closes
-    // access. Retain that observation through T4. At normal speed the
-    // aperture opens at T2; at double speed it opens on the final T-clock.
-    // The final sample still handles opening gates and bus conflicts.
-    // Compatibility mode uses the same physical CGB VRAM read driver.
-    if (kind == cpu_bus_read_kind::data && addr >= 0x8000 && addr < 0xA000 &&
-        hardware_is_cgb()) [[unlikely]]
-    {
-        bool early_available = false;
-        uint8_t early = 0;
-        const uint8_t aperture = cgb_clock.double_speed ? sample.clock : uint8_t(sample.clock - 2);
-        clock_execute_at(sample.clock, { aperture, clock_phase::after_timer }, [&]() {
-            // An OAM DMA conflict read has a bus side effect; it
-            // must happen at the final CPU sample, not again here.
-            early_available = !ppu_vram_read_blocked() && !dma_cpu_bus_blocked(addr);
-            if (early_available)
-                early = memory_bus_read(addr);
-        });
-        value = ppu_vram_read_blocked() && early_available
-            ? early : cpu_sample_read<kind>(addr);
-    }
-    else if (plan.drive_aperture || plan.discharge_mask)
-        value = memory_bus_execute_read_aperture(addr, plan, prefix_clocks,
-            [&]() { return cpu_sample_read<kind>(addr); });
-    else
-        clock_execute_at(sample.clock, sample, [&]() {
-            value = cpu_sample_read<kind>(addr);
-        });
+	const clock_position sample = plan.sample.offset(prefix_clocks);
+	uint8_t value = 0;
+	// The VRAM data bus can already be driven when the renderer closes
+	// access. Retain that observation through T4. At normal speed the
+	// aperture opens at T2; at double speed it opens on the final T-clock.
+	// The final sample still handles opening gates and bus conflicts.
+	// Compatibility mode uses the same physical CGB VRAM read driver.
+	if (kind == cpu_bus_read_kind::data && addr >= 0x8000 && addr < 0xA000 &&
+		hardware_is_cgb()) [[unlikely]]
+	{
+		bool early_available = false;
+		uint8_t early = 0;
+		const uint8_t aperture = cgb_clock.double_speed ? sample.clock : uint8_t(sample.clock - 2);
+		clock_execute_at(sample.clock, { aperture, clock_phase::after_timer }, [&]() {
+			// An OAM DMA conflict read has a bus side effect; it
+			// must happen at the final CPU sample, not again here.
+			early_available = !ppu_vram_read_blocked() && !dma_cpu_bus_blocked(addr);
+			if (early_available)
+				early = memory_bus_read(addr);
+		});
+		value = ppu_vram_read_blocked() && early_available
+			? early : cpu_sample_read<kind>(addr);
+	}
+	else if (plan.drive_aperture || plan.discharge_mask)
+		value = memory_bus_execute_read_aperture(addr, plan, prefix_clocks,
+			[&]() { return cpu_sample_read<kind>(addr); });
+	else
+		clock_execute_at(sample.clock, sample, [&]() {
+			value = cpu_sample_read<kind>(addr);
+		});
 
 	cpu_complete_read_window(cpu_mcycle_window{ plan.sample.clock }, plan.retain_tail);
 
@@ -240,69 +240,69 @@ static inline void cpu_write_t4(const uint16_t addr, const uint8_t value)
 // Keep the usual T4 write out of the event loop.
 GOODBOY_NOINLINE
 static void cpu_execute_cycle_plan(const uint16_t addr,
-    const cpu_bus_write_plan& plan, const cpu_cycle_event* events,
-    uint8_t count, void* context)
+	const cpu_bus_write_plan& plan, const cpu_cycle_event* events,
+	uint8_t count, void* context)
 {
-    uint8_t tail = 0;
-    if (plan.overlap_fetch_tail && !cgb_vram_dma_request)
-        tail = cpu_take_fetch_tail();
-    else
-    {
-        cpu_flush_pending_clocks();
-    }
+	uint8_t tail = 0;
+	if (plan.overlap_fetch_tail && !cgb_vram_dma_request)
+		tail = cpu_take_fetch_tail();
+	else
+	{
+		cpu_flush_pending_clocks();
+	}
 
-    clock_event_cursor<cpu_bus_write_event> bus(plan.events, plan.count);
-    clock_event_cursor<cpu_cycle_event> internal(events, count, tail);
-    // Bus commit precedes CPU-internal sampling at a shared boundary.
-    clock_execute_joined_events(cpu_machine_cycle_clocks + tail,
-        bus, [&](const cpu_bus_write_event& e) {
-            if (e.value.observe)
-            {
-                if (!dma_cpu_bus_blocked(addr))
-                    e.value.observe(e.value.value);
-            }
-            else
-                memory_bus_write(addr, e.value.value);
-        },
-        internal, [&](const cpu_cycle_event& e) { e.action(context); });
+	clock_event_cursor<cpu_bus_write_event> bus(plan.events, plan.count);
+	clock_event_cursor<cpu_cycle_event> internal(events, count, tail);
+	// Bus commit precedes CPU-internal sampling at a shared boundary.
+	clock_execute_joined_events(cpu_machine_cycle_clocks + tail,
+		bus, [&](const cpu_bus_write_event& e) {
+			if (e.value.observe)
+			{
+				if (!dma_cpu_bus_blocked(addr))
+					e.value.observe(e.value.value);
+			}
+			else
+				memory_bus_write(addr, e.value.value);
+		},
+		internal, [&](const cpu_cycle_event& e) { e.action(context); });
 }
 
 // An internal M-cycle uses the same scheduler, but has no bus writes.
 void cpu_idle_mcycle_with_events(const cpu_cycle_event* events,
-    uint8_t count, void* context)
+	uint8_t count, void* context)
 {
-    const auto no_bus = cpu_bus_write_plan::empty();
-    cpu_execute_cycle_plan(0, no_bus, events, count, context);
+	const auto no_bus = cpu_bus_write_plan::empty();
+	cpu_execute_cycle_plan(0, no_bus, events, count, context);
 }
 
 static void cpu_write_phased_mcycle(const uint16_t addr, const uint8_t value)
 {
-    cpu_bus_write_plan plan;
-    if (!memory_bus_plan_io_write(addr, value, plan))
-    {
-        cpu_write_t4(addr, value);
-        return;
-    }
-    cpu_execute_cycle_plan(addr, plan, nullptr, 0, nullptr);
+	cpu_bus_write_plan plan;
+	if (!memory_bus_plan_io_write(addr, value, plan))
+	{
+		cpu_write_t4(addr, value);
+		return;
+	}
+	cpu_execute_cycle_plan(addr, plan, nullptr, 0, nullptr);
 }
 
 static inline void cpu_prepare_write_mcycle(uint16_t addr)
 {
-    if ((addr & 0xFF00) == 0xFE00)
-    {
-        cpu_flush_pending_clocks();
-        ppu_oam_bus_conflict(addr, ppu_oam_access::write);
-    }
+	if ((addr & 0xFF00) == 0xFE00)
+	{
+		cpu_flush_pending_clocks();
+		ppu_oam_bus_conflict(addr, ppu_oam_access::write);
+	}
 }
 
 void cpu_write_mcycle_with_events(uint16_t addr, uint8_t value,
-    const cpu_cycle_event* events, uint8_t count, void* context)
+	const cpu_cycle_event* events, uint8_t count, void* context)
 {
-    cpu_prepare_write_mcycle(addr);
-    cpu_bus_write_plan plan;
-    if (!memory_bus_plan_io_write(addr, value, plan))
-        plan = cpu_bus_write_plan::commit({ cpu_machine_cycle_clocks }, value);
-    cpu_execute_cycle_plan(addr, plan, events, count, context);
+	cpu_prepare_write_mcycle(addr);
+	cpu_bus_write_plan plan;
+	if (!memory_bus_plan_io_write(addr, value, plan))
+		plan = cpu_bus_write_plan::commit({ cpu_machine_cycle_clocks }, value);
+	cpu_execute_cycle_plan(addr, plan, events, count, context);
 }
 
 // Execute one bus write M-cycle. All register-specific bus events are
@@ -331,43 +331,43 @@ void cpu_reset()
 	// the low nibble / full byte respectively. DMG-0 and CGB override AF.
 	const uint8_t checksum = cartridge_header->header_checksum;
 	cpu_registers.af = uint16_t(0x0180 | (checksum ? 0x10 : 0)
-	                                  | ((checksum & 0x0F) ? 0x20 : 0));
+									  | ((checksum & 0x0F) ? 0x20 : 0));
 	cpu_registers.bc = 0x0013;
 	cpu_registers.de = 0x00D8;
 	cpu_registers.hl = 0x014D;
 	cpu_registers.sp = 0xFFFE;
 	cpu_registers.pc = 0x0100;
-    cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
-    if (current_hardware_model == hardware_model::dmg_0)
-    {
-        // The launch firmware checks the header before the animation.
-        // Its final register state differs from the later DMG bootstrap.
-        cpu_registers.af = 0x0100;
-        cpu_registers.bc = 0xFF13;
-        cpu_registers.de = 0x00C1;
-        cpu_registers.hl = 0x8403;
-    }
-    else if (hardware_is_cgb())
-    {
-        memory_bus_reset_infrared();
-        // CGB boot ROM handoff differs in native and compatibility mode.
-        // The compatibility defaults match Mooneye boot_regs-cgb.
-        // Only the deliberate DMG identity override changes A. Keep
-        // all other CGB compatibility handoff state/revision timings.
-        cpu_registers.af = current_compatibility_request == compatibility_request::dmg
-            ? 0x0180 : 0x1180;
-        cpu_registers.bc = 0x0000;
-        cpu_registers.de = cgb_clock.native_mode ? 0xFF56 : 0x0008;
-        cpu_registers.hl = cgb_clock.native_mode ? 0x000D : 0x007C;
-        if (!cgb_clock.native_mode)
-        {
-            const auto boot = cgb_boot_profile_for(*cartridge_header);
-            cpu_registers.bc = uint16_t(boot.title_checksum) << 8;
-            // Documented CGB compatibility handoff for the two titles
-            // that retain the legacy logo map.
-            if (boot.restore_logo_map()) cpu_registers.hl = 0x991A;
-        }
-    }
+	cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
+	if (current_hardware_model == hardware_model::dmg_0)
+	{
+		// The launch firmware checks the header before the animation.
+		// Its final register state differs from the later DMG bootstrap.
+		cpu_registers.af = 0x0100;
+		cpu_registers.bc = 0xFF13;
+		cpu_registers.de = 0x00C1;
+		cpu_registers.hl = 0x8403;
+	}
+	else if (hardware_is_cgb())
+	{
+		memory_bus_reset_infrared();
+		// CGB boot ROM handoff differs in native and compatibility mode.
+		// The compatibility defaults match Mooneye boot_regs-cgb.
+		// Only the deliberate DMG identity override changes A. Keep
+		// all other CGB compatibility handoff state/revision timings.
+		cpu_registers.af = current_compatibility_request == compatibility_request::dmg
+			? 0x0180 : 0x1180;
+		cpu_registers.bc = 0x0000;
+		cpu_registers.de = cgb_clock.native_mode ? 0xFF56 : 0x0008;
+		cpu_registers.hl = cgb_clock.native_mode ? 0x000D : 0x007C;
+		if (!cgb_clock.native_mode)
+		{
+			const auto boot = cgb_boot_profile_for(*cartridge_header);
+			cpu_registers.bc = uint16_t(boot.title_checksum) << 8;
+			// Documented CGB compatibility handoff for the two titles
+			// that retain the legacy logo map.
+			if (boot.restore_logo_map()) cpu_registers.hl = 0x991A;
+		}
+	}
 
 	cpu_pending_fetch_clocks.sample(0);
 	cpu_current_op_code = 0;
@@ -375,13 +375,13 @@ void cpu_reset()
 	cpu_instruction_counter = 0;
 
 	cpu_halt_count = 0;
-    cpu_halt_decode_pending.clear();
+	cpu_halt_decode_pending.clear();
 	cpu_halt_bug = false;
-    cpu_dma_prefetch_pending = false;
-    cpu_dma_prefetch_credit = false;
-    cpu_dma_prefetch_advance_pc = false;
-    cpu_dma_retiring_prefetch = false;
-    cpu_stop_irq_pending = false;
+	cpu_dma_prefetch_pending = false;
+	cpu_dma_prefetch_credit = false;
+	cpu_dma_prefetch_advance_pc = false;
+	cpu_dma_retiring_prefetch = false;
+	cpu_stop_irq_pending = false;
 	cpu_crashed = false;
 
 	interrupt_master_enable = false;
@@ -403,29 +403,29 @@ static constexpr uint8_t cpu_fetch_request_clock = 2;
 static constexpr uint8_t cpu_halt_sample_clock = cpu_machine_cycle_clocks;
 static inline uint8_t cpu_pending_interrupt_pins()
 {
-    return interrupt_enabled_requests(memory[ADDR_IO_IE], memory[ADDR_IO_IF]);
+	return interrupt_enabled_requests(memory[ADDR_IO_IE], memory[ADDR_IO_IF]);
 }
 
 static uint8_t cpu_sample_halt_wake(uint8_t remaining)
 {
-    uint8_t request = 0;
-    // Physical CGB observes the wake latch before a coincident PPU step,
-    // including monochrome compatibility mode.
-    // With the CPU already halted, normal speed closes the request
-    // aperture at T3 rather than T4. Always complete the M-cycle;
-    // the original DS sample remains unchanged.
-    if (hardware_is_cgb() && remaining) [[unlikely]]
-    {
-        const uint8_t aperture = uint8_t(remaining -
-            (!cgb_clock.double_speed && remaining == cpu_machine_cycle_clocks));
-        clock_execute_interior_at<clock_phase::after_timer>(remaining, aperture, [&]() {
-            request = cpu_pending_interrupt_pins();
-        });
-        return request;
-    }
-    cpu_mcycle_window window(cpu_machine_cycle_clocks - remaining);
-    window.sample_at(cpu_halt_sample_clock, [&]() { request = cpu_pending_interrupt_pins(); });
-    return request;
+	uint8_t request = 0;
+	// Physical CGB observes the wake latch before a coincident PPU step,
+	// including monochrome compatibility mode.
+	// With the CPU already halted, normal speed closes the request
+	// aperture at T3 rather than T4. Always complete the M-cycle;
+	// the original DS sample remains unchanged.
+	if (hardware_is_cgb() && remaining) [[unlikely]]
+	{
+		const uint8_t aperture = uint8_t(remaining -
+			(!cgb_clock.double_speed && remaining == cpu_machine_cycle_clocks));
+		clock_execute_interior_at<clock_phase::after_timer>(remaining, aperture, [&]() {
+			request = cpu_pending_interrupt_pins();
+		});
+		return request;
+	}
+	cpu_mcycle_window window(cpu_machine_cycle_clocks - remaining);
+	window.sample_at(cpu_halt_sample_clock, [&]() { request = cpu_pending_interrupt_pins(); });
+	return request;
 }
 
 // The ordinary and HALT-prefetch request aperture has no feedback
@@ -434,30 +434,30 @@ static uint8_t cpu_sample_halt_wake(uint8_t remaining)
 // in the caller. Interrupt-entry vector/ACK latches remain separate.
 static uint8_t cpu_sample_fetch_request(cpu_mcycle_window& window)
 {
-    window.advance_to(cpu_fetch_request_clock);
-    return cpu_pending_interrupt_pins();
+	window.advance_to(cpu_fetch_request_clock);
+	return cpu_pending_interrupt_pins();
 }
 
 // Opcode reads with live bus data complete at T4. Capture the policy
 // before advancing; a DMA transition during the cycle must not replan it.
 static bool cpu_opcode_read_is_late(uint16_t addr, bool strobe)
 {
-    return strobe || (addr >= 0xFF00 && addr < 0xFF80) ||
-        (dma_active && dma_cpu_fetch_needs_end_sample(addr));
+	return strobe || (addr >= 0xFF00 && addr < 0xFF80) ||
+		(dma_active && dma_cpu_fetch_needs_end_sample(addr));
 }
 
 // Finish an opcode read's clock window, without sampling or changing PC.
 // Unlike operand reads, opcode reads close the strobe before sampling.
 static void cpu_finish_opcode_read_window(uint16_t addr, bool strobe,
-    cpu_mcycle_window& window)
+	cpu_mcycle_window& window)
 {
-    if (strobe)
-    {
-        window.sample_at(cpu_opcode_strobe_open_clock, [&]() { memory_bus_open_cpu_read(addr); });
-        window.sample_at(cpu_machine_cycle_clocks, [&]() { memory_bus_close_cpu_read(addr); });
-    }
-    else
-        window.finish();
+	if (strobe)
+	{
+		window.sample_at(cpu_opcode_strobe_open_clock, [&]() { memory_bus_open_cpu_read(addr); });
+		window.sample_at(cpu_machine_cycle_clocks, [&]() { memory_bus_close_cpu_read(addr); });
+	}
+	else
+		window.finish();
 }
 
 // No interrupt entry is possible without an enabled request. Keep
@@ -465,16 +465,16 @@ static void cpu_finish_opcode_read_window(uint16_t addr, bool strobe,
 // HALT wake sampling stays independent of IME.
 static inline void cpu_service_instruction_interrupt()
 {
-    if (cgb_vram_dma_request && cpu_halt_count == 0) [[unlikely]]
-        cpu_wait_vram_dma_at_boundary();
-    if (!cpu_crashed && cpu_halt_count == 0 && interrupt_master_enable &&
-        cpu_pending_interrupt_pins())
-    {
-        // A regular prefetched opcode is discarded by interrupt entry.
-        if (cpu_dma_prefetch_pending && !cpu_dma_prefetch_credit)
-            cpu_dma_prefetch_pending = false;
-        interrupt_service_routine();
-    }
+	if (cgb_vram_dma_request && cpu_halt_count == 0) [[unlikely]]
+		cpu_wait_vram_dma_at_boundary();
+	if (!cpu_crashed && cpu_halt_count == 0 && interrupt_master_enable &&
+		cpu_pending_interrupt_pins())
+	{
+		// A regular prefetched opcode is discarded by interrupt entry.
+		if (cpu_dma_prefetch_pending && !cpu_dma_prefetch_credit)
+			cpu_dma_prefetch_pending = false;
+		interrupt_service_routine();
+	}
 }
 
 static void cpu_finish_instruction()
@@ -488,7 +488,7 @@ static void cpu_finish_instruction()
 		if (clock_countdown_edge(interrupt_enable_ime_delay))
 			interrupt_master_enable = true;
 	}
-    cpu_dma_retiring_prefetch = false;
+	cpu_dma_retiring_prefetch = false;
 }
 
 // The CPU has no bus observations once YNKW is asserted. Only the
@@ -498,174 +498,174 @@ static void cpu_finish_instruction()
 // local event and retains the original clock-domain coordinates.
 static GOODBOY_NOINLINE bool cpu_try_halt_quiet(uint32_t dot_budget)
 {
-    if (dot_budget <= 4 || cpu_pending_interrupt_pins() ||
-        link_bgb_connected || !dma_clock_idle())
-        return false;
+	if (dot_budget <= 4 || cpu_pending_interrupt_pins() ||
+		link_bgb_connected || !dma_clock_idle())
+		return false;
 
-    const bool cgb = hardware_is_cgb();
-    if (cgb && (cgb_clock.cpu_held() || interrupt_cgb_ack_release_edge ||
-        cgb_vram_dma_request || cgb_vram_dma_running || cgb_vram_dma_pending_edge))
-        return false;
+	const bool cgb = hardware_is_cgb();
+	if (cgb && (cgb_clock.cpu_held() || interrupt_cgb_ack_release_edge ||
+		cgb_vram_dma_request || cgb_vram_dma_running || cgb_vram_dma_pending_edge))
+		return false;
 
-    const unsigned shift = unsigned(cgb && cgb_clock.double_speed);
-    // Observe the next host/input/test boundary in the original M-cycle.
-    // In particular a joypad edge delivered by core_on_frame may wake DMG
-    // at its T4 sample, so never include the boundary in a quiet span.
-    unsigned span = std::min(dot_budget - 1, 252u) << shift;
-    const unsigned ppu_dots = ppu_halt_quiet_dots();
-    span = std::min(span, ppu_dots << shift);
-    const uint16_t div = timer_internal_sysclk;
-    span = std::min(span, unsigned(uint16_t(timer_quiet_through - div)));
-    const unsigned period = cgb ? serial_cgb_period : (1u << serial_divider_bits);
-    // Even an inactive serial port has a physical divider latch.
-    span = std::min(span, period - 1 - unsigned(div & (period - 1)));
-    // The existing window ABI is eight-bit; always return on an M edge.
-    span = std::min(span, 252u) & ~3u;
-    if (span < (cgb ? 4u : 8u)) return false;
-    core_advance_cpu_clocks(uint8_t(span));
-    return true;
+	const unsigned shift = unsigned(cgb && cgb_clock.double_speed);
+	// Observe the next host/input/test boundary in the original M-cycle.
+	// In particular a joypad edge delivered by core_on_frame may wake DMG
+	// at its T4 sample, so never include the boundary in a quiet span.
+	unsigned span = std::min(dot_budget - 1, 252u) << shift;
+	const unsigned ppu_dots = ppu_halt_quiet_dots();
+	span = std::min(span, ppu_dots << shift);
+	const uint16_t div = timer_internal_sysclk;
+	span = std::min(span, unsigned(uint16_t(timer_quiet_through - div)));
+	const unsigned period = cgb ? serial_cgb_period : (1u << serial_divider_bits);
+	// Even an inactive serial port has a physical divider latch.
+	span = std::min(span, period - 1 - unsigned(div & (period - 1)));
+	// The existing window ABI is eight-bit; always return on an M edge.
+	span = std::min(span, 252u) & ~3u;
+	if (span < (cgb ? 4u : 8u)) return false;
+	core_advance_cpu_clocks(uint8_t(span));
+	return true;
 }
 
 void cpu_tick(uint32_t halt_dot_budget)
 {
-    if (cgb_vram_dma_pending_edge && cpu_halt_count == 0) [[unlikely]]
-        cgb_vram_dma_capture_request();
-    if (cgb_vram_dma_request && cpu_halt_count == 0) [[unlikely]]
-        cpu_wait_vram_dma_at_boundary();
-    if (cpu_halt_count == 1 && !cpu_crashed)
-    {
-        const bool first = cpu_halt_decode_pending.pending();
-        // The first M-cycle after HALT decode is the next opcode bus
-        // cycle (SM83 ynkw sets only at its closing M-clock edge).
-        const bool prefetch = first;
-        if (prefetch)
-            ppu_oam_bus_conflict(cpu_registers.pc, ppu_oam_access::read);
-        uint8_t early_request = 0;
-        uint8_t wake;
-        if (prefetch)
-        {
-            // The first bus M-cycle has a request observation at its
-            // data-phase handoff and a separate M-clock wake sample.
-            cpu_mcycle_window window;
-            early_request = cpu_sample_fetch_request(window);
-            const uint16_t addr = cpu_registers.pc;
-            cpu_finish_opcode_read_window(addr,
-                memory_bus_cpu_read_has_strobe(addr), window);
-            // YOII samples the request already held by the data-phase
-            // latch on the M-clock edge. If IF rises after that aperture,
-            // YNKW still enters HALT and the following M-clock wakes it.
-            // Do not bypass the halted M-cycle with a fresh IF/IE read.
-            wake = early_request;
-        }
-        else
-        {
-            if (halt_dot_budget && cpu_try_halt_quiet(halt_dot_budget))
-                return;
-            wake = cpu_sample_halt_wake(cpu_machine_cycle_clocks);
-        }
-        cpu_halt_decode_pending.clear();
-        if (wake)
-        {
-            cpu_halt_count = 0;
-            if (cgb_clock.native_mode)
-                cgb_vram_dma_cpu_wake();
-            if (prefetch && early_request)
-            {
-                cpu_dma_prefetch_pending = false;
-                cpu_dma_prefetch_advance_pc = false;
-                if (interrupt_master_enable)
-                {
-                    // YOII prevents YNKW from entering HALT. The
-                    // overlapping fetch is discarded by interrupt entry;
-                    // retain the HALT instruction's address on the stack,
-                    // regardless of the IME state when HALT was decoded.
-                    cpu_registers.pc--;
-                    interrupt_jump_to(cpu_machine_cycle_clocks);
-                }
-                else
-                {
-                    // The fetch cycle already occurred; execute the
-                    // sampled opcode without a PC increment.
-                    cpu_current_op_code = memory_bus_read(cpu_registers.pc);
-                    if (cpu_decode_fetched_opcode(cpu_mcycle_window{ cpu_machine_cycle_clocks }))
-                        cpu_finish_instruction();
-                    cpu_service_instruction_interrupt();
-                }
-            }
-        }
-        return;
-    }
+	if (cgb_vram_dma_pending_edge && cpu_halt_count == 0) [[unlikely]]
+		cgb_vram_dma_capture_request();
+	if (cgb_vram_dma_request && cpu_halt_count == 0) [[unlikely]]
+		cpu_wait_vram_dma_at_boundary();
+	if (cpu_halt_count == 1 && !cpu_crashed)
+	{
+		const bool first = cpu_halt_decode_pending.pending();
+		// The first M-cycle after HALT decode is the next opcode bus
+		// cycle (SM83 ynkw sets only at its closing M-clock edge).
+		const bool prefetch = first;
+		if (prefetch)
+			ppu_oam_bus_conflict(cpu_registers.pc, ppu_oam_access::read);
+		uint8_t early_request = 0;
+		uint8_t wake;
+		if (prefetch)
+		{
+			// The first bus M-cycle has a request observation at its
+			// data-phase handoff and a separate M-clock wake sample.
+			cpu_mcycle_window window;
+			early_request = cpu_sample_fetch_request(window);
+			const uint16_t addr = cpu_registers.pc;
+			cpu_finish_opcode_read_window(addr,
+				memory_bus_cpu_read_has_strobe(addr), window);
+			// YOII samples the request already held by the data-phase
+			// latch on the M-clock edge. If IF rises after that aperture,
+			// YNKW still enters HALT and the following M-clock wakes it.
+			// Do not bypass the halted M-cycle with a fresh IF/IE read.
+			wake = early_request;
+		}
+		else
+		{
+			if (halt_dot_budget && cpu_try_halt_quiet(halt_dot_budget))
+				return;
+			wake = cpu_sample_halt_wake(cpu_machine_cycle_clocks);
+		}
+		cpu_halt_decode_pending.clear();
+		if (wake)
+		{
+			cpu_halt_count = 0;
+			if (cgb_clock.native_mode)
+				cgb_vram_dma_cpu_wake();
+			if (prefetch && early_request)
+			{
+				cpu_dma_prefetch_pending = false;
+				cpu_dma_prefetch_advance_pc = false;
+				if (interrupt_master_enable)
+				{
+					// YOII prevents YNKW from entering HALT. The
+					// overlapping fetch is discarded by interrupt entry;
+					// retain the HALT instruction's address on the stack,
+					// regardless of the IME state when HALT was decoded.
+					cpu_registers.pc--;
+					interrupt_jump_to(cpu_machine_cycle_clocks);
+				}
+				else
+				{
+					// The fetch cycle already occurred; execute the
+					// sampled opcode without a PC increment.
+					cpu_current_op_code = memory_bus_read(cpu_registers.pc);
+					if (cpu_decode_fetched_opcode(cpu_mcycle_window{ cpu_machine_cycle_clocks }))
+						cpu_finish_instruction();
+					cpu_service_instruction_interrupt();
+				}
+			}
+		}
+		return;
+	}
 	if (cpu_halt_count == 0 && !cpu_crashed)
 	{
 		if (!cpu_fetch())
 			return;
 
-        cpu_finish_instruction();
+		cpu_finish_instruction();
 
 		// Illegal opcodes have already consumed the opcode fetch cycle.
 	}
 	else
 	{
-        if (cpu_halt_count == 3)
-        {
-            const auto slice = cgb_clock.hold_slice();
-            // The clock-selection gate completes unconditionally. Once selected,
-            // the CPU hold can be terminated by an enabled interrupt request.
-            core_advance_cpu_clocks(slice);
-            const bool wake = cgb_clock.stage == cgb_speed_stage::cpu_hold &&
-                cpu_pending_interrupt_pins();
-            cgb_clock.consume_hold_slice(slice);
-            if (wake)
-                cgb_clock.remaining_cpu_clocks = 0;
-            if (!cgb_clock.remaining_cpu_clocks)
-            {
-                if (cgb_clock.stage == cgb_speed_stage::settling)
-                {
-                    timer_on_cgb_speed_switch_reset();
-                    cgb_clock.select_new_speed();
-                    apu_on_div12_transition();
-                    if (cgb_vram_dma_speed_select())
-                    {
-                        // The grant is latched, but the first source
-                        // strobe has not yet occurred. Retain the VRAM
-                        // operand through the newly opened bus aperture.
-                        const uint16_t operand_addr = cpu_registers.pc - (cpu_stop_irq_pending ? 0 : 1);
-                        cpu_dma_prefetch_pending = true;
-                        cpu_dma_prefetch_credit = false;
-                        cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
-                            ? cgb_vram_dma_prefetch_read(operand_addr) : cpu_stop_operand;
-                        cpu_dma_prefetch_advance_pc = false;
-                    }
-                    if (cpu_stop_irq_pending)
-                    {
-                        // A request already present at STOP inhibits the
-                        // operand PC advance and the long CPU hold.
-                        cgb_clock.remaining_cpu_clocks = 0;
-                        cgb_clock.release_cpu();
-                        cpu_halt_count = 0;
-                        cgb_vram_dma_cpu_wake();
-                        if (interrupt_master_enable && cpu_pending_interrupt_pins() &&
-                            !cgb_vram_dma_request && !cpu_dma_prefetch_pending)
-                        {
-                            // Effective IRQ-entry overlap inferred from the
-                            // AGE hardware tables. B/C have one M-cycle more
-                            // overlap than E. Other revisions use the E handoff
-                            // provisionally; the tests do not constrain them.
-                            const bool early = current_hardware_model == hardware_model::cgb_b ||
-                                current_hardware_model == hardware_model::cgb_c;
-                            interrupt_jump_to(early ? 8 : 4);
-                        }
-                    }
-                }
-                else
-                {
-                    cgb_clock.release_cpu();
-                    cpu_halt_count = 0;
-                    cgb_vram_dma_cpu_wake();
-                }
-            }
-            return;
-        }
+		if (cpu_halt_count == 3)
+		{
+			const auto slice = cgb_clock.hold_slice();
+			// The clock-selection gate completes unconditionally. Once selected,
+			// the CPU hold can be terminated by an enabled interrupt request.
+			core_advance_cpu_clocks(slice);
+			const bool wake = cgb_clock.stage == cgb_speed_stage::cpu_hold &&
+				cpu_pending_interrupt_pins();
+			cgb_clock.consume_hold_slice(slice);
+			if (wake)
+				cgb_clock.remaining_cpu_clocks = 0;
+			if (!cgb_clock.remaining_cpu_clocks)
+			{
+				if (cgb_clock.stage == cgb_speed_stage::settling)
+				{
+					timer_on_cgb_speed_switch_reset();
+					cgb_clock.select_new_speed();
+					apu_on_div12_transition();
+					if (cgb_vram_dma_speed_select())
+					{
+						// The grant is latched, but the first source
+						// strobe has not yet occurred. Retain the VRAM
+						// operand through the newly opened bus aperture.
+						const uint16_t operand_addr = cpu_registers.pc - (cpu_stop_irq_pending ? 0 : 1);
+						cpu_dma_prefetch_pending = true;
+						cpu_dma_prefetch_credit = false;
+						cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
+							? cgb_vram_dma_prefetch_read(operand_addr) : cpu_stop_operand;
+						cpu_dma_prefetch_advance_pc = false;
+					}
+					if (cpu_stop_irq_pending)
+					{
+						// A request already present at STOP inhibits the
+						// operand PC advance and the long CPU hold.
+						cgb_clock.remaining_cpu_clocks = 0;
+						cgb_clock.release_cpu();
+						cpu_halt_count = 0;
+						cgb_vram_dma_cpu_wake();
+						if (interrupt_master_enable && cpu_pending_interrupt_pins() &&
+							!cgb_vram_dma_request && !cpu_dma_prefetch_pending)
+						{
+							// Effective IRQ-entry overlap inferred from the
+							// AGE hardware tables. B/C have one M-cycle more
+							// overlap than E. Other revisions use the E handoff
+							// provisionally; the tests do not constrain them.
+							const bool early = current_hardware_model == hardware_model::cgb_b ||
+								current_hardware_model == hardware_model::cgb_c;
+							interrupt_jump_to(early ? 8 : 4);
+						}
+					}
+				}
+				else
+				{
+					cgb_clock.release_cpu();
+					cpu_halt_count = 0;
+					cgb_vram_dma_cpu_wake();
+				}
+			}
+			return;
+		}
 		core_advance_cpu_clocks(cpu_machine_cycle_clocks);
 	}
 
@@ -685,8 +685,8 @@ static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
 	{
 		// Complete M1, then begin the extended opcode fetch.
 		window.finish();
-        if (cgb_vram_dma_request) [[unlikely]]
-            cpu_wait_vram_dma();
+		if (cgb_vram_dma_request) [[unlikely]]
+			cpu_wait_vram_dma();
 		window = cpu_mcycle_window{};
 
 		if ((cpu_registers.pc & 0xFF00) == 0xFE00)
@@ -697,13 +697,13 @@ static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
 		}
 
 		// The second opcode byte is subject to the same bus timing,
-        // including live I/O read data.
-        const bool strobe = memory_bus_cpu_read_has_strobe(cpu_registers.pc);
-        if (cpu_opcode_read_is_late(cpu_registers.pc, strobe))
-            cpu_finish_opcode_read_window(cpu_registers.pc, strobe, window);
+		// including live I/O read data.
+		const bool strobe = memory_bus_cpu_read_has_strobe(cpu_registers.pc);
+		if (cpu_opcode_read_is_late(cpu_registers.pc, strobe))
+			cpu_finish_opcode_read_window(cpu_registers.pc, strobe, window);
 
-        const uint8_t cpu_current_op_code_cb =
-            memory_bus_read(cpu_registers.pc++);
+		const uint8_t cpu_current_op_code_cb =
+			memory_bus_read(cpu_registers.pc++);
 		const gb_cpu_pre_cb_instruction& cb_instruction =
 			cb_instructions[cpu_current_op_code_cb];
 		cpu_current_instruction_execute =
@@ -736,33 +736,33 @@ static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
 
 bool cpu_fetch()
 {
-    if (cpu_dma_prefetch_pending) [[unlikely]]
-    {
-        cpu_dma_prefetch_pending = false;
-        const bool consumed = cpu_dma_prefetch_credit;
-        const bool advance_pc = cpu_dma_prefetch_advance_pc;
-        cpu_dma_prefetch_advance_pc = false;
-        cpu_dma_prefetch_credit = false;
-        cpu_mcycle_window window(consumed ? cpu_machine_cycle_clocks : 0);
-        if (!consumed && !cpu_halt_bug && interrupt_master_enable &&
-            (memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK))
-        {
-            const bool irq = cpu_sample_fetch_request(window);
-            if (irq)
-            {
-                if (!advance_pc) --cpu_registers.pc;
-                interrupt_jump_to(cpu_fetch_request_clock);
-                return false;
-            }
-        }
-        if (advance_pc) ++cpu_registers.pc;
-        cpu_halt_bug = false;
-        cpu_current_op_code = cpu_dma_prefetched;
-        cpu_dma_retiring_prefetch = consumed;
-        const bool ok = cpu_decode_fetched_opcode(window);
-        if (!ok) cpu_dma_retiring_prefetch = false;
-        return ok;
-    }
+	if (cpu_dma_prefetch_pending) [[unlikely]]
+	{
+		cpu_dma_prefetch_pending = false;
+		const bool consumed = cpu_dma_prefetch_credit;
+		const bool advance_pc = cpu_dma_prefetch_advance_pc;
+		cpu_dma_prefetch_advance_pc = false;
+		cpu_dma_prefetch_credit = false;
+		cpu_mcycle_window window(consumed ? cpu_machine_cycle_clocks : 0);
+		if (!consumed && !cpu_halt_bug && interrupt_master_enable &&
+			(memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK))
+		{
+			const bool irq = cpu_sample_fetch_request(window);
+			if (irq)
+			{
+				if (!advance_pc) --cpu_registers.pc;
+				interrupt_jump_to(cpu_fetch_request_clock);
+				return false;
+			}
+		}
+		if (advance_pc) ++cpu_registers.pc;
+		cpu_halt_bug = false;
+		cpu_current_op_code = cpu_dma_prefetched;
+		cpu_dma_retiring_prefetch = consumed;
+		const bool ok = cpu_decode_fetched_opcode(window);
+		if (!ok) cpu_dma_retiring_prefetch = false;
+		return ok;
+	}
 	if (cpu_debug_instructions)
 	{
 		cpu_dump_registers(cpu_registers);
@@ -780,14 +780,14 @@ bool cpu_fetch()
 	}
 
 	// Keep the normal early fetch for stable memory. Live I/O registers
-    // are driven on the read aperture, so their opcode value may change
-    // during M1. Like a DMA-owned bus, sample at T4, not at M1 entry.
-    const bool strobe = memory_bus_cpu_read_has_strobe(fetch_pc);
-    const bool late_sample = cpu_opcode_read_is_late(fetch_pc, strobe);
-    // HALT bug: the already-sampled opcode survives the suppressed
-    // PC increment. Retire that bus operation before a later DMA grant.
-    if (halt_bug_fetch && cgb_clock.native_mode)
-        cpu_dma_retiring_prefetch = true;
+	// are driven on the read aperture, so their opcode value may change
+	// during M1. Like a DMA-owned bus, sample at T4, not at M1 entry.
+	const bool strobe = memory_bus_cpu_read_has_strobe(fetch_pc);
+	const bool late_sample = cpu_opcode_read_is_late(fetch_pc, strobe);
+	// HALT bug: the already-sampled opcode survives the suppressed
+	// PC increment. Retire that bus operation before a later DMA grant.
+	if (halt_bug_fetch && cgb_clock.native_mode)
+		cpu_dma_retiring_prefetch = true;
 	if (!late_sample)
 		cpu_current_op_code = memory_bus_read(fetch_pc);
 
@@ -815,13 +815,13 @@ bool cpu_fetch()
 		}
 	}
 
-    if (late_sample)
-    {
-        cpu_finish_opcode_read_window(fetch_pc, strobe, window);
-        cpu_current_op_code = memory_bus_read(fetch_pc);
-    }
+	if (late_sample)
+	{
+		cpu_finish_opcode_read_window(fetch_pc, strobe, window);
+		cpu_current_op_code = memory_bus_read(fetch_pc);
+	}
 
-    return cpu_decode_fetched_opcode(window);
+	return cpu_decode_fetched_opcode(window);
 }
 
 
@@ -842,11 +842,11 @@ bool cpu_execute()
 
 	// No clocks carry across an instruction boundary. In particular,
 	// complete the fetch before the EI delay or interrupt polling.
-    const uint8_t tail = cpu_take_fetch_tail();
-    if (tail) core_advance_cpu_clocks(tail);
-    if (cgb_vram_dma_request) [[unlikely]]
-        cpu_wait_vram_dma_at_boundary();
-    return true;
+	const uint8_t tail = cpu_take_fetch_tail();
+	if (tail) core_advance_cpu_clocks(tail);
+	if (cgb_vram_dma_request) [[unlikely]]
+		cpu_wait_vram_dma_at_boundary();
+	return true;
 }
 
 void cpu_dump_registers(const gb_cpu_registers& registers)
@@ -972,28 +972,28 @@ void cpu_rrca()
 
 void cpu_stop()
 {
-    uint8_t operand;
-    cpu_stop_irq_pending = false;
-    if (cgb_clock.native_mode && cgb_clock.armed)
-    {
-        // The STOP operand belongs to the clock gate's retained bus value.
-        // On double->normal transitions a coincident request is deferred.
-        const uint8_t tail = cpu_take_fetch_tail();
-        if (tail) core_advance_cpu_clocks(tail);
-        cgb_vram_dma_capture_request();
-        // A coincident normal-speed raster request belongs to the
-        // STOP handoff, not to an ordinary running-CPU grant.
-        operand = memory_bus_read(cpu_registers.pc);
-        cpu_stop_irq_pending = cpu_pending_interrupt_pins() != 0;
-        if (!cpu_stop_irq_pending)
-            ++cpu_registers.pc;
-    }
-    else
-    {
-        cpu_flush_pending_clocks();
-        operand = cpu_read_pc_mcycle(0);
-    }
-    cpu_stop_operand = operand;
+	uint8_t operand;
+	cpu_stop_irq_pending = false;
+	if (cgb_clock.native_mode && cgb_clock.armed)
+	{
+		// The STOP operand belongs to the clock gate's retained bus value.
+		// On double->normal transitions a coincident request is deferred.
+		const uint8_t tail = cpu_take_fetch_tail();
+		if (tail) core_advance_cpu_clocks(tail);
+		cgb_vram_dma_capture_request();
+		// A coincident normal-speed raster request belongs to the
+		// STOP handoff, not to an ordinary running-CPU grant.
+		operand = memory_bus_read(cpu_registers.pc);
+		cpu_stop_irq_pending = cpu_pending_interrupt_pins() != 0;
+		if (!cpu_stop_irq_pending)
+			++cpu_registers.pc;
+	}
+	else
+	{
+		cpu_flush_pending_clocks();
+		operand = cpu_read_pc_mcycle(0);
+	}
+	cpu_stop_operand = operand;
 	if (operand != 0)
 	{
 		debug_log(
@@ -1002,25 +1002,25 @@ void cpu_stop()
 			cpu_registers.pc);
 	}
 
-    if (cgb_clock.begin_switch())
-    {
-        cgb_oam_dma_begin_stop_tail();
-        cgb_vram_dma_cpu_sleep();
-        if (cgb_clock.double_speed && cgb_vram_dma_request)
-        {
-            cpu_dma_prefetch_pending = true;
-            cpu_dma_prefetch_credit = true;
-            const uint16_t operand_addr = cpu_registers.pc - (cpu_stop_irq_pending ? 0 : 1);
-            cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
-                ? cgb_vram_dma_prefetch_read(operand_addr) : operand;
-            cpu_dma_prefetch_advance_pc = false;
-        }
-        cpu_halt_count = 3;
-        return;
-    }
+	if (cgb_clock.begin_switch())
+	{
+		cgb_oam_dma_begin_stop_tail();
+		cgb_vram_dma_cpu_sleep();
+		if (cgb_clock.double_speed && cgb_vram_dma_request)
+		{
+			cpu_dma_prefetch_pending = true;
+			cpu_dma_prefetch_credit = true;
+			const uint16_t operand_addr = cpu_registers.pc - (cpu_stop_irq_pending ? 0 : 1);
+			cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
+				? cgb_vram_dma_prefetch_read(operand_addr) : operand;
+			cpu_dma_prefetch_advance_pc = false;
+		}
+		cpu_halt_count = 3;
+		return;
+	}
 	timer_on_div_write(0);
-    if (cgb_clock.native_mode)
-        cgb_vram_dma_cpu_sleep();
+	if (cgb_clock.native_mode)
+		cgb_vram_dma_cpu_sleep();
 	cpu_halt_count = 2;
 }
 
@@ -1029,8 +1029,8 @@ void cpu_wake_from_stop()
 	if (cpu_halt_count == 2)
 	{
 		cpu_halt_count = 0;
-        if (cgb_clock.native_mode)
-            cgb_vram_dma_cpu_wake();
+		if (cgb_clock.native_mode)
+			cgb_vram_dma_cpu_wake();
 	}
 }
 
@@ -1617,35 +1617,35 @@ void cpu_ld_hl_l() // 0x75
 void cpu_halt()
 {
 	// Sample the same wake flip-flop during HALT decode, before the
-    // retained opcode tail is released.
-    const uint8_t tail = cpu_take_fetch_tail();
-    const uint8_t pending = cpu_sample_halt_wake(tail);
+	// retained opcode tail is released.
+	const uint8_t tail = cpu_take_fetch_tail();
+	const uint8_t pending = cpu_sample_halt_wake(tail);
 
 	if (pending != 0)
 	{
-        // The pending request inhibits the overlapping PC advance
-        // independently of IME. If IME is clear, the next opcode is
-        // fetched twice; if IME is set, interrupt entry consumes the
-        // same PC hold and stacks the HALT address instead.
-        cpu_halt_bug = true;
+		// The pending request inhibits the overlapping PC advance
+		// independently of IME. If IME is clear, the next opcode is
+		// fetched twice; if IME is set, interrupt entry consumes the
+		// same PC hold and stacks the HALT address instead.
+		cpu_halt_bug = true;
 		cpu_halt_count = 0;
 	}
 	else
 	{
 		cpu_halt_bug = false;
-        if (cgb_clock.native_mode)
-        {
-            cgb_vram_dma_cpu_sleep();
-            if (cgb_vram_dma_request)
-            {
-                cpu_dma_prefetched = cgb_vram_dma_prefetch_read(cpu_registers.pc);
-                cpu_dma_prefetch_advance_pc = false;
-                cpu_dma_prefetch_pending = true;
-                cpu_dma_prefetch_credit = true;
-            }
-        }
+		if (cgb_clock.native_mode)
+		{
+			cgb_vram_dma_cpu_sleep();
+			if (cgb_vram_dma_request)
+			{
+				cpu_dma_prefetched = cgb_vram_dma_prefetch_read(cpu_registers.pc);
+				cpu_dma_prefetch_advance_pc = false;
+				cpu_dma_prefetch_pending = true;
+				cpu_dma_prefetch_credit = true;
+			}
+		}
 		cpu_halt_count = 1;
-        cpu_halt_decode_pending.sample();
+		cpu_halt_decode_pending.sample();
 	}
 }
 

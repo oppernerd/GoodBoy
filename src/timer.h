@@ -22,11 +22,11 @@ void timer_advance_clocks();
 // timer and request-latch samples are quiet. False leaves state untouched.
 inline bool timer_try_advance_quiet_clocks(uint8_t clocks)
 {
-    // Bounded unsigned distance also handles the 16-bit DIV wrap.
-    if (clocks > uint16_t(timer_quiet_through - timer_internal_sysclk))
-        return false;
-    timer_internal_sysclk = uint16_t(timer_internal_sysclk + clocks);
-    return true;
+	// Bounded unsigned distance also handles the 16-bit DIV wrap.
+	if (clocks > uint16_t(timer_quiet_through - timer_internal_sysclk))
+		return false;
+	timer_internal_sysclk = uint16_t(timer_internal_sysclk + clocks);
+	return true;
 }
 void timer_on_div_write(const uint8_t _value);
 // Only the CGB KEY1/STOP speed transition uses this reset path.

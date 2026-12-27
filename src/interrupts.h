@@ -12,7 +12,7 @@ const uint8_t INTERRUPT_FLAG_JOYPAD = (1 << 4);
 constexpr uint8_t INTERRUPT_REQUEST_MASK = 0x1F;
 inline constexpr uint8_t interrupt_enabled_requests(uint8_t enabled, uint8_t flags)
 {
-    return enabled & flags & INTERRUPT_REQUEST_MASK;
+	return enabled & flags & INTERRUPT_REQUEST_MASK;
 }
 
 const uint16_t INTERRUPT_HANDLER_V_BLANK = 0x0040;

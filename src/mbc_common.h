@@ -12,8 +12,8 @@ extern bool rom_ram_mode_select;
 template<void (*Refresh)(), typename T, typename U>
 inline void mbc_set_mapping_latch(T& latch, U value)
 {
-    const T next = static_cast<T>(value);
-    if (latch == next) return;
-    latch = next;
-    Refresh();
+	const T next = static_cast<T>(value);
+	if (latch == next) return;
+	latch = next;
+	Refresh();
 }

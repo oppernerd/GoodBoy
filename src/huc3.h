@@ -31,8 +31,8 @@ void huc3_cancel_pending_command();
 // The RTC owns the calendar and advances to the indicated event.
 struct huc3_alarm_event
 {
-    uint64_t minutes_until;
-    uint8_t address;
+	uint64_t minutes_until;
+	uint8_t address;
 };
 huc3_alarm_event huc3_next_alarm(bool powered, const rtc_calendar& current);
 void huc3_trigger_alarm(uint8_t address, uint64_t at, bool powered, const rtc_calendar& current);

@@ -37,10 +37,10 @@ static bool timer_reload_sample_pending = false;
 // coordinate before the next event without a second running counter.
 static inline void timer_rearm_deadline()
 {
-    static constexpr uint8_t masks[8] = { 255, 255, 255, 255, 255, 15, 63, 255 };
-    const uint16_t mask = timer_reload_sample_pending ? 3 :
-        masks[timer_registers->timer_tac & 7];
-    timer_quiet_through = timer_internal_sysclk | mask;
+	static constexpr uint8_t masks[8] = { 255, 255, 255, 255, 255, 15, 63, 255 };
+	const uint16_t mask = timer_reload_sample_pending ? 3 :
+		masks[timer_registers->timer_tac & 7];
+	timer_quiet_through = timer_internal_sysclk | mask;
 }
 
 static inline bool timer_get_input_signal(const uint16_t sysclk, const uint8_t tac)
@@ -54,20 +54,20 @@ void timer_init()
 	// 1 MHz divider clock. Start with the shared two-clock alignment
 	// previously applied only to serial.
 	timer_internal_sysclk = 0xABC8 | 2;
-    if (current_hardware_model == hardware_model::dmg_0)
-    {
-        // Early boot firmware reaches the cartridge with DIV=$18.
-        // Mooneye's six startup reads differ by 39 NOPs (156 T)
-        // from the later DMG test; retain the shared two-T phase.
-        timer_internal_sysclk = 0x182E;
-    }
-    else if (hardware_is_cgb())
-    {
-        // Native CGB and CGB compatibility take different boot ROM paths.
-        // Hardware-reference startup DIV/TIMA tests constrain each to a
-        // four-T-clock interval; retain the shared two-clock alignment.
-        timer_internal_sysclk = cgb_boot_divider(cgb_boot_profile_for(*cartridge_header), cgb_clock.native_mode, current_hardware_model);
-    }
+	if (current_hardware_model == hardware_model::dmg_0)
+	{
+		// Early boot firmware reaches the cartridge with DIV=$18.
+		// Mooneye's six startup reads differ by 39 NOPs (156 T)
+		// from the later DMG test; retain the shared two-T phase.
+		timer_internal_sysclk = 0x182E;
+	}
+	else if (hardware_is_cgb())
+	{
+		// Native CGB and CGB compatibility take different boot ROM paths.
+		// Hardware-reference startup DIV/TIMA tests constrain each to a
+		// four-T-clock interval; retain the shared two-clock alignment.
+		timer_internal_sysclk = cgb_boot_divider(cgb_boot_profile_for(*cartridge_header), cgb_clock.native_mode, current_hardware_model);
+	}
 	// Initialization can replace the divider at an arbitrary phase.
 	apu_on_div12_transition();
 	timer_registers->timer_div = timer_internal_sysclk >> 8;
@@ -136,7 +136,7 @@ void timer_check_clock_edges(const uint16_t prev_sysclk, bool natural = false)
 	// Both polarities of DIV12 feed BARA; its own APU phase
 	// determines when the new level is actually sampled.
 	if ((prev_sysclk ^ timer_internal_sysclk) & cgb_clock.apu_div_mask())
-        apu_on_div12_transition((prev_sysclk & cgb_clock.apu_div_mask()) != 0, natural);
+		apu_on_div12_transition((prev_sysclk & cgb_clock.apu_div_mask()) != 0, natural);
 
 	const uint8_t tac = timer_registers->timer_tac;
 	timer_drive_input(timer_get_input_signal(prev_sysclk, tac),
@@ -145,24 +145,24 @@ void timer_check_clock_edges(const uint16_t prev_sysclk, bool natural = false)
 
 static inline void timer_tick()
 {
-    const uint16_t prev_sysclk = timer_internal_sysclk;
-    if (prev_sysclk != timer_quiet_through)
-    {
-        timer_internal_sysclk = clock_ripple_counter<16>::next(prev_sysclk);
-        return;
-    }
+	const uint16_t prev_sysclk = timer_internal_sysclk;
+	if (prev_sysclk != timer_quiet_through)
+	{
+		timer_internal_sysclk = clock_ripple_counter<16>::next(prev_sysclk);
+		return;
+	}
 
-    // Sample NYDU/MOBA before the divider ripple, including coincidences
-    // with a TAC edge. A new overflow is visible on the next M-clock.
-    if (timer_reload_sample_pending)
-        timer_sample_reload();
+	// Sample NYDU/MOBA before the divider ripple, including coincidences
+	// with a TAC edge. A new overflow is visible on the next M-clock.
+	if (timer_reload_sample_pending)
+		timer_sample_reload();
 
-    timer_internal_sysclk = clock_ripple_counter<16>::next(prev_sysclk);
+	timer_internal_sysclk = clock_ripple_counter<16>::next(prev_sysclk);
 
-    if (!(timer_internal_sysclk & timer_fastest_divider::mask))
-        timer_check_clock_edges(prev_sysclk, true);
+	if (!(timer_internal_sysclk & timer_fastest_divider::mask))
+		timer_check_clock_edges(prev_sysclk, true);
 
-    timer_rearm_deadline();
+	timer_rearm_deadline();
 }
 
 void timer_advance_clocks()
@@ -176,7 +176,7 @@ void timer_advance_clocks()
 
 void timer_on_div_write(const uint8_t _value)
 {
-    if (hardware_is_cgb()) apu_on_cgb_div_write();
+	if (hardware_is_cgb()) apu_on_cgb_div_write();
 	(void)_value;
 	const uint16_t prev_sysclk = timer_internal_sysclk;
 	// Reset the physical divider stages, not the oscillator phase.
@@ -191,35 +191,35 @@ void timer_on_div_write(const uint8_t _value)
 // by one M-cycle. Model the observed edge, not extra oscillator clocks.
 void timer_on_cgb_speed_switch_reset()
 {
-    const uint16_t prev_sysclk = timer_internal_sysclk;
-    timer_internal_sysclk &= 3;
-    timer_check_clock_edges(prev_sysclk);
+	const uint16_t prev_sysclk = timer_internal_sysclk;
+	timer_internal_sysclk &= 3;
+	timer_check_clock_edges(prev_sysclk);
 
-    // Capture the old-speed APU tap across the observed two-T reset
-    // aperture. This is a local input projection, not a change to DIV,
-    // the CPU hold, or the timer/serial clock domains.
-    const uint16_t apu_mask = cgb_clock.apu_div_mask();
-    apu_on_cgb_speed_switch_div_reset((prev_sysclk | uint16_t(prev_sysclk + 2)) & apu_mask);
+	// Capture the old-speed APU tap across the observed two-T reset
+	// aperture. This is a local input projection, not a change to DIV,
+	// the CPU hold, or the timer/serial clock domains.
+	const uint16_t apu_mask = cgb_clock.apu_div_mask();
+	apu_on_cgb_speed_switch_div_reset((prev_sysclk | uint16_t(prev_sysclk + 2)) & apu_mask);
 
 
-    // The ordinary reset already counted a previously high enabled tap.
-    // Count only a rising boundary captured within the wider aperture.
-    // These are effective T-clock sample offsets, not measured gate delays.
-    const uint8_t tac = timer_registers->timer_tac;
-    // CGB-E narrows the effective reset capture on divider bits 5
-    // and 7 by one M-cycle. Its bit-3 capture is unchanged. The
-    // AGE B/C and E hardware tables constrain these independently.
-    const unsigned tap = tac & 3;
-    const bool late_slow_tap = current_hardware_model == hardware_model::cgb_e &&
-        tap >= 2;
-    const uint16_t aperture = tap == 0 || late_slow_tap ? 4 : 8;
-    const uint16_t sample = uint16_t(prev_sysclk + aperture);
-    if (!timer_get_input_signal(prev_sysclk, tac) &&
-         timer_get_input_signal(sample, tac))
-        timer_tick_tima();
+	// The ordinary reset already counted a previously high enabled tap.
+	// Count only a rising boundary captured within the wider aperture.
+	// These are effective T-clock sample offsets, not measured gate delays.
+	const uint8_t tac = timer_registers->timer_tac;
+	// CGB-E narrows the effective reset capture on divider bits 5
+	// and 7 by one M-cycle. Its bit-3 capture is unchanged. The
+	// AGE B/C and E hardware tables constrain these independently.
+	const unsigned tap = tac & 3;
+	const bool late_slow_tap = current_hardware_model == hardware_model::cgb_e &&
+		tap >= 2;
+	const uint16_t aperture = tap == 0 || late_slow_tap ? 4 : 8;
+	const uint16_t sample = uint16_t(prev_sysclk + aperture);
+	if (!timer_get_input_signal(prev_sysclk, tac) &&
+		 timer_get_input_signal(sample, tac))
+		timer_tick_tima();
 
-    timer_rearm_deadline();
-    serial_on_div_reset(prev_sysclk);
+	timer_rearm_deadline();
+	serial_on_div_reset(prev_sysclk);
 }
 
 void timer_on_tima_write(const uint8_t value)

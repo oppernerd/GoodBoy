@@ -41,8 +41,8 @@ void memory_bus_set_infrared_output_callback(memory_bus_ir_output_callback callb
 // The presentation thread reads a coherent pair of cumulative counters.
 struct memory_bus_rumble_sample
 {
-    uint32_t frames;
-    uint32_t on_clocks;
+	uint32_t frames;
+	uint32_t on_clocks;
 };
 bool memory_bus_bind_rumble_clock(const uint32_t& counter);
 void memory_bus_rumble_frame_boundary(uint32_t frame_clocks);
@@ -68,16 +68,16 @@ enum class cpu_bus_read_kind : uint8_t
 
 struct cpu_bus_read_plan
 {
-    clock_position sample;
-    bool retain_tail;
-    // A changing internal I/O driver may discharge the precharged
-    // CPU data bus during the read aperture, before the final sample.
-    // Zero disables the additional observation.
-    uint8_t discharge_mask = 0;
-    clock_position aperture = { 0xFF };
-    // A peripheral can observe an asserted read strobe before the
-    // CPU samples data. Ordinary debug/bus peeks do not assert it.
-    bool drive_aperture = false;
+	clock_position sample;
+	bool retain_tail;
+	// A changing internal I/O driver may discharge the precharged
+	// CPU data bus during the read aperture, before the final sample.
+	// Zero disables the additional observation.
+	uint8_t discharge_mask = 0;
+	clock_position aperture = { 0xFF };
+	// A peripheral can observe an asserted read strobe before the
+	// CPU samples data. Ordinary debug/bus peeks do not assert it.
+	bool drive_aperture = false;
 };
 
 void memory_bus_open_cpu_read(uint16_t addr);
@@ -86,35 +86,35 @@ bool memory_bus_oam_read_needs_aperture(uint16_t addr);
 
 static inline bool memory_bus_cpu_read_has_strobe(uint16_t addr)
 {
-    return (addr >= 0xFE00 && addr <= 0xFEFF && memory_bus_oam_read_needs_aperture(addr)) ||
-        (addr >= 0xFF30 && addr <= 0xFF3F);
+	return (addr >= 0xFE00 && addr <= 0xFEFF && memory_bus_oam_read_needs_aperture(addr)) ||
+		(addr >= 0xFF30 && addr <= 0xFF3F);
 }
 
 static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
-    const uint16_t addr, const cpu_bus_read_kind kind,
-    const bool allow_retained_tail)
+	const uint16_t addr, const cpu_bus_read_kind kind,
+	const bool allow_retained_tail)
 {
-    // TOBE enables the independent STAT mode/coincidence drivers
-    // (TEBY, WUGA, SEGO). The precharged SM83 bus retains lows
-    // throughout the read aperture. Observe T2–T4 on the existing
-    // discrete clock pipeline; enable bits are stable during a read.
-    if (addr == 0xFF41)
-        return { { 4 }, false, 0x07, { 2 } };
+	// TOBE enables the independent STAT mode/coincidence drivers
+	// (TEBY, WUGA, SEGO). The precharged SM83 bus retains lows
+	// throughout the read aperture. Observe T2–T4 on the existing
+	// discrete clock pipeline; enable bits are stable during a read.
+	if (addr == 0xFF41)
+		return { { 4 }, false, 0x07, { 2 } };
 
-    // ASAM and BENA/CAZU select OAM and wave RAM during CPU read apertures.
-    if (memory_bus_cpu_read_has_strobe(addr))
-        return { { 4 }, false, 0, { 2 }, true };
+	// ASAM and BENA/CAZU select OAM and wave RAM during CPU read apertures.
+	if (memory_bus_cpu_read_has_strobe(addr))
+		return { { 4 }, false, 0, { 2 }, true };
 
-    if (kind == cpu_bus_read_kind::data)
-        return { { uint8_t(addr == ADDR_IO_IF ? 2 : 4) }, false };
+	if (kind == cpu_bus_read_kind::data)
+		return { { uint8_t(addr == ADDR_IO_IF ? 2 : 4) }, false };
 
-    // DMA can change bus visibility during a retained fetch tail.
-    const bool stable_memory =
-        addr < 0x8000 ||
-        (addr >= 0xC000 && addr < 0xFE00) ||
-        (addr >= 0xFF80 && addr < 0xFFFF);
-    const bool retain = allow_retained_tail && stable_memory && !dma_active;
-    return { { uint8_t(retain ? 2 : 4) }, retain };
+	// DMA can change bus visibility during a retained fetch tail.
+	const bool stable_memory =
+		addr < 0x8000 ||
+		(addr >= 0xC000 && addr < 0xFE00) ||
+		(addr >= 0xFF80 && addr < 0xFFFF);
+	const bool retain = allow_retained_tail && stable_memory && !dma_active;
+	return { { uint8_t(retain ? 2 : 4) }, retain };
 }
 
 // A driven strobe or repeated precharge observations are uncommon.
@@ -124,37 +124,37 @@ static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
 template<typename Sample>
 GOODBOY_NOINLINE
 uint8_t memory_bus_execute_read_aperture(uint16_t addr,
-    const cpu_bus_read_plan& plan, uint8_t prefix, Sample sample_data)
+	const cpu_bus_read_plan& plan, uint8_t prefix, Sample sample_data)
 {
-    const clock_position sample = plan.sample.offset(prefix);
-    uint8_t value = 0;
-    clock_precharged_bus<uint8_t> data;
-    clock_position event = plan.aperture.offset(prefix);
-    clock_execute_events(sample.clock, [&]() { return event; },
-        [&](clock_position p) {
-            if (p == sample)
-            {
-                value = data.resolve(sample_data());
-                // Operand/data reads sample while the strobe is held.
-                // Opcode fetch has its own close-before-sample path.
-                if (plan.drive_aperture)
-                    memory_bus_close_cpu_read(addr);
-                event = clock_position::end();
-            }
-            else if (plan.drive_aperture)
-            {
-                memory_bus_open_cpu_read(addr);
-                event = sample;
-            }
-            else
-            {
-                data.observe(memory_bus_read(addr), plan.discharge_mask);
-                ++event.clock;
-                if (event.key() >= sample.key())
-                    event = sample;
-            }
-        });
-    return value;
+	const clock_position sample = plan.sample.offset(prefix);
+	uint8_t value = 0;
+	clock_precharged_bus<uint8_t> data;
+	clock_position event = plan.aperture.offset(prefix);
+	clock_execute_events(sample.clock, [&]() { return event; },
+		[&](clock_position p) {
+			if (p == sample)
+			{
+				value = data.resolve(sample_data());
+				// Operand/data reads sample while the strobe is held.
+				// Opcode fetch has its own close-before-sample path.
+				if (plan.drive_aperture)
+					memory_bus_close_cpu_read(addr);
+				event = clock_position::end();
+			}
+			else if (plan.drive_aperture)
+			{
+				memory_bus_open_cpu_read(addr);
+				event = sample;
+			}
+			else
+			{
+				data.observe(memory_bus_read(addr), plan.discharge_mask);
+				++event.clock;
+				if (event.key() >= sample.key())
+					event = sample;
+			}
+		});
+	return value;
 }
 
 // CPU write timing is described by bus events, not by CPU instructions.
@@ -163,11 +163,11 @@ uint8_t memory_bus_execute_read_aperture(uint16_t addr,
 // A plan can begin at the retained fetch tail or at the normal M-cycle start.
 struct cpu_bus_write_data
 {
-    uint8_t value;
-    void (*observe)(uint8_t);
-    constexpr cpu_bus_write_data(uint8_t value = 0,
-        void (*observe)(uint8_t) = nullptr)
-        : value(value), observe(observe) {}
+	uint8_t value;
+	void (*observe)(uint8_t);
+	constexpr cpu_bus_write_data(uint8_t value = 0,
+		void (*observe)(uint8_t) = nullptr)
+		: value(value), observe(observe) {}
 };
 using cpu_bus_write_event = clock_value_event<cpu_bus_write_data>;
 
@@ -177,22 +177,22 @@ struct cpu_bus_write_plan
 	uint8_t count;
 	cpu_bus_write_event events[2];
 
-    // Captured values, not live references to CPU registers. Each
-    // destination samples at its own phase; no global write delay.
-    static constexpr cpu_bus_write_plan empty()
-    {
-        return { false, 0, {} };
-    }
-    static constexpr cpu_bus_write_plan commit(clock_position pos, uint8_t value,
-        bool overlap = false)
-    {
-        return { overlap, 1, { cpu_bus_write_event::at(pos, value), {} } };
-    }
-    static constexpr cpu_bus_write_plan transition(cpu_bus_write_event first,
-        cpu_bus_write_event second, bool overlap = false)
-    {
-        return { overlap, 2, { first, second } };
-    }
+	// Captured values, not live references to CPU registers. Each
+	// destination samples at its own phase; no global write delay.
+	static constexpr cpu_bus_write_plan empty()
+	{
+		return { false, 0, {} };
+	}
+	static constexpr cpu_bus_write_plan commit(clock_position pos, uint8_t value,
+		bool overlap = false)
+	{
+		return { overlap, 1, { cpu_bus_write_event::at(pos, value), {} } };
+	}
+	static constexpr cpu_bus_write_plan transition(cpu_bus_write_event first,
+		cpu_bus_write_event second, bool overlap = false)
+	{
+		return { overlap, 2, { first, second } };
+	}
 };
 
 bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
@@ -202,8 +202,8 @@ bool memory_bus_plan_io_write(const uint16_t addr, const uint8_t value,
 // APU/PPU latch phase policies belong only to their owning subsystem.
 static inline bool memory_bus_cpu_write_may_be_phased(const uint16_t addr)
 {
-    return addr == ADDR_IO_IF || addr == 0xFF04 || addr == 0xFF55 ||
-        (addr >= 0xFF10 && addr <= 0xFF4B);
+	return addr == ADDR_IO_IF || addr == 0xFF04 || addr == 0xFF55 ||
+		(addr >= 0xFF10 && addr <= 0xFF4B);
 }
 
 extern uint8_t memory[MEMORY_SIZE];

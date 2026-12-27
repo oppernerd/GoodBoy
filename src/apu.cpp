@@ -109,8 +109,8 @@ static uint8_t cgb_sq1_trigger_write_phase = 0xff, cgb_sq2_trigger_write_phase =
 // value. Zero denotes restart latency (no periodic load acquired yet).
 struct cgb_square_reload
 {
-    uint16_t period = 0;
-    bool pwm_rise = false;
+	uint16_t period = 0;
+	bool pwm_rise = false;
 };
 static cgb_square_reload cgb_sq1_reload, cgb_sq2_reload;
 // Cache the existing idle SRAM/oscillator predicate, not DAVO's
@@ -135,7 +135,7 @@ static void apu_reset_trigger_latches()
 	apu_control_quiet.invalidate();
 	apu_phase = 0;
 	apu_div_latched = false;
-    cgb_apu_div_sample_hold = false;
+	cgb_apu_div_sample_hold = false;
 	apu_frame_ripple = 0;
 	env1_latch = env2_latch = env4_latch = {};
 	sweep_tick_latch = false;
@@ -146,18 +146,18 @@ static void apu_reset_trigger_latches()
 	sweep_femu = sweep_byte = false;
 	sweep_shift_clock = true;
 	sweep_clock_pending = true;
-    cgb_sweep_restart_release = 0;
-    cgb_sq1_alt_reload = cgb_sq2_alt_reload = false;
-    cgb_sq1_trigger_bit10_fall = false;
-    cgb_sq1_cold_alt_aperture = false;
-    cgb_sq1_start_double_speed = false;
-    cgb_sq1_bank_step = false;
-    cgb_sq1_bank_position = 0;
-    cgb_sq1_pwm_suppressed = false;
-    cgb_sq1_terminal_hold = false;
-    cgb_sq1_start_period = 0;
-    cgb_sq1_trigger_write_phase = cgb_sq2_trigger_write_phase = 0xff;
-    cgb_sq1_reload = cgb_sq2_reload = {};
+	cgb_sweep_restart_release = 0;
+	cgb_sq1_alt_reload = cgb_sq2_alt_reload = false;
+	cgb_sq1_trigger_bit10_fall = false;
+	cgb_sq1_cold_alt_aperture = false;
+	cgb_sq1_start_double_speed = false;
+	cgb_sq1_bank_step = false;
+	cgb_sq1_bank_position = 0;
+	cgb_sq1_pwm_suppressed = false;
+	cgb_sq1_terminal_hold = false;
+	cgb_sq1_start_period = 0;
+	cgb_sq1_trigger_write_phase = cgb_sq2_trigger_write_phase = 0xff;
+	cgb_sq1_reload = cgb_sq2_reload = {};
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	sq1_clock_enabled = sq2_clock_enabled = false;
@@ -220,7 +220,7 @@ static clock_retained_latch<uint8_t> wave_sram_dout{ 0xff };
 
 void apu_open_wave_cpu_read(uint16_t addr)
 {
-    apu_cgb_flush_quiet();
+	apu_cgb_flush_quiet();
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	wave_cpu.read_index.sample(uint8_t(addr & 15));
@@ -228,7 +228,7 @@ void apu_open_wave_cpu_read(uint16_t addr)
 
 void apu_close_wave_cpu_read()
 {
-    apu_cgb_flush_quiet();
+	apu_cgb_flush_quiet();
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	wave_cpu.read_index.sample(0xff);
@@ -244,9 +244,9 @@ struct wave_clock_pipeline
 	bool gyra = false;
 	bool frequency_enabled = false; // inverse of GUGU/ch3_fdis
 	bool restart_pending = false;   // projected GARA -> GYRA reload interval
-    // CGB-B: a disabled-length NR34 clock reaching zero retains the
-    // terminal indication until the next qualifying length clock.
-    bool length_terminal_pending = false;
+	// CGB-B: a disabled-length NR34 clock reaching zero retains the
+	// terminal indication until the next qualifying length clock.
+	bool length_terminal_pending = false;
 };
 static wave_clock_pipeline wave_clock;
 
@@ -275,55 +275,55 @@ static float audio_splice_buffer[APU_OUT_SAMPLES_PER_FRAME * 2];
 static constexpr unsigned audio_splice_frames = APU_SAMPLE_RATE / 500;
 static bool audio_playback_started = false;
 static constexpr double audio_queue_bytes_per_second =
-    APU_SAMPLE_RATE * 2.0 * sizeof(float);
+	APU_SAMPLE_RATE * 2.0 * sizeof(float);
 
 // SDL invokes this Get callback with the stream lock held, even when
 // the emulation worker is suspended. additional_amount is INPUT-format
 // bytes. Always supply enough 48 kHz stereo PCM for the current pull.
 static void SDLCALL apu_playback_callback(void*, SDL_AudioStream* stream,
-    int additional_amount, int)
+	int additional_amount, int)
 {
-    if (additional_amount <= 0) return;
-    constexpr int frame_bytes = 2 * sizeof(float);
-    float output[1024 * 2];
-    unsigned remaining = (unsigned(additional_amount) + frame_bytes - 1) / frame_bytes;
-    while (remaining)
-    {
-        const unsigned n = std::min(remaining, 1024u);
-        audio_stretch.render(output, n);
-        if (!SDL_PutAudioStreamData(stream, output, int(n * frame_bytes)))
-            break;
-        remaining -= n;
-    }
+	if (additional_amount <= 0) return;
+	constexpr int frame_bytes = 2 * sizeof(float);
+	float output[1024 * 2];
+	unsigned remaining = (unsigned(additional_amount) + frame_bytes - 1) / frame_bytes;
+	while (remaining)
+	{
+		const unsigned n = std::min(remaining, 1024u);
+		audio_stretch.render(output, n);
+		if (!SDL_PutAudioStreamData(stream, output, int(n * frame_bytes)))
+			break;
+		remaining -= n;
+	}
 }
 
 unsigned apu_host_catchup_budget_ms(bool substantial)
 {
-    if (!apu_stream) return UINT32_MAX;
-    if (!SDL_LockAudioStream(apu_stream)) return 0;
-    const double queued = audio_stretch.queue_seconds();
-    const double reserve = audio_stretch.reserve_seconds();
-    SDL_UnlockAudioStream(apu_stream);
+	if (!apu_stream) return UINT32_MAX;
+	if (!SDL_LockAudioStream(apu_stream)) return 0;
+	const double queued = audio_stretch.queue_seconds();
+	const double reserve = audio_stretch.reserve_seconds();
+	SDL_UnlockAudioStream(apu_stream);
 
-    // Keep the frame pacer's original selective PCM catch-up.
-    // A genuinely slow producer accumulates debt but cannot discard
-    // until it has surplus native audio beyond the current reserve.
-    audio_pcm_recovery.update(substantial, true);
-    if (audio_pcm_recovery.active) return UINT32_MAX;
-    const double headroom_ms = (reserve + 0.010 - queued) * 1000.0;
-    return headroom_ms > 0.0 ? static_cast<unsigned>(headroom_ms) : 0;
+	// Keep the frame pacer's original selective PCM catch-up.
+	// A genuinely slow producer accumulates debt but cannot discard
+	// until it has surplus native audio beyond the current reserve.
+	audio_pcm_recovery.update(substantial, true);
+	if (audio_pcm_recovery.active) return UINT32_MAX;
+	const double headroom_ms = (reserve + 0.010 - queued) * 1000.0;
+	return headroom_ms > 0.0 ? static_cast<unsigned>(headroom_ms) : 0;
 }
 
 void apu_host_finish_catchup()
 {
-    audio_pcm_recovery.caught_up();
+	audio_pcm_recovery.caught_up();
 }
 
 static void apu_reset_queue_control()
 {
-    audio_stretch.reset();
-    audio_pcm_recovery = {};
-    audio_playback_started = false;
+	audio_stretch.reset();
+	audio_pcm_recovery = {};
+	audio_playback_started = false;
 }
 
 
@@ -462,50 +462,50 @@ void apu_init()
 
 void apu_reset()
 {
-    cgb_quiet_credit = 0;
-    // CGB-A and later firmware fills wave RAM with alternating $00/$FF.
-    // CGB-0 firmware leaves it untouched; use the deterministic zero
-    // cold-power seed for that revision, in both native and compat mode.
-    // Retain the existing DMG wave RAM across same-process model changes,
-    // just as on DMG-only reloads; no extra state on the audio hot path.
-    static bool previous_cgb = false;
-    static uint8_t retained_dmg_wave[sizeof wave_table];
-    if (hardware_is_cgb())
-    {
-        if (!previous_cgb)
-            memcpy(retained_dmg_wave, wave_table, sizeof wave_table);
-        if (current_hardware_model == hardware_model::cgb_0)
-            memset(wave_table, 0, sizeof wave_table);
-        else
-            for (unsigned i = 0; i < sizeof wave_table; ++i)
-                wave_table[i] = (i & 1) ? 0xFF : 0x00;
-        previous_cgb = true;
-    }
-    else if (previous_cgb)
-    {
-        memcpy(wave_table, retained_dmg_wave, sizeof wave_table);
-        previous_cgb = false;
-    }
+	cgb_quiet_credit = 0;
+	// CGB-A and later firmware fills wave RAM with alternating $00/$FF.
+	// CGB-0 firmware leaves it untouched; use the deterministic zero
+	// cold-power seed for that revision, in both native and compat mode.
+	// Retain the existing DMG wave RAM across same-process model changes,
+	// just as on DMG-only reloads; no extra state on the audio hot path.
+	static bool previous_cgb = false;
+	static uint8_t retained_dmg_wave[sizeof wave_table];
+	if (hardware_is_cgb())
+	{
+		if (!previous_cgb)
+			memcpy(retained_dmg_wave, wave_table, sizeof wave_table);
+		if (current_hardware_model == hardware_model::cgb_0)
+			memset(wave_table, 0, sizeof wave_table);
+		else
+			for (unsigned i = 0; i < sizeof wave_table; ++i)
+				wave_table[i] = (i & 1) ? 0xFF : 0x00;
+		previous_cgb = true;
+	}
+	else if (previous_cgb)
+	{
+		memcpy(wave_table, retained_dmg_wave, sizeof wave_table);
+		previous_cgb = false;
+	}
 	apu_reset_trigger_latches();
-    const bool dmg0_boot = current_hardware_model == hardware_model::dmg_0;
+	const bool dmg0_boot = current_hardware_model == hardware_model::dmg_0;
 	// BARA samples inverted DIV12. Replaying the launch firmware
 	// through the DMG phase path leaves ripple 101 and local phase 4.
 	// Later DMG handoff remains at ripple 010 and local phase 0.
 	apu_div_latched = !dmg0_boot;
 	apu_frame_ripple = dmg0_boot ? 5 : 2;
-    if (dmg0_boot) apu_phase = 4;
-    if (cgb_clock.native_mode)
-    {
-        // CGB firmware hands off in a different divider-sequencer
-        // phase. Sample the live DIV tap instead of the DMG snapshot.
-        // The native boot projection starts with ripple stage 1 below
-        // DIV $2000. Each DIV12 falling edge advances that stage. CGB-0's
-        // extra firmware time and some licensed title paths cross the
-        // boundary before handoff; preserve the settled sequencer state
-        // along with the already-projected divider value.
-        apu_frame_ripple = uint8_t((1 + (timer_internal_sysclk >> 13)) & 7);
-        apu_div_latched = (timer_internal_sysclk & cgb_clock.apu_div_mask()) == 0;
-    }
+	if (dmg0_boot) apu_phase = 4;
+	if (cgb_clock.native_mode)
+	{
+		// CGB firmware hands off in a different divider-sequencer
+		// phase. Sample the live DIV tap instead of the DMG snapshot.
+		// The native boot projection starts with ripple stage 1 below
+		// DIV $2000. Each DIV12 falling edge advances that stage. CGB-0's
+		// extra firmware time and some licensed title paths cross the
+		// boundary before handoff; preserve the settled sequencer state
+		// along with the already-projected divider value.
+		apu_frame_ripple = uint8_t((1 + (timer_internal_sysclk >> 13)) & 7);
+		apu_div_latched = (timer_internal_sysclk & cgb_clock.apu_div_mask()) == 0;
+	}
 	env1_latch.stopped = true;
 
 	apu_sample_clock = 0;
@@ -531,8 +531,8 @@ void apu_reset()
 	sq1_sweep_frequency = 0;
 	sq1_sweep_enabled = false;
 	noise_prng = 0;
-    cgb_noise_countdown = cgb_noise_reload_extra = cgb_noise_ripple = 0;
-    cgb_noise_just_reloaded = false;
+	cgb_noise_countdown = cgb_noise_reload_extra = cgb_noise_ripple = 0;
+	cgb_noise_just_reloaded = false;
 	prev_sampleL = prev_sampleR = 0.f;
 	memset(apu_dacs, 0, sizeof(apu_dacs));
 	mixer_cache = {};
@@ -560,15 +560,15 @@ void apu_reset()
 	sq1_phase = dmg0_boot ? 4 : 2;
 	sq1_pwm_latch = 0;
 	sq1_freq_counter = dmg0_boot ? 67 : 27;
-    if (cgb_clock.native_mode)
-    {
-        // CGB firmware leaves a different CH1 duty phase. The eight
-        // CGB04C init-position probes constrain the next PWM sample
-        // to 149..152 dots for this native boot projection.
-        sq1_phase = 6;
-        sq1_pwm_latch = 1;
-        sq1_freq_counter = 150;
-    }
+	if (cgb_clock.native_mode)
+	{
+		// CGB firmware leaves a different CH1 duty phase. The eight
+		// CGB04C init-position probes constrain the next PWM sample
+		// to 149..152 dots for this native boot projection.
+		sq1_phase = 6;
+		sq1_pwm_latch = 1;
+		sq1_freq_counter = 150;
+	}
 	// The full boot write timeline (without compressing the low-frequency
 	// clocks) leaves the period counters at these complemented-counter
 	// residues. The envelope has reached zero and its stop latch is set.
@@ -682,90 +682,90 @@ static inline analog_run_end apu_flush_analog_run()
 // PCM readback and NR43 ripple glitches are separate silicon variations.
 static unsigned cgb_noise_period(uint8_t nr43)
 {
-    const unsigned divisor = nr43 & 7;
-    return divisor ? divisor * 8 : 4;
+	const unsigned divisor = nr43 & 7;
+	return divisor ? divisor * 8 : 4;
 }
 
 static void cgb_noise_shift(uint8_t nr43)
 {
-    const unsigned feedback = 1 ^ ((noise_prng ^ (noise_prng >> 1)) & 1);
-    noise_prng = (noise_prng >> 1) | (feedback << 14);
-    if (nr43 & 8)
-        noise_prng = (noise_prng & ~(1u << 6)) | (feedback << 6);
-    if (APU_STATUS_NOISE && noise_env_volume)
-        apu_raw_quiet_samples = 0;
+	const unsigned feedback = 1 ^ ((noise_prng ^ (noise_prng >> 1)) & 1);
+	noise_prng = (noise_prng >> 1) | (feedback << 14);
+	if (nr43 & 8)
+		noise_prng = (noise_prng & ~(1u << 6)) | (feedback << 6);
+	if (APU_STATUS_NOISE && noise_env_volume)
+		apu_raw_quiet_samples = 0;
 }
 
 void apu_clock_detail::apu_tick_cgb_noise()
 {
-    const uint8_t nr43 = audio_registers->nr4[3];
-    const unsigned old = cgb_noise_ripple;
-    cgb_noise_ripple = (old + 1) & 0x3fff;
-    cgb_noise_countdown = cgb_noise_period(nr43) + cgb_noise_reload_extra;
-    cgb_noise_reload_extra = 0;
-    cgb_noise_just_reloaded = true;
-    cgb_noise_reload_dot = cgb_clock.dot_edges;
-    if (((~old & cgb_noise_ripple) >> (nr43 >> 4)) & 1)
-        cgb_noise_shift(nr43);
+	const uint8_t nr43 = audio_registers->nr4[3];
+	const unsigned old = cgb_noise_ripple;
+	cgb_noise_ripple = (old + 1) & 0x3fff;
+	cgb_noise_countdown = cgb_noise_period(nr43) + cgb_noise_reload_extra;
+	cgb_noise_reload_extra = 0;
+	cgb_noise_just_reloaded = true;
+	cgb_noise_reload_dot = cgb_clock.dot_edges;
+	if (((~old & cgb_noise_ripple) >> (nr43 >> 4)) & 1)
+		cgb_noise_shift(nr43);
 }
 
 // The prescaler reload aperture repeats every four 2 MHz edges.
 static unsigned cgb_noise_alignment()
 {
-    return ((apu_phase + 1) >> 1) & 3;
+	return ((apu_phase + 1) >> 1) & 3;
 }
 
 static void cgb_noise_restart()
 {
-    const unsigned code = NOISE_DIVISOR_CODE;
-    const unsigned align = cgb_noise_alignment();
-    // A restart resets the LFSR, not the ripple-divider residue.
-    // Wait the trigger propagation interval, then align the initial
-    // prescaler load to the local 2 MHz / 1 MHz clock phases.
-    unsigned dots = cgb_noise_period(code) + 8;
-    cgb_noise_reload_extra = 0;
-    if (!code)
-        dots += 2 * (align & 1);
-    else
-    {
-        dots += 2 * ((2 - align) & 3);
-        if (align == 0 || align == 3)
-        {
-            // The divisor-one reload spans two half-period apertures.
-            dots -= code == 1 ? 4 : 8;
-            if (code == 1) cgb_noise_reload_extra = 4;
-        }
-    }
-    // Project the bus-write aperture onto the dot clock. In double
-    // speed the NRx4 strobe requires the following 2 MHz edge.
-    cgb_noise_countdown = dots - (apu_phase & 1) + (cgb_clock.double_speed ? 2 : 0);
-    cgb_noise_just_reloaded = false;
-    noise_prng = 0;
+	const unsigned code = NOISE_DIVISOR_CODE;
+	const unsigned align = cgb_noise_alignment();
+	// A restart resets the LFSR, not the ripple-divider residue.
+	// Wait the trigger propagation interval, then align the initial
+	// prescaler load to the local 2 MHz / 1 MHz clock phases.
+	unsigned dots = cgb_noise_period(code) + 8;
+	cgb_noise_reload_extra = 0;
+	if (!code)
+		dots += 2 * (align & 1);
+	else
+	{
+		dots += 2 * ((2 - align) & 3);
+		if (align == 0 || align == 3)
+		{
+			// The divisor-one reload spans two half-period apertures.
+			dots -= code == 1 ? 4 : 8;
+			if (code == 1) cgb_noise_reload_extra = 4;
+		}
+	}
+	// Project the bus-write aperture onto the dot clock. In double
+	// speed the NRx4 strobe requires the following 2 MHz edge.
+	cgb_noise_countdown = dots - (apu_phase & 1) + (cgb_clock.double_speed ? 2 : 0);
+	cgb_noise_just_reloaded = false;
+	noise_prng = 0;
 }
 
 static void cgb_noise_write_polynomial(uint8_t value)
 {
-    const unsigned old = audio_registers->nr4[3] >> 4;
-    const unsigned next = value >> 4;
-    // Later CGB revisions have transient tap coupling at NR43 writes;
-    // it does not alter the retained divider bits themselves.
-    unsigned tap = cgb_noise_ripple;
-    if (tap & (value & 8 ? 0x40 : 0x80))
-        tap |= 0xff;
-    if (tap & 0x1000) tap |= 0x10;
-    audio_registers->nr4[3] = value;
-    // A write in the reload aperture still changes the newly loaded
-    // prescaler period. Outside it, preserve the outstanding countdown.
-    if (cgb_noise_just_reloaded && cgb_clock.dot_edges - cgb_noise_reload_dot < 2)
-    {
-        cgb_noise_countdown = cgb_noise_period(value);
-        if (value & 7)
-            cgb_noise_countdown += 2 * ((2 - cgb_noise_alignment()) & 3);
-        cgb_noise_reload_extra = 0;
-    }
-    // Only a rising selected clock changes the LFSR.
-    if (((tap >> next) & 1) && !((tap >> old) & 1))
-        cgb_noise_shift(value);
+	const unsigned old = audio_registers->nr4[3] >> 4;
+	const unsigned next = value >> 4;
+	// Later CGB revisions have transient tap coupling at NR43 writes;
+	// it does not alter the retained divider bits themselves.
+	unsigned tap = cgb_noise_ripple;
+	if (tap & (value & 8 ? 0x40 : 0x80))
+		tap |= 0xff;
+	if (tap & 0x1000) tap |= 0x10;
+	audio_registers->nr4[3] = value;
+	// A write in the reload aperture still changes the newly loaded
+	// prescaler period. Outside it, preserve the outstanding countdown.
+	if (cgb_noise_just_reloaded && cgb_clock.dot_edges - cgb_noise_reload_dot < 2)
+	{
+		cgb_noise_countdown = cgb_noise_period(value);
+		if (value & 7)
+			cgb_noise_countdown += 2 * ((2 - cgb_noise_alignment()) & 3);
+		cgb_noise_reload_extra = 0;
+	}
+	// Only a rising selected clock changes the LFSR.
+	if (((tap >> next) & 1) && !((tap >> old) & 1))
+		cgb_noise_shift(value);
 }
 
 static void apu_drive_noise_tap(uint8_t nr43, bool reset)
@@ -823,13 +823,13 @@ static inline uint8_t apu_noise_nonterminal_phases()
 // A full PCM block is a compulsory checkpoint before its index wraps.
 static inline uint32_t apu_noise_clock_position()
 {
-    static constexpr unsigned unit = 128;
-    static_assert(APU_INTERNAL_SAMPLE_RATE % unit == 0 &&
-        APU_SAMPLE_RATE % unit == 0, "integer raw-sample coordinate");
-    const unsigned raw = ((apu_out_sample_index / 2) *
-        (APU_INTERNAL_SAMPLE_RATE / unit) + apu_out_accumulator / unit) /
-        (APU_SAMPLE_RATE / unit);
-    return 4 * raw + apu_sample_clock;
+	static constexpr unsigned unit = 128;
+	static_assert(APU_INTERNAL_SAMPLE_RATE % unit == 0 &&
+		APU_SAMPLE_RATE % unit == 0, "integer raw-sample coordinate");
+	const unsigned raw = ((apu_out_sample_index / 2) *
+		(APU_INTERNAL_SAMPLE_RATE / unit) + apu_out_accumulator / unit) /
+		(APU_SAMPLE_RATE / unit);
+	return 4 * raw + apu_sample_clock;
 }
 
 // Shift the stable polynomial in groups of up to 14 (15-bit) or
@@ -837,88 +837,88 @@ static inline uint32_t apu_noise_clock_position()
 // input, all XNORs are independent bits of the original word.
 static inline void apu_noise_shift_pairs(unsigned pairs, bool narrow)
 {
-    while (pairs)
-    {
-        const unsigned limit = narrow ? 6 : 14;
-        const unsigned n = pairs < limit ? pairs : limit;
-        const unsigned mask = (1u << n) - 1;
-        const unsigned feedback = ~(noise_prng ^ (noise_prng >> 1)) & mask;
-        unsigned next = (noise_prng >> n) | (feedback << (15 - n));
-        if (narrow)
-            next = (next & ~(mask << (7 - n))) | (feedback << (7 - n));
-        noise_prng = uint16_t(next);
-        pairs -= n;
-    }
-    noise_clock.feedback = (noise_prng >> 14) & 1;
+	while (pairs)
+	{
+		const unsigned limit = narrow ? 6 : 14;
+		const unsigned n = pairs < limit ? pairs : limit;
+		const unsigned mask = (1u << n) - 1;
+		const unsigned feedback = ~(noise_prng ^ (noise_prng >> 1)) & mask;
+		unsigned next = (noise_prng >> n) | (feedback << (15 - n));
+		if (narrow)
+			next = (next & ~(mask << (7 - n))) | (feedback << (7 - n));
+		noise_prng = uint16_t(next);
+		pairs -= n;
+	}
+	noise_clock.feedback = (noise_prng >> 14) & 1;
 }
 
 static void apu_advance_silent_noise_tap(unsigned edges)
 {
-    const unsigned shift = NOISE_CLOCK_SHIFT;
-    if (shift < 14)
-    {
-        const unsigned mask = (1u << shift) - 1;
-        unsigned toggles = ((noise_clock.ripple & mask) + edges) >> shift;
-        if (toggles)
-        {
-            const bool final_clock = (static_cast<unsigned>(noise_clock.lfsr_clock) ^ (toggles & 1u)) != 0;
-            const bool narrow = (audio_registers->nr4[3] & 8) != 0;
-            // A leading rising edge consumes the retained JOTO value.
-            if (!noise_clock.lfsr_clock)
-            {
-                const unsigned feedback = noise_clock.feedback;
-                noise_prng = (noise_prng >> 1) | (feedback << 14);
-                if (narrow)
-                    noise_prng = (noise_prng & ~(1u << 6)) | (feedback << 6);
-                --toggles;
-            }
-            // The remaining stream alternates falling capture / rising shift.
-            if (toggles >= 2)
-                apu_noise_shift_pairs(toggles >> 1, narrow);
-            if (toggles & 1)
-                noise_clock.feedback = !((noise_prng ^ (noise_prng >> 1)) & 1);
-            noise_clock.lfsr_clock = final_clock;
-        }
-    }
-    noise_clock.ripple = (noise_clock.ripple + edges) & clock_ripple_counter<14>::mask;
+	const unsigned shift = NOISE_CLOCK_SHIFT;
+	if (shift < 14)
+	{
+		const unsigned mask = (1u << shift) - 1;
+		unsigned toggles = ((noise_clock.ripple & mask) + edges) >> shift;
+		if (toggles)
+		{
+			const bool final_clock = (static_cast<unsigned>(noise_clock.lfsr_clock) ^ (toggles & 1u)) != 0;
+			const bool narrow = (audio_registers->nr4[3] & 8) != 0;
+			// A leading rising edge consumes the retained JOTO value.
+			if (!noise_clock.lfsr_clock)
+			{
+				const unsigned feedback = noise_clock.feedback;
+				noise_prng = (noise_prng >> 1) | (feedback << 14);
+				if (narrow)
+					noise_prng = (noise_prng & ~(1u << 6)) | (feedback << 6);
+				--toggles;
+			}
+			// The remaining stream alternates falling capture / rising shift.
+			if (toggles >= 2)
+				apu_noise_shift_pairs(toggles >> 1, narrow);
+			if (toggles & 1)
+				noise_clock.feedback = !((noise_prng ^ (noise_prng >> 1)) & 1);
+			noise_clock.lfsr_clock = final_clock;
+		}
+	}
+	noise_clock.ripple = (noise_clock.ripple + edges) & clock_ripple_counter<14>::mask;
 }
 
 static void apu_materialize_silent_noise()
 {
-    if (!noise_silent_deferred)
-        return;
+	if (!noise_silent_deferred)
+		return;
 
-    const unsigned elapsed = apu_noise_clock_position() - noise_silent_checkpoint;
-    noise_silent_deferred = false;
-    noise_live_phases = 0xff;
-    const unsigned divisor = NOISE_DIVISOR_CODE;
-    const unsigned period = divisor ? 8 * divisor : 4;
-    const unsigned edges = elapsed / period;
-    const unsigned tail = elapsed % period;
-    if (edges)
-        apu_advance_silent_noise_tap(edges);
+	const unsigned elapsed = apu_noise_clock_position() - noise_silent_checkpoint;
+	noise_silent_deferred = false;
+	noise_live_phases = 0xff;
+	const unsigned divisor = NOISE_DIVISOR_CODE;
+	const unsigned period = divisor ? 8 * divisor : 4;
+	const unsigned edges = elapsed / period;
+	const unsigned tail = elapsed % period;
+	if (edges)
+		apu_advance_silent_noise_tap(edges);
 
-    // Checkpoint is the settled phase-3 CARY rising edge after HUCE
-    // reload. GARY is held through phase 4 and again from phase 1
-    // of the next reload. Code zero holds the terminal load continuously.
-    const unsigned load = apu_counter3::complemented_load(divisor);
-    noise_clock.gary = !divisor || tail < 2 || tail >= period - 2;
-    noise_clock.prescaler = noise_clock.gary ? load : load + (tail + 4) / 8;
-    noise_clock.prescaler_clock = apu_noise_jeso_level();
+	// Checkpoint is the settled phase-3 CARY rising edge after HUCE
+	// reload. GARY is held through phase 4 and again from phase 1
+	// of the next reload. Code zero holds the terminal load continuously.
+	const unsigned load = apu_counter3::complemented_load(divisor);
+	noise_clock.gary = !divisor || tail < 2 || tail >= period - 2;
+	noise_clock.prescaler = noise_clock.gary ? load : load + (tail + 4) / 8;
+	noise_clock.prescaler_clock = apu_noise_jeso_level();
 }
 
 static inline void apu_try_defer_silent_noise()
 {
-    // Called after the real phase-3 CARY edge. GARY has loaded HUCE,
-    // the restart FFs are settled, and the next output code is zero.
-    if (!apu_control_quiet.armed() || !noise_clock.frequency_enabled ||
-        noise_clock.gora || noise_clock.gaty || (apu_restart_high & 8) ||
-        noise_clock.prescaler != apu_counter3::complemented_load(NOISE_DIVISOR_CODE))
-        return;
+	// Called after the real phase-3 CARY edge. GARY has loaded HUCE,
+	// the restart FFs are settled, and the next output code is zero.
+	if (!apu_control_quiet.armed() || !noise_clock.frequency_enabled ||
+		noise_clock.gora || noise_clock.gaty || (apu_restart_high & 8) ||
+		noise_clock.prescaler != apu_counter3::complemented_load(NOISE_DIVISOR_CODE))
+		return;
 
-    noise_silent_checkpoint = apu_noise_clock_position() + 1;
-    noise_silent_deferred = true;
-    noise_live_phases = 0;
+	noise_silent_checkpoint = apu_noise_clock_position() + 1;
+	noise_silent_deferred = true;
+	noise_live_phases = 0;
 }
 
 static inline void apu_materialize_noise_clock()
@@ -1180,7 +1180,7 @@ static inline void apu_advance_square_clock(uint16_t& counter, uint8_t& phase,
 		const unsigned frequency = ((regs[4] & 7) << 8) | regs[3];
 		const unsigned period = 4 * (2048 - frequency);
 		unsigned tail = elapsed - edge;
-        const bool multiple = tail >= period;
+		const bool multiple = tail >= period;
 		// Usually the next edge is the only one. Only the silent,
 		// deferred oscillator can take this division.
 		if (multiple)
@@ -1189,18 +1189,18 @@ static inline void apu_advance_square_clock(uint16_t& counter, uint8_t& phase,
 			tail %= period;
 		}
 		counter = period - tail;
-        const unsigned duty = (regs[1] >> 6) * 8;
-        const uint8_t next_pwm = square_duty_cycles[duty + phase];
-        if constexpr (TrackCgb)
-        {
-            // If several deferred edges have elapsed, the immediately
-            // preceding duty sample belongs to the preceding position.
-            const uint8_t old_pwm = multiple ?
-                square_duty_cycles[duty + ((phase - 1) & 7)] : pwm;
-            reload->period = uint16_t(period);
-            reload->pwm_rise = !old_pwm && next_pwm;
-        }
-        pwm = next_pwm;
+		const unsigned duty = (regs[1] >> 6) * 8;
+		const uint8_t next_pwm = square_duty_cycles[duty + phase];
+		if constexpr (TrackCgb)
+		{
+			// If several deferred edges have elapsed, the immediately
+			// preceding duty sample belongs to the preceding position.
+			const uint8_t old_pwm = multiple ?
+				square_duty_cycles[duty + ((phase - 1) & 7)] : pwm;
+			reload->period = uint16_t(period);
+			reload->pwm_rise = !old_pwm && next_pwm;
+		}
+		pwm = next_pwm;
 		phase = (phase + 1) & 7;
 	}
 }
@@ -1296,7 +1296,7 @@ static inline void apu_certify_raw_quiet()
 template<bool Cgb>
 static inline void apu_tick_raw_sample_model()
 {
-    apu_flush_square_clocks<Cgb>(4);
+	apu_flush_square_clocks<Cgb>(4);
 	square_clock_checkpoint = 0;
 	apu_sample_clock = 0;
 
@@ -1378,12 +1378,12 @@ static inline void apu_tick_raw_sample_model()
 
 GOODBOY_NOINLINE void apu_clock_detail::apu_tick_raw_sample()
 {
-    apu_tick_raw_sample_model<false>();
+	apu_tick_raw_sample_model<false>();
 }
 
 GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_raw_sample()
 {
-    apu_tick_raw_sample_model<true>();
+	apu_tick_raw_sample_model<true>();
 }
 
 // CGB DIV writes can defer an already-running square clock by
@@ -1393,32 +1393,32 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_raw_sample()
 // PCM readout remains independent of this clock event.
 void apu_on_cgb_div_write()
 {
-    if (!APU_POWER_STATUS || (!sq1_clock_enabled && !sq2_clock_enabled)) return;
-    apu_cgb_flush_quiet();
-    apu_flush_square_clocks<true>(apu_sample_clock);
-    apu_raw_quiet_samples = 0;
-    apu_control_quiet.invalidate();
-    if (sq1_clock_enabled) sq1_freq_counter += 2;
-    if (sq2_clock_enabled) sq2_freq_counter += 2;
+	if (!APU_POWER_STATUS || (!sq1_clock_enabled && !sq2_clock_enabled)) return;
+	apu_cgb_flush_quiet();
+	apu_flush_square_clocks<true>(apu_sample_clock);
+	apu_raw_quiet_samples = 0;
+	apu_control_quiet.invalidate();
+	if (sq1_clock_enabled) sq1_freq_counter += 2;
+	if (sq2_clock_enabled) sq2_freq_counter += 2;
 }
 
 void apu_on_div12_transition(bool falling, bool natural)
 {
-    apu_cgb_flush_quiet();
-    // At CGB double speed a DIV tap can rise and be reset by a CPU
-    // write between two BARA samples. Retain the observed falling
-    // edge for the next local frame-sequencer sample, even when the
-    // previous sampled level was already low. The DMG path is unchanged.
-    if (falling && cgb_clock.double_speed && APU_POWER_STATUS)
-    {
-        apu_div_latched = false;
-        // The timer is evaluated before the APU at a coincident dot.
-        // On a natural fall, BARA still observes the old inverted level
-        // if that dot closes its sampling aperture. A CPU DIV write can
-        // instead retain a pulse between samples; do not defer that path.
-        if (natural && !cgb_clock.dot_phase && (apu_phase & 1))
-            cgb_apu_div_sample_hold = true;
-    }
+	apu_cgb_flush_quiet();
+	// At CGB double speed a DIV tap can rise and be reset by a CPU
+	// write between two BARA samples. Retain the observed falling
+	// edge for the next local frame-sequencer sample, even when the
+	// previous sampled level was already low. The DMG path is unchanged.
+	if (falling && cgb_clock.double_speed && APU_POWER_STATUS)
+	{
+		apu_div_latched = false;
+		// The timer is evaluated before the APU at a coincident dot.
+		// On a natural fall, BARA still observes the old inverted level
+		// if that dot closes its sampling aperture. A CPU DIV write can
+		// instead retain a pulse between samples; do not defer that path.
+		if (natural && !cgb_clock.dot_phase && (apu_phase & 1))
+			cgb_apu_div_sample_hold = true;
+	}
 
 	// The frame ripple still clocks at its local sampling edge.
 	// On DMG, an odd APU phase retains the old divider sample until
@@ -1429,19 +1429,19 @@ void apu_on_div12_transition(bool falling, bool natural)
 
 void apu_on_div12_transition(bool falling)
 {
-    apu_on_div12_transition(falling, false);
+	apu_on_div12_transition(falling, false);
 }
 
 void apu_on_cgb_speed_switch_div_reset(bool falling)
 {
-    apu_cgb_flush_quiet();
-    // Retain the old-speed divider edge until the local sample observes
-    // the reset level. The clock selector must not discard this pulse.
-    if (falling && APU_POWER_STATUS)
-        apu_div_latched = false;
-    cgb_apu_div_sample_hold = false;
-    apu_raw_quiet_samples = 0;
-    apu_control_quiet.invalidate();
+	apu_cgb_flush_quiet();
+	// Retain the old-speed divider edge until the local sample observes
+	// the reset level. The clock selector must not discard this pulse.
+	if (falling && APU_POWER_STATUS)
+		apu_div_latched = false;
+	cgb_apu_div_sample_hold = false;
+	apu_raw_quiet_samples = 0;
+	apu_control_quiet.invalidate();
 }
 
 // Materialize pending channel state before sampling new control inputs.
@@ -1472,11 +1472,11 @@ static inline void apu_control_transition(uint16_t divider_key)
 
 GOODBOY_NOINLINE void apu_clock_detail::apu_tick_control_transition(uint16_t key)
 {
-    apu_control_transition<false>(key);
+	apu_control_transition<false>(key);
 }
 GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_control_transition(uint16_t key)
 {
-    apu_control_transition<true>(key);
+	apu_control_transition<true>(key);
 }
 
 // Materialization is purely arithmetic: no terminal edge is covered by
@@ -1485,50 +1485,50 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_cgb_control_transition(uint16_t
 // any asynchronous register or divider input is allowed to change.
 GOODBOY_NOINLINE void apu_clock_detail::apu_cgb_materialize_quiet()
 {
-    const unsigned span = cgb_quiet_credit >> 8;
-    cgb_quiet_credit = 0;
-    if (!span) return;
-    if (APU_POWER_STATUS)
-    {
-        if (wave_counter_quiet) wave_freq_counter -= span;
-        if (APU_STATUS_NOISE && cgb_noise_countdown)
-            cgb_noise_countdown -= span;
-        apu_phase = (apu_phase + span) & 7;
-    }
-    const unsigned elapsed = apu_sample_clock + span;
-    apu_sample_clock = elapsed & 3;
-    if (const unsigned samples = elapsed >> 2)
-        apu_advance_raw_quiet(samples);
+	const unsigned span = cgb_quiet_credit >> 8;
+	cgb_quiet_credit = 0;
+	if (!span) return;
+	if (APU_POWER_STATUS)
+	{
+		if (wave_counter_quiet) wave_freq_counter -= span;
+		if (APU_STATUS_NOISE && cgb_noise_countdown)
+			cgb_noise_countdown -= span;
+		apu_phase = (apu_phase + span) & 7;
+	}
+	const unsigned elapsed = apu_sample_clock + span;
+	apu_sample_clock = elapsed & 3;
+	if (const unsigned samples = elapsed >> 2)
+		apu_advance_raw_quiet(samples);
 }
 
 GOODBOY_NOINLINE void apu_clock_detail::apu_cgb_double_clock_live()
 {
-    apu_cgb_flush_quiet();
-    apu_cgb_clock_tick();
+	apu_cgb_flush_quiet();
+	apu_cgb_clock_tick();
 
-    // The existing raw-sample certificate ends before a PCM bin or
-    // mixer transition. Also stop one dot short of every live local
-    // channel terminal and never cover pending control/SRAM activity.
-    unsigned span = 3 - apu_sample_clock + 4 * unsigned(apu_raw_quiet_samples);
-    if (APU_POWER_STATUS)
-    {
-        if (!apu_control_quiet.armed() || (!wave_counter_quiet && wave_clock_pending))
-            return;
-        if (wave_counter_quiet)
-            span = std::min(span, unsigned(wave_freq_counter ? wave_freq_counter - 1 : 0));
-        if (APU_STATUS_NOISE && cgb_noise_countdown)
-            span = std::min(span, unsigned(cgb_noise_countdown - 1));
-    }
-    cgb_quiet_credit = uint16_t(std::min(span, 255u));
+	// The existing raw-sample certificate ends before a PCM bin or
+	// mixer transition. Also stop one dot short of every live local
+	// channel terminal and never cover pending control/SRAM activity.
+	unsigned span = 3 - apu_sample_clock + 4 * unsigned(apu_raw_quiet_samples);
+	if (APU_POWER_STATUS)
+	{
+		if (!apu_control_quiet.armed() || (!wave_counter_quiet && wave_clock_pending))
+			return;
+		if (wave_counter_quiet)
+			span = std::min(span, unsigned(wave_freq_counter ? wave_freq_counter - 1 : 0));
+		if (APU_STATUS_NOISE && cgb_noise_countdown)
+			span = std::min(span, unsigned(cgb_noise_countdown - 1));
+	}
+	cgb_quiet_credit = uint16_t(std::min(span, 255u));
 }
 
 void apu_tick()
 {
 	if (hardware_is_cgb())
-    {
-        if (cgb_clock.double_speed) apu_cgb_double_clock_tick();
-        else apu_cgb_clock_tick();
-    }
+	{
+		if (cgb_clock.double_speed) apu_cgb_double_clock_tick();
+		else apu_cgb_clock_tick();
+	}
 	else apu_clock_tick();
 }
 
@@ -1572,77 +1572,77 @@ void apu_on_frame_end()
 	memset(noise_sample_buffer, 0, sizeof(noise_sample_buffer));
 #endif
 
-    if (apu_stream && SDL_LockAudioStream(apu_stream))
-    {
-        const unsigned frames = apu_out_sample_index / 2;
-        audio_stretch.produced(frames);
-        const double queued = audio_stretch.queue_seconds();
-        const double reserve = audio_stretch.reserve_seconds();
-        // Keep exactly the old catch-up splice behavior on the HOST
-        // copy, but make the discard decision using the native FIFO.
-        const bool discarded = !audio_stretch.can_push(frames) ||
-            (audio_pcm_recovery.should_discard(audio_playback_started,
-                queued, reserve) &&
-                (audio_stretch.measured_speed() >= 0.975 || queued > reserve + 0.020));
-        bool submitted = false;
-        if (discarded)
-            audio_pcm_recovery.discarded();
-        else
-        {
-            const float* host_pcm = apu_out_samples;
-            if (cartridge_loaded && cartridge_header->cartridge_type == 0xFE)
-            {
-                static float cartridge_pcm[APU_OUT_SAMPLES_PER_FRAME * 2];
-                if (huc3_mix_audio(apu_out_samples, cartridge_pcm, frames, APU_SAMPLE_RATE))
-                    host_pcm = cartridge_pcm;
-            }
-            const float* playback = audio_pcm_recovery.prepare(host_pcm,
-                frames, audio_splice_buffer, audio_splice_frames);
-            submitted = audio_stretch.push(playback, frames);
-            if (submitted) audio_pcm_recovery.submitted(playback, frames);
-        }
+	if (apu_stream && SDL_LockAudioStream(apu_stream))
+	{
+		const unsigned frames = apu_out_sample_index / 2;
+		audio_stretch.produced(frames);
+		const double queued = audio_stretch.queue_seconds();
+		const double reserve = audio_stretch.reserve_seconds();
+		// Keep exactly the old catch-up splice behavior on the HOST
+		// copy, but make the discard decision using the native FIFO.
+		const bool discarded = !audio_stretch.can_push(frames) ||
+			(audio_pcm_recovery.should_discard(audio_playback_started,
+				queued, reserve) &&
+				(audio_stretch.measured_speed() >= 0.975 || queued > reserve + 0.020));
+		bool submitted = false;
+		if (discarded)
+			audio_pcm_recovery.discarded();
+		else
+		{
+			const float* host_pcm = apu_out_samples;
+			if (cartridge_loaded && cartridge_header->cartridge_type == 0xFE)
+			{
+				static float cartridge_pcm[APU_OUT_SAMPLES_PER_FRAME * 2];
+				if (huc3_mix_audio(apu_out_samples, cartridge_pcm, frames, APU_SAMPLE_RATE))
+					host_pcm = cartridge_pcm;
+			}
+			const float* playback = audio_pcm_recovery.prepare(host_pcm,
+				frames, audio_splice_buffer, audio_splice_frames);
+			submitted = audio_stretch.push(playback, frames);
+			if (submitted) audio_pcm_recovery.submitted(playback, frames);
+		}
 
-        const double after = audio_stretch.queue_seconds();
-        const bool prime = !audio_playback_started &&
-            audio_stretch.queued_frames() >= host_audio_stretch::prime_frames;
-        SDL_UnlockAudioStream(apu_stream);
+		const double after = audio_stretch.queue_seconds();
+		const bool prime = !audio_playback_started &&
+			audio_stretch.queued_frames() >= host_audio_stretch::prime_frames;
+		SDL_UnlockAudioStream(apu_stream);
 
-        // Never pause/re-prime an already-running device during a
-        // slowdown. The independent consumer keeps producing sound.
-        if (prime)
-        {
-            if (SDL_ResumeAudioStreamDevice(apu_stream))
-                audio_playback_started = true;
-            else printf("APU PLAYBACK RESUME FAILED: %s\n", SDL_GetError());
-        }
+		// Never pause/re-prime an already-running device during a
+		// slowdown. The independent consumer keeps producing sound.
+		if (prime)
+		{
+			if (SDL_ResumeAudioStreamDevice(apu_stream))
+				audio_playback_started = true;
+			else printf("APU PLAYBACK RESUME FAILED: %s\n", SDL_GetError());
+		}
 
 #if CORE_TIMING_DEBUG
-        if (submitted)
-        {
-            timing_debug.audio_submitted_samples += frames;
-            timing_debug.audio_submission_count++;
-        }
-        else if (!discarded) timing_debug.audio_submission_failures++;
-        timing_debug.audio_queued_bytes = int(after * audio_queue_bytes_per_second);
-        timing_debug.audio_peak_queued_bytes = std::max(
-            timing_debug.audio_peak_queued_bytes, timing_debug.audio_queued_bytes);
+		if (submitted)
+		{
+			timing_debug.audio_submitted_samples += frames;
+			timing_debug.audio_submission_count++;
+		}
+		else if (!discarded) timing_debug.audio_submission_failures++;
+		timing_debug.audio_queued_bytes = int(after * audio_queue_bytes_per_second);
+		timing_debug.audio_peak_queued_bytes = std::max(
+			timing_debug.audio_peak_queued_bytes, timing_debug.audio_queued_bytes);
 #endif
 #if defined(CORE_AUDIO_QUEUE_LOG) && CORE_AUDIO_QUEUE_LOG
-        static unsigned report_counter = 0;
-        if (++report_counter == 60)
-        {
-            report_counter = 0;
-            if (SDL_LockAudioStream(apu_stream))
-            {
-                printf("AUDIO: input %.2f ms | producer %.4fx | tempo %.4fx | pitch 1.0x | held %llu\n",
-                    audio_stretch.queue_seconds() * 1000.0,
-                    audio_stretch.measured_speed(), audio_stretch.tempo(),
-                    (unsigned long long)audio_stretch.held_grains());
-                SDL_UnlockAudioStream(apu_stream);
-            }
-        }
+		static unsigned report_counter = 0;
+		if (++report_counter == 60)
+		{
+			report_counter = 0;
+			if (SDL_LockAudioStream(apu_stream))
+			{
+				printf("AUDIO: input %.2f ms | producer %.4fx | tempo %.4fx | pitch 1.0x | held %llu\n",
+					audio_stretch.queue_seconds() * 1000.0,
+					audio_stretch.measured_speed(), audio_stretch.tempo(),
+					(unsigned long long)audio_stretch.held_grains());
+				SDL_UnlockAudioStream(apu_stream);
+			}
+		}
 #endif
-    }
+	}
 }
 
 void apu_clock_sq1_length()
@@ -1663,15 +1663,15 @@ void apu_clock_sq2_length()
 
 static void apu_clock_wave_length(bool defer_terminal = false)
 {
-    const bool retained_terminal = wave_clock.length_terminal_pending;
-    if (retained_terminal || clock_countdown_edge(wave_length_counter))
-    {
-        if (defer_terminal && !retained_terminal)
-        {
-            wave_clock.length_terminal_pending = true;
-            return;
-        }
-        wave_clock.length_terminal_pending = false;
+	const bool retained_terminal = wave_clock.length_terminal_pending;
+	if (retained_terminal || clock_countdown_edge(wave_length_counter))
+	{
+		if (defer_terminal && !retained_terminal)
+		{
+			wave_clock.length_terminal_pending = true;
+			return;
+		}
+		wave_clock.length_terminal_pending = false;
 		// FEXU/GEDO reset FOZU. The independent GUGU clock keeps running.
 		wave_clock_pending = true;
 		wave_counter_quiet = false;
@@ -1794,17 +1794,17 @@ static void apu_tick_sweep_shifter(bool sweep_ripple)
 	if (restart || old_bexa)
 		sq1_sweep_counter = apu_counter3::complemented_load(SQ1_SWEEP_PERIOD);
 	else if (sweep_ripple)
-    {
-        if constexpr (Cgb)
-        {
-            // The late load masks an incoming 128 Hz divider edge,
-            // rather than postponing the divider or frame sequencer.
-            if (cgb_clock.dot_edges >= cgb_sweep_restart_release)
-                sq1_sweep_counter = apu_counter3::next(sq1_sweep_counter);
-        }
-        else
-            sq1_sweep_counter = apu_counter3::next(sq1_sweep_counter);
-    }
+	{
+		if constexpr (Cgb)
+		{
+			// The late load masks an incoming 128 Hz divider edge,
+			// rather than postponing the divider or frame sequencer.
+			if (cgb_clock.dot_edges >= cgb_sweep_restart_release)
+				sq1_sweep_counter = apu_counter3::next(sq1_sweep_counter);
+		}
+		else
+			sq1_sweep_counter = apu_counter3::next(sq1_sweep_counter);
+	}
 
 	if (!SQ1_SWEEP_PERIOD)
 		sweep_tick_latch = false;
@@ -1860,8 +1860,8 @@ static void apu_envelope_drive_volume(uint8_t& volume, bool old_gate,
 	// while the input gate is held high. Restore the selected
 	// clocks before the TFF outputs propagate.
 	uint8_t falling = old_add && !add
-        ? (PreserveFirstGate ? uint8_t((clocks & 0x0e) | (clocks & ~next & 1)) : clocks)
-        : uint8_t(clocks & ~next);
+		? (PreserveFirstGate ? uint8_t((clocks & 0x0e) | (clocks & ~next & 1)) : clocks)
+		: uint8_t(clocks & ~next);
 	while (falling)
 	{
 		volume ^= falling;
@@ -2111,9 +2111,9 @@ static bool apu_length_clock_low()
 // clock and the shared frame sequencer retain their existing phases.
 static bool apu_cgb_wave_extra_clock_low()
 {
-    const bool div_falling_pending = !apu_div_latched &&
-        !(timer_internal_sysclk & cgb_clock.apu_div_mask());
-    return apu_length_clock_low() != div_falling_pending;
+	const bool div_falling_pending = !apu_div_latched &&
+		!(timer_internal_sysclk & cgb_clock.apu_div_mask());
+	return apu_length_clock_low() != div_falling_pending;
 }
 
 static void apu_clock_lengths()
@@ -2137,17 +2137,17 @@ static void apu_tick_period_latches()
 	if (!(apu_phase & 1))
 	{
 		bool div_latched = !(timer_internal_sysclk & cgb_clock.apu_div_mask());
-        if constexpr (Cgb)
-        {
-            if (cgb_apu_div_sample_hold)
-            {
-                cgb_apu_div_sample_hold = false;
-                // Keep the frame stage and its dependent length/sweep/
-                // envelope gates together. The next sample sees the reset
-                // input; the quiet certificate cannot rearm before then.
-                div_latched = apu_div_latched;
-            }
-        }
+		if constexpr (Cgb)
+		{
+			if (cgb_apu_div_sample_hold)
+			{
+				cgb_apu_div_sample_hold = false;
+				// Keep the frame stage and its dependent length/sweep/
+				// envelope gates together. The next sample sees the reset
+				// input; the quiet certificate cannot rearm before then.
+				div_latched = apu_div_latched;
+			}
+		}
 		bure_rising = div_latched && !apu_div_latched;
 		horu_rising = !div_latched && apu_div_latched;
 		apu_div_latched = div_latched;
@@ -2187,56 +2187,56 @@ static void apu_tick_period_latches()
 // high-pass filter and resampler. Observe the deferred oscillator state
 // without moving its checkpoint or invalidating the mixer certificate.
 static uint8_t apu_square_pcm(uint16_t counter, uint8_t phase, uint8_t pwm,
-    const uint8_t* regs, bool running, bool active, uint8_t volume,
-    cgb_square_reload reload, bool mask_rise)
+	const uint8_t* regs, bool running, bool active, uint8_t volume,
+	cgb_square_reload reload, bool mask_rise)
 {
-    if (!active || !volume) return 0;
-    const unsigned raw_elapsed =
-        (apu_out_accumulator - square_clock_raw_checkpoint) / APU_SAMPLE_RATE;
-    const unsigned elapsed = 4 * raw_elapsed + apu_sample_clock - square_clock_checkpoint;
-    if (running)
-    {
-        if (mask_rise)
-        {
-            if (elapsed)
-                apu_advance_square_clock<true>(counter, phase, pwm, regs, elapsed, &reload);
-            // The early PCM driver can retain the old low level during
-            // the 2 MHz aperture containing a rising PWM transition.
-            // This changes only the CPU-visible PCM pins, not the mixer.
-            if (reload.pwm_rise && reload.period >= counter &&
-                reload.period - counter < 2)
-                return 0;
-        }
-        else if (elapsed)
-            apu_advance_square_clock(counter, phase, pwm, regs, elapsed);
-    }
-    return pwm * volume;
+	if (!active || !volume) return 0;
+	const unsigned raw_elapsed =
+		(apu_out_accumulator - square_clock_raw_checkpoint) / APU_SAMPLE_RATE;
+	const unsigned elapsed = 4 * raw_elapsed + apu_sample_clock - square_clock_checkpoint;
+	if (running)
+	{
+		if (mask_rise)
+		{
+			if (elapsed)
+				apu_advance_square_clock<true>(counter, phase, pwm, regs, elapsed, &reload);
+			// The early PCM driver can retain the old low level during
+			// the 2 MHz aperture containing a rising PWM transition.
+			// This changes only the CPU-visible PCM pins, not the mixer.
+			if (reload.pwm_rise && reload.period >= counter &&
+				reload.period - counter < 2)
+				return 0;
+		}
+		else if (elapsed)
+			apu_advance_square_clock(counter, phase, pwm, regs, elapsed);
+	}
+	return pwm * volume;
 }
 
 uint8_t apu_read_pcm(uint16_t addr)
 {
-    apu_cgb_flush_quiet();
-    if (!APU_POWER_STATUS) return 0;
-    if (addr == 0xFF76)
-    {
-        const bool mask_rise = hardware_cgb_square_pcm_mask();
-        const uint8_t ch1 = apu_square_pcm(sq1_freq_counter, sq1_phase, sq1_pwm_latch,
-            audio_registers->nr1, sq1_clock_enabled, APU_STATUS_SQ1, sq1_env_volume, cgb_sq1_reload, mask_rise);
-        const uint8_t ch2 = apu_square_pcm(sq2_freq_counter, sq2_phase, sq2_pwm_latch,
-            audio_registers->nr2, sq2_clock_enabled, APU_STATUS_SQ2, sq2_env_volume, cgb_sq2_reload, mask_rise);
-        return ch1 | (ch2 << 4);
-    }
-    const uint8_t ch3 = APU_STATUS_WAVE && WAVE_DAC_POWER
-        ? ((wave_position & 1 ? wave_sample_latch & 15 : wave_sample_latch >> 4)
-            >> wave_volume_shifts[WAVE_VOLUME_CODE]) : 0;
-    // The silent-noise certificate can only be armed when this output is zero.
-    const uint8_t ch4 = APU_STATUS_NOISE && (noise_prng & 1) ? noise_env_volume : 0;
-    return ch3 | (ch4 << 4);
+	apu_cgb_flush_quiet();
+	if (!APU_POWER_STATUS) return 0;
+	if (addr == 0xFF76)
+	{
+		const bool mask_rise = hardware_cgb_square_pcm_mask();
+		const uint8_t ch1 = apu_square_pcm(sq1_freq_counter, sq1_phase, sq1_pwm_latch,
+			audio_registers->nr1, sq1_clock_enabled, APU_STATUS_SQ1, sq1_env_volume, cgb_sq1_reload, mask_rise);
+		const uint8_t ch2 = apu_square_pcm(sq2_freq_counter, sq2_phase, sq2_pwm_latch,
+			audio_registers->nr2, sq2_clock_enabled, APU_STATUS_SQ2, sq2_env_volume, cgb_sq2_reload, mask_rise);
+		return ch1 | (ch2 << 4);
+	}
+	const uint8_t ch3 = APU_STATUS_WAVE && WAVE_DAC_POWER
+		? ((wave_position & 1 ? wave_sample_latch & 15 : wave_sample_latch >> 4)
+			>> wave_volume_shifts[WAVE_VOLUME_CODE]) : 0;
+	// The silent-noise certificate can only be armed when this output is zero.
+	const uint8_t ch4 = APU_STATUS_NOISE && (noise_prng & 1) ? noise_env_volume : 0;
+	return ch3 | (ch4 << 4);
 }
 
 uint8_t apu_read(uint16_t addr)
 {
-    apu_cgb_flush_quiet();
+	apu_cgb_flush_quiet();
 	if (addr >= 0xFF10 && addr <= 0xFF14)
 	{
 		const uint16_t reg_idx = addr - 0xFF10;
@@ -2381,12 +2381,12 @@ GOODBOY_NOINLINE void apu_clock_detail::apu_tick_wave_ram()
 
 	// A data/access-tail pulse or live CPU port keeps the entire
 	// SRAM pipeline open. DAVO and FOZU must agree before it sleeps.
-    // If both are low, GUGU can still clock HEFO; a disconnected CPU
-    // port and precharged DOUT let that same counter-only path run.
+	// If both are low, GUGU can still clock HEFO; a disconnected CPU
+	// port and precharged DOUT let that same counter-only path run.
 	wave_counter_quiet = wave_clock.frequency_enabled && !wave_clock.restart_pending &&
 		!wave_clock.gyta && !wave_clock.gyra &&
-        wave_clock.fozu == bool(APU_STATUS_WAVE) &&
-        (wave_clock.fozu || wave_sram_dout.level() == 0xff) &&
+		wave_clock.fozu == bool(APU_STATUS_WAVE) &&
+		(wave_clock.fozu || wave_sram_dout.level() == 0xff) &&
 		!wave_fetch.wordline.pending() && !wave_fetch.data.pending() &&
 		!wave_fetch.data_latch && !wave_fetch.access_tail &&
 		wave_cpu.read_index.level() == 0xff && wave_cpu.write_index.level() == 0xff;
@@ -2427,10 +2427,10 @@ enum class envelope_write_path : uint8_t { precharged, cgb_early, cgb_late };
 
 static envelope_write_path apu_square_envelope_write_path()
 {
-    if (!hardware_is_cgb()) return envelope_write_path::precharged;
-    return current_hardware_model == hardware_model::cgb_d ||
-           current_hardware_model == hardware_model::cgb_e
-        ? envelope_write_path::cgb_late : envelope_write_path::cgb_early;
+	if (!hardware_is_cgb()) return envelope_write_path::precharged;
+	return current_hardware_model == hardware_model::cgb_d ||
+		   current_hardware_model == hardware_model::cgb_e
+		? envelope_write_path::cgb_late : envelope_write_path::cgb_early;
 }
 
 static void apu_envelope_write(apu_envelope_latch& latch,
@@ -2445,27 +2445,27 @@ static void apu_envelope_write(apu_envelope_latch& latch,
 		count = apu_counter3::complemented_load(value);
 		latch = {};
 	}
-    else if (path == envelope_write_path::cgb_late)
-    {
-        const bool old_gate = apu_envelope_gate(latch, reg & 7);
-        if (latch.tick)
-            count = apu_counter3::complemented_load(value);
-        if (!(value & 7))
-            latch.tick = false;
+	else if (path == envelope_write_path::cgb_late)
+	{
+		const bool old_gate = apu_envelope_gate(latch, reg & 7);
+		if (latch.tick)
+			count = apu_counter3::complemented_load(value);
+		if (!(value & 7))
+			latch.tick = false;
 
-        const bool final_gate = apu_envelope_gate(latch, value & 7);
-        // D/E's NRx2 port drives the settled data directly; the held
-        // direction mux can change without clocking the first TFF.
-        // On the unblocked period-zero path an add-select write
-        // (including repeated $x8) produces a short first-clock pulse.
-        const bool pulse = !latch.stopped && !(reg & 7) &&
-            (value & 0x0f) == 8;
-        apu_envelope_drive_volume<true>(volume, old_gate, reg & 8,
-            pulse ? false : final_gate, value & 8);
-        if (pulse)
-            apu_envelope_drive_volume<true>(volume, false, value & 8,
-                final_gate, value & 8);
-    }
+		const bool final_gate = apu_envelope_gate(latch, value & 7);
+		// D/E's NRx2 port drives the settled data directly; the held
+		// direction mux can change without clocking the first TFF.
+		// On the unblocked period-zero path an add-select write
+		// (including repeated $x8) produces a short first-clock pulse.
+		const bool pulse = !latch.stopped && !(reg & 7) &&
+			(value & 0x0f) == 8;
+		apu_envelope_drive_volume<true>(volume, old_gate, reg & 8,
+			pulse ? false : final_gate, value & 8);
+		if (pulse)
+			apu_envelope_drive_volume<true>(volume, false, value & 8,
+				final_gate, value & 8);
+	}
 	else
 	{
 		// NRx2 opens at APU_WR, first seeing the precharged $FF bus.
@@ -2479,15 +2479,15 @@ static void apu_envelope_write(apu_envelope_latch& latch,
 			count = apu_counter3::complemented_load(value);
 		if (!(value & 7))
 			latch.tick = false;
-        // The early CGB stop latch can hold the first TFF clock
-        // through a direction change even while the other mux clocks
-        // fall. Do not clear the stop latch or clock the first bit.
-        if (path == envelope_write_path::cgb_early && latch.stopped)
-            apu_envelope_drive_volume<true>(volume, precharge_gate, true,
-                apu_envelope_gate(latch, value & 7), value & 8);
-        else
-            apu_envelope_drive_volume(volume, precharge_gate, true,
-                apu_envelope_gate(latch, value & 7), value & 8);
+		// The early CGB stop latch can hold the first TFF clock
+		// through a direction change even while the other mux clocks
+		// fall. Do not clear the stop latch or clock the first bit.
+		if (path == envelope_write_path::cgb_early && latch.stopped)
+			apu_envelope_drive_volume<true>(volume, precharge_gate, true,
+				apu_envelope_gate(latch, value & 7), value & 8);
+		else
+			apu_envelope_drive_volume(volume, precharge_gate, true,
+				apu_envelope_gate(latch, value & 7), value & 8);
 	}
 	reg = value;
 }
@@ -2518,10 +2518,10 @@ static bool apu_restart_length(T& count, T full_length, bool enabled)
 // touching the free-running period clock or envelope.
 static inline void apu_cgb_sq1_bank_step()
 {
-    sq1_pwm_latch = square_duty_cycles[(audio_registers->nr1[1] >> 6) * 8 + sq1_phase];
-    sq1_phase = (sq1_phase + 1) & 7;
-    cgb_sq1_bank_step = false;
-    cgb_sq1_pwm_suppressed = false;
+	sq1_pwm_latch = square_duty_cycles[(audio_registers->nr1[1] >> 6) * 8 + sq1_phase];
+	sq1_phase = (sq1_phase + 1) & 7;
+	cgb_sq1_bank_step = false;
+	cgb_sq1_pwm_suppressed = false;
 }
 
 // Across a speed-domain change the earlier CPU-side aperture can
@@ -2530,76 +2530,76 @@ static inline void apu_cgb_sq1_bank_step()
 // D/E already resolve their live bank using the separate load model.
 static inline bool apu_cgb_sq1_crossed_speed_domain()
 {
-    return !hardware_cgb_late_square_reload() &&
-        !cgb_sq1_start_double_speed && cgb_sq1_start_period != 0 &&
-        cgb_sq1_trigger_bit10_fall;
+	return !hardware_cgb_late_square_reload() &&
+		!cgb_sq1_start_double_speed && cgb_sq1_start_period != 0 &&
+		cgb_sq1_trigger_bit10_fall;
 }
 
 template<bool Cgb>
 static void apu_restart_sq1()
 {
 	sweep_clock_pending = true;
-    uint16_t restart_offset = square_restart_offset(sq1_clock_enabled);
-    if constexpr (Cgb)
-    {
-        // A DIV write can shift the live square clock by half a local
-        // period on CGB silicon. An unchanged acquired frequency
-        // bank retains that alignment at a normal-speed retrigger.
-        if (!cgb_clock.double_speed &&
-            sq1_clock_enabled && cgb_sq1_reload.period == 4 * (2048 - SQ1_FREQUENCY) &&
-            (sq1_freq_counter & 3) == 1)
-            restart_offset += 2;
-    }
+	uint16_t restart_offset = square_restart_offset(sq1_clock_enabled);
+	if constexpr (Cgb)
+	{
+		// A DIV write can shift the live square clock by half a local
+		// period on CGB silicon. An unchanged acquired frequency
+		// bank retains that alignment at a normal-speed retrigger.
+		if (!cgb_clock.double_speed &&
+			sq1_clock_enabled && cgb_sq1_reload.period == 4 * (2048 - SQ1_FREQUENCY) &&
+			(sq1_freq_counter & 3) == 1)
+			restart_offset += 2;
+	}
 
-    if constexpr (Cgb)
-    {
-        // An ordinary edge between the write and load can already
-        // have satisfied the bank request. Do not clock it twice.
-        bool duty_step = cgb_sq1_bank_step && sq1_phase == cgb_sq1_bank_position;
-        if (cgb_clock.double_speed && cgb_sq1_trigger_write_phase < 8)
-        {
-            const unsigned write_phase = cgb_sq1_trigger_write_phase & 3;
-            // The old PWM edge normally completes when it is due on
-            // this dot. The retained cold alternate aperture can also
-            // acquire the pending edge one local 2 MHz phase early,
-            // regardless of the incoming frequency bank. Resolve it
-            // before reloading the period, without advancing the
-            // free-running PWM clock.
-            const bool pending_edge = sq1_freq_counter == 3 &&
-                (apu_cgb_sq1_crossed_speed_domain() ||
-                 cgb_sq1_cold_alt_aperture);
-            duty_step = (static_cast<unsigned>(duty_step) |
-                static_cast<unsigned>(write_phase == 3 && (sq1_freq_counter == 1 || pending_edge))) != 0;
-        }
-        if (sq1_clock_enabled && duty_step)
-            apu_cgb_sq1_bank_step();
-        // Preserve the alternate cold-load phase through the ensuing
-        // run. The ordinary startup delay is common to both apertures;
-        // the retained phase is consumed only by a later retrigger.
-        cgb_sq1_cold_alt_aperture = !sq1_clock_enabled && cgb_clock.double_speed &&
-            cgb_sq1_trigger_write_phase == 5 && SQ1_FREQUENCY != 0x7ff;
-        cgb_sq1_start_double_speed = cgb_clock.double_speed;
-        cgb_sq1_trigger_write_phase = 0xff;
-        cgb_sq1_trigger_bit10_fall = false;
-        cgb_sq1_bank_step = false;
-        if (!sq1_clock_enabled)
-            cgb_sq1_pwm_suppressed = true;
-        else if (cgb_sq1_reload.period)
-            cgb_sq1_pwm_suppressed = false;
-        // A terminal-frequency retrigger before the first sampled
-        // duty edge retains one extra 1 MHz cycle on D/E.
-        if (cgb_sq1_terminal_hold)
-            restart_offset += 4;
-        cgb_sq1_terminal_hold = false;
-        cgb_sq1_reload = {};
-        // Keep the period load asserted for three 2 MHz intervals from
-        // FEKU. In the normal-speed write projection this is about eight
-        // dots from NR14, matching the CGB04C sweep-reset boundary.
-        cgb_sweep_restart_release = cgb_clock.dot_edges + 6;
-        cgb_sq1_alt_reload = false;
-    }
-    const uint16_t period = 4 * (2048 - SQ1_FREQUENCY);
-    if constexpr (Cgb) cgb_sq1_start_period = period;
+	if constexpr (Cgb)
+	{
+		// An ordinary edge between the write and load can already
+		// have satisfied the bank request. Do not clock it twice.
+		bool duty_step = cgb_sq1_bank_step && sq1_phase == cgb_sq1_bank_position;
+		if (cgb_clock.double_speed && cgb_sq1_trigger_write_phase < 8)
+		{
+			const unsigned write_phase = cgb_sq1_trigger_write_phase & 3;
+			// The old PWM edge normally completes when it is due on
+			// this dot. The retained cold alternate aperture can also
+			// acquire the pending edge one local 2 MHz phase early,
+			// regardless of the incoming frequency bank. Resolve it
+			// before reloading the period, without advancing the
+			// free-running PWM clock.
+			const bool pending_edge = sq1_freq_counter == 3 &&
+				(apu_cgb_sq1_crossed_speed_domain() ||
+				 cgb_sq1_cold_alt_aperture);
+			duty_step = (static_cast<unsigned>(duty_step) |
+				static_cast<unsigned>(write_phase == 3 && (sq1_freq_counter == 1 || pending_edge))) != 0;
+		}
+		if (sq1_clock_enabled && duty_step)
+			apu_cgb_sq1_bank_step();
+		// Preserve the alternate cold-load phase through the ensuing
+		// run. The ordinary startup delay is common to both apertures;
+		// the retained phase is consumed only by a later retrigger.
+		cgb_sq1_cold_alt_aperture = !sq1_clock_enabled && cgb_clock.double_speed &&
+			cgb_sq1_trigger_write_phase == 5 && SQ1_FREQUENCY != 0x7ff;
+		cgb_sq1_start_double_speed = cgb_clock.double_speed;
+		cgb_sq1_trigger_write_phase = 0xff;
+		cgb_sq1_trigger_bit10_fall = false;
+		cgb_sq1_bank_step = false;
+		if (!sq1_clock_enabled)
+			cgb_sq1_pwm_suppressed = true;
+		else if (cgb_sq1_reload.period)
+			cgb_sq1_pwm_suppressed = false;
+		// A terminal-frequency retrigger before the first sampled
+		// duty edge retains one extra 1 MHz cycle on D/E.
+		if (cgb_sq1_terminal_hold)
+			restart_offset += 4;
+		cgb_sq1_terminal_hold = false;
+		cgb_sq1_reload = {};
+		// Keep the period load asserted for three 2 MHz intervals from
+		// FEKU. In the normal-speed write projection this is about eight
+		// dots from NR14, matching the CGB04C sweep-reset boundary.
+		cgb_sweep_restart_release = cgb_clock.dot_edges + 6;
+		cgb_sq1_alt_reload = false;
+	}
+	const uint16_t period = 4 * (2048 - SQ1_FREQUENCY);
+	if constexpr (Cgb) cgb_sq1_start_period = period;
 	sq1_freq_counter = period + restart_offset;
 	sq1_clock_enabled = SQ1_DAC_POWER;
 
@@ -2627,22 +2627,22 @@ static void apu_restart_sq1()
 template<bool Cgb>
 static void apu_restart_sq2()
 {
-    if constexpr (Cgb)
-    {
-        // Like CH1, a coincident old PWM edge completes on the
-        // primary restart aperture. Only the subsequent period is
-        // replaced by the trigger load.
-        if (cgb_clock.double_speed && sq2_clock_enabled &&
-            cgb_sq2_trigger_write_phase < 8 &&
-            (cgb_sq2_trigger_write_phase & 3) == 3 && sq2_freq_counter == 1)
-        {
-            sq2_pwm_latch = square_duty_cycles[(audio_registers->nr2[1] >> 6) * 8 + sq2_phase];
-            sq2_phase = (sq2_phase + 1) & 7;
-        }
-        cgb_sq2_trigger_write_phase = 0xff;
-        cgb_sq2_alt_reload = false;
-        cgb_sq2_reload = {};
-    }
+	if constexpr (Cgb)
+	{
+		// Like CH1, a coincident old PWM edge completes on the
+		// primary restart aperture. Only the subsequent period is
+		// replaced by the trigger load.
+		if (cgb_clock.double_speed && sq2_clock_enabled &&
+			cgb_sq2_trigger_write_phase < 8 &&
+			(cgb_sq2_trigger_write_phase & 3) == 3 && sq2_freq_counter == 1)
+		{
+			sq2_pwm_latch = square_duty_cycles[(audio_registers->nr2[1] >> 6) * 8 + sq2_phase];
+			sq2_phase = (sq2_phase + 1) & 7;
+		}
+		cgb_sq2_trigger_write_phase = 0xff;
+		cgb_sq2_alt_reload = false;
+		cgb_sq2_reload = {};
+	}
 	sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY) + square_restart_offset(sq2_clock_enabled);
 	sq2_clock_enabled = SQ2_DAC_POWER;
 	sq2_env_volume = SQ2_ENV_VOLUME;
@@ -2659,7 +2659,7 @@ static void apu_restart_wave()
 	wave_clock_pending = true;
 	wave_counter_quiet = false;
 	apu_restart_wave_ram();
-    wave_clock.length_terminal_pending = false;
+	wave_clock.length_terminal_pending = false;
 	const bool wave_length_enable =
 		apu_restart_length(wave_length_counter, uint16_t(256), WAVE_LENGTH_ENABLE);
 
@@ -2692,83 +2692,83 @@ static void apu_restart_noise()
 // Called only after materializing the oscillator at the write phase.
 static inline void apu_cgb_sq1_frequency_write(uint16_t next, bool high_write)
 {
-    if (!sq1_clock_enabled || !cgb_sq1_reload.period ||
-        next == SQ1_FREQUENCY || sq1_freq_counter > cgb_sq1_reload.period)
-        return;
+	if (!sq1_clock_enabled || !cgb_sq1_reload.period ||
+		next == SQ1_FREQUENCY || sq1_freq_counter > cgb_sq1_reload.period)
+		return;
 
-    const unsigned age = cgb_sq1_reload.period - sq1_freq_counter;
-    const bool high_bank_fall = high_write &&
-        (SQ1_FREQUENCY >> 8) == 7 && (next >> 8) != 7;
-    // The second double-speed aperture's high-bank fall only inhibits
-    // the duty advance on D/E. The early revisions close that load
-    // before this write; the first aperture is common to all revisions.
-    const unsigned aperture = cgb_clock.double_speed &&
-        (!high_bank_fall || hardware_cgb_late_square_reload()) ? 2 : 0;
-    if (age > aperture)
-        return;
+	const unsigned age = cgb_sq1_reload.period - sq1_freq_counter;
+	const bool high_bank_fall = high_write &&
+		(SQ1_FREQUENCY >> 8) == 7 && (next >> 8) != 7;
+	// The second double-speed aperture's high-bank fall only inhibits
+	// the duty advance on D/E. The early revisions close that load
+	// before this write; the first aperture is common to all revisions.
+	const unsigned aperture = cgb_clock.double_speed &&
+		(!high_bank_fall || hardware_cgb_late_square_reload()) ? 2 : 0;
+	if (age > aperture)
+		return;
 
-    const unsigned period = 4 * (2048 - next);
-    if (high_bank_fall)
-        sq1_phase = (sq1_phase - 1) & 7;
-    cgb_sq1_reload.period = uint16_t(period);
-    sq1_freq_counter = uint16_t(period - age);
+	const unsigned period = 4 * (2048 - next);
+	if (high_bank_fall)
+		sq1_phase = (sq1_phase - 1) & 7;
+	cgb_sq1_reload.period = uint16_t(period);
+	sq1_freq_counter = uint16_t(period - age);
 }
 
 static void apu_write_control(unsigned ch, uint8_t value)
 {
 	uint8_t* const regs[] = { &audio_registers->nr1[4], &audio_registers->nr2[4],
 		&audio_registers->nr3[4], &audio_registers->nr4[4] };
-    if (ch == 0 && hardware_is_cgb() && !(value & 0x80))
-        apu_cgb_sq1_frequency_write(uint16_t(((value & 7) << 8) |
-            audio_registers->nr1[3]), true);
-    if (ch == 0 && hardware_is_cgb())
-    {
-        if (cgb_clock.double_speed)
-            cgb_sq1_trigger_bit10_fall = (value & 0x80) &&
-                (*regs[ch] & 4) && !(value & 4);
-        cgb_sq1_bank_step = false;
-        cgb_sq1_terminal_hold = false;
-        if (cgb_sq1_reload.period)
-            cgb_sq1_pwm_suppressed = false;
-        if ((value & 0x80) && APU_STATUS_SQ1 && sq1_clock_enabled &&
-            hardware_cgb_late_square_reload())
-        {
-            cgb_sq1_terminal_hold = (value & 7) == 7 &&
-                audio_registers->nr1[3] == 0xff &&
-                SQ1_FREQUENCY != 0x7ff && cgb_sq1_pwm_suppressed;
-            const bool just_loaded = cgb_sq1_reload.period &&
-                sq1_freq_counter == cgb_sq1_reload.period;
-            if (!(value & 4) && !just_loaded)
-            {
-                // Inverted live bank in 1 MHz units, excluding the
-                // terminal count and the remaining restart delay.
-                // Use the actually acquired period during startup,
-                // not the possibly changed NR13/NR14 input registers.
-                const int period = cgb_sq1_start_period;
-                const int rest = !cgb_sq1_reload.period && period && sq1_freq_counter >= period
-                    ? period - 6 : int(sq1_freq_counter) - 4;
-                cgb_sq1_bank_step = !((rest / 4) & 0x400);
-                cgb_sq1_bank_position = sq1_phase;
-            }
-        }
-    }
+	if (ch == 0 && hardware_is_cgb() && !(value & 0x80))
+		apu_cgb_sq1_frequency_write(uint16_t(((value & 7) << 8) |
+			audio_registers->nr1[3]), true);
+	if (ch == 0 && hardware_is_cgb())
+	{
+		if (cgb_clock.double_speed)
+			cgb_sq1_trigger_bit10_fall = (value & 0x80) &&
+				(*regs[ch] & 4) && !(value & 4);
+		cgb_sq1_bank_step = false;
+		cgb_sq1_terminal_hold = false;
+		if (cgb_sq1_reload.period)
+			cgb_sq1_pwm_suppressed = false;
+		if ((value & 0x80) && APU_STATUS_SQ1 && sq1_clock_enabled &&
+			hardware_cgb_late_square_reload())
+		{
+			cgb_sq1_terminal_hold = (value & 7) == 7 &&
+				audio_registers->nr1[3] == 0xff &&
+				SQ1_FREQUENCY != 0x7ff && cgb_sq1_pwm_suppressed;
+			const bool just_loaded = cgb_sq1_reload.period &&
+				sq1_freq_counter == cgb_sq1_reload.period;
+			if (!(value & 4) && !just_loaded)
+			{
+				// Inverted live bank in 1 MHz units, excluding the
+				// terminal count and the remaining restart delay.
+				// Use the actually acquired period during startup,
+				// not the possibly changed NR13/NR14 input registers.
+				const int period = cgb_sq1_start_period;
+				const int rest = !cgb_sq1_reload.period && period && sq1_freq_counter >= period
+					? period - 6 : int(sq1_freq_counter) - 4;
+				cgb_sq1_bank_step = !((rest / 4) & 0x400);
+				cgb_sq1_bank_position = sq1_phase;
+			}
+		}
+	}
 	const bool length_enable_prev = (*regs[ch] & 0x40) != 0;
 	*regs[ch] = value & 0x7f;
 	// Early CGB parts can clock an unenabled length bank on an
-    // NRx4 write even when the new length-enable bit is also clear.
-    const bool early_cgb = hardware_cgb_early_length_write();
-    const bool wave_extra_clock = ch == 2 && early_cgb && !(value & 0xc0);
-    if (!length_enable_prev && ((value & 0x40) || early_cgb) &&
-        (wave_extra_clock ? apu_cgb_wave_extra_clock_low() : apu_length_clock_low()))
+	// NRx4 write even when the new length-enable bit is also clear.
+	const bool early_cgb = hardware_cgb_early_length_write();
+	const bool wave_extra_clock = ch == 2 && early_cgb && !(value & 0xc0);
+	if (!length_enable_prev && ((value & 0x40) || early_cgb) &&
+		(wave_extra_clock ? apu_cgb_wave_extra_clock_low() : apu_length_clock_low()))
 	{
 		switch (ch)
 		{
 		case 0: apu_clock_sq1_length(); break;
 		case 1: apu_clock_sq2_length(); break;
 		case 2:
-            apu_clock_wave_length(wave_extra_clock &&
-                current_hardware_model == hardware_model::cgb_b);
-            break;
+			apu_clock_wave_length(wave_extra_clock &&
+				current_hardware_model == hardware_model::cgb_b);
+			break;
 		case 3: apu_clock_noise_length(); break;
 		}
 	}
@@ -2781,17 +2781,17 @@ static void apu_write_control(unsigned ch, uint8_t value)
 		}
 		return;
 	}
-    if (ch == 0 && cgb_clock.double_speed)
-    {
-        cgb_sq1_trigger_write_phase = (value & 0x80) ? apu_phase : 0xff;
-        cgb_sq1_alt_reload = (value & 0x80) && (apu_phase & 3) == 1 && sq1_clock_enabled;
-    }
-    if (ch == 1 && cgb_clock.double_speed)
-    {
-        cgb_sq2_trigger_write_phase = (value & 0x80) ? apu_phase : 0xff;
-        cgb_sq2_alt_reload = (value & 0x80) && (apu_phase & 3) == 1 && sq2_clock_enabled;
-    }
-    const uint8_t mask = uint8_t(1u << ch);
+	if (ch == 0 && cgb_clock.double_speed)
+	{
+		cgb_sq1_trigger_write_phase = (value & 0x80) ? apu_phase : 0xff;
+		cgb_sq1_alt_reload = (value & 0x80) && (apu_phase & 3) == 1 && sq1_clock_enabled;
+	}
+	if (ch == 1 && cgb_clock.double_speed)
+	{
+		cgb_sq2_trigger_write_phase = (value & 0x80) ? apu_phase : 0xff;
+		cgb_sq2_alt_reload = (value & 0x80) && (apu_phase & 3) == 1 && sq2_clock_enabled;
+	}
+	const uint8_t mask = uint8_t(1u << ch);
 	// The D7 latch is transparent during the CPU write and reset by start.
 	apu_trigger_write.sample(mask, (value & 0x80) != 0);
 }
@@ -2808,43 +2808,43 @@ static void apu_tick_trigger_latches()
 			apu_trigger_start = apu_trigger_write.take();
 			apu_trigger_sr.set(apu_trigger_start);
 		}
-        else if constexpr (Cgb)
-        {
-            if (cgb_clock.double_speed && cpu_data_clock_running())
-            {
-                if (cgb_sq1_alt_reload && (apu_trigger_write.pending() & 1))
-                {
-                    // The alternate aperture can capture a duty step
-                    // independently of FEKU: the late-CGB live-bank
-                    // request, or the early cross-domain pending edge.
-                    if ((cgb_sq1_bank_step && sq1_phase == cgb_sq1_bank_position) ||
-                        (apu_cgb_sq1_crossed_speed_domain() && sq1_freq_counter == 2))
-                        apu_cgb_sq1_bank_step();
-                    cgb_sq1_bank_step = false;
-                    // Otherwise the early reload only replaces the period.
-                    cgb_sq1_start_period = 4 * (2048 - SQ1_FREQUENCY);
-                    sq1_freq_counter = cgb_sq1_start_period +
-                        square_restart_offset(true) + (cgb_sq1_terminal_hold ? 4 : 0);
-                    if (cgb_sq1_reload.period)
-                        cgb_sq1_pwm_suppressed = false;
-                    cgb_sq1_reload = {};
-                    cgb_sq1_alt_reload = false;
-                }
-                // CH2 has the same alternate period-load aperture;
-                // do not clock its duty counter or envelope here.
-                if (cgb_sq2_alt_reload && (apu_trigger_write.pending() & 2))
-                {
-                    sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY) +
-                        square_restart_offset(true);
-                    cgb_sq2_reload = {};
-                    cgb_sq2_alt_reload = false;
-                }
-                // The wave trigger receiver already supports either
-                // local 2 MHz phase.
-                if (apu_trigger_write.pending() & 4)
-                    apu_trigger_sr.set(apu_trigger_write.take(4));
-            }
-        }
+		else if constexpr (Cgb)
+		{
+			if (cgb_clock.double_speed && cpu_data_clock_running())
+			{
+				if (cgb_sq1_alt_reload && (apu_trigger_write.pending() & 1))
+				{
+					// The alternate aperture can capture a duty step
+					// independently of FEKU: the late-CGB live-bank
+					// request, or the early cross-domain pending edge.
+					if ((cgb_sq1_bank_step && sq1_phase == cgb_sq1_bank_position) ||
+						(apu_cgb_sq1_crossed_speed_domain() && sq1_freq_counter == 2))
+						apu_cgb_sq1_bank_step();
+					cgb_sq1_bank_step = false;
+					// Otherwise the early reload only replaces the period.
+					cgb_sq1_start_period = 4 * (2048 - SQ1_FREQUENCY);
+					sq1_freq_counter = cgb_sq1_start_period +
+						square_restart_offset(true) + (cgb_sq1_terminal_hold ? 4 : 0);
+					if (cgb_sq1_reload.period)
+						cgb_sq1_pwm_suppressed = false;
+					cgb_sq1_reload = {};
+					cgb_sq1_alt_reload = false;
+				}
+				// CH2 has the same alternate period-load aperture;
+				// do not clock its duty counter or envelope here.
+				if (cgb_sq2_alt_reload && (apu_trigger_write.pending() & 2))
+				{
+					sq2_freq_counter = 4 * (2048 - SQ2_FREQUENCY) +
+						square_restart_offset(true);
+					cgb_sq2_reload = {};
+					cgb_sq2_alt_reload = false;
+				}
+				// The wave trigger receiver already supports either
+				// local 2 MHz phase.
+				if (apu_trigger_write.pending() & 4)
+					apu_trigger_sr.set(apu_trigger_write.take(4));
+			}
+		}
 		// No channel restart FF samples on an even phase. Preserve
 		// the SR requests and restart levels until their own edge.
 		return;
@@ -2873,30 +2873,30 @@ static void apu_tick_trigger_latches()
 // one SRAM data capture here, rather than retiming the oscillator.
 static void apu_cgb_wave_dac_release()
 {
-    if (!APU_STATUS_WAVE || !wave_clock.frequency_enabled ||
-        wave_clock.restart_pending)
-        return;
+	if (!APU_STATUS_WAVE || !wave_clock.frequency_enabled ||
+		wave_clock.restart_pending)
+		return;
 
-    const bool reload_imminent =
-        wave_freq_counter <= (cgb_clock.double_speed ? 1 : 2);
-    const bool incoming_fetch = cgb_clock.double_speed
-        ? wave_fetch.data.pending() : wave_fetch.wordline.pending();
+	const bool reload_imminent =
+		wave_freq_counter <= (cgb_clock.double_speed ? 1 : 2);
+	const bool incoming_fetch = cgb_clock.double_speed
+		? wave_fetch.data.pending() : wave_fetch.wordline.pending();
 
-    uint8_t index;
-    if (reload_imminent)
-        index = uint8_t(cpu_registers.pc & 15);
-    else if (current_hardware_model <= hardware_model::cgb_c && incoming_fetch)
-        index = 0x0a;
-    else
-        return;
+	uint8_t index;
+	if (reload_imminent)
+		index = uint8_t(cpu_registers.pc & 15);
+	else if (current_hardware_model <= hardware_model::cgb_c && incoming_fetch)
+		index = 0x0a;
+	else
+		return;
 
-    wave_sram_dout.sample(wave_table[index]);
-    wave_sample_latch = wave_sram_dout.level();
-    // The handoff has resolved the open data capture. Do not let a
-    // pending playback strobe overwrite it after the DAC is stopped.
-    // The ordinary FOZU/DAVO ownership and restart stages stay intact.
-    wave_fetch.wordline.clear();
-    wave_fetch.data = {};
+	wave_sram_dout.sample(wave_table[index]);
+	wave_sample_latch = wave_sram_dout.level();
+	// The handoff has resolved the open data capture. Do not let a
+	// pending playback strobe overwrite it after the DAC is stopped.
+	// The ordinary FOZU/DAVO ownership and restart stages stay intact.
+	wave_fetch.wordline.clear();
+	wave_fetch.data = {};
 }
 
 bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
@@ -2924,22 +2924,22 @@ bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan)
 // suppressed until the next oscillator sample; the duty position is
 // retained across the restart, unlike APU power-off.
 static void apu_cgb_square_dac_stop(uint16_t& counter, uint8_t& phase,
-    uint8_t& pwm, const uint8_t* regs, bool running, cgb_square_reload& reload)
+	uint8_t& pwm, const uint8_t* regs, bool running, cgb_square_reload& reload)
 {
-    if (running && counter == 1)
-        apu_advance_square_clock<true>(counter, phase, pwm, regs, 1, &reload);
-    pwm = 0;
+	if (running && counter == 1)
+		apu_advance_square_clock<true>(counter, phase, pwm, regs, 1, &reload);
+	pwm = 0;
 }
 
 void apu_write(uint16_t addr, uint8_t value)
 {
-    apu_cgb_flush_quiet();
+	apu_cgb_flush_quiet();
 	apu_raw_quiet_samples = 0;
 	apu_materialize_silent_noise();
 	if (hardware_is_cgb())
-        apu_flush_square_clocks<true>(apu_sample_clock);
-    else
-        apu_flush_square_clocks<false>(apu_sample_clock);
+		apu_flush_square_clocks<true>(apu_sample_clock);
+	else
+		apu_flush_square_clocks<false>(apu_sample_clock);
 	apu_control_quiet.invalidate();
 	// All CPU changes of mixer control pass through this aperture.
 	// Invalidate conservatively; the next sample sees the final pins.
@@ -3011,34 +3011,34 @@ void apu_write(uint16_t addr, uint8_t value)
 	{
 		apu_envelope_write(env1_latch, audio_registers->nr1[2], value,
 			sq1_env_counter, sq1_env_volume, apu_restart_high & 1,
-            apu_square_envelope_write_path());
+			apu_square_envelope_write_path());
 
 		if (!SQ1_DAC_POWER)
 		{
-            if (hardware_is_cgb())
-                apu_cgb_square_dac_stop(sq1_freq_counter, sq1_phase,
-                    sq1_pwm_latch, audio_registers->nr1, sq1_clock_enabled, cgb_sq1_reload);
+			if (hardware_is_cgb())
+				apu_cgb_square_dac_stop(sq1_freq_counter, sq1_phase,
+					sq1_pwm_latch, audio_registers->nr1, sq1_clock_enabled, cgb_sq1_reload);
 			sq1_clock_enabled = false;
 			SET_APU_STATUS_SQ1(0);
 		}
 	}
 	else if (addr == 0xFF13)
-    {
-        if (hardware_is_cgb())
-            apu_cgb_sq1_frequency_write(uint16_t((SQ1_FREQUENCY & 0x700) | value), false);
-        audio_registers->nr1[3] = value;
+	{
+		if (hardware_is_cgb())
+			apu_cgb_sq1_frequency_write(uint16_t((SQ1_FREQUENCY & 0x700) | value), false);
+		audio_registers->nr1[3] = value;
 	}
 	else if (addr == 0xFF17)
 	{
 		apu_envelope_write(env2_latch, audio_registers->nr2[2], value,
 			sq2_env_counter, sq2_env_volume, apu_restart_high & 2,
-            apu_square_envelope_write_path());
+			apu_square_envelope_write_path());
 
 		if (!SQ2_DAC_POWER)
 		{
-            if (hardware_is_cgb())
-                apu_cgb_square_dac_stop(sq2_freq_counter, sq2_phase,
-                    sq2_pwm_latch, audio_registers->nr2, sq2_clock_enabled, cgb_sq2_reload);
+			if (hardware_is_cgb())
+				apu_cgb_square_dac_stop(sq2_freq_counter, sq2_phase,
+					sq2_pwm_latch, audio_registers->nr2, sq2_clock_enabled, cgb_sq2_reload);
 			sq2_clock_enabled = false;
 			SET_APU_STATUS_SQ2(0);
 		}
@@ -3072,7 +3072,7 @@ void apu_write(uint16_t addr, uint8_t value)
 
 		if (!WAVE_DAC_POWER)
 		{
-            if (hardware_is_cgb()) apu_cgb_wave_dac_release();
+			if (hardware_is_cgb()) apu_cgb_wave_dac_release();
 			apu_stop_wave_dac();
 		}
 	}
@@ -3080,7 +3080,7 @@ void apu_write(uint16_t addr, uint8_t value)
 	{
 		audio_registers->nr3[1] = value;
 		wave_length_counter = 256 - (value & 0xFF);
-        wave_clock.length_terminal_pending = false;
+		wave_clock.length_terminal_pending = false;
 	}
 	else if (addr == 0xFF1C)
 	{
@@ -3123,13 +3123,13 @@ void apu_write(uint16_t addr, uint8_t value)
 		// precharged high. The disconnected tap can lower FEME
 		// before the final clock selection becomes visible.
 		if (hardware_is_cgb())
-            cgb_noise_write_polynomial(value);
-        else
-        {
-            apu_drive_noise_register(0xff);
-            audio_registers->nr4[3] = value;
-            apu_drive_noise_register(value);
-        }
+			cgb_noise_write_polynomial(value);
+		else
+		{
+			apu_drive_noise_register(0xff);
+			audio_registers->nr4[3] = value;
+			apu_drive_noise_register(value);
+		}
 	}
 	else if (addr == 0xFF23)
 	{
@@ -3166,12 +3166,12 @@ void apu_write(uint16_t addr, uint8_t value)
 			apu_envelope_power_off(env4_latch, audio_registers->nr4[2],
 				noise_env_volume, noise_env_counter, apu_restart_high & 8, 2);
 			apu_reset_trigger_latches();
-            if (hardware_is_cgb())
-            {
-                sq1_length_counter = sq2_length_counter = noise_length_counter = 0;
-                wave_length_counter = 0;
-            }
-            sq1_phase = sq2_phase = 0;
+			if (hardware_is_cgb())
+			{
+				sq1_length_counter = sq2_length_counter = noise_length_counter = 0;
+				wave_length_counter = 0;
+			}
+			sq1_phase = sq2_phase = 0;
 			sq1_sweep_counter = 0;
 			sq1_sweep_enabled = false;
 			memset(audio_registers->nr1, 0, sizeof(audio_registers->nr1));
@@ -3192,8 +3192,8 @@ void apu_write(uint16_t addr, uint8_t value)
 			noise_clock = {};
 			noise_clock.prescaler = prescaler;
 			noise_prng = 0;
-            cgb_noise_countdown = cgb_noise_reload_extra = cgb_noise_ripple = 0;
-            cgb_noise_just_reloaded = false;
+			cgb_noise_countdown = cgb_noise_reload_extra = cgb_noise_ripple = 0;
+			cgb_noise_just_reloaded = false;
 
 		}
 		else if (!prev_power_status && new_power_status)
@@ -3406,11 +3406,11 @@ void render_debug_channels(void* pixels, debug_presentation_frame& frame)
 
 void apu_render_debug()
 {
-    auto& mailbox = debug_presentation();
-    auto& frame = mailbox.write();
-    frame.begin(VRAM_DEBUG_WIDTH, VRAM_DEBUG_HEIGHT, {32, 32, 32, 255});
-    render_debug_output_waves(frame.pixels.data());
-    render_debug_channels(frame.pixels.data(), frame);
-    mailbox.publish();
+	auto& mailbox = debug_presentation();
+	auto& frame = mailbox.write();
+	frame.begin(VRAM_DEBUG_WIDTH, VRAM_DEBUG_HEIGHT, {32, 32, 32, 255});
+	render_debug_output_waves(frame.pixels.data());
+	render_debug_channels(frame.pixels.data(), frame);
+	mailbox.publish();
 }
 #endif

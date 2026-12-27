@@ -46,15 +46,15 @@ static std::atomic<bool> core_redraw_requested{false};
 enum class core_input_kind { key, pad_button, pad_axis, pad_connected, pad_removed };
 struct core_input_event
 {
-    core_input_kind kind;
-    unsigned control;
-    int value;
-    SDL_JoystickID device = 0;
+	core_input_kind kind;
+	unsigned control;
+	int value;
+	SDL_JoystickID device = 0;
 };
 struct core_pad_device_event
 {
-    Uint32 type;
-    SDL_JoystickID device;
+	Uint32 type;
+	SDL_JoystickID device;
 };
 static std::mutex core_input_mutex;
 // Set once on the main thread, before the worker starts. Motion samples
@@ -74,29 +74,29 @@ static std::vector<core_pad_device_event> core_frame_devices;
 // keep the bindings immutable. No changes to the joypad or its clocking.
 struct core_key_binding
 {
-    const char* name;
-    SDL_Scancode scancode;
-    void (*set_pressed)(bool);
+	const char* name;
+	SDL_Scancode scancode;
+	void (*set_pressed)(bool);
 };
 
 static constexpr std::array<core_key_binding, 8> core_default_keys = {{
-    {"A",      SDL_SCANCODE_A,      on_joypad_button_a},
-    {"B",      SDL_SCANCODE_S,      on_joypad_button_b},
-    {"Select", SDL_SCANCODE_SPACE,  on_joypad_button_select},
-    {"Start",  SDL_SCANCODE_RETURN, on_joypad_button_start},
-    {"Right",  SDL_SCANCODE_RIGHT,  on_joypad_dpad_right},
-    {"Left",   SDL_SCANCODE_LEFT,   on_joypad_dpad_left},
-    {"Up",     SDL_SCANCODE_UP,     on_joypad_dpad_up},
-    {"Down",   SDL_SCANCODE_DOWN,   on_joypad_dpad_down}
+	{"A",      SDL_SCANCODE_A,      on_joypad_button_a},
+	{"B",      SDL_SCANCODE_S,      on_joypad_button_b},
+	{"Select", SDL_SCANCODE_SPACE,  on_joypad_button_select},
+	{"Start",  SDL_SCANCODE_RETURN, on_joypad_button_start},
+	{"Right",  SDL_SCANCODE_RIGHT,  on_joypad_dpad_right},
+	{"Left",   SDL_SCANCODE_LEFT,   on_joypad_dpad_left},
+	{"Up",     SDL_SCANCODE_UP,     on_joypad_dpad_up},
+	{"Down",   SDL_SCANCODE_DOWN,   on_joypad_dpad_down}
 }};
 // A scancode is either unbound (zero) or points at one joypad button
 // (index + 1). The worker tracks physical keys separately from the OR of
 // all keys assigned to a button; repeated key-down events do not count twice.
 static std::array<uint8_t, SDL_SCANCODE_COUNT> core_key_bindings = [] {
-    std::array<uint8_t, SDL_SCANCODE_COUNT> keys{};
-    for (size_t i = 0; i < core_default_keys.size(); ++i)
-        keys[core_default_keys[i].scancode] = static_cast<uint8_t>(i + 1);
-    return keys;
+	std::array<uint8_t, SDL_SCANCODE_COUNT> keys{};
+	for (size_t i = 0; i < core_default_keys.size(); ++i)
+		keys[core_default_keys[i].scancode] = static_cast<uint8_t>(i + 1);
+	return keys;
 }();
 static std::array<bool, SDL_SCANCODE_COUNT> core_held_keys{};
 static std::array<unsigned, core_default_keys.size()> core_held_count{};
@@ -105,72 +105,72 @@ static std::array<unsigned, core_default_keys.size()> core_held_count{};
 // control index space. Each device owns its held bits, just like the keyboard.
 static constexpr unsigned core_pad_button_count = SDL_GAMEPAD_BUTTON_COUNT;
 static constexpr unsigned core_pad_control_count =
-    core_pad_button_count + 2 * SDL_GAMEPAD_AXIS_COUNT;
+	core_pad_button_count + 2 * SDL_GAMEPAD_AXIS_COUNT;
 static constexpr unsigned core_pad_axis_control(unsigned axis, bool positive)
 {
-    return core_pad_button_count + axis * 2 + positive;
+	return core_pad_button_count + axis * 2 + positive;
 }
 static const auto core_default_pad_bindings = [] {
-    std::array<uint8_t, core_pad_control_count> bindings{};
-    bindings[SDL_GAMEPAD_BUTTON_SOUTH] = 1;
-    bindings[SDL_GAMEPAD_BUTTON_EAST] = 2;
-    bindings[SDL_GAMEPAD_BUTTON_BACK] = 3;
-    bindings[SDL_GAMEPAD_BUTTON_START] = 4;
-    bindings[SDL_GAMEPAD_BUTTON_DPAD_RIGHT] = 5;
-    bindings[SDL_GAMEPAD_BUTTON_DPAD_LEFT] = 6;
-    bindings[SDL_GAMEPAD_BUTTON_DPAD_UP] = 7;
-    bindings[SDL_GAMEPAD_BUTTON_DPAD_DOWN] = 8;
-    bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTX, true)] = 5;
-    bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTX, false)] = 6;
-    bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTY, false)] = 7;
-    bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTY, true)] = 8;
-    return bindings;
+	std::array<uint8_t, core_pad_control_count> bindings{};
+	bindings[SDL_GAMEPAD_BUTTON_SOUTH] = 1;
+	bindings[SDL_GAMEPAD_BUTTON_EAST] = 2;
+	bindings[SDL_GAMEPAD_BUTTON_BACK] = 3;
+	bindings[SDL_GAMEPAD_BUTTON_START] = 4;
+	bindings[SDL_GAMEPAD_BUTTON_DPAD_RIGHT] = 5;
+	bindings[SDL_GAMEPAD_BUTTON_DPAD_LEFT] = 6;
+	bindings[SDL_GAMEPAD_BUTTON_DPAD_UP] = 7;
+	bindings[SDL_GAMEPAD_BUTTON_DPAD_DOWN] = 8;
+	bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTX, true)] = 5;
+	bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTX, false)] = 6;
+	bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTY, false)] = 7;
+	bindings[core_pad_axis_control(SDL_GAMEPAD_AXIS_LEFTY, true)] = 8;
+	return bindings;
 }();
 static auto core_pad_bindings = core_default_pad_bindings;
 static unsigned core_rumble_percent = 50;
 
 static int core_resolve_key(const std::string& name)
 {
-    const auto key = SDL_GetScancodeFromName(name.c_str());
-    return key > SDL_SCANCODE_UNKNOWN && key < SDL_SCANCODE_COUNT ? key : -1;
+	const auto key = SDL_GetScancodeFromName(name.c_str());
+	return key > SDL_SCANCODE_UNKNOWN && key < SDL_SCANCODE_COUNT ? key : -1;
 }
 
 static int core_resolve_pad(const std::string& name)
 {
-    if (name.empty()) return -1;
-    if (name.back() == '+' || name.back() == '-')
-    {
-        const auto axis = SDL_GetGamepadAxisFromString(name.substr(0, name.size() - 1).c_str());
-        if (axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT) return -1;
-        // Triggers have a nonnegative range.
-        if (name.back() == '-' &&
-            (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
-            return -1;
-        return core_pad_axis_control(axis, name.back() == '+');
-    }
-    // SDL mapping names a/b/x/y refer to positions, regardless of labels.
-    if (!SDL_strcasecmp(name.c_str(), "south")) return SDL_GAMEPAD_BUTTON_SOUTH;
-    if (!SDL_strcasecmp(name.c_str(), "east")) return SDL_GAMEPAD_BUTTON_EAST;
-    if (!SDL_strcasecmp(name.c_str(), "west")) return SDL_GAMEPAD_BUTTON_WEST;
-    if (!SDL_strcasecmp(name.c_str(), "north")) return SDL_GAMEPAD_BUTTON_NORTH;
-    const auto button = SDL_GetGamepadButtonFromString(name.c_str());
-    return button >= 0 && button < SDL_GAMEPAD_BUTTON_COUNT ? button : -1;
+	if (name.empty()) return -1;
+	if (name.back() == '+' || name.back() == '-')
+	{
+		const auto axis = SDL_GetGamepadAxisFromString(name.substr(0, name.size() - 1).c_str());
+		if (axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT) return -1;
+		// Triggers have a nonnegative range.
+		if (name.back() == '-' &&
+			(axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
+			return -1;
+		return core_pad_axis_control(axis, name.back() == '+');
+	}
+	// SDL mapping names a/b/x/y refer to positions, regardless of labels.
+	if (!SDL_strcasecmp(name.c_str(), "south")) return SDL_GAMEPAD_BUTTON_SOUTH;
+	if (!SDL_strcasecmp(name.c_str(), "east")) return SDL_GAMEPAD_BUTTON_EAST;
+	if (!SDL_strcasecmp(name.c_str(), "west")) return SDL_GAMEPAD_BUTTON_WEST;
+	if (!SDL_strcasecmp(name.c_str(), "north")) return SDL_GAMEPAD_BUTTON_NORTH;
+	const auto button = SDL_GetGamepadButtonFromString(name.c_str());
+	return button >= 0 && button < SDL_GAMEPAD_BUTTON_COUNT ? button : -1;
 }
 
 // Motion settings select full bipolar axes, not digital half-axis
 // bindings. A trailing minus reverses the corresponding tilt direction.
 static bool core_resolve_motion_axis(std::string name, SDL_GamepadAxis& axis, bool& invert)
 {
-    if (name.empty() || name.front() == '+' || name.front() == '-') return false;
-    const bool reversed = name.back() == '-';
-    if (reversed || name.back() == '+') name.pop_back();
-    auto resolved = SDL_GetGamepadAxisFromString(name.c_str());
-    if (resolved != SDL_GAMEPAD_AXIS_LEFTX && resolved != SDL_GAMEPAD_AXIS_LEFTY &&
-        resolved != SDL_GAMEPAD_AXIS_RIGHTX && resolved != SDL_GAMEPAD_AXIS_RIGHTY)
-        return false;
-    axis = resolved;
-    invert = reversed;
-    return true;
+	if (name.empty() || name.front() == '+' || name.front() == '-') return false;
+	const bool reversed = name.back() == '-';
+	if (reversed || name.back() == '+') name.pop_back();
+	auto resolved = SDL_GetGamepadAxisFromString(name.c_str());
+	if (resolved != SDL_GAMEPAD_AXIS_LEFTX && resolved != SDL_GAMEPAD_AXIS_LEFTY &&
+		resolved != SDL_GAMEPAD_AXIS_RIGHTX && resolved != SDL_GAMEPAD_AXIS_RIGHTY)
+		return false;
+	axis = resolved;
+	invert = reversed;
+	return true;
 }
 
 // Linux uses the XDG configuration directory, not SDL_GetPrefPath()'s
@@ -178,34 +178,34 @@ static bool core_resolve_motion_axis(std::string name, SDL_GamepadAxis& axis, bo
 static std::string core_binding_directory()
 {
 #if defined(__linux__)
-    std::string directory;
-    const char* config_home = SDL_getenv("XDG_CONFIG_HOME");
-    // XDG base directories must be absolute. An empty or relative setting
-    // is equivalent to leaving it unset.
-    if (config_home && config_home[0] == '/')
-        directory = config_home;
-    else
-    {
-        const char* home = SDL_GetUserFolder(SDL_FOLDER_HOME);
-        if (!home || home[0] != '/')
-        {
-            std::fprintf(stderr, "[Input] No user configuration directory; using default bindings.\n");
-            return {};
-        }
-        directory = std::string(home) + ".config";
-    }
-    if (directory.back() != '/') directory += '/';
-    directory += "goodboy";
-    if (!SDL_CreateDirectory(directory.c_str()))
-    {
-        std::fprintf(stderr, "[Input] Cannot create configuration directory %s: %s; using default bindings.\n",
-            directory.c_str(), SDL_GetError());
-        return {};
-    }
-    return directory + '/';
+	std::string directory;
+	const char* config_home = SDL_getenv("XDG_CONFIG_HOME");
+	// XDG base directories must be absolute. An empty or relative setting
+	// is equivalent to leaving it unset.
+	if (config_home && config_home[0] == '/')
+		directory = config_home;
+	else
+	{
+		const char* home = SDL_GetUserFolder(SDL_FOLDER_HOME);
+		if (!home || home[0] != '/')
+		{
+			std::fprintf(stderr, "[Input] No user configuration directory; using default bindings.\n");
+			return {};
+		}
+		directory = std::string(home) + ".config";
+	}
+	if (directory.back() != '/') directory += '/';
+	directory += "goodboy";
+	if (!SDL_CreateDirectory(directory.c_str()))
+	{
+		std::fprintf(stderr, "[Input] Cannot create configuration directory %s: %s; using default bindings.\n",
+			directory.c_str(), SDL_GetError());
+		return {};
+	}
+	return directory + '/';
 #else
-    const char* base = SDL_GetBasePath();
-    return base ? std::string(base) : std::string{};
+	const char* base = SDL_GetBasePath();
+	return base ? std::string(base) : std::string{};
 #endif
 }
 
@@ -213,119 +213,119 @@ static std::string core_binding_directory()
 // directory. Let SDL interpret GUIDs, controls and platform selectors.
 static void core_load_gamepad_mapping_file(const std::string& path, bool optional)
 {
-    SDL_PathInfo info{};
-    if (!SDL_GetPathInfo(path.c_str(), &info))
-    {
-        if (!optional)
-            std::fprintf(stderr, "[Input] Cannot find SDL mapping database %s: %s\n",
-                path.c_str(), SDL_GetError());
-        return;
-    }
-    if (info.type != SDL_PATHTYPE_FILE)
-    {
-        std::fprintf(stderr, "[Input] %s is not a regular file; keeping SDL gamepad mappings.\n", path.c_str());
-        return;
-    }
-    SDL_IOStream* file = SDL_IOFromFile(path.c_str(), "rb");
-    if (!file)
-    {
-        std::fprintf(stderr, "[Input] Cannot open %s: %s\n", path.c_str(), SDL_GetError());
-        return;
-    }
-    // A UTF-8 BOM would otherwise become part of the first GUID on some
-    // SDL releases. Consume it if present, or rewind to the original byte.
-    uint8_t prefix[3]{};
-    const size_t read = SDL_ReadIO(file, prefix, sizeof(prefix));
-    const bool bom = read == sizeof(prefix) &&
-        prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF;
-    if (SDL_GetIOStatus(file) == SDL_IO_STATUS_ERROR ||
-        (!bom && SDL_SeekIO(file, 0, SDL_IO_SEEK_SET) < 0))
-    {
-        std::fprintf(stderr, "[Input] Cannot read %s: %s\n", path.c_str(), SDL_GetError());
-        SDL_CloseIO(file);
-        return;
-    }
-    // SDL owns the stream from here. A new mapping for an already
-    // connected joystick generates the existing GAMEPAD_ADDED event.
-    const int added = SDL_AddGamepadMappingsFromIO(file, true);
-    if (added < 0)
-        std::fprintf(stderr, "[Input] Cannot load SDL gamepad mappings from %s: %s\n",
-            path.c_str(), SDL_GetError());
-    else
-        std::printf("[Input] Loaded %s (%d new SDL gamepad mapping%s).\n",
-            path.c_str(), added, added == 1 ? "" : "s");
+	SDL_PathInfo info{};
+	if (!SDL_GetPathInfo(path.c_str(), &info))
+	{
+		if (!optional)
+			std::fprintf(stderr, "[Input] Cannot find SDL mapping database %s: %s\n",
+				path.c_str(), SDL_GetError());
+		return;
+	}
+	if (info.type != SDL_PATHTYPE_FILE)
+	{
+		std::fprintf(stderr, "[Input] %s is not a regular file; keeping SDL gamepad mappings.\n", path.c_str());
+		return;
+	}
+	SDL_IOStream* file = SDL_IOFromFile(path.c_str(), "rb");
+	if (!file)
+	{
+		std::fprintf(stderr, "[Input] Cannot open %s: %s\n", path.c_str(), SDL_GetError());
+		return;
+	}
+	// A UTF-8 BOM would otherwise become part of the first GUID on some
+	// SDL releases. Consume it if present, or rewind to the original byte.
+	uint8_t prefix[3]{};
+	const size_t read = SDL_ReadIO(file, prefix, sizeof(prefix));
+	const bool bom = read == sizeof(prefix) &&
+		prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF;
+	if (SDL_GetIOStatus(file) == SDL_IO_STATUS_ERROR ||
+		(!bom && SDL_SeekIO(file, 0, SDL_IO_SEEK_SET) < 0))
+	{
+		std::fprintf(stderr, "[Input] Cannot read %s: %s\n", path.c_str(), SDL_GetError());
+		SDL_CloseIO(file);
+		return;
+	}
+	// SDL owns the stream from here. A new mapping for an already
+	// connected joystick generates the existing GAMEPAD_ADDED event.
+	const int added = SDL_AddGamepadMappingsFromIO(file, true);
+	if (added < 0)
+		std::fprintf(stderr, "[Input] Cannot load SDL gamepad mappings from %s: %s\n",
+			path.c_str(), SDL_GetError());
+	else
+		std::printf("[Input] Loaded %s (%d new SDL gamepad mapping%s).\n",
+			path.c_str(), added, added == 1 ? "" : "s");
 }
 
 // Legacy installations keep working until a unified configuration exists.
 static void core_load_gamepad_mappings(const std::string& directory)
 {
-    if (!directory.empty())
-        core_load_gamepad_mapping_file(directory + "gamecontrollerdb.txt", true);
+	if (!directory.empty())
+		core_load_gamepad_mapping_file(directory + "gamecontrollerdb.txt", true);
 }
 
 // Load optional full SDL databases, then inline records, so local
 // mappings override community entries. SDL handles platform filtering
 // and device remapping exactly as it does for the standalone database.
 static void core_load_config_mappings(const std::string& directory,
-    const std::string& path, const host_config::section& entries)
+	const std::string& path, const host_config::section& entries)
 {
-    std::string mappings;
-    for (const auto& entry : entries)
-    {
-        std::string key, value;
-        const auto equal = entry.text.find('=');
-        const auto comma = entry.text.find(',');
-        if (equal != std::string::npos && (comma == std::string::npos || equal < comma))
-        {
-            if (!host_config::assignment(entry.text, key, value) || value.empty())
-            {
-                std::fprintf(stderr, "[Input] %s:%u: expected File = path or an SDL mapping.\n",
-                    path.c_str(), entry.number);
-                continue;
-            }
-            if (!SDL_strcasecmp(key.c_str(), "File"))
-            {
-                auto file = host_path_from_utf8(value);
-                if (!file.is_absolute()) file = host_path_from_utf8(directory) / file;
-                core_load_gamepad_mapping_file(host_path_to_utf8(file), false);
-                continue;
-            }
-            if (SDL_strcasecmp(key.c_str(), "Mapping"))
-            {
-                std::fprintf(stderr, "[Input] %s:%u: unknown gamecontrollerdb setting.\n",
-                    path.c_str(), entry.number);
-                continue;
-            }
-        }
-        else
-            value = entry.text;
+	std::string mappings;
+	for (const auto& entry : entries)
+	{
+		std::string key, value;
+		const auto equal = entry.text.find('=');
+		const auto comma = entry.text.find(',');
+		if (equal != std::string::npos && (comma == std::string::npos || equal < comma))
+		{
+			if (!host_config::assignment(entry.text, key, value) || value.empty())
+			{
+				std::fprintf(stderr, "[Input] %s:%u: expected File = path or an SDL mapping.\n",
+					path.c_str(), entry.number);
+				continue;
+			}
+			if (!SDL_strcasecmp(key.c_str(), "File"))
+			{
+				auto file = host_path_from_utf8(value);
+				if (!file.is_absolute()) file = host_path_from_utf8(directory) / file;
+				core_load_gamepad_mapping_file(host_path_to_utf8(file), false);
+				continue;
+			}
+			if (SDL_strcasecmp(key.c_str(), "Mapping"))
+			{
+				std::fprintf(stderr, "[Input] %s:%u: unknown gamecontrollerdb setting.\n",
+					path.c_str(), entry.number);
+				continue;
+			}
+		}
+		else
+			value = entry.text;
 
-        // A raw mapping is CSV, not a key/value action binding.
-        // Leave validation of GUIDs, controls and platform selectors to SDL.
-        if (value.find(',') == std::string::npos)
-        {
-            std::fprintf(stderr, "[Input] %s:%u: expected an SDL mapping record.\n",
-                path.c_str(), entry.number);
-            continue;
-        }
-        mappings += value;
-        mappings += '\n';
-    }
-    if (mappings.empty()) return;
-    SDL_IOStream* file = SDL_IOFromConstMem(mappings.data(), mappings.size());
-    if (!file)
-    {
-        std::fprintf(stderr, "[Input] Cannot open inline SDL mappings from %s: %s\n",
-            path.c_str(), SDL_GetError());
-        return;
-    }
-    const int added = SDL_AddGamepadMappingsFromIO(file, true);
-    if (added < 0)
-        std::fprintf(stderr, "[Input] Cannot load inline SDL mappings from %s: %s\n",
-            path.c_str(), SDL_GetError());
-    else
-        std::printf("[Input] Loaded %s [gamecontrollerdb] (%d new SDL gamepad mapping%s).\n",
-            path.c_str(), added, added == 1 ? "" : "s");
+		// A raw mapping is CSV, not a key/value action binding.
+		// Leave validation of GUIDs, controls and platform selectors to SDL.
+		if (value.find(',') == std::string::npos)
+		{
+			std::fprintf(stderr, "[Input] %s:%u: expected an SDL mapping record.\n",
+				path.c_str(), entry.number);
+			continue;
+		}
+		mappings += value;
+		mappings += '\n';
+	}
+	if (mappings.empty()) return;
+	SDL_IOStream* file = SDL_IOFromConstMem(mappings.data(), mappings.size());
+	if (!file)
+	{
+		std::fprintf(stderr, "[Input] Cannot open inline SDL mappings from %s: %s\n",
+			path.c_str(), SDL_GetError());
+		return;
+	}
+	const int added = SDL_AddGamepadMappingsFromIO(file, true);
+	if (added < 0)
+		std::fprintf(stderr, "[Input] Cannot load inline SDL mappings from %s: %s\n",
+			path.c_str(), SDL_GetError());
+	else
+		std::printf("[Input] Loaded %s [gamecontrollerdb] (%d new SDL gamepad mapping%s).\n",
+			path.c_str(), added, added == 1 ? "" : "s");
 }
 
 // Same alias/partial-override format for both input devices. Parse into
@@ -333,173 +333,173 @@ static void core_load_config_mappings(const std::string& directory,
 // before committing.
 template<size_t N, typename Resolver>
 static void core_apply_bindings(const std::string& path, const char* kind,
-    const host_config::section& entries, std::array<uint8_t, N>& bindings,
-    Resolver resolve, unsigned* rumble = nullptr, host_motion_axes* motion = nullptr)
+	const host_config::section& entries, std::array<uint8_t, N>& bindings,
+	Resolver resolve, unsigned* rumble = nullptr, host_motion_axes* motion = nullptr)
 {
-    std::array<uint8_t, N> explicit_bindings{};
-    unsigned seen = 0, line_number = 0;
-    unsigned strength = rumble ? *rumble : 0;
-    host_motion_axes axes{};
-    unsigned motion_seen = 0;
-    auto invalid = [&](const char* reason) {
-        std::fprintf(stderr, "[Input] %s:%u: %s; using default %s.\n",
-            path.c_str(), line_number, reason, kind);
-    };
-    for (const auto& entry : entries)
-    {
-        line_number = entry.number;
-        std::string action, name;
-        if (!host_config::assignment(entry.text, action, name))
-        {
-            invalid("expected Action = input name");
-            return;
-        }
-        if (rumble && !SDL_strcasecmp(action.c_str(), "Rumble"))
-        {
-            if (name.empty() || name.size() > 3 || name.find_first_not_of("0123456789") != std::string::npos)
-            {
-                invalid("rumble must be an integer from 0 to 100"); return;
-            }
-            strength = static_cast<unsigned>(std::atoi(name.c_str()));
-            if (strength > 100) { invalid("rumble must be from 0 to 100"); return; }
-            continue;
-        }
-        if (motion)
-        {
-            const bool x = !SDL_strcasecmp(action.c_str(), "MotionX");
-            const bool y = !SDL_strcasecmp(action.c_str(), "MotionY");
-            if (x || y)
-            {
-                const unsigned bit = x ? 1 : 2;
-                if (motion_seen & bit) { invalid("duplicate motion axis"); return; }
-                if (!core_resolve_motion_axis(name, x ? axes.x : axes.y,
-                                              x ? axes.invert_x : axes.invert_y))
-                {
-                    invalid("motion axis must be leftx, lefty, rightx or righty (optional +/- suffix)");
-                    return;
-                }
-                motion_seen |= bit;
-                continue;
-            }
-        }
-        size_t i = 0;
-        while (i < core_default_keys.size() &&
-            SDL_strcasecmp(core_default_keys[i].name, action.c_str()) != 0) ++i;
-        if (i == core_default_keys.size()) { invalid("unknown joypad button"); return; }
-        const int control = resolve(name);
-        if (control < 0 || static_cast<size_t>(control) >= N)
-        {
-            invalid("unknown input name"); return;
-        }
-        if (explicit_bindings[control]) { invalid("input already assigned"); return; }
-        explicit_bindings[control] = static_cast<uint8_t>(i + 1);
-        seen |= 1u << i;
-    }
-    if (motion_seen && (motion_seen != 3 || axes.x == axes.y))
-    {
-        invalid("MotionX and MotionY must specify two distinct axes");
-        return;
-    }
-    for (size_t control = 0; control < N; ++control)
-    {
-        const unsigned action = bindings[control];
-        if (!action || (seen & (1u << (action - 1)))) continue;
-        if (explicit_bindings[control]) { invalid("input conflicts with a default"); return; }
-        explicit_bindings[control] = static_cast<uint8_t>(action);
-    }
-    bindings = explicit_bindings;
-    if (rumble) *rumble = strength;
-    if (motion) *motion = axes;
-    std::printf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
+	std::array<uint8_t, N> explicit_bindings{};
+	unsigned seen = 0, line_number = 0;
+	unsigned strength = rumble ? *rumble : 0;
+	host_motion_axes axes{};
+	unsigned motion_seen = 0;
+	auto invalid = [&](const char* reason) {
+		std::fprintf(stderr, "[Input] %s:%u: %s; using default %s.\n",
+			path.c_str(), line_number, reason, kind);
+	};
+	for (const auto& entry : entries)
+	{
+		line_number = entry.number;
+		std::string action, name;
+		if (!host_config::assignment(entry.text, action, name))
+		{
+			invalid("expected Action = input name");
+			return;
+		}
+		if (rumble && !SDL_strcasecmp(action.c_str(), "Rumble"))
+		{
+			if (name.empty() || name.size() > 3 || name.find_first_not_of("0123456789") != std::string::npos)
+			{
+				invalid("rumble must be an integer from 0 to 100"); return;
+			}
+			strength = static_cast<unsigned>(std::atoi(name.c_str()));
+			if (strength > 100) { invalid("rumble must be from 0 to 100"); return; }
+			continue;
+		}
+		if (motion)
+		{
+			const bool x = !SDL_strcasecmp(action.c_str(), "MotionX");
+			const bool y = !SDL_strcasecmp(action.c_str(), "MotionY");
+			if (x || y)
+			{
+				const unsigned bit = x ? 1 : 2;
+				if (motion_seen & bit) { invalid("duplicate motion axis"); return; }
+				if (!core_resolve_motion_axis(name, x ? axes.x : axes.y,
+											  x ? axes.invert_x : axes.invert_y))
+				{
+					invalid("motion axis must be leftx, lefty, rightx or righty (optional +/- suffix)");
+					return;
+				}
+				motion_seen |= bit;
+				continue;
+			}
+		}
+		size_t i = 0;
+		while (i < core_default_keys.size() &&
+			SDL_strcasecmp(core_default_keys[i].name, action.c_str()) != 0) ++i;
+		if (i == core_default_keys.size()) { invalid("unknown joypad button"); return; }
+		const int control = resolve(name);
+		if (control < 0 || static_cast<size_t>(control) >= N)
+		{
+			invalid("unknown input name"); return;
+		}
+		if (explicit_bindings[control]) { invalid("input already assigned"); return; }
+		explicit_bindings[control] = static_cast<uint8_t>(i + 1);
+		seen |= 1u << i;
+	}
+	if (motion_seen && (motion_seen != 3 || axes.x == axes.y))
+	{
+		invalid("MotionX and MotionY must specify two distinct axes");
+		return;
+	}
+	for (size_t control = 0; control < N; ++control)
+	{
+		const unsigned action = bindings[control];
+		if (!action || (seen & (1u << (action - 1)))) continue;
+		if (explicit_bindings[control]) { invalid("input conflicts with a default"); return; }
+		explicit_bindings[control] = static_cast<uint8_t>(action);
+	}
+	bindings = explicit_bindings;
+	if (rumble) *rumble = strength;
+	if (motion) *motion = axes;
+	std::printf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
 }
 
 template<size_t N, typename Resolver>
 static void core_load_bindings(const std::string& directory, const char* filename, const char* kind,
-    std::array<uint8_t, N>& bindings, Resolver resolve, unsigned* rumble = nullptr,
-    host_motion_axes* motion = nullptr)
+	std::array<uint8_t, N>& bindings, Resolver resolve, unsigned* rumble = nullptr,
+	host_motion_axes* motion = nullptr)
 {
-    if (directory.empty()) return;
-    const auto path = directory + filename;
-    host_config::section entries;
-    if (host_config::read_lines(path, entries) == host_config::load_result::loaded)
-        core_apply_bindings(path, kind, entries, bindings, resolve, rumble, motion);
+	if (directory.empty()) return;
+	const auto path = directory + filename;
+	host_config::section entries;
+	if (host_config::read_lines(path, entries) == host_config::load_result::loaded)
+		core_apply_bindings(path, kind, entries, bindings, resolve, rumble, motion);
 }
 
 // Shared keyboard/gamepad OR aggregation. Only the first press and the
 // last release reach the emulated joypad.
 static void core_set_input_source(unsigned action, bool& held, bool down)
 {
-    if (!action || held == down) return;
-    held = down;
-    auto& count = core_held_count[action - 1];
-    if (down)
-    {
-        if (count++ == 0) core_default_keys[action - 1].set_pressed(true);
-    }
-    else
-    {
-        if (--count == 0) core_default_keys[action - 1].set_pressed(false);
-    }
+	if (!action || held == down) return;
+	held = down;
+	auto& count = core_held_count[action - 1];
+	if (down)
+	{
+		if (count++ == 0) core_default_keys[action - 1].set_pressed(true);
+	}
+	else
+	{
+		if (--count == 0) core_default_keys[action - 1].set_pressed(false);
+	}
 }
 struct core_pad_input
 {
-    SDL_JoystickID id;
-    std::array<bool, core_pad_control_count> held{};
+	SDL_JoystickID id;
+	std::array<bool, core_pad_control_count> held{};
 };
 static std::vector<core_pad_input> core_input_pads;
 
 static void core_apply_pad_input(const core_input_event& event)
 {
-    auto it = core_input_pads.begin();
-    while (it != core_input_pads.end() && it->id != event.device) ++it;
-    if (event.kind == core_input_kind::pad_connected)
-    {
-        if (it == core_input_pads.end()) core_input_pads.push_back({event.device});
-        return;
-    }
-    if (it == core_input_pads.end()) return;
-    auto& held = it->held;
-    auto set = [&](unsigned control, bool down) {
-        core_set_input_source(core_pad_bindings[control], held[control], down);
-    };
-    if (event.kind == core_input_kind::pad_removed)
-    {
-        for (unsigned i = 0; i < core_pad_control_count; ++i) set(i, false);
-        core_input_pads.erase(it);
-    }
-    else if (event.kind == core_input_kind::pad_button)
-    {
-        if (event.control < core_pad_button_count) set(event.control, event.value != 0);
-    }
-    else if (event.kind == core_input_kind::pad_axis && event.control < SDL_GAMEPAD_AXIS_COUNT)
-    {
-        // Hysteresis prevents noise near the digital threshold from
-        // repeatedly pressing/releasing a direction. Int avoids -32768 overflow.
-        const unsigned negative = core_pad_axis_control(event.control, false);
-        const unsigned positive = negative + 1;
-        const bool neg = -event.value >= (held[negative] ? 11000 : 16000);
-        const bool pos = event.value >= (held[positive] ? 11000 : 16000);
-        if (core_pad_bindings[negative] == core_pad_bindings[positive])
-        {
-            // Alias handoff must not release the logical button.
-            if (neg) set(negative, true);
-            if (pos) set(positive, true);
-        }
-        if (!neg) set(negative, false);
-        if (!pos) set(positive, false);
-        if (neg) set(negative, true);
-        if (pos) set(positive, true);
-    }
+	auto it = core_input_pads.begin();
+	while (it != core_input_pads.end() && it->id != event.device) ++it;
+	if (event.kind == core_input_kind::pad_connected)
+	{
+		if (it == core_input_pads.end()) core_input_pads.push_back({event.device});
+		return;
+	}
+	if (it == core_input_pads.end()) return;
+	auto& held = it->held;
+	auto set = [&](unsigned control, bool down) {
+		core_set_input_source(core_pad_bindings[control], held[control], down);
+	};
+	if (event.kind == core_input_kind::pad_removed)
+	{
+		for (unsigned i = 0; i < core_pad_control_count; ++i) set(i, false);
+		core_input_pads.erase(it);
+	}
+	else if (event.kind == core_input_kind::pad_button)
+	{
+		if (event.control < core_pad_button_count) set(event.control, event.value != 0);
+	}
+	else if (event.kind == core_input_kind::pad_axis && event.control < SDL_GAMEPAD_AXIS_COUNT)
+	{
+		// Hysteresis prevents noise near the digital threshold from
+		// repeatedly pressing/releasing a direction. Int avoids -32768 overflow.
+		const unsigned negative = core_pad_axis_control(event.control, false);
+		const unsigned positive = negative + 1;
+		const bool neg = -event.value >= (held[negative] ? 11000 : 16000);
+		const bool pos = event.value >= (held[positive] ? 11000 : 16000);
+		if (core_pad_bindings[negative] == core_pad_bindings[positive])
+		{
+			// Alias handoff must not release the logical button.
+			if (neg) set(negative, true);
+			if (pos) set(positive, true);
+		}
+		if (!neg) set(negative, false);
+		if (!pos) set(positive, false);
+		if (neg) set(negative, true);
+		if (pos) set(positive, true);
+	}
 }
 
 struct core_host_pad
 {
-    SDL_JoystickID id;
-    SDL_Gamepad* handle;
-    bool can_rumble;
-    Uint16 rumble_strength = 0;
-    Uint64 next_refresh = 0;
-    host_motion_pad motion{};
+	SDL_JoystickID id;
+	SDL_Gamepad* handle;
+	bool can_rumble;
+	Uint16 rumble_strength = 0;
+	Uint64 next_refresh = 0;
+	host_motion_pad motion{};
 };
 static std::vector<core_host_pad> core_host_pads;
 static bool core_gamepads_available = false;
@@ -508,24 +508,24 @@ static bool core_gamepads_available = false;
 // SDL's joystick list also prevents new gamepad events overtaking it.
 static void core_snapshot_pad(const core_host_pad& pad)
 {
-    std::array<core_input_event, 1 + SDL_GAMEPAD_BUTTON_COUNT + SDL_GAMEPAD_AXIS_COUNT> snapshot{};
-    unsigned index = 0;
-    snapshot[index++] = {core_input_kind::pad_connected, 0, 0, pad.id};
-    for (unsigned b = 0; b < core_pad_button_count; ++b)
-        snapshot[index++] = {core_input_kind::pad_button, b,
-            SDL_GetGamepadButton(pad.handle, static_cast<SDL_GamepadButton>(b)), pad.id};
-    for (unsigned a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
-        snapshot[index++] = {core_input_kind::pad_axis, a,
-            SDL_GetGamepadAxis(pad.handle, static_cast<SDL_GamepadAxis>(a)), pad.id};
-    std::lock_guard<std::mutex> lock(core_input_mutex);
-    core_pending_input.insert(core_pending_input.end(), snapshot.begin(), snapshot.end());
+	std::array<core_input_event, 1 + SDL_GAMEPAD_BUTTON_COUNT + SDL_GAMEPAD_AXIS_COUNT> snapshot{};
+	unsigned index = 0;
+	snapshot[index++] = {core_input_kind::pad_connected, 0, 0, pad.id};
+	for (unsigned b = 0; b < core_pad_button_count; ++b)
+		snapshot[index++] = {core_input_kind::pad_button, b,
+			SDL_GetGamepadButton(pad.handle, static_cast<SDL_GamepadButton>(b)), pad.id};
+	for (unsigned a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
+		snapshot[index++] = {core_input_kind::pad_axis, a,
+			SDL_GetGamepadAxis(pad.handle, static_cast<SDL_GamepadAxis>(a)), pad.id};
+	std::lock_guard<std::mutex> lock(core_input_mutex);
+	core_pending_input.insert(core_pending_input.end(), snapshot.begin(), snapshot.end());
 }
 
 static void core_close_pad(core_host_pad& pad)
 {
-    if (core_motion_enabled) pad.motion.close(pad.handle);
-    if (pad.rumble_strength) SDL_RumbleGamepad(pad.handle, 0, 0, 0);
-    SDL_CloseGamepad(pad.handle);
+	if (core_motion_enabled) pad.motion.close(pad.handle);
+	if (pad.rumble_strength) SDL_RumbleGamepad(pad.handle, 0, 0, 0);
+	SDL_CloseGamepad(pad.handle);
 }
 
 // Presentation-side integration. A frame's motor duty is represented by
@@ -538,42 +538,42 @@ static bool core_rumble_observing = false;
 
 static Uint16 core_sample_rumble(Uint64 now)
 {
-    const auto sample = memory_bus_rumble_snapshot();
-    if (!core_rumble_observing)
-    {
-        // Do not play historical pulses on a newly attached controller.
-        core_rumble_previous = sample;
-        core_rumble_observing = true;
-        core_rumble_strength = 0;
-        core_rumble_last_frame = now;
-        return 0;
-    }
+	const auto sample = memory_bus_rumble_snapshot();
+	if (!core_rumble_observing)
+	{
+		// Do not play historical pulses on a newly attached controller.
+		core_rumble_previous = sample;
+		core_rumble_observing = true;
+		core_rumble_strength = 0;
+		core_rumble_last_frame = now;
+		return 0;
+	}
 
-    const uint32_t frames = sample.frames - core_rumble_previous.frames;
-    if (frames)
-    {
-        const uint64_t clocks = uint64_t(frames) * host_frame_pacer::clocks_per_frame;
-        const uint32_t on_clocks = sample.on_clocks - core_rumble_previous.on_clocks;
-        core_rumble_previous = sample;
-        core_rumble_last_frame = now;
-        // The on-time counter wraps modulo 2^32. A gap of >= 2^32 T-clocks
-        // or a cartridge reset cannot represent a current duty interval.
-        if (clocks > UINT32_MAX || on_clocks > clocks)
-            core_rumble_strength = 0;
-        else
-        {
-            const unsigned maximum = 65535u * core_rumble_percent / 100u;
-            const uint64_t scaled = uint64_t(on_clocks) * maximum;
-            core_rumble_strength = static_cast<Uint16>((scaled + clocks / 2) / clocks);
-        }
-    }
-    else if (now - core_rumble_last_frame >= 100)
-    {
-        // No new emulated time: stop stale output rather than refreshing
-        // the last amplitude forever during a host/peer stall.
-        core_rumble_strength = 0;
-    }
-    return core_rumble_strength;
+	const uint32_t frames = sample.frames - core_rumble_previous.frames;
+	if (frames)
+	{
+		const uint64_t clocks = uint64_t(frames) * host_frame_pacer::clocks_per_frame;
+		const uint32_t on_clocks = sample.on_clocks - core_rumble_previous.on_clocks;
+		core_rumble_previous = sample;
+		core_rumble_last_frame = now;
+		// The on-time counter wraps modulo 2^32. A gap of >= 2^32 T-clocks
+		// or a cartridge reset cannot represent a current duty interval.
+		if (clocks > UINT32_MAX || on_clocks > clocks)
+			core_rumble_strength = 0;
+		else
+		{
+			const unsigned maximum = 65535u * core_rumble_percent / 100u;
+			const uint64_t scaled = uint64_t(on_clocks) * maximum;
+			core_rumble_strength = static_cast<Uint16>((scaled + clocks / 2) / clocks);
+		}
+	}
+	else if (now - core_rumble_last_frame >= 100)
+	{
+		// No new emulated time: stop stale output rather than refreshing
+		// the last amplitude forever during a host/peer stall.
+		core_rumble_strength = 0;
+	}
+	return core_rumble_strength;
 }
 
 // Publish only the latest complete sample, not the high-rate sensor
@@ -581,103 +581,103 @@ static Uint16 core_sample_rumble(Uint64 now)
 // connected stick in attachment order. With no source the sample is neutral.
 static void core_service_motion()
 {
-    host_motion_sample sample{};
-    bool found = false;
-    for (const auto& pad : core_host_pads)
-        if (pad.motion.read_sensor(pad.handle, sample)) { found = true; break; }
-    if (!found)
-        for (const auto& pad : core_host_pads)
-            if (pad.motion.read_stick(pad.handle, sample)) { found = true; break; }
-    if (!found) sample = {};
-    if (sample == core_host_motion) return;
-    core_host_motion = sample;
-    std::lock_guard<std::mutex> lock(core_input_mutex);
-    core_pending_motion = sample;
+	host_motion_sample sample{};
+	bool found = false;
+	for (const auto& pad : core_host_pads)
+		if (pad.motion.read_sensor(pad.handle, sample)) { found = true; break; }
+	if (!found)
+		for (const auto& pad : core_host_pads)
+			if (pad.motion.read_stick(pad.handle, sample)) { found = true; break; }
+	if (!found) sample = {};
+	if (sample == core_host_motion) return;
+	core_host_motion = sample;
+	std::lock_guard<std::mutex> lock(core_input_mutex);
+	core_pending_motion = sample;
 }
 
 // SDL handles and rumble calls are presentation-thread-only. No host call
 // is made under core_input_mutex, or in the emulated cartridge bus path.
 static void core_service_gamepads()
 {
-    if (!core_gamepads_available) return;
-    {
-        std::lock_guard<std::mutex> lock(core_input_mutex);
-        core_frame_devices.swap(core_pending_devices);
-    }
-    for (const auto& event : core_frame_devices)
-    {
-        SDL_LockJoysticks();
-        if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
-        {
-            for (const auto& pad : core_host_pads)
-                if (SDL_GamepadConnected(pad.handle)) core_snapshot_pad(pad);
-        }
-        else
-        {
-            auto it = core_host_pads.begin();
-            while (it != core_host_pads.end() && it->id != event.device) ++it;
-            if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
-            {
-                if (it != core_host_pads.end())
-                {
-                    core_close_pad(*it);
-                    core_host_pads.erase(it);
-                }
-            }
-            else
-            {
-                if (it == core_host_pads.end())
-                {
-                    if (auto* handle = SDL_OpenGamepad(event.device))
-                    {
-                        const bool capable = SDL_GetBooleanProperty(SDL_GetGamepadProperties(handle),
-                            SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
-                        core_host_pads.push_back({event.device, handle, capable});
-                        it = core_host_pads.end() - 1;
-                    }
-                }
-                if (it != core_host_pads.end() && SDL_GamepadConnected(it->handle))
-                {
-                    if (core_motion_enabled) it->motion.configure(it->handle, core_motion_mode, core_motion_axes);
-                    core_snapshot_pad(*it);
-                }
-            }
-        }
-        SDL_UnlockJoysticks();
-    }
-    core_frame_devices.clear();
-    if (core_motion_enabled) core_service_motion();
-    bool capable = false;
-    if (core_rumble_percent)
-        for (const auto& pad : core_host_pads)
-            if (pad.can_rumble) { capable = true; break; }
-    if (!capable)
-    {
-        core_rumble_observing = false;
-        return;
-    }
+	if (!core_gamepads_available) return;
+	{
+		std::lock_guard<std::mutex> lock(core_input_mutex);
+		core_frame_devices.swap(core_pending_devices);
+	}
+	for (const auto& event : core_frame_devices)
+	{
+		SDL_LockJoysticks();
+		if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+		{
+			for (const auto& pad : core_host_pads)
+				if (SDL_GamepadConnected(pad.handle)) core_snapshot_pad(pad);
+		}
+		else
+		{
+			auto it = core_host_pads.begin();
+			while (it != core_host_pads.end() && it->id != event.device) ++it;
+			if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
+			{
+				if (it != core_host_pads.end())
+				{
+					core_close_pad(*it);
+					core_host_pads.erase(it);
+				}
+			}
+			else
+			{
+				if (it == core_host_pads.end())
+				{
+					if (auto* handle = SDL_OpenGamepad(event.device))
+					{
+						const bool capable = SDL_GetBooleanProperty(SDL_GetGamepadProperties(handle),
+							SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+						core_host_pads.push_back({event.device, handle, capable});
+						it = core_host_pads.end() - 1;
+					}
+				}
+				if (it != core_host_pads.end() && SDL_GamepadConnected(it->handle))
+				{
+					if (core_motion_enabled) it->motion.configure(it->handle, core_motion_mode, core_motion_axes);
+					core_snapshot_pad(*it);
+				}
+			}
+		}
+		SDL_UnlockJoysticks();
+	}
+	core_frame_devices.clear();
+	if (core_motion_enabled) core_service_motion();
+	bool capable = false;
+	if (core_rumble_percent)
+		for (const auto& pad : core_host_pads)
+			if (pad.can_rumble) { capable = true; break; }
+	if (!capable)
+	{
+		core_rumble_observing = false;
+		return;
+	}
 
-    // Only meaningful amplitude changes or finite-request refreshes go
-    // to SDL. The guest duty is exact; a tiny frame-alignment variation
-    // (up to 16 of 65535 amplitude units and at most 1/256 of the smaller
-    // nonzero amplitude) need not churn USB/Bluetooth motor commands.
-    // Zero crossings and the periodic refresh always use the new level.
-    const Uint64 now = SDL_GetTicks();
-    const Uint16 strength = core_sample_rumble(now);
-    for (auto& pad : core_host_pads)
-    {
-        if (!pad.can_rumble) continue;
-        const unsigned smaller = strength < pad.rumble_strength ? strength : pad.rumble_strength;
-        const unsigned difference = strength < pad.rumble_strength ?
-            pad.rumble_strength - strength : strength - pad.rumble_strength;
-        const bool unchanged = difference <= 16 && difference <= (smaller >> 8);
-        if (unchanged && (!strength || now < pad.next_refresh)) continue;
-        const bool ok = SDL_RumbleGamepad(pad.handle, strength, strength, strength ? 250 : 0);
-        pad.rumble_strength = ok ? strength : 0;
-        pad.next_refresh = now + 100;
-        // A failed command need not be retried on every presentation.
-        if (!ok) pad.can_rumble = false;
-    }
+	// Only meaningful amplitude changes or finite-request refreshes go
+	// to SDL. The guest duty is exact; a tiny frame-alignment variation
+	// (up to 16 of 65535 amplitude units and at most 1/256 of the smaller
+	// nonzero amplitude) need not churn USB/Bluetooth motor commands.
+	// Zero crossings and the periodic refresh always use the new level.
+	const Uint64 now = SDL_GetTicks();
+	const Uint16 strength = core_sample_rumble(now);
+	for (auto& pad : core_host_pads)
+	{
+		if (!pad.can_rumble) continue;
+		const unsigned smaller = strength < pad.rumble_strength ? strength : pad.rumble_strength;
+		const unsigned difference = strength < pad.rumble_strength ?
+			pad.rumble_strength - strength : strength - pad.rumble_strength;
+		const bool unchanged = difference <= 16 && difference <= (smaller >> 8);
+		if (unchanged && (!strength || now < pad.next_refresh)) continue;
+		const bool ok = SDL_RumbleGamepad(pad.handle, strength, strength, strength ? 250 : 0);
+		pad.rumble_strength = ok ? strength : 0;
+		pad.next_refresh = now + 100;
+		// A failed command need not be retried on every presentation.
+		if (!ok) pad.can_rumble = false;
+	}
 }
 
 // Frame boundary and all guest state are owned by the worker.
@@ -701,100 +701,100 @@ void core_sleep_until(host_frame_pacer::clock::time_point targetTime);
 // The frontend selects/loads a cartridge before starting the worker.
 int core_init()
 {
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
-        return -1;
+	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
+		return -1;
 
-    const std::string binding_dir = core_binding_directory();
-    const std::string config_path = binding_dir + host_config::filename;
-    host_config::document config;
-    const auto status = binding_dir.empty() ? host_config::load_result::missing : config.load(config_path);
-    if (status == host_config::load_result::loaded)
-    {
-        if (const auto* keys = config.find("keyboard"))
-            core_apply_bindings(config_path, "keyboard", *keys, core_key_bindings, core_resolve_key);
-        if (const auto* pad = config.find("joypad"))
-            core_apply_bindings(config_path, "joypad", *pad, core_pad_bindings,
-                core_resolve_pad, &core_rumble_percent, &core_motion_axes);
-    }
-    else if (status == host_config::load_result::missing)
-    {
-        // Read old configurations only when the unified file is absent.
-        core_load_bindings(binding_dir, "goodboy.keys", "keys", core_key_bindings, core_resolve_key);
-        core_load_bindings(binding_dir, "goodboy.pad", "controller bindings", core_pad_bindings,
-            core_resolve_pad, &core_rumble_percent, &core_motion_axes);
-    }
-    // A malformed unified file is not an invitation to load stale settings.
-    core_gamepads_available = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
-    if (!core_gamepads_available)
-        std::fprintf(stderr, "[Input] Gamepad initialization failed; keyboard remains available.\n");
-    else if (status == host_config::load_result::loaded)
-    {
-        if (const auto* mappings = config.find("gamecontrollerdb"))
-            core_load_config_mappings(binding_dir, config_path, *mappings);
-    }
-    else if (status == host_config::load_result::missing)
-        core_load_gamepad_mappings(binding_dir);
+	const std::string binding_dir = core_binding_directory();
+	const std::string config_path = binding_dir + host_config::filename;
+	host_config::document config;
+	const auto status = binding_dir.empty() ? host_config::load_result::missing : config.load(config_path);
+	if (status == host_config::load_result::loaded)
+	{
+		if (const auto* keys = config.find("keyboard"))
+			core_apply_bindings(config_path, "keyboard", *keys, core_key_bindings, core_resolve_key);
+		if (const auto* pad = config.find("joypad"))
+			core_apply_bindings(config_path, "joypad", *pad, core_pad_bindings,
+				core_resolve_pad, &core_rumble_percent, &core_motion_axes);
+	}
+	else if (status == host_config::load_result::missing)
+	{
+		// Read old configurations only when the unified file is absent.
+		core_load_bindings(binding_dir, "goodboy.keys", "keys", core_key_bindings, core_resolve_key);
+		core_load_bindings(binding_dir, "goodboy.pad", "controller bindings", core_pad_bindings,
+			core_resolve_pad, &core_rumble_percent, &core_motion_axes);
+	}
+	// A malformed unified file is not an invitation to load stale settings.
+	core_gamepads_available = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+	if (!core_gamepads_available)
+		std::fprintf(stderr, "[Input] Gamepad initialization failed; keyboard remains available.\n");
+	else if (status == host_config::load_result::loaded)
+	{
+		if (const auto* mappings = config.find("gamecontrollerdb"))
+			core_load_config_mappings(binding_dir, config_path, *mappings);
+	}
+	else if (status == host_config::load_result::missing)
+		core_load_gamepad_mappings(binding_dir);
 
-    if (!core_init_gfx_contexts())
-    {
-        core_release_host();
-        return -1;
-    }
-    return 0;
+	if (!core_init_gfx_contexts())
+	{
+		core_release_host();
+		return -1;
+	}
+	return 0;
 }
 
 void core_prepare_cartridge_input()
 {
-    // Called after ROM selection and before creating the worker. Host
-    // configuration is immutable for this run, even during cart shutdown.
-    const char* mode = options::get("motion");
-    core_motion_mode = host_motion_mode::automatic;
-    if (mode && !std::strcmp(mode, "sensor")) core_motion_mode = host_motion_mode::sensor;
-    else if (mode && !std::strcmp(mode, "stick")) core_motion_mode = host_motion_mode::stick;
-    else if (mode && !std::strcmp(mode, "off")) core_motion_mode = host_motion_mode::off;
-    core_motion_enabled = cartridge_header->cartridge_type == 0x22 &&
-        core_motion_mode != host_motion_mode::off;
-    core_pending_motion = core_host_motion = {};
+	// Called after ROM selection and before creating the worker. Host
+	// configuration is immutable for this run, even during cart shutdown.
+	const char* mode = options::get("motion");
+	core_motion_mode = host_motion_mode::automatic;
+	if (mode && !std::strcmp(mode, "sensor")) core_motion_mode = host_motion_mode::sensor;
+	else if (mode && !std::strcmp(mode, "stick")) core_motion_mode = host_motion_mode::stick;
+	else if (mode && !std::strcmp(mode, "off")) core_motion_mode = host_motion_mode::off;
+	core_motion_enabled = cartridge_header->cartridge_type == 0x22 &&
+		core_motion_mode != host_motion_mode::off;
+	core_pending_motion = core_host_motion = {};
 }
 
 void core_request_quit()
 {
-    core_quit_requested.store(true, std::memory_order_relaxed);
+	core_quit_requested.store(true, std::memory_order_relaxed);
 }
 
 bool core_quitting()
 {
-    return core_quit_requested.load(std::memory_order_relaxed);
+	return core_quit_requested.load(std::memory_order_relaxed);
 }
 
 // Main thread only. Expose may be nested inside a native render/message
 // call, so do not acquire a second consumer slot in a reentrant callback.
 void core_present()
 {
-    static bool presenting = false;
-    if (presenting || core_quitting()) return;
-    presenting = true;
-    core_service_gamepads();
-    const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed);
-    ppu_present_frame(redraw);
+	static bool presenting = false;
+	if (presenting || core_quitting()) return;
+	presenting = true;
+	core_service_gamepads();
+	const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed);
+	ppu_present_frame(redraw);
 #if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-    gfx_present_debug(gfx_debug_ctx, redraw);
+	gfx_present_debug(gfx_debug_ctx, redraw);
 #endif
-    presenting = false;
+	presenting = false;
 }
 
 // After the worker has joined, or after partial host initialization.
 void core_release_host()
 {
-    for (auto& pad : core_host_pads) core_close_pad(pad);
-    core_host_pads.clear();
-    gfx_destroy(gfx_render_ctx);
-    gfx_render_ctx = nullptr;
+	for (auto& pad : core_host_pads) core_close_pad(pad);
+	core_host_pads.clear();
+	gfx_destroy(gfx_render_ctx);
+	gfx_render_ctx = nullptr;
 #if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
-    gfx_destroy(gfx_debug_ctx);
-    gfx_debug_ctx = nullptr;
+	gfx_destroy(gfx_debug_ctx);
+	gfx_debug_ctx = nullptr;
 #endif
-    SDL_Quit();
+	SDL_Quit();
 }
 
 void core_handle_event(const SDL_Event& event)
@@ -808,40 +808,40 @@ void core_handle_event(const SDL_Event& event)
 		core_pending_input.push_back({core_input_kind::key, static_cast<unsigned>(event.key.scancode), event.type == SDL_EVENT_KEY_DOWN});
 		break;
 	}
-    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-    case SDL_EVENT_GAMEPAD_BUTTON_UP:
-    {
-        std::lock_guard<std::mutex> lock(core_input_mutex);
-        core_pending_input.push_back({core_input_kind::pad_button, event.gbutton.button,
-            event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, event.gbutton.which});
-        break;
-    }
-    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-    {
-        std::lock_guard<std::mutex> lock(core_input_mutex);
-        core_pending_input.push_back({core_input_kind::pad_axis, event.gaxis.axis,
-            event.gaxis.value, event.gaxis.which});
-        break;
-    }
-    case SDL_EVENT_GAMEPAD_ADDED:
-    case SDL_EVENT_GAMEPAD_REMOVED:
-    case SDL_EVENT_GAMEPAD_REMAPPED:
-    {
-        std::lock_guard<std::mutex> lock(core_input_mutex);
-        core_pending_devices.push_back({event.type, event.gdevice.which});
-        if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
-            core_pending_input.push_back({core_input_kind::pad_removed, 0, 0, event.gdevice.which});
-        break;
-    }
-    case SDL_EVENT_WINDOW_FOCUS_GAINED:
-    {
-        std::lock_guard<std::mutex> lock(core_input_mutex);
-        core_pending_devices.push_back({event.type, 0});
-        break;
-    }
-    case SDL_EVENT_WINDOW_EXPOSED:
-        core_redraw_requested.store(true, std::memory_order_relaxed);
-        break;
+	case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+	case SDL_EVENT_GAMEPAD_BUTTON_UP:
+	{
+		std::lock_guard<std::mutex> lock(core_input_mutex);
+		core_pending_input.push_back({core_input_kind::pad_button, event.gbutton.button,
+			event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, event.gbutton.which});
+		break;
+	}
+	case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+	{
+		std::lock_guard<std::mutex> lock(core_input_mutex);
+		core_pending_input.push_back({core_input_kind::pad_axis, event.gaxis.axis,
+			event.gaxis.value, event.gaxis.which});
+		break;
+	}
+	case SDL_EVENT_GAMEPAD_ADDED:
+	case SDL_EVENT_GAMEPAD_REMOVED:
+	case SDL_EVENT_GAMEPAD_REMAPPED:
+	{
+		std::lock_guard<std::mutex> lock(core_input_mutex);
+		core_pending_devices.push_back({event.type, event.gdevice.which});
+		if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
+			core_pending_input.push_back({core_input_kind::pad_removed, 0, 0, event.gdevice.which});
+		break;
+	}
+	case SDL_EVENT_WINDOW_FOCUS_GAINED:
+	{
+		std::lock_guard<std::mutex> lock(core_input_mutex);
+		core_pending_devices.push_back({event.type, 0});
+		break;
+	}
+	case SDL_EVENT_WINDOW_EXPOSED:
+		core_redraw_requested.store(true, std::memory_order_relaxed);
+		break;
 	case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 	case SDL_EVENT_QUIT:
 		core_request_quit();
@@ -853,21 +853,21 @@ void core_handle_event(const SDL_Event& event)
 
 static void core_apply_input()
 {
-    host_motion_sample motion{};
+	host_motion_sample motion{};
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
 		core_frame_input.swap(core_pending_input);
-        if (core_motion_enabled) motion = core_pending_motion;
+		if (core_motion_enabled) motion = core_pending_motion;
 	}
-    if (core_motion_enabled) mbc7_set_acceleration(motion.x, motion.y);
+	if (core_motion_enabled) mbc7_set_acceleration(motion.x, motion.y);
 	for (const auto& event : core_frame_input)
-    {
-        if (event.kind == core_input_kind::key)
-            core_on_key_press(static_cast<SDL_Scancode>(event.control), event.value != 0);
-        else
-            core_apply_pad_input(event);
-    }
-    core_frame_input.clear();
+	{
+		if (event.kind == core_input_kind::key)
+			core_on_key_press(static_cast<SDL_Scancode>(event.control), event.value != 0);
+		else
+			core_apply_pad_input(event);
+	}
+	core_frame_input.clear();
 }
 
 static bool core_link_wait_events(void*)
@@ -875,49 +875,49 @@ static bool core_link_wait_events(void*)
 	// The exact-edge fallback must retain its CPU call stack. Do not
 	// pump SDL here: SDL owns event delivery and a modal pump could
 	// suspend the socket wait indefinitely. A delivered quit cancels it.
-    if (core_quit_requested.load(std::memory_order_relaxed)) return false;
-    return true;
+	if (core_quit_requested.load(std::memory_order_relaxed)) return false;
+	return true;
 }
 
 // Worker thread: all device initialization, guest clocks and persistence.
 void core_start()
 {
-    // Host-only configuration, read once per worker start. Link epoch
-    // resets retain the same configured speed limit.
-    const bool valid_recovery_option = core_frame_pacer.configure_recovery_overspeed(
-        options::get("max-recovery-overspeed"));
-    if (!valid_recovery_option)
-        std::fprintf(stderr, "[Host pacing] invalid -max-recovery-overspeed; using 15\n");
-    std::fprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
-        static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
-    if (cart_has_battery()) cart_load_sram();
-    cart_print_info();
-    memset(memory, 0, MEMORY_SIZE);
-    memory_bus_init_wram();
-    core_cartridge_has_rumble = core_rumble_percent && memory_bus_bind_rumble_clock(frame_clock_counter);
-    memory[ADDR_IO_IF] = 0x01;
-    cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
-    joypad_init();
-    serial_init();
-    dma_init();
-    ppu_init();
-    timer_init();
-    apu_init();
+	// Host-only configuration, read once per worker start. Link epoch
+	// resets retain the same configured speed limit.
+	const bool valid_recovery_option = core_frame_pacer.configure_recovery_overspeed(
+		options::get("max-recovery-overspeed"));
+	if (!valid_recovery_option)
+		std::fprintf(stderr, "[Host pacing] invalid -max-recovery-overspeed; using 15\n");
+	std::fprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
+		static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
+	if (cart_has_battery()) cart_load_sram();
+	cart_print_info();
+	memset(memory, 0, MEMORY_SIZE);
+	memory_bus_init_wram();
+	core_cartridge_has_rumble = core_rumble_percent && memory_bus_bind_rumble_clock(frame_clock_counter);
+	memory[ADDR_IO_IF] = 0x01;
+	cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
+	joypad_init();
+	serial_init();
+	dma_init();
+	ppu_init();
+	timer_init();
+	apu_init();
 
 	cpu_reset();
 	ppu_reset();
 	apu_reset();
 	link_bgb_set_host_frame_pacing(true);
-    link_bgb_open_from_options();
+	link_bgb_open_from_options();
 	link_bgb_set_wait_callback(core_link_wait_events);
-    core_previous_linked = link_bgb_connected;
-    link_bgb_take_host_wait();
+	core_previous_linked = link_bgb_connected;
+	link_bgb_take_host_wait();
 	// Load the RTC at the emulation boundary, after host initialization.
 	core_cartridge_has_rtc = cart_has_rtc();
-    core_cartridge_has_mbc7 = cartridge_header->cartridge_type == 0x22;
-    if (core_cartridge_has_mbc7) mbc7_bind_frame_clock(frame_clock_counter);
-    core_cartridge_has_ir = cartridge_ir_attached();
-    if (core_cartridge_has_ir) cartridge_ir_bind_frame_clock(frame_clock_counter);
+	core_cartridge_has_mbc7 = cartridge_header->cartridge_type == 0x22;
+	if (core_cartridge_has_mbc7) mbc7_bind_frame_clock(frame_clock_counter);
+	core_cartridge_has_ir = cartridge_ir_attached();
+	if (core_cartridge_has_ir) cartridge_ir_bind_frame_clock(frame_clock_counter);
 	if (core_cartridge_has_rtc)
 	{
 		rtc_init();
@@ -932,26 +932,26 @@ void core_start()
 // instruction boundary and mandatory BGB waits.
 bool core_iterate()
 {
-    core_frame_completed = false;
-    while (!core_frame_completed && !core_quitting())
-    {
-        if (link_bgb_connected && link_bgb_resume_turnaround() && core_quitting())
-            break;
-        if (link_bgb_connected && link_bgb_poll_reply())
-        {
-            if (core_cartridge_has_rtc) rtc_checkpoint();
-            if (!core_link_wait_events(nullptr))
-            {
-                link_bgb_close();
-                break;
-            }
-            if (link_bgb_poll_reply(1))
-                break;
-            continue;
-        }
-        cpu_tick(uint32_t(host_frame_pacer::clocks_per_frame - frame_clock_counter));
-    }
-    return !core_quitting();
+	core_frame_completed = false;
+	while (!core_frame_completed && !core_quitting())
+	{
+		if (link_bgb_connected && link_bgb_resume_turnaround() && core_quitting())
+			break;
+		if (link_bgb_connected && link_bgb_poll_reply())
+		{
+			if (core_cartridge_has_rtc) rtc_checkpoint();
+			if (!core_link_wait_events(nullptr))
+			{
+				link_bgb_close();
+				break;
+			}
+			if (link_bgb_poll_reply(1))
+				break;
+			continue;
+		}
+		cpu_tick(uint32_t(host_frame_pacer::clocks_per_frame - frame_clock_counter));
+	}
+	return !core_quitting();
 }
 
 void core_shutdown()
@@ -973,147 +973,147 @@ void core_shutdown()
 	}
 	cart_close(); // zeroes current_rom
 	core_cartridge_has_rtc = false;
-    core_cartridge_has_mbc7 = false;
-    core_cartridge_has_ir = false;
-    core_cartridge_has_rumble = false;
+	core_cartridge_has_mbc7 = false;
+	core_cartridge_has_ir = false;
+	core_cartridge_has_rumble = false;
 }
 
 void core_on_frame()
 {
-    if (core_cartridge_has_rumble)
-        memory_bus_rumble_frame_boundary(host_frame_pacer::clocks_per_frame);
+	if (core_cartridge_has_rumble)
+		memory_bus_rumble_frame_boundary(host_frame_pacer::clocks_per_frame);
 	if (core_cartridge_has_rtc) rtc_checkpoint();
 	core_apply_input();
 	core_frame_completed = true;
-    const bool linked_before_poll = link_bgb_connected;
+	const bool linked_before_poll = link_bgb_connected;
 	if (!core_quit_requested.load(std::memory_order_relaxed))
 		link_bgb_poll_listener();
-    // A link transition starts a new host epoch at this completed guest
-    // frame. Subsequent frames use the exact same modern pacer as offline.
-    // Time spent with a peer must not become debt in a different session.
-    const bool linked = link_bgb_connected;
-    const auto now = host_frame_pacer::clock::now();
-    if (linked_before_poll != core_previous_linked || linked != linked_before_poll)
-    {
-        core_frame_pacer.reset(now);
-        apu_host_finish_catchup();
-    }
-    else
-    {
-        auto target = core_frame_pacer.target(now);
-        if (target < now)
-        {
-            constexpr auto recovery_threshold = std::chrono::nanoseconds(
-                2 * host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
-            // Peer permission is a host-only bound on additional recovery,
-            // not a replacement frame deadline or an APU timing change.
-            const unsigned peer_budget = linked ? link_bgb_catchup_budget_ms() : UINT32_MAX;
-            unsigned budget = 0;
-            if (peer_budget)
-            {
-                budget = apu_host_catchup_budget_ms(now - target >= recovery_threshold);
-                if (budget > peer_budget) budget = peer_budget;
-            }
-            else
-                apu_host_finish_catchup();
-            target = core_frame_pacer.limit_recovery(now,
-                std::chrono::milliseconds(budget));
-        }
-        else
-        {
-            apu_host_finish_catchup();
-            target = core_frame_pacer.limit_delivery(target);
-        }
-        if (target > now)
-        {
-            core_sleep_until(target);
-            if (core_cartridge_has_rtc) rtc_pacing_complete(target);
-        }
-    }
-    // Enforce the separate six-frame peer gate after the ordinary host
-    // deadline. Normally the guest is frozen until peer progress permits
-    // release; only a deferred slave byte may borrow a bounded turnaround.
-    // The modern wall-clock target and recovery allowance remain intact.
-    // Audio observes local PCM production independently of this gate.
-    if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
-        link_bgb_pace_peer_at_frame();
-    link_bgb_take_host_wait();
-    // A transport failure can also occur during packet service or a hold.
-    if (linked != link_bgb_connected)
-    {
-        core_frame_pacer.reset(host_frame_pacer::clock::now());
-        apu_host_finish_catchup();
-    }
-    core_previous_linked = link_bgb_connected;
-    core_frame_pacer.frame_released(host_frame_pacer::clock::now());
+	// A link transition starts a new host epoch at this completed guest
+	// frame. Subsequent frames use the exact same modern pacer as offline.
+	// Time spent with a peer must not become debt in a different session.
+	const bool linked = link_bgb_connected;
+	const auto now = host_frame_pacer::clock::now();
+	if (linked_before_poll != core_previous_linked || linked != linked_before_poll)
+	{
+		core_frame_pacer.reset(now);
+		apu_host_finish_catchup();
+	}
+	else
+	{
+		auto target = core_frame_pacer.target(now);
+		if (target < now)
+		{
+			constexpr auto recovery_threshold = std::chrono::nanoseconds(
+				2 * host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
+			// Peer permission is a host-only bound on additional recovery,
+			// not a replacement frame deadline or an APU timing change.
+			const unsigned peer_budget = linked ? link_bgb_catchup_budget_ms() : UINT32_MAX;
+			unsigned budget = 0;
+			if (peer_budget)
+			{
+				budget = apu_host_catchup_budget_ms(now - target >= recovery_threshold);
+				if (budget > peer_budget) budget = peer_budget;
+			}
+			else
+				apu_host_finish_catchup();
+			target = core_frame_pacer.limit_recovery(now,
+				std::chrono::milliseconds(budget));
+		}
+		else
+		{
+			apu_host_finish_catchup();
+			target = core_frame_pacer.limit_delivery(target);
+		}
+		if (target > now)
+		{
+			core_sleep_until(target);
+			if (core_cartridge_has_rtc) rtc_pacing_complete(target);
+		}
+	}
+	// Enforce the separate six-frame peer gate after the ordinary host
+	// deadline. Normally the guest is frozen until peer progress permits
+	// release; only a deferred slave byte may borrow a bounded turnaround.
+	// The modern wall-clock target and recovery allowance remain intact.
+	// Audio observes local PCM production independently of this gate.
+	if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
+		link_bgb_pace_peer_at_frame();
+	link_bgb_take_host_wait();
+	// A transport failure can also occur during packet service or a hold.
+	if (linked != link_bgb_connected)
+	{
+		core_frame_pacer.reset(host_frame_pacer::clock::now());
+		apu_host_finish_catchup();
+	}
+	core_previous_linked = link_bgb_connected;
+	core_frame_pacer.frame_released(host_frame_pacer::clock::now());
 }
 
 static GOODBOY_NOINLINE void core_account_frame_boundary()
 {
-    if (core_cartridge_has_mbc7) mbc7_frame_boundary(host_frame_pacer::clocks_per_frame);
-    if (core_cartridge_has_ir) cartridge_ir_frame_boundary(host_frame_pacer::clocks_per_frame);
-    frame_clock_counter -= host_frame_pacer::clocks_per_frame;
-    core_on_frame();
+	if (core_cartridge_has_mbc7) mbc7_frame_boundary(host_frame_pacer::clocks_per_frame);
+	if (core_cartridge_has_ir) cartridge_ir_frame_boundary(host_frame_pacer::clocks_per_frame);
+	frame_clock_counter -= host_frame_pacer::clocks_per_frame;
+	core_on_frame();
 }
 
 static inline void core_account_clocks(const uint8_t clocks, bool active)
 {
 #if CORE_TIMING_DEBUG
-    if (active)
-    {
-        timing_debug.master_clocks += clocks;
-        static uint32_t debug_clock_counter = 0;
-        debug_clock_counter += clocks;
-        if (debug_clock_counter >= 4194304)
-        {
-            debug_clock_counter -= 4194304;
-            timing_debug_report();
-        }
-    }
+	if (active)
+	{
+		timing_debug.master_clocks += clocks;
+		static uint32_t debug_clock_counter = 0;
+		debug_clock_counter += clocks;
+		if (debug_clock_counter >= 4194304)
+		{
+			debug_clock_counter -= 4194304;
+			timing_debug_report();
+		}
+	}
 #endif
-    frame_clock_counter += clocks;
-    // Explicit, completed cartridge clocks, including HALT/STOP.
-    // The frame coordinate labels HuC3 events only; the RTC does not
-    // derive its elapsed time from it. Count before the frame wrap.
-    if (core_cartridge_has_rtc) rtc_advance_clocks(clocks, true);
-    if (frame_clock_counter >= host_frame_pacer::clocks_per_frame) [[unlikely]]
-        core_account_frame_boundary();
+	frame_clock_counter += clocks;
+	// Explicit, completed cartridge clocks, including HALT/STOP.
+	// The frame coordinate labels HuC3 events only; the RTC does not
+	// derive its elapsed time from it. Count before the frame wrap.
+	if (core_cartridge_has_rtc) rtc_advance_clocks(clocks, true);
+	if (frame_clock_counter >= host_frame_pacer::clocks_per_frame) [[unlikely]]
+		core_account_frame_boundary();
 }
 
 static GOODBOY_NOINLINE void core_advance_dmg_clocks(uint8_t clocks)
 {
-    const bool active = cpu_halt_count != 2;
-    clock_peripheral_window(active, clocks, ppu_advance_clocks, [](){});
-    core_account_clocks(clocks, active);
+	const bool active = cpu_halt_count != 2;
+	clock_peripheral_window(active, clocks, ppu_advance_clocks, [](){});
+	core_account_clocks(clocks, active);
 }
 
 void core_advance_cpu_clocks(const uint8_t clocks)
 {
-    if (hardware_is_cgb()) [[unlikely]]
-        return cgb_peripheral_window_accounted(cpu_halt_count != 2, clocks,
-            ppu_advance_clocks, [](uint8_t dots, bool active) { core_account_clocks(dots, active); },
-            ppu_advance_compat_clocks);
-    return core_advance_dmg_clocks(clocks);
+	if (hardware_is_cgb()) [[unlikely]]
+		return cgb_peripheral_window_accounted(cpu_halt_count != 2, clocks,
+			ppu_advance_clocks, [](uint8_t dots, bool active) { core_account_clocks(dots, active); },
+			ppu_advance_compat_clocks);
+	return core_advance_dmg_clocks(clocks);
 }
 
 static GOODBOY_NOINLINE void core_advance_dmg_clock_phased(clock_phase_action action, void* context)
 {
-    const bool active = cpu_halt_count != 2;
-    clock_peripheral_tick(active, timer_advance_clocks, ppu_advance_clocks, apu_clock_tick,
-        dma_advance_clocks, serial_advance_clocks,
-        [](){ if (link_bgb_connected) link_bgb_tick(); },
-        [=](clock_phase phase) { action(context, phase); });
-    core_account_clocks(1, active);
+	const bool active = cpu_halt_count != 2;
+	clock_peripheral_tick(active, timer_advance_clocks, ppu_advance_clocks, apu_clock_tick,
+		dma_advance_clocks, serial_advance_clocks,
+		[](){ if (link_bgb_connected) link_bgb_tick(); },
+		[=](clock_phase phase) { action(context, phase); });
+	core_account_clocks(1, active);
 }
 
 void core_advance_cpu_clock_phased(clock_phase_action action, void* context)
 {
-    if (hardware_is_cgb()) [[unlikely]]
-        return cgb_peripheral_tick_accounted(cpu_halt_count != 2, ppu_advance_clocks,
-            [=](clock_phase phase) { action(context, phase); },
-            [](uint8_t dots, bool active) { core_account_clocks(dots, active); },
-            ppu_advance_compat_clocks);
-    return core_advance_dmg_clock_phased(action, context);
+	if (hardware_is_cgb()) [[unlikely]]
+		return cgb_peripheral_tick_accounted(cpu_halt_count != 2, ppu_advance_clocks,
+			[=](clock_phase phase) { action(context, phase); },
+			[](uint8_t dots, bool active) { core_account_clocks(dots, active); },
+			ppu_advance_compat_clocks);
+	return core_advance_dmg_clock_phased(action, context);
 }
 
 bool core_init_gfx_contexts()
@@ -1136,7 +1136,7 @@ bool core_init_gfx_contexts()
 	);
 #endif
 
-    if (!gfx_debug_ctx) return false;
+	if (!gfx_debug_ctx) return false;
 	gfx_clear(gfx_debug_ctx, COLOR_BLACK);
 	gfx_update(gfx_debug_ctx);
 
@@ -1151,16 +1151,16 @@ bool core_init_gfx_contexts()
 		true
 	);
 
-    if (!gfx_render_ctx) return false;
+	if (!gfx_render_ctx) return false;
 	gfx_clear(gfx_render_ctx, COLOR_BLACK);
 	gfx_update(gfx_render_ctx);
-    return true;
+	return true;
 }	
 
 void core_on_key_press(SDL_Scancode sym, bool down)
 {
-    if (sym <= SDL_SCANCODE_UNKNOWN || sym >= SDL_SCANCODE_COUNT) return;
-    core_set_input_source(core_key_bindings[sym], core_held_keys[sym], down);
+	if (sym <= SDL_SCANCODE_UNKNOWN || sym >= SDL_SCANCODE_COUNT) return;
+	core_set_input_source(core_key_bindings[sym], core_held_keys[sym], down);
 }
 
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime)

@@ -35,20 +35,20 @@ void cgb_vram_dma_finish_oam_overlap();
 // only one event bank; its scheduling and consumption stay in dma.cpp.
 namespace dma_clock_detail
 {
-    enum class dma_event : uint8_t
-    {
-        startup,
-        ppu_release,
-        cpu_release,
-        count
-    };
-    extern clock_delayed_events<dma_event> dma_events;
+	enum class dma_event : uint8_t
+	{
+		startup,
+		ppu_release,
+		cpu_release,
+		count
+	};
+	extern clock_delayed_events<dma_event> dma_events;
 }
 
 // Entire DMA domain is settled, including startup and release events.
 inline bool dma_clock_idle()
 {
-    return !dma_active && !dma_clock_detail::dma_events.any_pending();
+	return !dma_active && !dma_clock_detail::dma_events.any_pending();
 }
 bool dma_cpu_bus_blocked(uint16_t addr);
 uint8_t dma_cpu_conflict_read(uint16_t addr);
@@ -61,5 +61,5 @@ uint8_t dma_ppu_vram_read(uint16_t addr);
 extern clock_level_latch dma_ppu_run;
 inline bool dma_ppu_owns_oam_bus()
 {
-    return dma_ppu_run.level();
+	return dma_ppu_run.level();
 }

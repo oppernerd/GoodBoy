@@ -139,33 +139,33 @@ void gfx_destroy(gfx_context* ctx)
 // main thread. The published CPU-side snapshot cannot be changed here.
 void gfx_present_debug(gfx_context* ctx, bool redraw)
 {
-    const auto* frame = debug_presentation().consume(redraw);
-    if (!frame || !ctx) return;
-    const SDL_Rect region{0, 0, (int)frame->width, (int)frame->height};
-    void* pixels = nullptr;
-    int pitch = 0;
-    if (!SDL_LockTexture(ctx->texture, &region, &pixels, &pitch)) return;
-    const unsigned row_bytes = frame->width * 4;
-    if (!pixels || pitch < (int)row_bytes)
-    {
-        SDL_UnlockTexture(ctx->texture);
-        return;
-    }
-    for (unsigned y = 0; y < frame->height; ++y)
-        memcpy(static_cast<uint8_t*>(pixels) + y * pitch,
-            frame->pixels.data() + y * row_bytes, row_bytes);
-    SDL_UnlockTexture(ctx->texture);
+	const auto* frame = debug_presentation().consume(redraw);
+	if (!frame || !ctx) return;
+	const SDL_Rect region{0, 0, (int)frame->width, (int)frame->height};
+	void* pixels = nullptr;
+	int pitch = 0;
+	if (!SDL_LockTexture(ctx->texture, &region, &pixels, &pitch)) return;
+	const unsigned row_bytes = frame->width * 4;
+	if (!pixels || pitch < (int)row_bytes)
+	{
+		SDL_UnlockTexture(ctx->texture);
+		return;
+	}
+	for (unsigned y = 0; y < frame->height; ++y)
+		memcpy(static_cast<uint8_t*>(pixels) + y * pitch,
+			frame->pixels.data() + y * row_bytes, row_bytes);
+	SDL_UnlockTexture(ctx->texture);
 
-    const auto& bg = frame->background;
-    SDL_SetRenderDrawColor(ctx->renderer, bg.r, bg.g, bg.b, bg.a);
-    if (!SDL_RenderClear(ctx->renderer)) return;
-    const SDL_FRect rect{0, 0, (float)frame->width, (float)frame->height};
-    if (!SDL_RenderTexture(ctx->renderer, ctx->texture, &rect, &rect)) return;
-    for (const auto& label : frame->labels)
-    {
-        const auto& color = label.color;
-        SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
-        SDL_RenderDebugTextFormat(ctx->renderer, label.x, label.y, "%s", label.text);
-    }
-    SDL_RenderPresent(ctx->renderer);
+	const auto& bg = frame->background;
+	SDL_SetRenderDrawColor(ctx->renderer, bg.r, bg.g, bg.b, bg.a);
+	if (!SDL_RenderClear(ctx->renderer)) return;
+	const SDL_FRect rect{0, 0, (float)frame->width, (float)frame->height};
+	if (!SDL_RenderTexture(ctx->renderer, ctx->texture, &rect, &rect)) return;
+	for (const auto& label : frame->labels)
+	{
+		const auto& color = label.color;
+		SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
+		SDL_RenderDebugTextFormat(ctx->renderer, label.x, label.y, "%s", label.text);
+	}
+	SDL_RenderPresent(ctx->renderer);
 }

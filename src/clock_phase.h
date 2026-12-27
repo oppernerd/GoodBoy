@@ -87,42 +87,42 @@
 // a claim that the hardware blocks run sequentially in this order.
 enum class clock_phase : uint8_t
 {
-    before_tick,
-    after_timer,
-    after_ppu,
-    after_apu,
-    after_dma,
-    after_serial,
-    after_tick
+	before_tick,
+	after_timer,
+	after_ppu,
+	after_apu,
+	after_dma,
+	after_serial,
+	after_tick
 };
 
 struct clock_position
 {
-    uint8_t clock;
-    clock_phase phase = clock_phase::after_tick;
-    static constexpr clock_position end() { return { 0xFF }; }
-    bool is_end() const { return clock == end().clock; }
-    clock_position offset(uint8_t clocks) const
-    {
-        if (is_end()) return *this;
-        assert(unsigned(clock) + clocks < end().clock);
-        return { uint8_t(clock + clocks), phase };
-    }
-    bool at_boundary() const
-    {
-        return phase == clock_phase::before_tick || phase == clock_phase::after_tick;
-    }
-    // A coordinate names the T-clock containing the event (1-based),
-    // or the completed-clock boundary (0-based) for after_tick.
-    uint8_t clocks_before() const
-    {
-        return phase == clock_phase::after_tick ? clock : uint8_t(clock - 1);
-    }
-    uint16_t key() const
-    {
-        return uint16_t(clock) * 8 + uint8_t(phase);
-    }
-    bool operator==(clock_position other) const { return key() == other.key(); }
+	uint8_t clock;
+	clock_phase phase = clock_phase::after_tick;
+	static constexpr clock_position end() { return { 0xFF }; }
+	bool is_end() const { return clock == end().clock; }
+	clock_position offset(uint8_t clocks) const
+	{
+		if (is_end()) return *this;
+		assert(unsigned(clock) + clocks < end().clock);
+		return { uint8_t(clock + clocks), phase };
+	}
+	bool at_boundary() const
+	{
+		return phase == clock_phase::before_tick || phase == clock_phase::after_tick;
+	}
+	// A coordinate names the T-clock containing the event (1-based),
+	// or the completed-clock boundary (0-based) for after_tick.
+	uint8_t clocks_before() const
+	{
+		return phase == clock_phase::after_tick ? clock : uint8_t(clock - 1);
+	}
+	uint16_t key() const
+	{
+		return uint16_t(clock) * 8 + uint8_t(phase);
+	}
+	bool operator==(clock_position other) const { return key() == other.key(); }
 };
 
 // The caller owns the instruction/bus event context; callbacks are synchronous.
@@ -140,48 +140,48 @@ void core_advance_cpu_clock_phased(clock_phase_action action, void* context);
 template<typename Next, typename Fire>
 inline void clock_execute_events(uint8_t clocks, Next next, Fire fire)
 {
-    uint8_t elapsed = 0;
-    while (true)
-    {
-        const clock_position pos = next();
-        if (pos.is_end())
-            break;
+	uint8_t elapsed = 0;
+	while (true)
+	{
+		const clock_position pos = next();
+		if (pos.is_end())
+			break;
 
-        assert(pos.clock <= clocks);
-        assert(pos.phase <= clock_phase::after_tick);
-        assert(pos.phase == clock_phase::after_tick || pos.clock != 0);
-        const uint8_t boundary = pos.clocks_before();
-        assert(boundary >= elapsed);
-        if (boundary > elapsed)
-            core_advance_cpu_clocks(boundary - elapsed);
-        elapsed = boundary;
+		assert(pos.clock <= clocks);
+		assert(pos.phase <= clock_phase::after_tick);
+		assert(pos.phase == clock_phase::after_tick || pos.clock != 0);
+		const uint8_t boundary = pos.clocks_before();
+		assert(boundary >= elapsed);
+		if (boundary > elapsed)
+			core_advance_cpu_clocks(boundary - elapsed);
+		elapsed = boundary;
 
-        if (pos.at_boundary())
-        {
-            fire(pos);
-            continue;
-        }
+		if (pos.at_boundary())
+		{
+			fire(pos);
+			continue;
+		}
 
-        // All interior events on this T-clock are dispatched together.
-        struct tick_context
-        {
-            Next& next;
-            Fire& fire;
-            uint8_t clock;
-        } ctx = { next, fire, pos.clock };
+		// All interior events on this T-clock are dispatched together.
+		struct tick_context
+		{
+			Next& next;
+			Fire& fire;
+			uint8_t clock;
+		} ctx = { next, fire, pos.clock };
 
-        core_advance_cpu_clock_phased([](void* opaque, clock_phase phase)
-        {
-            auto& c = *static_cast<tick_context*>(opaque);
-            const clock_position p = { c.clock, phase };
-            while (c.next() == p)
-                c.fire(p);
-        }, &ctx);
-        ++elapsed;
-    }
+		core_advance_cpu_clock_phased([](void* opaque, clock_phase phase)
+		{
+			auto& c = *static_cast<tick_context*>(opaque);
+			const clock_position p = { c.clock, phase };
+			while (c.next() == p)
+				c.fire(p);
+		}, &ctx);
+		++elapsed;
+	}
 
-    if (elapsed < clocks)
-        core_advance_cpu_clocks(clocks - elapsed);
+	if (elapsed < clocks)
+		core_advance_cpu_clocks(clocks - elapsed);
 }
 
 // Common one-event path. Preserve the bulk advance and avoid the event
@@ -189,20 +189,20 @@ inline void clock_execute_events(uint8_t clocks, Next next, Fire fire)
 template<typename Fire>
 inline void clock_execute_at(uint8_t clocks, clock_position pos, Fire fire)
 {
-    assert(!pos.is_end() && pos.clock <= clocks);
-    if (pos.phase == clock_phase::after_tick)
-    {
-        if (pos.clock)
-            core_advance_cpu_clocks(pos.clock);
-        fire();
-        if (pos.clock < clocks)
-            core_advance_cpu_clocks(clocks - pos.clock);
-        return;
-    }
-    clock_execute_events(clocks, [&]() { return pos; }, [&](clock_position) {
-        fire();
-        pos = clock_position::end();
-    });
+	assert(!pos.is_end() && pos.clock <= clocks);
+	if (pos.phase == clock_phase::after_tick)
+	{
+		if (pos.clock)
+			core_advance_cpu_clocks(pos.clock);
+		fire();
+		if (pos.clock < clocks)
+			core_advance_cpu_clocks(clocks - pos.clock);
+		return;
+	}
+	clock_execute_events(clocks, [&]() { return pos; }, [&](clock_position) {
+		fire();
+		pos = clock_position::end();
+	});
 }
 
 // A single interior observation has a statically known aperture. Advance
@@ -211,16 +211,16 @@ inline void clock_execute_at(uint8_t clocks, clock_position pos, Fire fire)
 template<clock_phase Phase, typename Fire>
 inline void clock_execute_interior_at(uint8_t clocks, uint8_t at, Fire fire)
 {
-    static_assert(Phase > clock_phase::before_tick && Phase < clock_phase::after_tick);
-    assert(at && at <= clocks);
-    if (at > 1)
-        core_advance_cpu_clocks(at - 1);
-    core_advance_cpu_clock_phased([](void* context, clock_phase phase) {
-        if (phase == Phase)
-            (*static_cast<Fire*>(context))();
-    }, &fire);
-    if (at < clocks)
-        core_advance_cpu_clocks(clocks - at);
+	static_assert(Phase > clock_phase::before_tick && Phase < clock_phase::after_tick);
+	assert(at && at <= clocks);
+	if (at > 1)
+		core_advance_cpu_clocks(at - 1);
+	core_advance_cpu_clock_phased([](void* context, clock_phase phase) {
+		if (phase == Phase)
+			(*static_cast<Fire*>(context))();
+	}, &fire);
+	if (at < clocks)
+		core_advance_cpu_clocks(clocks - at);
 }
 
 // A partially elapsed fixed-length clock window. Moving its cursor never
@@ -230,29 +230,29 @@ inline void clock_execute_interior_at(uint8_t clocks, uint8_t at, Fire fire)
 template<uint8_t Clocks>
 class clock_window
 {
-    static_assert(Clocks > 0 && Clocks < 0xff, "Invalid clock window length");
-    uint8_t elapsed;
+	static_assert(Clocks > 0 && Clocks < 0xff, "Invalid clock window length");
+	uint8_t elapsed;
 public:
-    static constexpr uint8_t length = Clocks;
-    explicit clock_window(uint8_t completed = 0) : elapsed(completed)
-    {
-        assert(completed <= Clocks);
-    }
-    uint8_t remaining() const { return Clocks - elapsed; }
-    void advance_to(uint8_t completed)
-    {
-        assert(completed >= elapsed && completed <= Clocks);
-        if (completed != elapsed)
-            core_advance_cpu_clocks(completed - elapsed);
-        elapsed = completed;
-    }
-    void finish() { advance_to(Clocks); }
-    template<typename Fire>
-    void sample_at(uint8_t completed, Fire fire)
-    {
-        advance_to(completed);
-        fire();
-    }
+	static constexpr uint8_t length = Clocks;
+	explicit clock_window(uint8_t completed = 0) : elapsed(completed)
+	{
+		assert(completed <= Clocks);
+	}
+	uint8_t remaining() const { return Clocks - elapsed; }
+	void advance_to(uint8_t completed)
+	{
+		assert(completed >= elapsed && completed <= Clocks);
+		if (completed != elapsed)
+			core_advance_cpu_clocks(completed - elapsed);
+		elapsed = completed;
+	}
+	void finish() { advance_to(Clocks); }
+	template<typename Fire>
+	void sample_at(uint8_t completed, Fire fire)
+	{
+		advance_to(completed);
+		fire();
+	}
 };
 
 // A value captured for an explicit clock-phase commit. The event
@@ -260,13 +260,13 @@ public:
 template<typename T>
 struct clock_value_event
 {
-    uint8_t clock;
-    T value;
-    clock_phase phase = clock_phase::after_tick;
-    static constexpr clock_value_event at(clock_position pos, T value)
-    {
-        return { pos.clock, value, pos.phase };
-    }
+	uint8_t clock;
+	T value;
+	clock_phase phase = clock_phase::after_tick;
+	static constexpr clock_value_event at(clock_position pos, T value)
+	{
+		return { pos.clock, value, pos.phase };
+	}
 };
 
 // Read-only event stream, optionally positioned after an elapsed prefix.
@@ -274,22 +274,22 @@ struct clock_value_event
 template<typename Event>
 class clock_event_cursor
 {
-    const Event* events;
-    uint8_t count, index = 0, prefix;
+	const Event* events;
+	uint8_t count, index = 0, prefix;
 public:
-    clock_event_cursor(const Event* events, uint8_t count, uint8_t prefix = 0)
-        : events(events), count(count), prefix(prefix) {}
-    clock_position position() const
-    {
-        return index < count
-            ? clock_position{ events[index].clock, events[index].phase }.offset(prefix)
-            : clock_position::end();
-    }
-    const Event& take()
-    {
-        assert(index < count);
-        return events[index++];
-    }
+	clock_event_cursor(const Event* events, uint8_t count, uint8_t prefix = 0)
+		: events(events), count(count), prefix(prefix) {}
+	clock_position position() const
+	{
+		return index < count
+			? clock_position{ events[index].clock, events[index].phase }.offset(prefix)
+			: clock_position::end();
+	}
+	const Event& take()
+	{
+		assert(index < count);
+		return events[index++];
+	}
 };
 
 // Merge two sorted event streams on one timeline. At a shared position,
@@ -298,17 +298,17 @@ public:
 // the core's bulk-advance boundaries between events.
 template<typename First, typename FirstFire, typename Second, typename SecondFire>
 inline void clock_execute_joined_events(uint8_t clocks, First& first, FirstFire first_fire,
-    Second& second, SecondFire second_fire)
+	Second& second, SecondFire second_fire)
 {
-    clock_execute_events(clocks, [&]() {
-        const auto a = first.position(), b = second.position();
-        return a.key() <= b.key() ? a : b;
-    }, [&](clock_position pos) {
-        if (first.position() == pos)
-            first_fire(first.take());
-        if (second.position() == pos)
-            second_fire(second.take());
-    });
+	clock_execute_events(clocks, [&]() {
+		const auto a = first.position(), b = second.position();
+		return a.key() <= b.key() ? a : b;
+	}, [&](clock_position pos) {
+		if (first.position() == pos)
+			first_fire(first.take());
+		if (second.position() == pos)
+			second_fire(second.take());
+	});
 }
 
 // Local-domain phase storage. The owning peripheral explicitly supplies
@@ -319,12 +319,12 @@ inline void clock_execute_joined_events(uint8_t clocks, First& first, FirstFire 
 // mux transition. It does not imply a T-clock advance.
 inline constexpr bool clock_falling_edge(bool previous, bool current)
 {
-    return previous && !current;
+	return previous && !current;
 }
 
 inline constexpr bool clock_rising_edge(bool previous, bool current)
 {
-    return !previous && current;
+	return !previous && current;
 }
 
 // Retained electrical levels or multi-bit signal banks. Unlike the
@@ -332,11 +332,11 @@ inline constexpr bool clock_rising_edge(bool previous, bool current)
 template<typename T>
 class clock_retained_latch
 {
-    T held;
+	T held;
 public:
-    explicit constexpr clock_retained_latch(T initial = T{}) : held(initial) {}
-    T level() const { return held; }
-    void sample(T value) { held = value; }
+	explicit constexpr clock_retained_latch(T initial = T{}) : held(initial) {}
+	T level() const { return held; }
+	void sample(T value) { held = value; }
 };
 
 // Dynamic precharged data lines: an enabled low driver discharges its
@@ -346,15 +346,15 @@ public:
 template<typename T>
 class clock_precharged_bus
 {
-    static constexpr T charged = T(~T{});
-    clock_retained_latch<T> lines{ charged };
+	static constexpr T charged = T(~T{});
+	clock_retained_latch<T> lines{ charged };
 public:
-    void precharge() { lines.sample(charged); }
-    void observe(T value, T mask)
-    {
-        lines.sample(T(lines.level() & (value | T(~mask))));
-    }
-    T resolve(T value) const { return T(value & lines.level()); }
+	void precharge() { lines.sample(charged); }
+	void observe(T value, T mask)
+	{
+		lines.sample(T(lines.level() & (value | T(~mask))));
+	}
+	T resolve(T value) const { return T(value & lines.level()); }
 };
 
 // Boolean specialization with edge observation. Sampling changes the
@@ -362,14 +362,14 @@ public:
 class clock_level_latch : public clock_retained_latch<bool>
 {
 public:
-    explicit constexpr clock_level_latch(bool initial = false)
-        : clock_retained_latch<bool>(initial) {}
-    bool sample_falling(bool value)
-    {
-        const bool falling = clock_falling_edge(level(), value);
-        sample(value);
-        return falling;
-    }
+	explicit constexpr clock_level_latch(bool initial = false)
+		: clock_retained_latch<bool>(initial) {}
+	bool sample_falling(bool value)
+	{
+		const bool falling = clock_falling_edge(level(), value);
+		sample(value);
+		return falling;
+	}
 };
 
 // A level-sensitive transparent data latch. Opening immediately
@@ -378,27 +378,27 @@ public:
 template<typename T>
 class clock_transparent_latch
 {
-    clock_retained_latch<T> storage;
-    bool transparent = false;
+	clock_retained_latch<T> storage;
+	bool transparent = false;
 public:
-    bool is_open() const { return transparent; }
-    T level() const { return storage.level(); }
-    void drive(T value)
-    {
-        if (transparent)
-            storage.sample(value);
-    }
-    void open(T value)
-    {
-        transparent = true;
-        drive(value);
-    }
-    T close(T value)
-    {
-        drive(value);
-        transparent = false;
-        return level();
-    }
+	bool is_open() const { return transparent; }
+	T level() const { return storage.level(); }
+	void drive(T value)
+	{
+		if (transparent)
+			storage.sample(value);
+	}
+	void open(T value)
+	{
+		transparent = true;
+		drive(value);
+	}
+	T close(T value)
+	{
+		drive(value);
+		transparent = false;
+		return level();
+	}
 };
 
 // Local clock edges, not elapsed-time scheduling. A length/one-shot
@@ -407,13 +407,13 @@ public:
 template<typename T>
 inline bool clock_countdown_edge(T& count)
 {
-    return count != 0 && --count == 0;
+	return count != 0 && --count == 0;
 }
 
 template<typename T>
 inline bool clock_period_edge(T& count)
 {
-    return count == 0 || clock_countdown_edge(count);
+	return count == 0 || clock_countdown_edge(count);
 }
 
 // A quiet certificate describes work known not to change state. It does
@@ -424,17 +424,17 @@ inline bool clock_period_edge(T& count)
 template<typename Clock>
 class clock_quiet_interval
 {
-    Clock end = 0;
+	Clock end = 0;
 public:
-    bool quiet(Clock now) const { return now < end; }
-    // Every coordinate in [now, now + count) must be certified.
-    bool covers(Clock now, Clock count) const
-    {
-        return now < end && count <= end - now;
-    }
-    Clock remaining(Clock now) const { return now < end ? Clock(end - now) : Clock(0); }
-    void arm(Clock exclusive_end) { end = exclusive_end; }
-    void invalidate() { end = 0; }
+	bool quiet(Clock now) const { return now < end; }
+	// Every coordinate in [now, now + count) must be certified.
+	bool covers(Clock now, Clock count) const
+	{
+		return now < end && count <= end - now;
+	}
+	Clock remaining(Clock now) const { return now < end ? Clock(end - now) : Clock(0); }
+	void arm(Clock exclusive_end) { end = exclusive_end; }
+	void invalidate() { end = 0; }
 };
 
 // An input-qualified quiet interval lasts while the captured key remains
@@ -443,14 +443,14 @@ public:
 template<typename Key>
 class clock_quiet_input
 {
-    Key retained = 0;
+	Key retained = 0;
 public:
-    bool quiet(Key key) const { return retained == key && key != 0; }
-    // Use this only when every change of the captured input explicitly
-    // invalidates the certificate, in addition to the other wake sources.
-    bool armed() const { return retained != 0; }
-    void arm(Key key) { retained = key; }
-    void invalidate() { retained = 0; }
+	bool quiet(Key key) const { return retained == key && key != 0; }
+	// Use this only when every change of the captured input explicitly
+	// invalidates the certificate, in addition to the other wake sources.
+	bool armed() const { return retained != 0; }
+	void arm(Key key) { retained = key; }
+	void invalidate() { retained = 0; }
 };
 
 // Arithmetic of a fixed-width incrementing (possibly complemented-load)
@@ -459,19 +459,19 @@ public:
 template<unsigned Bits>
 struct clock_ripple_counter
 {
-    static_assert(Bits > 0 && Bits <= 16, "Invalid counter width");
-    static constexpr uint32_t mask = (uint32_t(1) << Bits) - 1;
+	static_assert(Bits > 0 && Bits <= 16, "Invalid counter width");
+	static constexpr uint32_t mask = (uint32_t(1) << Bits) - 1;
 
-    static constexpr uint32_t complemented_load(uint32_t value)
-    { return (~value) & mask; }
-    static constexpr uint32_t next(uint32_t value)
-    { return (value + 1) & mask; }
-    static constexpr bool terminal(uint32_t value)
-    { return value == mask; }
-    // Number of supplied unit increments before the low Bits wrap.
-    // Includes the terminal increment and accepts a wider divider value.
-    static constexpr uint32_t clocks_until_wrap(uint32_t value)
-    { return (mask + 1) - (value & mask); }
+	static constexpr uint32_t complemented_load(uint32_t value)
+	{ return (~value) & mask; }
+	static constexpr uint32_t next(uint32_t value)
+	{ return (value + 1) & mask; }
+	static constexpr bool terminal(uint32_t value)
+	{ return value == mask; }
+	// Number of supplied unit increments before the low Bits wrap.
+	// Includes the terminal increment and accepts a wider divider value.
+	static constexpr uint32_t clocks_until_wrap(uint32_t value)
+	{ return (mask + 1) - (value & mask); }
 };
 
 // A bank of independent one-shot delays, indexed by a circuit's signals.
@@ -480,72 +480,72 @@ struct clock_ripple_counter
 template<typename Event>
 class clock_delayed_events
 {
-    static constexpr unsigned count = unsigned(Event::count);
-    static_assert(count > 0 && count <= 32, "Invalid local event count");
-    uint8_t delays[count] = {};
-    // Idle domains need not scan empty slots on every oscillator edge.
-    uint32_t armed = 0;
+	static constexpr unsigned count = unsigned(Event::count);
+	static_assert(count > 0 && count <= 32, "Invalid local event count");
+	uint8_t delays[count] = {};
+	// Idle domains need not scan empty slots on every oscillator edge.
+	uint32_t armed = 0;
 
-    static unsigned index(Event event)
-    {
-        const unsigned i = unsigned(event);
-        assert(i < count);
-        return i;
-    }
+	static unsigned index(Event event)
+	{
+		const unsigned i = unsigned(event);
+		assert(i < count);
+		return i;
+	}
 
 public:
-    struct due_events
-    {
-        uint32_t mask;
-        bool operator[](Event event) const
-        {
-            return (mask & (uint32_t(1) << index(event))) != 0;
-        }
-    };
+	struct due_events
+	{
+		uint32_t mask;
+		bool operator[](Event event) const
+		{
+			return (mask & (uint32_t(1) << index(event))) != 0;
+		}
+	};
 
-    void schedule(Event event, uint8_t delay)
-    {
-        const unsigned i = index(event);
-        const uint32_t bit = uint32_t(1) << i;
-        delays[i] = delay;
-        if (delay) armed |= bit;
-        else armed &= ~bit;
-    }
-    void cancel(Event event) { schedule(event, 0); }
-    uint8_t remaining(Event event) const { return delays[index(event)]; }
-    bool pending(Event event) const { return remaining(event) != 0; }
-    // True if any scheduled edge still needs to be consumed.
-    bool any_pending() const { return armed != 0; }
+	void schedule(Event event, uint8_t delay)
+	{
+		const unsigned i = index(event);
+		const uint32_t bit = uint32_t(1) << i;
+		delays[i] = delay;
+		if (delay) armed |= bit;
+		else armed &= ~bit;
+	}
+	void cancel(Event event) { schedule(event, 0); }
+	uint8_t remaining(Event event) const { return delays[index(event)]; }
+	bool pending(Event event) const { return remaining(event) != 0; }
+	// True if any scheduled edge still needs to be consumed.
+	bool any_pending() const { return armed != 0; }
 
-    // Consume exactly one supplied local clock edge. An event scheduled
-    // after this call cannot expire until a subsequent edge.
-    due_events advance()
-    {
-        due_events due = {};
-        if (!armed) return due;
-        for (unsigned i = 0; i < count; ++i)
-            if (clock_countdown_edge(delays[i]))
-                due.mask |= uint32_t(1) << i;
-        armed &= ~due.mask;
-        return due;
-    }
+	// Consume exactly one supplied local clock edge. An event scheduled
+	// after this call cannot expire until a subsequent edge.
+	due_events advance()
+	{
+		due_events due = {};
+		if (!armed) return due;
+		for (unsigned i = 0; i < count; ++i)
+			if (clock_countdown_edge(delays[i]))
+				due.mask |= uint32_t(1) << i;
+		armed &= ~due.mask;
+		return due;
+	}
 };
 
 // A sampled pulse can be overwritten, cancelled or consumed exactly once.
 // A persistent electrical level is not a pulse; keep those signals separate.
 class clock_pulse_latch
 {
-    bool held = false;
+	bool held = false;
 public:
-    void sample(bool value = true) { held = value; }
-    void clear() { sample(false); }
-    bool pending() const { return held; }
-    bool take()
-    {
-        const bool value = held;
-        clear();
-        return value;
-    }
+	void sample(bool value = true) { held = value; }
+	void clear() { sample(false); }
+	bool pending() const { return held; }
+	bool take()
+	{
+		const bool value = held;
+		clear();
+		return value;
+	}
 };
 
 // Independent sampled pulses sharing a clock edge mask. Sampling one
@@ -553,20 +553,20 @@ public:
 // unrelated pending requests armed.
 class clock_pulse_bank
 {
-    uint8_t held = 0;
+	uint8_t held = 0;
 public:
-    void sample(uint8_t mask, bool value)
-    {
-        held = (held & ~mask) | (value ? mask : 0);
-    }
-    void set(uint8_t mask) { held |= mask; }
-    uint8_t pending() const { return held; }
-    uint8_t take(uint8_t mask = 0xff)
-    {
-        const uint8_t value = held & mask;
-        held &= ~mask;
-        return value;
-    }
+	void sample(uint8_t mask, bool value)
+	{
+		held = (held & ~mask) | (value ? mask : 0);
+	}
+	void set(uint8_t mask) { held |= mask; }
+	uint8_t pending() const { return held; }
+	uint8_t take(uint8_t mask = 0xff)
+	{
+		const uint8_t value = held & mask;
+		held &= ~mask;
+		return value;
+	}
 };
 
 // One-entry data latch, not a FIFO. A new capture replaces a pending
@@ -574,42 +574,42 @@ public:
 template<typename T>
 class clock_data_latch
 {
-    T data = {};
-    bool held = false;
+	T data = {};
+	bool held = false;
 public:
-    void capture(const T& value)
-    {
-        data = value;
-        held = true;
-    }
-    bool pending() const { return held; }
-    const T& peek() const { assert(held); return data; }
-    bool take(T& value)
-    {
-        if (!held) return false;
-        value = data;
-        held = false;
-        return true;
-    }
+	void capture(const T& value)
+	{
+		data = value;
+		held = true;
+	}
+	bool pending() const { return held; }
+	const T& peek() const { assert(held); return data; }
+	bool take(T& value)
+	{
+		if (!held) return false;
+		value = data;
+		held = false;
+		return true;
+	}
 };
 
 // Single shared peripheral tick, usable by the emulator and the test runners.
 // The timer updates DIV first; the APU samples its own divider and
 // clocks the length, envelope and sweep latches during its later step.
 template<typename Timer, typename Ppu, typename Apu, typename Dma,
-    typename Serial, typename Link, typename Observe>
+	typename Serial, typename Link, typename Observe>
 inline void clock_peripheral_tick(bool active, Timer timer, Ppu ppu,
-    Apu apu, Dma dma, Serial serial, Link link, Observe observe)
+	Apu apu, Dma dma, Serial serial, Link link, Observe observe)
 {
-    if (active) timer();
-    observe(clock_phase::after_timer);
-    if (active) ppu();
-    observe(clock_phase::after_ppu);
-    if (active) apu();
-    observe(clock_phase::after_apu);
-    if (active) dma();
-    observe(clock_phase::after_dma);
-    if (active) serial();
-    observe(clock_phase::after_serial);
-    if (active) link();
+	if (active) timer();
+	observe(clock_phase::after_timer);
+	if (active) ppu();
+	observe(clock_phase::after_ppu);
+	if (active) apu();
+	observe(clock_phase::after_apu);
+	if (active) dma();
+	observe(clock_phase::after_dma);
+	if (active) serial();
+	observe(clock_phase::after_serial);
+	if (active) link();
 }

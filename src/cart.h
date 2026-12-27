@@ -38,7 +38,7 @@ extern bool cartridge_mbc30;
 const std::filesystem::path& cart_rom_path();
 void cart_print_info();
 bool cart_load(const char* filename, hardware_request request = hardware_request::automatic,
-               compatibility_request compatibility = compatibility_request::automatic);
+			   compatibility_request compatibility = compatibility_request::automatic);
 
 uint16_t cart_get_rom_bank_count();
 uint16_t cart_get_ram_bank_count();

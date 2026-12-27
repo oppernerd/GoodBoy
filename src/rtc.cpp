@@ -175,53 +175,53 @@ void advance(uint64_t elapsed)
 
 static void rtc_advance_huc3_calendar(uint64_t elapsed)
 {
-    const uint64_t days = advance_counter(cartridge_calendar.minutes, elapsed, 1440);
-    advance_counter(cartridge_calendar.days, days, 4096);
+	const uint64_t days = advance_counter(cartridge_calendar.minutes, elapsed, 1440);
+	advance_counter(cartridge_calendar.days, days, 4096);
 }
 
 static void rtc_advance_huc3_minutes(uint64_t elapsed, uint64_t first_tick, bool powered)
 {
-    // Split only at relevant alarms, not at every elapsed minute.
-    while (elapsed)
-    {
-        const auto alarm = huc3_next_alarm(powered, cartridge_calendar);
-        if (alarm.minutes_until > elapsed || !alarm.address)
-        {
-            rtc_advance_huc3_calendar(elapsed);
-            break;
-        }
-        rtc_advance_huc3_calendar(alarm.minutes_until);
-        const uint64_t at = powered ? first_tick + (alarm.minutes_until - 1) * uint64_t(clocks_per_second) * 2 * 60 : 0;
-        huc3_trigger_alarm(alarm.address, at, powered, cartridge_calendar);
-        elapsed -= alarm.minutes_until;
-        if (powered) first_tick = at + uint64_t(clocks_per_second) * 2 * 60;
-    }
+	// Split only at relevant alarms, not at every elapsed minute.
+	while (elapsed)
+	{
+		const auto alarm = huc3_next_alarm(powered, cartridge_calendar);
+		if (alarm.minutes_until > elapsed || !alarm.address)
+		{
+			rtc_advance_huc3_calendar(elapsed);
+			break;
+		}
+		rtc_advance_huc3_calendar(alarm.minutes_until);
+		const uint64_t at = powered ? first_tick + (alarm.minutes_until - 1) * uint64_t(clocks_per_second) * 2 * 60 : 0;
+		huc3_trigger_alarm(alarm.address, at, powered, cartridge_calendar);
+		elapsed -= alarm.minutes_until;
+		if (powered) first_tick = at + uint64_t(clocks_per_second) * 2 * 60;
+	}
 }
 
 // Convert the original RTC's elapsed seconds into HuC3 minute carries.
 // No independent divider, oscillator cursor or host-clock progression.
 static void rtc_advance_huc3_seconds(uint64_t elapsed, uint64_t first_tick, bool powered)
 {
-    if (!elapsed) return;
-    const unsigned left = 60 - huc3_seconds;
-    const uint64_t minutes = advance_counter(huc3_seconds, elapsed, 60);
-    if (minutes)
-        rtc_advance_huc3_minutes(minutes,
-            powered ? first_tick + uint64_t(left - 1) * clocks_per_second * 2 : 0,
-            powered);
+	if (!elapsed) return;
+	const unsigned left = 60 - huc3_seconds;
+	const uint64_t minutes = advance_counter(huc3_seconds, elapsed, 60);
+	if (minutes)
+		rtc_advance_huc3_minutes(minutes,
+			powered ? first_tick + uint64_t(left - 1) * clocks_per_second * 2 : 0,
+			powered);
 }
 
 static bool rtc_halted()
 {
-    return !rtc_is_huc3 && (live[4] & 0x40);
+	return !rtc_is_huc3 && (live[4] & 0x40);
 }
 
 void rtc_init()
 {
-    rtc_save_blocked = false;
-    rtc_is_huc3 = cartridge_loaded && cartridge_header->cartridge_type == 0xFE;
-    cartridge_calendar = {};
-    huc3_seconds = 0;
+	rtc_save_blocked = false;
+	rtc_is_huc3 = cartridge_loaded && cartridge_header->cartridge_type == 0xFE;
+	cartridge_calendar = {};
+	huc3_seconds = 0;
 	std::memset(live, 0, sizeof(live));
 	std::memset(latched, 0, sizeof(latched));
 	previous_latch = 0xFF;
@@ -237,28 +237,28 @@ static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at
 // The MCU timestamp labels events only; it is not an RTC timebase.
 static void rtc_service_huc3(uint32_t clocks)
 {
-    const uint64_t now = cartridge_clock_master_ticks();
-    const uint64_t end = now / 2;
-    uint64_t start = end >= clocks ? end - clocks : 0;
-    uint64_t service;
-    while (huc3_next_command_deadline(service) && service <= now)
-    {
-        const uint64_t dot = service / 2;
-        const uint32_t before = dot > start ?
-            uint32_t(dot - start < clocks ? dot - start : clocks) : 0;
-        start += before;
-        clocks -= before;
-        rtc_advance_clocks_at(before, true, start * 2);
-        rtc_calendar write{};
-        if (huc3_service_command(service, cartridge_calendar, write))
-        {
-            cartridge_calendar = write;
-            fractional_clocks = 0;
-            huc3_seconds = 0;
-            rtc_stamp_pending = true;
-        }
-    }
-    rtc_advance_clocks_at(clocks, true, end * 2);
+	const uint64_t now = cartridge_clock_master_ticks();
+	const uint64_t end = now / 2;
+	uint64_t start = end >= clocks ? end - clocks : 0;
+	uint64_t service;
+	while (huc3_next_command_deadline(service) && service <= now)
+	{
+		const uint64_t dot = service / 2;
+		const uint32_t before = dot > start ?
+			uint32_t(dot - start < clocks ? dot - start : clocks) : 0;
+		start += before;
+		clocks -= before;
+		rtc_advance_clocks_at(before, true, start * 2);
+		rtc_calendar write{};
+		if (huc3_service_command(service, cartridge_calendar, write))
+		{
+			cartridge_calendar = write;
+			fractional_clocks = 0;
+			huc3_seconds = 0;
+			rtc_stamp_pending = true;
+		}
+	}
+	rtc_advance_clocks_at(clocks, true, end * 2);
 }
 
 // Commit the timestamp at a CPU/host boundary, before any unclocked wait.
@@ -281,32 +281,32 @@ static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at
 	const uint64_t total = uint64_t(fractional_clocks) + clocks;
 	fractional_clocks = static_cast<uint32_t>(total % clocks_per_second);
 	if (rtc_is_huc3)
-    {
-        const uint64_t elapsed = total / clocks_per_second;
-        if (elapsed)
-        {
-            // The master timestamp labels alarm events; elapsed time
-            // comes only from the explicitly supplied clocks above.
-            const uint64_t back = 2 * (uint64_t(fractional_clocks) +
-                (elapsed - 1) * clocks_per_second);
-            rtc_advance_huc3_seconds(elapsed, at >= back ? at - back : 0, true);
-        }
-    }
-    else
-        advance(total / clocks_per_second);
+	{
+		const uint64_t elapsed = total / clocks_per_second;
+		if (elapsed)
+		{
+			// The master timestamp labels alarm events; elapsed time
+			// comes only from the explicitly supplied clocks above.
+			const uint64_t back = 2 * (uint64_t(fractional_clocks) +
+				(elapsed - 1) * clocks_per_second);
+			rtc_advance_huc3_seconds(elapsed, at >= back ? at - back : 0, true);
+		}
+	}
+	else
+		advance(total / clocks_per_second);
 	rtc_stamp_pending = true;
 	if (!defer_stamp) rtc_checkpoint();
 }
 
 void rtc_advance_clocks(uint32_t clocks, bool defer_stamp)
 {
-    if (rtc_is_huc3)
-    {
-        rtc_service_huc3(clocks);
-        if (!defer_stamp) rtc_checkpoint();
-        return;
-    }
-    rtc_advance_clocks_at(clocks, defer_stamp, 0);
+	if (rtc_is_huc3)
+	{
+		rtc_service_huc3(clocks);
+		if (!defer_stamp) rtc_checkpoint();
+		return;
+	}
+	rtc_advance_clocks_at(clocks, defer_stamp, 0);
 }
 
 // Standalone callers can still advance clocks and then save without a core.
@@ -371,211 +371,211 @@ constexpr unsigned rtc_v3_max_size = rtc_v3_base_size + huc3_rtc_register_bytes;
 
 static unsigned rtc_v3_size()
 {
-    return rtc_v3_base_size + (rtc_is_huc3 ? huc3_rtc_register_bytes : 0);
+	return rtc_v3_base_size + (rtc_is_huc3 ? huc3_rtc_register_bytes : 0);
 }
 
 static void write_le(uint8_t* out, uint64_t value, unsigned bytes)
 {
-    for (unsigned i = 0; i < bytes; ++i)
-        out[i] = static_cast<uint8_t>(value >> (8 * i));
+	for (unsigned i = 0; i < bytes; ++i)
+		out[i] = static_cast<uint8_t>(value >> (8 * i));
 }
 
 static uint64_t read_le(const uint8_t* in, unsigned bytes)
 {
-    uint64_t value = 0;
-    for (unsigned i = 0; i < bytes; ++i)
-        value |= uint64_t(in[i]) << (8 * i);
-    return value;
+	uint64_t value = 0;
+	for (unsigned i = 0; i < bytes; ++i)
+		value |= uint64_t(in[i]) << (8 * i);
+	return value;
 }
 
 bool rtc_save()
 {
-    if (cart_rom_path().empty()) return false;
-    if (rtc_save_blocked)
-    {
-        fprintf(stderr, "RTC save skipped: existing RTC file was not loaded.\n");
-        return false;
-    }
-    auto rtc_path = cart_rom_path();
-    rtc_path += ".rtc";
-    printf("Saving RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
-    rtc_checkpoint();
-    const uint32_t phase = static_cast<uint32_t>(uint64_t(fractional_clocks) * phase_units_per_clock);
+	if (cart_rom_path().empty()) return false;
+	if (rtc_save_blocked)
+	{
+		fprintf(stderr, "RTC save skipped: existing RTC file was not loaded.\n");
+		return false;
+	}
+	auto rtc_path = cart_rom_path();
+	rtc_path += ".rtc";
+	printf("Saving RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
+	rtc_checkpoint();
+	const uint32_t phase = static_cast<uint32_t>(uint64_t(fractional_clocks) * phase_units_per_clock);
 
-    uint8_t data[rtc_v3_max_size] = { 'G','B','R',3 };
-    if (!rtc_is_huc3)
-    {
-        memcpy(data + 4, live, 5);
-        memcpy(data + 9, latched, 5);
-        data[14] = previous_latch;
-    }
-    else
-    {
-        // Same live and latched payload slots; HuC3 has a
-        // minute-of-day/day calendar plus the elapsed whole seconds.
-        write_le(data + 4, cartridge_calendar.minutes, 2);
-        write_le(data + 6, cartridge_calendar.days, 2);
-        data[8] = huc3_seconds;
-        const auto latch = huc3_read_clock_latch();
-        write_le(data + 9, latch.minutes, 2);
-        write_le(data + 11, latch.days, 2);
-        data[14] = 0xFF; // MBC3 latch-edge state is not used by HuC3
-        huc3_read_rtc_registers(data + rtc_v3_base_size);
-    }
-    write_le(data + 15, last_walltime.seconds, 8);
-    write_le(data + 23, phase, 4);
-    write_le(data + 27, last_walltime.nanoseconds, 4);
-    std::ofstream file(rtc_path, std::ios::binary | std::ios::trunc);
-    if (!file.write(reinterpret_cast<const char*>(data), rtc_v3_size())) return false;
-    file.close();
-    return !file.fail();
+	uint8_t data[rtc_v3_max_size] = { 'G','B','R',3 };
+	if (!rtc_is_huc3)
+	{
+		memcpy(data + 4, live, 5);
+		memcpy(data + 9, latched, 5);
+		data[14] = previous_latch;
+	}
+	else
+	{
+		// Same live and latched payload slots; HuC3 has a
+		// minute-of-day/day calendar plus the elapsed whole seconds.
+		write_le(data + 4, cartridge_calendar.minutes, 2);
+		write_le(data + 6, cartridge_calendar.days, 2);
+		data[8] = huc3_seconds;
+		const auto latch = huc3_read_clock_latch();
+		write_le(data + 9, latch.minutes, 2);
+		write_le(data + 11, latch.days, 2);
+		data[14] = 0xFF; // MBC3 latch-edge state is not used by HuC3
+		huc3_read_rtc_registers(data + rtc_v3_base_size);
+	}
+	write_le(data + 15, last_walltime.seconds, 8);
+	write_le(data + 23, phase, 4);
+	write_le(data + 27, last_walltime.nanoseconds, 4);
+	std::ofstream file(rtc_path, std::ios::binary | std::ios::trunc);
+	if (!file.write(reinterpret_cast<const char*>(data), rtc_v3_size())) return false;
+	file.close();
+	return !file.fail();
 }
 
 bool rtc_load()
 {
-    if (cart_rom_path().empty()) return false;
-    auto rtc_path = cart_rom_path();
-    rtc_path += ".rtc";
-    uint8_t data[rtc_v3_max_size] = {};
-    printf("Loading RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
-    errno = 0;
-    std::ifstream file(rtc_path, std::ios::binary);
-    const int open_error = errno;
+	if (cart_rom_path().empty()) return false;
+	auto rtc_path = cart_rom_path();
+	rtc_path += ".rtc";
+	uint8_t data[rtc_v3_max_size] = {};
+	printf("Loading RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
+	errno = 0;
+	std::ifstream file(rtc_path, std::ios::binary);
+	const int open_error = errno;
 
-    // Missing files may be created. Any other read failure, including
-    // unexpected headers and sizes, must leave the existing file intact.
-    // Mark the file protected until the full load succeeds.
-    rtc_save_blocked = true;
-    if (!file)
-    {
-        std::error_code ec;
-        const auto status = std::filesystem::symlink_status(rtc_path, ec);
-        if (status.type() == std::filesystem::file_type::not_found &&
-            (!ec || ec == std::errc::no_such_file_or_directory))
-        {
-            rtc_save_blocked = false;
-            printf("RTC file does not exist yet; a new file will be created on save.\n");
-        }
-        else
-        {
-            const auto reason = ec ? ec.message() :
-                open_error ? std::error_code(open_error, std::generic_category()).message() :
-                std::string("unable to open existing file");
-            fprintf(stderr, "RTC load failed (%s): %s; existing RTC file will not be overwritten.\n",
-                host_path_to_utf8(rtc_path).c_str(), reason.c_str());
-        }
-        return false;
-    }
+	// Missing files may be created. Any other read failure, including
+	// unexpected headers and sizes, must leave the existing file intact.
+	// Mark the file protected until the full load succeeds.
+	rtc_save_blocked = true;
+	if (!file)
+	{
+		std::error_code ec;
+		const auto status = std::filesystem::symlink_status(rtc_path, ec);
+		if (status.type() == std::filesystem::file_type::not_found &&
+			(!ec || ec == std::errc::no_such_file_or_directory))
+		{
+			rtc_save_blocked = false;
+			printf("RTC file does not exist yet; a new file will be created on save.\n");
+		}
+		else
+		{
+			const auto reason = ec ? ec.message() :
+				open_error ? std::error_code(open_error, std::generic_category()).message() :
+				std::string("unable to open existing file");
+			fprintf(stderr, "RTC load failed (%s): %s; existing RTC file will not be overwritten.\n",
+				host_path_to_utf8(rtc_path).c_str(), reason.c_str());
+		}
+		return false;
+	}
 
-    const auto reject = [&](const std::string& reason) {
-        fprintf(stderr, "RTC file rejected (%s): %s; existing RTC file will not be overwritten.\n",
-            host_path_to_utf8(rtc_path).c_str(), reason.c_str());
-        return false;
-    };
+	const auto reject = [&](const std::string& reason) {
+		fprintf(stderr, "RTC file rejected (%s): %s; existing RTC file will not be overwritten.\n",
+			host_path_to_utf8(rtc_path).c_str(), reason.c_str());
+		return false;
+	};
 
-    // One reader and one validation/commit path. Decode older payloads
-    // into the same local representation; never create a second RTC.
-    if (!file.read(reinterpret_cast<char*>(data), 4))
-        return reject(file.bad() ? "I/O error reading header" :
-            "truncated header (expected 4 bytes, read " + std::to_string(file.gcount()) + ")");
-    if (std::memcmp(data, "GBR", 3) != 0)
-        return reject("invalid signature (expected GBR)");
-    const uint8_t version = data[3];
-    const unsigned size = version == 1 ? rtc_v1_size :
-        version == 2 ? rtc_v2_size : version == 3 ? rtc_v3_size() : 0;
-    if (!size)
-        return reject("unsupported GBR version " + std::to_string(version));
-    if (!file.read(reinterpret_cast<char*>(data + 4), size - 4))
-        return reject(file.bad() ? "I/O error reading RTC payload" :
-            "truncated file (expected " + std::to_string(size) + " bytes, read " +
-            std::to_string(4 + file.gcount()) + ")");
-    if (file.peek() != std::char_traits<char>::eof())
-        return reject("unexpected trailing data (expected exactly " + std::to_string(size) + " bytes)");
-    if (file.bad())
-        return reject("I/O error checking end of file");
-    file.close();
+	// One reader and one validation/commit path. Decode older payloads
+	// into the same local representation; never create a second RTC.
+	if (!file.read(reinterpret_cast<char*>(data), 4))
+		return reject(file.bad() ? "I/O error reading header" :
+			"truncated header (expected 4 bytes, read " + std::to_string(file.gcount()) + ")");
+	if (std::memcmp(data, "GBR", 3) != 0)
+		return reject("invalid signature (expected GBR)");
+	const uint8_t version = data[3];
+	const unsigned size = version == 1 ? rtc_v1_size :
+		version == 2 ? rtc_v2_size : version == 3 ? rtc_v3_size() : 0;
+	if (!size)
+		return reject("unsupported GBR version " + std::to_string(version));
+	if (!file.read(reinterpret_cast<char*>(data + 4), size - 4))
+		return reject(file.bad() ? "I/O error reading RTC payload" :
+			"truncated file (expected " + std::to_string(size) + " bytes, read " +
+			std::to_string(4 + file.gcount()) + ")");
+	if (file.peek() != std::char_traits<char>::eof())
+		return reject("unexpected trailing data (expected exactly " + std::to_string(size) + " bytes)");
+	if (file.bad())
+		return reject("I/O error checking end of file");
+	file.close();
 
-    if (rtc_is_huc3 && version != 3) return reject("GBR version does not contain HuC3 RTC registers");
-    uint8_t restored_live[5]{}, restored_latched[5]{};
-    uint8_t restored_latch = 0xFF;
-    rtc_calendar calendar{};
-    uint8_t seconds = 0;
-    uint32_t phase = 0;
-    rtc_wall_time stamp{};
+	if (rtc_is_huc3 && version != 3) return reject("GBR version does not contain HuC3 RTC registers");
+	uint8_t restored_live[5]{}, restored_latched[5]{};
+	uint8_t restored_latch = 0xFF;
+	rtc_calendar calendar{};
+	uint8_t seconds = 0;
+	uint32_t phase = 0;
+	rtc_wall_time stamp{};
 
-    rtc_calendar clock_latch{};
-    // The original GBR offsets and numeric units are unchanged.
-    phase = version >= 2 ? uint32_t(read_le(data + 23, 4)) : 0;
-    stamp = {read_le(data + 15, 8),
-        version >= 2 ? uint32_t(read_le(data + 27, 4)) : 0};
-    if (stamp.nanoseconds >= nanoseconds_per_second)
-        return reject("invalid timestamp nanoseconds: " + std::to_string(stamp.nanoseconds));
+	rtc_calendar clock_latch{};
+	// The original GBR offsets and numeric units are unchanged.
+	phase = version >= 2 ? uint32_t(read_le(data + 23, 4)) : 0;
+	stamp = {read_le(data + 15, 8),
+		version >= 2 ? uint32_t(read_le(data + 27, 4)) : 0};
+	if (stamp.nanoseconds >= nanoseconds_per_second)
+		return reject("invalid timestamp nanoseconds: " + std::to_string(stamp.nanoseconds));
 
-    if (!rtc_is_huc3)
-    {
-        constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
-        for (unsigned i = 0; i < 5; ++i)
-            if ((data[4 + i] & ~masks[i]) || (data[9 + i] & ~masks[i]))
-                return reject("invalid bits in MBC3 RTC register " + std::to_string(8 + i) +
-                    (data[4 + i] & ~masks[i] ? " (live)" : " (latched)"));
-        memcpy(restored_live, data + 4, 5);
-        memcpy(restored_latched, data + 9, 5);
-        restored_latch = data[14];
-    }
-    else
-    {
-        // Preserve invalid 12-bit guest values, as before, but reject
-        // wider disk values. There is no serialized mapper identifier.
-        calendar = {uint16_t(read_le(data + 4, 2)),
-            uint16_t(read_le(data + 6, 2))};
-        seconds = data[8];
-        clock_latch = {uint16_t(read_le(data + 9, 2)),
-            uint16_t(read_le(data + 11, 2))};
-        if (calendar.minutes >= 4096 || calendar.days >= 4096)
-            return reject("HuC3 live calendar exceeds its 12-bit register width");
-        if (seconds >= 60)
-            return reject("invalid HuC3 seconds: " + std::to_string(seconds));
-        if (clock_latch.minutes >= 4096 || clock_latch.days >= 4096)
-            return reject("HuC3 latched calendar exceeds its 12-bit register width");
-        if (data[13] || data[14] != 0xFF)
-            return reject("invalid HuC3 reserved latch bytes");
-    }
+	if (!rtc_is_huc3)
+	{
+		constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
+		for (unsigned i = 0; i < 5; ++i)
+			if ((data[4 + i] & ~masks[i]) || (data[9 + i] & ~masks[i]))
+				return reject("invalid bits in MBC3 RTC register " + std::to_string(8 + i) +
+					(data[4 + i] & ~masks[i] ? " (live)" : " (latched)"));
+		memcpy(restored_live, data + 4, 5);
+		memcpy(restored_latched, data + 9, 5);
+		restored_latch = data[14];
+	}
+	else
+	{
+		// Preserve invalid 12-bit guest values, as before, but reject
+		// wider disk values. There is no serialized mapper identifier.
+		calendar = {uint16_t(read_le(data + 4, 2)),
+			uint16_t(read_le(data + 6, 2))};
+		seconds = data[8];
+		clock_latch = {uint16_t(read_le(data + 9, 2)),
+			uint16_t(read_le(data + 11, 2))};
+		if (calendar.minutes >= 4096 || calendar.days >= 4096)
+			return reject("HuC3 live calendar exceeds its 12-bit register width");
+		if (seconds >= 60)
+			return reject("invalid HuC3 seconds: " + std::to_string(seconds));
+		if (clock_latch.minutes >= 4096 || clock_latch.days >= 4096)
+			return reject("HuC3 latched calendar exceeds its 12-bit register width");
+		if (data[13] || data[14] != 0xFF)
+			return reject("invalid HuC3 reserved latch bytes");
+	}
 
-    // Restore the actual RTC alarm registers before offline advancement.
-    // The setter validates its entire payload before applying it.
-    if (rtc_is_huc3 && !huc3_write_rtc_registers(data + rtc_v3_base_size))
-        return reject("invalid HuC3 RTC alarm registers");
+	// Restore the actual RTC alarm registers before offline advancement.
+	// The setter validates its entire payload before applying it.
+	if (rtc_is_huc3 && !huc3_write_rtc_registers(data + rtc_v3_base_size))
+		return reject("invalid HuC3 RTC alarm registers");
 
-    // Commit the validated live and latched calendar data.
-    memcpy(live, restored_live, 5);
-    memcpy(latched, restored_latched, 5);
-    previous_latch = restored_latch;
-    cartridge_calendar = calendar;
-    huc3_seconds = seconds;
-    if (rtc_is_huc3) huc3_write_clock_latch(clock_latch);
-    fractional_clocks = 0;
+	// Commit the validated live and latched calendar data.
+	memcpy(live, restored_live, 5);
+	memcpy(latched, restored_latched, 5);
+	previous_latch = restored_latch;
+	cartridge_calendar = calendar;
+	huc3_seconds = seconds;
+	if (rtc_is_huc3) huc3_write_clock_latch(clock_latch);
+	fractional_clocks = 0;
 
-    // Original offline calculation: one wall interval, one Q32 phase
-    // addition, one whole-second advance and one conversion to ticks.
-    const auto now = wall_time_now();
-    auto elapsed_now = now;
-    if (version == 1) elapsed_now.nanoseconds = 0; // Legacy whole-second timestamp.
-    rtc_wall_time elapsed{};
-    uint64_t total_phase = phase;
-    if (!rtc_halted() && wall_elapsed(elapsed_now, stamp, elapsed))
-    {
-        total_phase += phase_from_nanoseconds(elapsed.nanoseconds);
-        const uint64_t whole_seconds = elapsed.seconds + total_phase / phase_scale;
-        if (rtc_is_huc3)
-            rtc_advance_huc3_seconds(whole_seconds, 0, false);
-        else
-            advance(whole_seconds);
-    }
+	// Original offline calculation: one wall interval, one Q32 phase
+	// addition, one whole-second advance and one conversion to ticks.
+	const auto now = wall_time_now();
+	auto elapsed_now = now;
+	if (version == 1) elapsed_now.nanoseconds = 0; // Legacy whole-second timestamp.
+	rtc_wall_time elapsed{};
+	uint64_t total_phase = phase;
+	if (!rtc_halted() && wall_elapsed(elapsed_now, stamp, elapsed))
+	{
+		total_phase += phase_from_nanoseconds(elapsed.nanoseconds);
+		const uint64_t whole_seconds = elapsed.seconds + total_phase / phase_scale;
+		if (rtc_is_huc3)
+			rtc_advance_huc3_seconds(whole_seconds, 0, false);
+		else
+			advance(whole_seconds);
+	}
 
-    const auto remainder = static_cast<uint32_t>(total_phase % phase_scale);
-    fractional_clocks = phase_to_clocks(remainder);
-    last_walltime = now;
-    rtc_stamp_pending = false;
-    rtc_save_blocked = false;
-    return true;
+	const auto remainder = static_cast<uint32_t>(total_phase % phase_scale);
+	fractional_clocks = phase_to_clocks(remainder);
+	last_walltime = now;
+	rtc_stamp_pending = false;
+	rtc_save_blocked = false;
+	return true;
 }
