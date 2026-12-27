@@ -37,3 +37,17 @@
 # Paste SDL controller database records here, one per line.
 # Or import a separate full database (relative to this directory):
 # File = gamecontrollerdb.txt
+
+[options]
+# Normal window dimensions in pixels; WindowScale is the last window preset.
+# The actual LCD scale fits the available drawable area.
+# WindowWidth = 960
+# WindowHeight = 912
+# WindowScale = 6
+# Fullscreen = 0
+# Volume = 100
+# Mute = 0
+# DMGPalette = original
+# Other palettes: classic-green, grayscale, amber, ice
+# RecentROM entries are maintained by GoodBoy, newest first (up to 8).
+# RecentROM = "C:\\Games\\Tetris.gb"

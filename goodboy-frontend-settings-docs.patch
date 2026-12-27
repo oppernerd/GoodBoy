@@ -1,0 +1,99 @@
+diff --git a/README.md b/README.md
+index 86dcca73f7396dd56e8760e348bb8fee05ef375d..f6040b919c2f28c4e60ac4a6437b714a6da773b1 100644
+--- a/README.md
++++ b/README.md
+@@ -37,10 +37,11 @@ the animated boot sequence.
+ 
+ | Menu | Controls |
+ | --- | --- |
+-| File | Open ROM (Ctrl+O), recently opened ROMs (current application session), close ROM, exit |
++| File | Open ROM (Ctrl+O), persistent recent ROMs (up to eight), close ROM, exit |
+ | Emulation | Pause/resume (F5), Reset / power cycle (F8), Hardware for next load/reset, Compatibility for next load/reset |
+ | Link | Listen, connect, disconnect, cancel listen and cancel reconnect |
+ | View | Resize the window for 2×–6× LCD presentation; the window can also be resized manually |
++| Settings | Preferences: window dimensions and scale, keyboard/gamepad bindings, rumble and MBC7 motion axes |
+ 
+ The LCD remains native 160 × 144 with nearest-neighbor sampling and
+ integer scaling whenever the available space permits. The status bar reports
+@@ -444,10 +445,17 @@ these Linux verification runs.
+ ### Configuration file
+ 
+ GoodBoy uses a single INI-style configuration file for keyboard bindings,
+-gamepad bindings, rumble, motion axes and custom SDL gamepad mappings.
+-The older split configuration files are obsolete.
+-
+-Create the file in the following location:
++gamepad bindings, rumble, motion axes, custom SDL gamepad mappings and
++desktop preferences. The **Settings → Preferences...** dialog edits the
++window size/scale and existing input settings. Display changes apply
++immediately; input changes take effect when GoodBoy restarts. Pause or
++close a running game before capturing a new keyboard or gamepad binding.
++The window's normal size, last selected LCD-size preset and up to eight
++successfully opened ROMs are remembered. Use **File → Recent ROMs →
++Clear recent ROMs** to clear the list.
++
++The configuration file is created when settings or recent ROMs are saved,
++or a changed window size is saved on exit, in the following location:
+ 
+ | Platform | Configuration file |
+ | --- | --- |
+@@ -458,15 +466,22 @@ Create the file in the following location:
+ GoodBoy creates the Linux configuration directory automatically on startup.
+ An absolute `XDG_CONFIG_HOME` is respected; relative values are ignored.
+ The portable layout on other platforms is unchanged. The configuration is
+-read once before emulation starts; restart GoodBoy after making changes.
+-Copy [goodboy.conf.example](goodboy.conf.example) to the appropriate
+-location and filename, or create the file yourself. If no configuration is
+-available, GoodBoy starts with its built-in defaults.
++read before emulation starts; restart GoodBoy after externally editing
++input or other startup settings. Copy [goodboy.conf.example](goodboy.conf.example)
++to the appropriate location and filename, or create the file yourself.
++If no configuration is available, GoodBoy starts with its built-in defaults
++or existing legacy bindings. Saving GUI options leaves unrelated sections
++and comments intact. Malformed files are not overwritten. Writes are
++serialized across instances. If a crash leaves a configuration `.lock`
++directory, remove it only after closing all GoodBoy instances.
+ 
+ #### Format
+ 
+-Use the section names `[keyboard]`, `[joypad]` and optionally
+-`[gamecontrollerdb]`. Section names and action names are case-insensitive.
++Use the section names `[keyboard]`, `[joypad]`, `[gamecontrollerdb]`
++and `[options]`. Section names and action names are case-insensitive.
++The optional `[options]` section accepts `WindowWidth`, `WindowHeight`,
++`WindowScale` (2–6), and repeated `RecentROM` values (newest first).
++The GUI quotes and escapes recent paths; unquoted paths also work.
+ Blank lines and full-line comments beginning with `#` or `;` are ignored.
+ Values are not stripped at an inline comment marker, so put comments on
+ their own lines. UTF-8 BOM, LF and CRLF files are supported.
+@@ -519,10 +534,14 @@ configuration. Migrate existing settings as follows:
+ | `gamecontrollerdb.txt` | `[gamecontrollerdb]` — paste the SDL mapping records, or keep the database and reference it with `File = gamecontrollerdb.txt`. |
+ 
+ For backward compatibility, the old files are still read if the unified
+-configuration file does not exist. Once `goodboy.ini` or `goodboy.conf`
+-exists, **only the unified configuration is used**, including when
+-individual sections are omitted or invalid. Omitted sections use built-in
+-defaults rather than inheriting settings from the obsolete files.
++configuration file does not exist. When the GUI first creates the unified
++file, it copies the existing `goodboy.keys` and `goodboy.pad` contents
++into their respective sections and adds `File = gamecontrollerdb.txt`
++under `[gamecontrollerdb]` if that database exists. If migration cannot
++safely preserve the legacy configuration, it refuses the write. Once
++`goodboy.ini` or `goodboy.conf` exists, **only the unified configuration
++is used**; omitted or invalid input sections retain their original
++default-fallback behaviour.
+ 
+ Old files are not changed or removed automatically. After migrating and
+ checking your bindings, you can delete the obsolete standalone binding
+diff --git a/TESTING.md b/TESTING.md
+index 261b897b39440aa01f9502811356a43858e85331..2c418ca540030f26520fb7a6d73ea37d7f820944 100644
+--- a/TESTING.md
++++ b/TESTING.md
+@@ -2682,6 +2682,7 @@ attached AGE, SameSuite and Mooneye additions.
+ | **Total** | **28,791 / 28,791** |
+ | Additional interactive RTC3test pages (DMG-B/CGB-C) | 6 / 6 |
+ | BGB reconnect/listen/latency lifecycle cases | 23 / 23 |
++| Frontend configuration, legacy migration and persistence | 13 / 13 configuration cases; two mocked frontend launch/restart checks |
+ 
+ The differential runner uses the production scheduler and peripherals,
+ matched dot budgets or terminal PCs, and compares CPU/domain state,

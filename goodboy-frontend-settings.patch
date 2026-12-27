@@ -1,0 +1,1317 @@
+diff --git a/goodboy.conf.example b/goodboy.conf.example
+index a86eb469507c9802310392b2d4a2085e2ed1fddb..2d030cf48d31f2270c688c8f5a666c15cf79c637 100644
+--- a/goodboy.conf.example
++++ b/goodboy.conf.example
+@@ -37,3 +37,11 @@
+ # Paste SDL controller database records here, one per line.
+ # Or import a separate full database (relative to this directory):
+ # File = gamecontrollerdb.txt
++
++[options]
++# Normal window dimensions in pixels; WindowScale is the last LCD preset.
++# WindowWidth = 960
++# WindowHeight = 912
++# WindowScale = 6
++# RecentROM entries are maintained by GoodBoy, newest first (up to 8).
++# RecentROM = "C:\\Games\\Tetris.gb"
+diff --git a/src/emulator_core.cpp b/src/emulator_core.cpp
+index b497ed8364bd28c002e0ea643a5423f9bf38b7c7..dc4e5f500019917f38c20b4c49699cfc6d0dc48d 100644
+--- a/src/emulator_core.cpp
++++ b/src/emulator_core.cpp
+@@ -9,6 +9,7 @@
+ #include "cartridge_infrared.h"
+ #include "host_motion.h"
+ #include "host_config.h"
++#include "frontend_preferences.h"
+ #include "host_path.h"
+ #include "cart.h"
+ #include "cpu.h"
+@@ -93,12 +94,13 @@ static constexpr std::array<core_key_binding, 8> core_default_keys = {{
+ // A scancode is either unbound (zero) or points at one joypad button
+ // (index + 1). The worker tracks physical keys separately from the OR of
+ // all keys assigned to a button; repeated key-down events do not count twice.
+-static std::array<uint8_t, SDL_SCANCODE_COUNT> core_key_bindings = [] {
++static const auto core_default_key_bindings = [] {
+ 	std::array<uint8_t, SDL_SCANCODE_COUNT> keys{};
+ 	for (size_t i = 0; i < core_default_keys.size(); ++i)
+ 		keys[core_default_keys[i].scancode] = static_cast<uint8_t>(i + 1);
+ 	return keys;
+ }();
++static auto core_key_bindings = core_default_key_bindings;
+ static std::array<bool, SDL_SCANCODE_COUNT> core_held_keys{};
+ static std::array<unsigned, core_default_keys.size()> core_held_count{};
+ 
+@@ -129,6 +131,7 @@ static const auto core_default_pad_bindings = [] {
+ }();
+ static auto core_pad_bindings = core_default_pad_bindings;
+ static unsigned core_rumble_percent = 50;
++static std::string core_config_path;
+ 
+ static int core_resolve_key(const std::string& name)
+ {
+@@ -333,9 +336,10 @@ static void core_load_config_mappings(const std::string& directory,
+ // temporary storage, including optional rumble and motion settings,
+ // before committing.
+ template<size_t N, typename Resolver>
+-static void core_apply_bindings(const std::string& path, const char* kind,
++static bool core_apply_bindings(const std::string& path, const char* kind,
+ 	const host_config::section& entries, std::array<uint8_t, N>& bindings,
+-	Resolver resolve, unsigned* rumble = nullptr, host_motion_axes* motion = nullptr)
++	Resolver resolve, unsigned* rumble = nullptr, host_motion_axes* motion = nullptr,
++	std::string* validation_error = nullptr)
+ {
+ 	std::array<uint8_t, N> explicit_bindings{};
+ 	unsigned seen = 0, line_number = 0;
+@@ -343,8 +347,10 @@ static void core_apply_bindings(const std::string& path, const char* kind,
+ 	host_motion_axes axes{};
+ 	unsigned motion_seen = 0;
+ 	auto invalid = [&](const char* reason) {
+-		std::fprintf(stderr, "[Input] %s:%u: %s; using default %s.\n",
++		if (validation_error) *validation_error = std::string(kind) + ": " + reason;
++		else std::fprintf(stderr, "[Input] %s:%u: %s; using default %s.\n",
+ 			path.c_str(), line_number, reason, kind);
++		return false;
+ 	};
+ 	for (const auto& entry : entries)
+ 	{
+@@ -352,17 +358,16 @@ static void core_apply_bindings(const std::string& path, const char* kind,
+ 		std::string action, name;
+ 		if (!host_config::assignment(entry.text, action, name))
+ 		{
+-			invalid("expected Action = input name");
+-			return;
++			return invalid("expected Action = input name");
+ 		}
+ 		if (rumble && !SDL_strcasecmp(action.c_str(), "Rumble"))
+ 		{
+ 			if (name.empty() || name.size() > 3 || name.find_first_not_of("0123456789") != std::string::npos)
+ 			{
+-				invalid("rumble must be an integer from 0 to 100"); return;
++				return invalid("rumble must be an integer from 0 to 100");
+ 			}
+ 			strength = static_cast<unsigned>(std::atoi(name.c_str()));
+-			if (strength > 100) { invalid("rumble must be from 0 to 100"); return; }
++			if (strength > 100) { return invalid("rumble must be from 0 to 100"); }
+ 			continue;
+ 		}
+ 		if (motion)
+@@ -372,12 +377,11 @@ static void core_apply_bindings(const std::string& path, const char* kind,
+ 			if (x || y)
+ 			{
+ 				const unsigned bit = x ? 1 : 2;
+-				if (motion_seen & bit) { invalid("duplicate motion axis"); return; }
++				if (motion_seen & bit) { return invalid("duplicate motion axis"); }
+ 				if (!core_resolve_motion_axis(name, x ? axes.x : axes.y,
+ 											  x ? axes.invert_x : axes.invert_y))
+ 				{
+-					invalid("motion axis must be leftx, lefty, rightx or righty (optional +/- suffix)");
+-					return;
++					return invalid("motion axis must be leftx, lefty, rightx or righty (optional +/- suffix)");
+ 				}
+ 				motion_seen |= bit;
+ 				continue;
+@@ -386,32 +390,32 @@ static void core_apply_bindings(const std::string& path, const char* kind,
+ 		size_t i = 0;
+ 		while (i < core_default_keys.size() &&
+ 			SDL_strcasecmp(core_default_keys[i].name, action.c_str()) != 0) ++i;
+-		if (i == core_default_keys.size()) { invalid("unknown joypad button"); return; }
++		if (i == core_default_keys.size()) { return invalid("unknown joypad button"); }
+ 		const int control = resolve(name);
+ 		if (control < 0 || static_cast<size_t>(control) >= N)
+ 		{
+-			invalid("unknown input name"); return;
++			return invalid("unknown input name");
+ 		}
+-		if (explicit_bindings[control]) { invalid("input already assigned"); return; }
++		if (explicit_bindings[control]) { return invalid("input already assigned"); }
+ 		explicit_bindings[control] = static_cast<uint8_t>(i + 1);
+ 		seen |= 1u << i;
+ 	}
+ 	if (motion_seen && (motion_seen != 3 || axes.x == axes.y))
+ 	{
+-		invalid("MotionX and MotionY must specify two distinct axes");
+-		return;
++		return invalid("MotionX and MotionY must specify two distinct axes");
+ 	}
+ 	for (size_t control = 0; control < N; ++control)
+ 	{
+ 		const unsigned action = bindings[control];
+ 		if (!action || (seen & (1u << (action - 1)))) continue;
+-		if (explicit_bindings[control]) { invalid("input conflicts with a default"); return; }
++		if (explicit_bindings[control]) { return invalid("input conflicts with a default"); }
+ 		explicit_bindings[control] = static_cast<uint8_t>(action);
+ 	}
+ 	bindings = explicit_bindings;
+ 	if (rumble) *rumble = strength;
+ 	if (motion) *motion = axes;
+-	std::printf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
++	if (!validation_error) std::printf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
++	return true;
+ }
+ 
+ template<size_t N, typename Resolver>
+@@ -426,6 +430,82 @@ static void core_load_bindings(const std::string& directory, const char* filenam
+ 		core_apply_bindings(path, kind, entries, bindings, resolve, rumble, motion);
+ }
+ 
++// Presentation-only settings editor. The active binding arrays remain
++// immutable throughout the worker lifetime; validated changes are saved
++// for the next application startup.
++std::string core_config_file()
++{
++	return core_config_path;
++}
++
++std::string core_keyboard_name(SDL_Scancode key)
++{
++	const char* name = SDL_GetScancodeName(key);
++	return name ? name : "";
++}
++
++std::string core_gamepad_name(unsigned control)
++{
++	if (control < core_pad_button_count)
++	{
++		const char* name = SDL_GetGamepadStringForButton(static_cast<SDL_GamepadButton>(control));
++		return name ? name : "";
++	}
++	if (control >= core_pad_control_count) return {};
++	const auto half = control - core_pad_button_count;
++	const char* name = SDL_GetGamepadStringForAxis(static_cast<SDL_GamepadAxis>(half / 2));
++	return name && *name ? std::string(name) + (half & 1 ? "+" : "-") : "";
++}
++
++std::string core_gamepad_axis_name(SDL_GamepadAxis axis, bool positive)
++{
++	if (axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT) return {};
++	if (!positive && (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
++		return {};
++	return core_gamepad_name(core_pad_axis_control(axis, positive));
++}
++
++frontend_preferences::input_settings core_get_input_settings(bool defaults)
++{
++	frontend_preferences::input_settings result;
++	const auto& keys = defaults ? core_default_key_bindings : core_key_bindings;
++	const auto& pad = defaults ? core_default_pad_bindings : core_pad_bindings;
++	for (unsigned i = 1; i < keys.size(); ++i)
++		if (keys[i]) result.keyboard[keys[i] - 1].push_back(core_keyboard_name(static_cast<SDL_Scancode>(i)));
++	for (unsigned i = 0; i < pad.size(); ++i)
++		if (pad[i]) result.gamepad[pad[i] - 1].push_back(core_gamepad_name(i));
++	result.rumble = defaults ? 50 : static_cast<int>(core_rumble_percent);
++	if (!defaults && core_motion_axes.configured())
++	{
++		result.motion_x = core_gamepad_axis_name(core_motion_axes.x, !core_motion_axes.invert_x);
++		result.motion_y = core_gamepad_axis_name(core_motion_axes.y, !core_motion_axes.invert_y);
++	}
++	return result;
++}
++
++bool core_validate_input_settings(const frontend_preferences::input_settings& input, std::string& error)
++{
++	error.clear();
++	auto section = [&](bool pad) {
++		host_config::section entries;
++		for (auto& line : frontend_preferences::input_lines(input, pad))
++			entries.push_back({static_cast<unsigned>(entries.size() + 1), std::move(line)});
++		return entries;
++	};
++	for (size_t i = 0; i < input.keyboard.size(); ++i)
++		if (input.keyboard[i].empty() || input.gamepad[i].empty())
++		{
++			error = "Each action needs at least one keyboard and one gamepad binding.";
++			return false;
++		}
++	auto keys = core_default_key_bindings;
++	auto pad = core_default_pad_bindings;
++	unsigned rumble = 50;
++	host_motion_axes axes{};
++	return core_apply_bindings("", "Keyboard", section(false), keys, core_resolve_key, nullptr, nullptr, &error) &&
++		core_apply_bindings("", "Gamepad", section(true), pad, core_resolve_pad, &rumble, &axes, &error);
++}
++
+ // Shared keyboard/gamepad OR aggregation. Only the first press and the
+ // last release reach the emulated joypad.
+ static void core_set_input_source(unsigned action, bool& held, bool down)
+@@ -720,7 +800,8 @@ int core_init()
+ 		return -1;
+ 
+ 	const std::string binding_dir = core_binding_directory();
+-	const std::string config_path = binding_dir + host_config::filename;
++	core_config_path = binding_dir.empty() ? std::string{} : binding_dir + host_config::filename;
++	const auto& config_path = core_config_path;
+ 	host_config::document config;
+ 	const auto status = binding_dir.empty() ? host_config::load_result::missing : config.load(config_path);
+ 	if (status == host_config::load_result::loaded)
+diff --git a/src/frontend_preferences.h b/src/frontend_preferences.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..62fa81171b0e60a43ba7979e72858659550e3118
+--- /dev/null
++++ b/src/frontend_preferences.h
+@@ -0,0 +1,469 @@
++#pragma once
++
++#include "host_config.h"
++#include "host_path.h"
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <chrono>
++#include <filesystem>
++#include <fstream>
++#include <optional>
++#include <string>
++#include <thread>
++#include <vector>
++
++// Host-only configuration and writeback. All calls are on the UI thread.
++namespace frontend_preferences
++{
++	inline constexpr int min_width = 480, min_height = 360, max_size = 8192;
++	inline constexpr size_t recent_limit = 8;
++	inline constexpr std::array<const char*, 8> actions{
++		"A", "B", "Select", "Start", "Right", "Left", "Up", "Down"
++	};
++
++	struct window_settings
++	{
++		int width = 960, height = 912, scale = 6;
++		bool operator==(const window_settings&) const = default;
++	};
++
++	struct input_settings
++	{
++		std::array<std::vector<std::string>, actions.size()> keyboard, gamepad;
++		int rumble = 50;
++		std::string motion_x, motion_y;
++		bool operator==(const input_settings&) const = default;
++	};
++
++	inline std::vector<std::string> input_lines(const input_settings& input, bool pad)
++	{
++		std::vector<std::string> result;
++		const auto& bindings = pad ? input.gamepad : input.keyboard;
++		for (size_t i = 0; i < bindings.size(); ++i)
++			for (const auto& name : bindings[i])
++				result.push_back(std::string(actions[i]) + " = " + name);
++		if (pad)
++		{
++			result.push_back("Rumble = " + std::to_string(input.rumble));
++			if (!input.motion_x.empty() || !input.motion_y.empty())
++			{
++				result.push_back("MotionX = " + input.motion_x);
++				result.push_back("MotionY = " + input.motion_y);
++			}
++		}
++		return result;
++	}
++
++	inline window_settings scaled_window(int scale, int chrome = 48)
++	{
++		return {(std::max)(min_width, 160 * scale), (std::max)(min_height, 144 * scale + chrome), scale};
++	}
++
++	inline bool valid_window(const window_settings& window)
++	{
++		return window.scale >= 2 && window.scale <= 6 &&
++			window.width >= min_width && window.width <= max_size &&
++			window.height >= min_height && window.height <= max_size;
++	}
++
++	inline std::optional<int> integer(const std::string& value, int lo, int hi)
++	{
++		int result = 0;
++		const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
++		if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
++			result < lo || result > hi) return {};
++		return result;
++	}
++
++	// Quote MRU values so Windows backslashes, Unicode, spaces, equals
++	// signs, and unusual POSIX filenames survive a round trip. Plain paths
++	// are accepted for hand-edited configurations.
++	inline std::string encode_path(const std::string& path)
++	{
++		std::string result = "\"";
++		for (char ch : path)
++		{
++			switch (ch)
++			{
++			case '\\': result += "\\\\"; break;
++			case '"': result += "\\\""; break;
++			case '\n': result += "\\n"; break;
++			case '\r': result += "\\r"; break;
++			case '\t': result += "\\t"; break;
++			default: result += ch; break;
++			}
++		}
++		return result + '"';
++	}
++
++	inline std::optional<std::string> decode_path(const std::string& value)
++	{
++		if (value.empty()) return {};
++		if (value.front() != '"') return value;
++		std::string result;
++		for (size_t i = 1; i < value.size(); ++i)
++		{
++			char ch = value[i];
++			if (ch == '"')
++				return i + 1 == value.size() && !result.empty() ?
++					std::optional<std::string>(std::move(result)) : std::nullopt;
++			if (ch == '\\')
++			{
++				if (++i == value.size()) return {};
++				switch (value[i])
++				{
++				case '\\': ch = '\\'; break;
++				case '"': ch = '"'; break;
++				case 'n': ch = '\n'; break;
++				case 'r': ch = '\r'; break;
++				case 't': ch = '\t'; break;
++				default: return {};
++				}
++			}
++			result += ch;
++		}
++		return {};
++	}
++
++	inline void touch(std::vector<std::string>& recent, const std::string& path)
++	{
++		if (path.empty()) return;
++		recent.erase(std::remove(recent.begin(), recent.end(), path), recent.end());
++		recent.insert(recent.begin(), path);
++		if (recent.size() > recent_limit) recent.resize(recent_limit);
++	}
++
++	struct settings
++	{
++		window_settings window;
++		std::vector<std::string> recent;
++	};
++
++	inline settings read(const host_config::document& doc)
++	{
++		settings result;
++		std::optional<int> width, height;
++		int scale = 6;
++		if (const auto* entries = doc.find("options"))
++			for (const auto& line : *entries)
++			{
++				std::string key, value;
++				if (!host_config::assignment(line.text, key, value)) continue;
++				key = host_config::section_name(key);
++				if (key == "windowwidth") width = integer(value, min_width, max_size);
++				else if (key == "windowheight") height = integer(value, min_height, max_size);
++				else if (key == "windowscale") scale = integer(value, 2, 6).value_or(6);
++				else if (key == "recentrom")
++				{
++					const auto path = decode_path(value);
++					if (path && result.recent.size() < recent_limit &&
++						std::find(result.recent.begin(), result.recent.end(), *path) == result.recent.end())
++						result.recent.push_back(*path);
++				}
++			}
++		result.window = scaled_window(scale);
++		if (width && height) { result.window.width = *width; result.window.height = *height; }
++		return result;
++	}
++
++	// Insert into the first matching section and remove managed entries
++	// from later duplicate sections, leaving all other original bytes
++	// (including comments, BOM, line endings and unknown settings) alone.
++	inline void replace(std::string& text, const std::string& section,
++		const std::vector<std::string>& keys, const std::vector<std::string>& entries,
++		bool all_entries = false)
++	{
++		const std::string eol = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
++		std::string out;
++		size_t pos = 0;
++		if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) { out = text.substr(0, 3); pos = 3; }
++		bool inside = false, found = false, inserted = false;
++		auto append_entries = [&] {
++			if (inserted) return;
++			if (!out.empty() && out.back() != '\n' && out != "\xEF\xBB\xBF") out += eol;
++			for (const auto& entry : entries) out += entry + eol;
++			inserted = true;
++		};
++		while (pos < text.size())
++		{
++			auto end = text.find('\n', pos);
++			end = end == std::string::npos ? text.size() : end + 1;
++			const auto raw = text.substr(pos, end - pos);
++			const auto line = host_config::trim(raw);
++			if (!line.empty() && line.front() == '[')
++			{
++				if (inside) append_entries();
++				inside = host_config::section_name(host_config::trim(line.substr(1, line.size() - 2))) == section;
++				found |= inside;
++			}
++			else if (inside && !line.empty() && line.front() != '#' && line.front() != ';')
++			{
++				std::string key, value;
++				if (all_entries || (host_config::assignment(line, key, value) &&
++					std::find(keys.begin(), keys.end(), host_config::section_name(key)) != keys.end()))
++				{
++					pos = end;
++					continue;
++				}
++			}
++			out += raw;
++			pos = end;
++		}
++		if (inside) append_entries();
++		if (!found)
++		{
++			if (out.size() && out != "\xEF\xBB\xBF")
++			{
++				if (out.back() != '\n') out += eol;
++				out += eol;
++			}
++			out += "[" + section + "]" + eol;
++			append_entries();
++		}
++		text = std::move(out);
++	}
++
++	// Creating the unified file must not disable the old input mappings.
++	// Import their exact text (except a per-file BOM) and keep originals.
++	inline bool migrate(const std::filesystem::path& directory, std::string& text, std::string& error)
++	{
++		for (const auto& item : {std::pair{"goodboy.keys", "keyboard"}, std::pair{"goodboy.pad", "joypad"}})
++		{
++			const auto path = host_path_to_utf8(directory / item.first);
++			std::string legacy;
++			const auto status = host_config::read_text(path, legacy);
++			if (status == host_config::load_result::missing)
++			{
++				std::error_code ec;
++				if (!std::filesystem::exists(directory / item.first, ec) && !ec) continue;
++				error = "Cannot safely read legacy configuration: " + path;
++				return false;
++			}
++			if (status != host_config::load_result::loaded)
++			{
++				error = "Cannot safely read legacy configuration: " + path;
++				return false;
++			}
++			host_config::section parsed;
++			if (host_config::parse_lines(path, legacy, parsed) != host_config::load_result::loaded ||
++				std::any_of(parsed.begin(), parsed.end(), [](const auto& line) { return line.text.front() == '['; }))
++			{
++				error = "Cannot safely migrate legacy configuration: " + path;
++				return false;
++			}
++			if (legacy.compare(0, 3, "\xEF\xBB\xBF") == 0) legacy.erase(0, 3);
++			text += "[" + std::string(item.second) + "]\n" + legacy;
++			if (text.back() != '\n') text += '\n';
++			text += '\n';
++		}
++		std::error_code ec;
++		const auto database = directory / "gamecontrollerdb.txt";
++		if (std::filesystem::exists(database, ec))
++		{
++			if (!std::filesystem::is_regular_file(database, ec) || ec)
++			{
++				error = "Cannot safely migrate controller database reference.";
++				return false;
++			}
++			text += "[gamecontrollerdb]\nFile = gamecontrollerdb.txt\n\n";
++		}
++		else if (ec)
++		{
++			error = "Cannot inspect legacy controller database.";
++			return false;
++		}
++		return true;
++	}
++
++	// Same-directory replacement: never truncate the live file, or
++	// remove it as a fallback if the filesystem cannot replace it.
++	inline bool write_atomic(const std::filesystem::path& path, const std::string& text, std::string& error)
++	{
++		std::error_code ec;
++		std::filesystem::path temporary;
++		for (unsigned i = 0; i < 16; ++i)
++		{
++			temporary = path;
++			temporary += ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
++				"-" + std::to_string(i);
++			if (std::filesystem::create_directory(temporary, ec)) break;
++			if (ec || i == 15)
++			{
++				error = "Cannot create a temporary configuration file.";
++				return false;
++			}
++		}
++		const auto file = temporary / "config";
++		{
++			std::ofstream out(file, std::ios::binary | std::ios::trunc);
++			out.write(text.data(), static_cast<std::streamsize>(text.size()));
++			out.close();
++			if (!out)
++			{
++				std::filesystem::remove_all(temporary, ec);
++				error = "Cannot write configuration.";
++				return false;
++			}
++		}
++		// Preserve existing file permissions on platforms that support it.
++		const auto existing = std::filesystem::status(path, ec);
++		if (!ec && std::filesystem::exists(existing))
++		{
++			std::filesystem::permissions(file, existing.permissions(), ec);
++			if (ec)
++			{
++				std::filesystem::remove_all(temporary, ec);
++				error = "Cannot preserve configuration permissions.";
++				return false;
++			}
++		}
++		ec.clear();
++		std::filesystem::rename(file, path, ec);
++		const bool ok = !ec;
++		std::filesystem::remove_all(temporary, ec);
++		if (!ok) error = "Cannot replace configuration; the original was not removed.";
++		return ok;
++	}
++
++	struct changes
++	{
++		std::optional<window_settings> window;
++		std::optional<std::string> recent_rom;
++		bool clear_recent = false;
++		std::optional<std::vector<std::string>> keyboard, joypad;
++	};
++
++	// An exclusive directory serializes the small read/modify/replace
++	// transaction across emulator instances. Never remove another process's
++	// lock. A crash during a write can leave this directory behind; report
++	// the location rather than stealing it and risking configuration loss.
++	class save_lock
++	{
++		std::filesystem::path directory;
++		bool owned = false;
++	public:
++		explicit save_lock(const std::filesystem::path& path) : directory(path)
++		{
++			directory += ".lock";
++			for (unsigned i = 0; i < 10; ++i)
++			{
++				std::error_code ec;
++				if (std::filesystem::create_directory(directory, ec)) { owned = true; break; }
++				if (ec) break;
++				std::this_thread::sleep_for(std::chrono::milliseconds(10));
++			}
++		}
++		~save_lock()
++		{
++			if (owned)
++			{
++				std::error_code ec;
++				std::filesystem::remove(directory, ec);
++			}
++		}
++		save_lock(const save_lock&) = delete;
++		save_lock& operator=(const save_lock&) = delete;
++		bool acquired() const { return owned; }
++		std::string name() const { return host_path_to_utf8(directory); }
++	};
++
++	// Read the latest file while locked so two emulator instances retain
++	// one another's MRU entries and unrelated settings.
++	// Reject malformed or unreadable files rather than overwriting them.
++	inline bool save(const std::string& config_path, const changes& change,
++		settings& saved, std::string& error)
++	{
++		if (config_path.empty()) { error = "No writable configuration location."; return false; }
++		try
++		{
++			auto path = host_path_from_utf8(config_path);
++			std::error_code ec;
++			// If the configuration is symlinked, update its target rather
++			// than replacing the symlink with an ordinary file.
++			if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec)))
++				path = std::filesystem::canonical(path);
++			save_lock lock(path);
++			if (!lock.acquired())
++			{
++				error = "Configuration is locked or unwritable: " + lock.name();
++				return false;
++			}
++			const auto resolved_path = host_path_to_utf8(path);
++			std::string text;
++			const auto status = host_config::read_text(resolved_path, text);
++			if (status == host_config::load_result::error)
++			{
++				error = "Cannot read existing configuration; it was not changed.";
++				return false;
++			}
++			const auto original = text;
++			if (status == host_config::load_result::missing)
++			{
++				std::error_code ec;
++				if (std::filesystem::exists(path, ec) || ec)
++				{
++					error = "Cannot safely read existing configuration.";
++					return false;
++				}
++				if (!migrate(path.parent_path(), text, error)) return false;
++			}
++			host_config::document doc;
++			if (doc.parse(config_path, text) != host_config::load_result::loaded)
++			{
++				error = "The configuration is malformed; it was not changed.";
++				return false;
++			}
++			saved = read(doc);
++			// A newly created unified file also records the initial/default
++			// window preferences, even if it was created by the MRU.
++			if (change.window || status == host_config::load_result::missing)
++			{
++				const auto window = change.window.value_or(saved.window);
++				if (!valid_window(window)) { error = "Invalid window size or scale."; return false; }
++				saved.window = window;
++				replace(text, "options", {"windowwidth", "windowheight", "windowscale"}, {
++					"WindowWidth = " + std::to_string(saved.window.width),
++					"WindowHeight = " + std::to_string(saved.window.height),
++					"WindowScale = " + std::to_string(saved.window.scale)});
++			}
++			if (change.clear_recent || change.recent_rom)
++			{
++				if (change.clear_recent) saved.recent.clear();
++				if (change.recent_rom) touch(saved.recent, *change.recent_rom);
++				std::vector<std::string> entries;
++				for (const auto& rom : saved.recent) entries.push_back("RecentROM = " + encode_path(rom));
++				replace(text, "options", {"recentrom"}, entries);
++			}
++			if (change.keyboard) replace(text, "keyboard", {}, *change.keyboard, true);
++			if (change.joypad) replace(text, "joypad", {}, *change.joypad, true);
++			if (doc.parse(config_path, text) != host_config::load_result::loaded)
++			{
++				error = "Cannot generate a valid configuration.";
++				return false;
++			}
++			std::string current;
++			if (host_config::read_text(resolved_path, current) != status || current != original)
++			{
++				error = "Configuration changed during the update; it was not overwritten.";
++				return false;
++			}
++			if (status == host_config::load_result::loaded && text == original) return true;
++			return write_atomic(path, text, error);
++		}
++		catch (const std::exception& e)
++		{
++			error = std::string("Cannot save configuration: ") + e.what();
++			return false;
++		}
++	}
++}
++
++// Main-thread access to the effective startup bindings and the same
++// resolver/validator used by the configuration loader.
++std::string core_config_file();
++frontend_preferences::input_settings core_get_input_settings(bool defaults = false);
++bool core_validate_input_settings(const frontend_preferences::input_settings& input, std::string& error);
++std::string core_keyboard_name(SDL_Scancode key);
++std::string core_gamepad_name(unsigned control);
++std::string core_gamepad_axis_name(SDL_GamepadAxis axis, bool positive);
+diff --git a/src/frontend_settings_ui.h b/src/frontend_settings_ui.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7fca7ec545e194eb6b6819769a123408ecdd21f
+--- /dev/null
++++ b/src/frontend_settings_ui.h
+@@ -0,0 +1,233 @@
++#pragma once
++
++#include <imgui.h>
++#include "frontend_preferences.h"
++#include <cmath>
++
++// The dialog edits a draft. Bindings are validated by the existing
++// configuration parser and saved for the next start, not mutated live.
++class frontend_settings_ui
++{
++	using input_settings = frontend_preferences::input_settings;
++	using window_settings = frontend_preferences::window_settings;
++
++	struct binding_capture { bool pad, alias; size_t action; };
++	std::optional<binding_capture> capture;
++	bool request = false, opened = false;
++	std::string error;
++	window_settings draft_window;
++	input_settings draft_input;
++
++	void receive_binding(std::string name)
++	{
++		if (name.empty()) return;
++		auto& bindings = capture->pad ? draft_input.gamepad : draft_input.keyboard;
++		auto& row = bindings[capture->action];
++		if (!capture->alias) row.clear();
++		if (std::find(row.begin(), row.end(), name) == row.end()) row.push_back(std::move(name));
++		capture.reset();
++		error.clear();
++	}
++
++	void bindings_table(bool pad, bool can_capture)
++	{
++		auto& bindings = pad ? draft_input.gamepad : draft_input.keyboard;
++		if (ImGui::BeginTable(pad ? "##pad" : "##keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
++		{
++			ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 64);
++			ImGui::TableSetupColumn("Bindings", ImGuiTableColumnFlags_WidthStretch);
++			ImGui::TableSetupColumn("Edit", ImGuiTableColumnFlags_WidthFixed, 118);
++			ImGui::TableHeadersRow();
++			for (size_t i = 0; i < bindings.size(); ++i)
++			{
++				ImGui::PushID(static_cast<int>(i));
++				ImGui::TableNextRow();
++				ImGui::TableSetColumnIndex(0);
++				ImGui::TextUnformatted(frontend_preferences::actions[i]);
++				ImGui::TableSetColumnIndex(1);
++				auto& row = bindings[i];
++				for (size_t j = 0; j < row.size();)
++				{
++					ImGui::PushID(static_cast<int>(j));
++					ImGui::TextUnformatted(row[j].c_str());
++					bool remove = false;
++					if (row.size() > 1)
++					{
++						ImGui::SameLine();
++						remove = ImGui::SmallButton("Remove");
++					}
++					ImGui::PopID();
++					if (remove) row.erase(row.begin() + j);
++					else ++j;
++				}
++				ImGui::TableSetColumnIndex(2);
++				ImGui::BeginDisabled(!can_capture || capture.has_value());
++				if (ImGui::SmallButton("Set")) capture = binding_capture{pad, false, i};
++				ImGui::SameLine();
++				if (ImGui::SmallButton("Add")) capture = binding_capture{pad, true, i};
++				ImGui::EndDisabled();
++				ImGui::PopID();
++			}
++			ImGui::EndTable();
++		}
++		if (!can_capture) ImGui::TextWrapped("Pause or close the game before capturing controls.");
++		else ImGui::TextWrapped("Set replaces an action's bindings; Add keeps the existing ones.");
++		if (ImGui::Button(pad ? "Default gamepad bindings" : "Default keyboard bindings"))
++		{
++			const auto defaults = core_get_input_settings(true);
++			if (pad)
++			{
++				draft_input.gamepad = defaults.gamepad;
++				draft_input.rumble = defaults.rumble;
++				draft_input.motion_x.clear();
++				draft_input.motion_y.clear();
++			}
++			else draft_input.keyboard = defaults.keyboard;
++			capture.reset();
++			error.clear();
++		}
++	}
++
++	void axis_combo(const char* label, std::string& value)
++	{
++		static constexpr const char* names[] = {"", "leftx+", "leftx-", "lefty+", "lefty-",
++			"rightx+", "rightx-", "righty+", "righty-"};
++		if (ImGui::BeginCombo(label, value.empty() ? "Automatic" : value.c_str()))
++		{
++			for (const auto* name : names)
++				if (ImGui::Selectable(*name ? name : "Automatic", value == name)) value = name;
++			ImGui::EndCombo();
++		}
++	}
++
++public:
++	bool active() const { return opened || request; }
++
++	void open(const window_settings& window, const input_settings& input)
++	{
++		draft_window = window;
++		draft_input = input;
++		capture.reset();
++		error.clear();
++		request = opened = true;
++	}
++
++	// Capture is enabled only with no running cartridge. Never redirect a
++	// physical gamepad axis from an active guest/link into the editor.
++	bool event(const SDL_Event& event, bool can_capture)
++	{
++		if (!active() || !capture) return false;
++		if (!can_capture)
++		{
++			capture.reset();
++			return false;
++		}
++		if (event.type == SDL_EVENT_KEY_DOWN)
++		{
++			if (event.key.repeat) return true;
++			if (event.key.scancode == SDL_SCANCODE_ESCAPE) { capture.reset(); return true; }
++			if (!capture->pad)
++			{
++				if (event.key.scancode == SDL_SCANCODE_F5 || event.key.scancode == SDL_SCANCODE_F8)
++					error = "F5 and F8 are reserved for frontend shortcuts.";
++				else receive_binding(core_keyboard_name(event.key.scancode));
++				return true;
++			}
++		}
++		if (capture->pad)
++		{
++			if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)
++			{
++				receive_binding(core_gamepad_name(event.gbutton.button));
++				return true;
++			}
++			if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
++				std::abs(static_cast<int>(event.gaxis.value)) >= 20000)
++			{
++				receive_binding(core_gamepad_axis_name(static_cast<SDL_GamepadAxis>(event.gaxis.axis),
++					event.gaxis.value > 0));
++				return true;
++			}
++		}
++		return false;
++	}
++
++	// apply() returns an error string on failure, so an unsuccessful save
++	// leaves the draft open rather than silently discarding it.
++	template<typename Apply>
++	void draw(bool can_capture, int chrome, Apply apply)
++	{
++		if (request)
++		{
++			ImGui::OpenPopup("Settings");
++			request = false;
++		}
++		if (!opened) return;
++		const auto viewport = ImGui::GetMainViewport();
++		ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
++			(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
++		if (!ImGui::BeginPopupModal("Settings", &opened)) return;
++		ImGui::TextWrapped("Display changes apply immediately. Saved input changes take effect after restarting GoodBoy.");
++		if (capture)
++		{
++			ImGui::TextWrapped("Press a %s for %s (Esc cancels).",
++				capture->pad ? "gamepad button or move an axis" : "key",
++				frontend_preferences::actions[capture->action]);
++			if (ImGui::Button("Cancel capture")) capture.reset();
++		}
++		if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
++		if (ImGui::BeginChild("##settings-body", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 2)))
++		{
++			if (ImGui::BeginTabBar("##settings-tabs"))
++			{
++				if (ImGui::BeginTabItem("Display"))
++				{
++					int scale = draft_window.scale - 2;
++					const char* scales[] = {"2x", "3x", "4x", "5x", "6x"};
++					if (ImGui::Combo("LCD size preset", &scale, scales, 5))
++						draft_window = frontend_preferences::scaled_window(scale + 2, chrome);
++					ImGui::InputInt("Window width", &draft_window.width);
++					ImGui::InputInt("Window height", &draft_window.height);
++					ImGui::TextWrapped("The LCD continues to use the largest integer scale that fits the window.");
++					ImGui::EndTabItem();
++				}
++				if (ImGui::BeginTabItem("Keyboard"))
++				{
++					bindings_table(false, can_capture);
++					ImGui::EndTabItem();
++				}
++				if (ImGui::BeginTabItem("Gamepad"))
++				{
++					bindings_table(true, can_capture);
++					ImGui::Separator();
++					ImGui::SliderInt("Rumble strength", &draft_input.rumble, 0, 100, "%d%%");
++					axis_combo("MBC7 motion X", draft_input.motion_x);
++					axis_combo("MBC7 motion Y", draft_input.motion_y);
++					ImGui::TextWrapped("Use Automatic for both axes, or select two distinct stick axes.");
++					ImGui::EndTabItem();
++				}
++				ImGui::EndTabBar();
++			}
++		}
++		ImGui::EndChild();
++		ImGui::BeginDisabled(capture.has_value());
++		if (ImGui::Button("Save", ImVec2(90, 0)))
++		{
++			error = apply(draft_window, draft_input);
++			if (error.empty())
++			{
++				opened = false;
++				ImGui::CloseCurrentPopup();
++			}
++		}
++		ImGui::EndDisabled();
++		ImGui::SameLine();
++		if (ImGui::Button("Cancel", ImVec2(90, 0)))
++		{
++			opened = false;
++			capture.reset();
++			ImGui::CloseCurrentPopup();
++		}
++		ImGui::EndPopup();
++	}
++};
+diff --git a/src/host_config.h b/src/host_config.h
+index 1540704e26c9fb72fc925a5343768cb1657e207f..16ebc2f365e54920612200e85384a2ee7edffa71 100644
+--- a/src/host_config.h
++++ b/src/host_config.h
+@@ -52,9 +52,12 @@ namespace host_config
+ 		return !key.empty();
+ 	}
+ 
+-	inline load_result read_lines(const std::string& path, section& lines)
++	// Read the original bytes as well as the parsed view. The frontend
++	// patches only its owned keys, preserving comments, aliases and other
++	// sections instead of serializing the lossy parsed representation.
++	inline load_result read_text(const std::string& path, std::string& text)
+ 	{
+-		lines.clear();
++		text.clear();
+ 		SDL_PathInfo info{};
+ 		if (!SDL_GetPathInfo(path.c_str(), &info))
+ 			return load_result::missing;
+@@ -63,7 +66,6 @@ namespace host_config
+ 			std::fprintf(stderr, "[Config] %s is not a regular file.\n", path.c_str());
+ 			return load_result::error;
+ 		}
+-
+ 		size_t size = 0;
+ 		void* file = SDL_LoadFile(path.c_str(), &size);
+ 		if (!file)
+@@ -71,8 +73,15 @@ namespace host_config
+ 			std::fprintf(stderr, "[Config] Cannot read %s: %s\n", path.c_str(), SDL_GetError());
+ 			return load_result::error;
+ 		}
+-		std::string text(static_cast<const char*>(file), size);
++		text.assign(static_cast<const char*>(file), size);
+ 		SDL_free(file);
++		return load_result::loaded;
++	}
++
++	inline load_result parse_lines(const std::string& path, const std::string& raw, section& lines)
++	{
++		lines.clear();
++		std::string text = raw;
+ 		if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+ 		std::istringstream input(text);
+ 		std::string entry;
+@@ -84,8 +93,7 @@ namespace host_config
+ 			if (entry.empty() || entry[0] == '#' || entry[0] == ';') continue;
+ 			if (entry.find('\0') != std::string::npos)
+ 			{
+-				std::fprintf(stderr, "[Config] %s:%u: unexpected NUL byte.\n",
+-					path.c_str(), number);
++				std::fprintf(stderr, "[Config] %s:%u: unexpected NUL byte.\n", path.c_str(), number);
+ 				lines.clear();
+ 				return load_result::error;
+ 			}
+@@ -94,16 +102,31 @@ namespace host_config
+ 		return load_result::loaded;
+ 	}
+ 
++	inline load_result read_lines(const std::string& path, section& lines)
++	{
++		lines.clear();
++		std::string text;
++		const auto result = read_text(path, text);
++		return result == load_result::loaded ? parse_lines(path, text, lines) : result;
++	}
++
+ 	class document
+ 	{
+ 		std::unordered_map<std::string, section> sections;
+ 	public:
+ 		load_result load(const std::string& path)
++		{
++			sections.clear();
++			std::string text;
++			const auto result = read_text(path, text);
++			return result == load_result::loaded ? parse(path, text) : result;
++		}
++
++		load_result parse(const std::string& path, const std::string& text)
+ 		{
+ 			sections.clear();
+ 			section lines;
+-			const auto result = read_lines(path, lines);
+-			if (result != load_result::loaded) return result;
++			if (parse_lines(path, text, lines) != load_result::loaded) return load_result::error;
+ 			std::unordered_map<std::string, section> next;
+ 			section* current = nullptr;
+ 			for (auto& entry : lines)
+diff --git a/src/main.cpp b/src/main.cpp
+index 29eb337016b65dd252e5e4786bada2ce909c8494..e4556308f24cda1940ca6dc24888e09fcab1c548 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "emulator_core.h"
+ #include "frontend_session.h"
++#include "frontend_settings_ui.h"
+ #include "options.h"
+ #include "ppu.h"
+ #include "host_path.h"
+@@ -27,7 +28,12 @@ namespace
+ 	frontend_status latest;
+ 	uint64_t presented_generation = UINT64_MAX;
+ 	bool lcd_ready = false, previous_paused = false, keyboard_captured = false;
++	frontend_preferences::window_settings window_settings, saved_window;
++	frontend_preferences::input_settings configured_input;
++	frontend_settings_ui settings_ui;
+ 	std::vector<std::string> recent_roms;
++	std::string config_path;
++	bool settings_ready = false;
+ 	std::string ui_error;
+ 	std::string shown_worker_error;
+ 	// SDL_AppEvent can be invoked by a non-main thread that pushes an
+@@ -119,6 +125,103 @@ namespace
+ 		}
+ 	}
+ 
++	int window_chrome()
++	{
++		return int(2 * ImGui::GetFrameHeight() + 8);
++	}
++
++	void read_window_size()
++	{
++		if (!settings_ready) return;
++		auto* window = gfx_render_ctx->window;
++		// Record normal size, not zero/minimized or temporary fullscreen
++		// dimensions. Manual resizing preserves the last chosen preset.
++		if (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))
++			return;
++		auto next = window_settings;
++		if (SDL_GetWindowSize(window, &next.width, &next.height) && frontend_preferences::valid_window(next))
++			window_settings = next;
++	}
++
++	bool resize_window(const frontend_preferences::window_settings& next)
++	{
++		if (!frontend_preferences::valid_window(next)) return false;
++		if (!SDL_SetWindowSize(gfx_render_ctx->window, next.width, next.height)) return false;
++		window_settings = next;
++		return true;
++	}
++
++	bool persist(const frontend_preferences::changes& change, std::string& error)
++	{
++		frontend_preferences::settings saved;
++		if (!frontend_preferences::save(config_path, change, saved, error)) return false;
++		if (change.window) saved_window = saved.window;
++		// Only replace our list when it was updated, incorporating recent
++		// entries another instance may have written since startup.
++		if (change.clear_recent || change.recent_rom) recent_roms = std::move(saved.recent);
++		return true;
++	}
++
++	void remember_rom(std::string path)
++	{
++		// CLI launches may use relative paths. Store a path independent of
++		// the next launch's working directory; do not resolve symlinks or
++		// otherwise change the cartridge's actual save location.
++		try
++		{
++			std::error_code ec;
++			auto absolute = std::filesystem::absolute(host_path_from_utf8(path), ec);
++			if (!ec)
++			{
++				// Removing "." is safe, but collapsing ".." across a
++				// symlink could change the cartridge's meaning.
++				if (std::none_of(absolute.begin(), absolute.end(), [](const auto& part) { return part == ".."; }))
++					absolute = absolute.lexically_normal();
++				path = host_path_to_utf8(absolute);
++			}
++		}
++		catch (const std::filesystem::filesystem_error&) {}
++		if (path.empty()) return;
++		frontend_preferences::touch(recent_roms, path);
++		frontend_preferences::changes change;
++		change.recent_rom = path;
++		if (window_settings != saved_window) change.window = window_settings;
++		std::string error;
++		if (!persist(change, error)) ui_error = std::move(error);
++	}
++
++	std::string apply_settings(const frontend_preferences::window_settings& window,
++		const frontend_preferences::input_settings& input)
++	{
++		if (!frontend_preferences::valid_window(window))
++			return "Window width must be 480-8192 and height 360-8192 pixels.";
++		std::string error;
++		frontend_preferences::changes change;
++		const bool keyboard_changed = input.keyboard != configured_input.keyboard;
++		const bool pad_changed = input.gamepad != configured_input.gamepad ||
++			input.rumble != configured_input.rumble || input.motion_x != configured_input.motion_x ||
++			input.motion_y != configured_input.motion_y;
++		if (keyboard_changed || pad_changed)
++		{
++			if (!core_validate_input_settings(input, error)) return error;
++			if (keyboard_changed) change.keyboard = frontend_preferences::input_lines(input, false);
++			if (pad_changed) change.joypad = frontend_preferences::input_lines(input, true);
++		}
++		// An explicit Save creates the unified file even with the default
++		// display settings; legacy bindings are migrated before writing.
++		change.window = window;
++		const auto previous_window = window_settings;
++		if (window != previous_window && !resize_window(window)) return "Could not resize the window.";
++		if (!persist(change, error))
++		{
++			if (window != previous_window) resize_window(previous_window);
++			return error;
++		}
++		configured_input = input;
++		if (keyboard_changed || pad_changed) ui_error = "Controls saved. Restart GoodBoy to use them.";
++		return {};
++	}
++
+ 	void menu()
+ 	{
+ 		const bool free = !latest.busy && !dialog_open;
+@@ -130,6 +233,14 @@ namespace
+ 			{
+ 				for (const auto& path : recent_roms)
+ 					if (ImGui::MenuItem(path.c_str())) send(frontend_action::load, path);
++				ImGui::Separator();
++				if (ImGui::MenuItem("Clear recent ROMs"))
++				{
++					frontend_preferences::changes change;
++					change.clear_recent = true;
++					std::string error;
++					if (!persist(change, error)) ui_error = std::move(error);
++				}
+ 				ImGui::EndMenu();
+ 			}
+ 			if (ImGui::MenuItem("Close ROM", nullptr, false, free && latest.loaded)) send(frontend_action::close);
+@@ -202,10 +313,19 @@ namespace
+ 			{
+ 				char label[20];
+ 				std::snprintf(label, sizeof(label), "%dx LCD size", scale);
+-				if (ImGui::MenuItem(label))
+-					SDL_SetWindowSize(gfx_render_ctx->window,
+-						(std::max)(480, int(LCD_PIXELS_WIDTH)*scale),
+-						int(LCD_PIXELS_HEIGHT)*scale + int(2*ImGui::GetFrameHeight()+8));
++				if (ImGui::MenuItem(label, nullptr, window_settings.scale == scale))
++					if (!resize_window(frontend_preferences::scaled_window(scale, window_chrome())))
++						ui_error = "Could not resize the window.";
++			}
++			ImGui::EndMenu();
++		}
++		if (ImGui::BeginMenu("Settings", free))
++		{
++			if (ImGui::MenuItem("Preferences..."))
++			{
++				read_window_size();
++				core_frontend_input_release();
++				settings_ui.open(window_settings, configured_input);
+ 			}
+ 			ImGui::EndMenu();
+ 		}
+@@ -240,7 +360,8 @@ namespace
+ 			if (cancel) ImGui::CloseCurrentPopup();
+ 			ImGui::EndPopup();
+ 		}
+-		if (!ui_error.empty()) ImGui::OpenPopup("GoodBoy message");
++		settings_ui.draw(!latest.loaded || latest.paused, window_chrome(), apply_settings);
++		if (!ui_error.empty() && !settings_ui.active()) ImGui::OpenPopup("GoodBoy message");
+ 		if (ImGui::BeginPopupModal("GoodBoy message", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+ 		{
+ 			ImGui::PushTextWrapPos(420);
+@@ -364,16 +485,27 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
+ 	SDL_SetHintWithPriority(SDL_HINT_MAIN_CALLBACK_RATE, "120", SDL_HINT_OVERRIDE);
+ 	if (core_init() != 0) return SDL_APP_FAILURE;
+ 	host_started = true;
++	config_path = core_config_file();
++	host_config::document config;
++	if (!config_path.empty() && config.load(config_path) == host_config::load_result::loaded)
++	{
++		const auto settings = frontend_preferences::read(config);
++		window_settings = settings.window;
++		recent_roms = settings.recent;
++	}
++	saved_window = window_settings;
++	configured_input = core_get_input_settings();
+ 	SDL_SetWindowResizable(gfx_render_ctx->window, true);
+-	SDL_SetWindowMinimumSize(gfx_render_ctx->window, 480, 360);
+-	SDL_SetWindowSize(gfx_render_ctx->window, LCD_PIXELS_WIDTH*PPU_RENDER_SCALE,
+-		LCD_PIXELS_HEIGHT*PPU_RENDER_SCALE + 48);
++	SDL_SetWindowMinimumSize(gfx_render_ctx->window, frontend_preferences::min_width, frontend_preferences::min_height);
++	if (!resize_window(window_settings))
++		std::fprintf(stderr, "[Config] Could not restore window size: %s\n", SDL_GetError());
+ 	if (!init_imgui())
+ 	{
+ 		std::fprintf(stderr, "Could not initialize Dear ImGui: %s\n", SDL_GetError());
+ 		return SDL_APP_FAILURE;
+ 	}
+ 	if (!session.start(std::move(initial))) return SDL_APP_FAILURE;
++	settings_ready = true;
+ 	return SDL_APP_CONTINUE;
+ }
+ 
+@@ -399,9 +531,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
+ 		core_prepare_cartridge_input(latest.loaded && latest.mbc7);
+ 		if (latest.loaded)
+ 		{
+-			recent_roms.erase(std::remove(recent_roms.begin(), recent_roms.end(), latest.path), recent_roms.end());
+-			recent_roms.insert(recent_roms.begin(), latest.path);
+-			if (recent_roms.size() > 8) recent_roms.resize(8);
++			remember_rom(latest.path);
+ 			const std::string title = "GoodBoy - " + host_path_to_utf8(host_path_from_utf8(latest.path).filename());
+ 			SDL_SetWindowTitle(gfx_render_ctx->window, title.c_str());
+ 		}
+@@ -416,6 +546,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
+ 		shown_worker_error = latest.error;
+ 	}
+ 	check_dialog();
++	read_window_size();
+ 	lcd_ready |= core_frontend_present(new_generation);
+ 
+ 	ImGui_ImplSDLRenderer3_NewFrame();
+@@ -453,11 +584,13 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
+ 		deferred_events.push_back(std::move(copy));
+ 		return SDL_APP_CONTINUE;
+ 	}
++	if (settings_ui.active() && settings_ui.event(*event, !latest.loaded || latest.paused))
++		return SDL_APP_CONTINUE;
+ 	if (imgui_platform) ImGui_ImplSDL3_ProcessEvent(event);
+ 	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST)
+ 		core_frontend_input_release();
+ 
+-	if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat && !dialog_open &&
++	if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat && !dialog_open && !settings_ui.active() &&
+ 		!(ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput))
+ 	{
+ 		if (event->key.scancode == SDL_SCANCODE_O && (event->key.mod & SDL_KMOD_CTRL))
+@@ -480,7 +613,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
+ 	switch (event->type)
+ 	{
+ 	case SDL_EVENT_KEY_DOWN:
+-		if (gameplay && !(ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureKeyboard))
++		if (gameplay && !settings_ui.active() && !(ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureKeyboard))
+ 			core_handle_event(*event);
+ 		break;
+ 	case SDL_EVENT_KEY_UP:
+@@ -501,6 +634,17 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
+ void SDLCALL SDL_AppQuit(void*, SDL_AppResult)
+ {
+ 	session.stop();
++	if (settings_ready)
++	{
++		read_window_size();
++		if (window_settings != saved_window)
++		{
++			frontend_preferences::changes change;
++			change.window = window_settings;
++			std::string error;
++			if (!persist(change, error)) std::fprintf(stderr, "[Config] %s\n", error.c_str());
++		}
++	}
+ 	if (imgui_renderer) ImGui_ImplSDLRenderer3_Shutdown();
+ 	if (imgui_platform) ImGui_ImplSDL3_Shutdown();
+ 	if (ImGui::GetCurrentContext()) ImGui::DestroyContext();

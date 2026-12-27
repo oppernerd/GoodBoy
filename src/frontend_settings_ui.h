@@ -1,0 +1,256 @@
+#pragma once
+
+#include <imgui.h>
+#include "frontend_preferences.h"
+#include <cmath>
+
+// The dialog edits a draft. Bindings are validated by the existing
+// configuration parser and saved for the next start, not mutated live.
+class frontend_settings_ui
+{
+	using input_settings = frontend_preferences::input_settings;
+	using window_settings = frontend_preferences::window_settings;
+	using output_settings = frontend_preferences::output_settings;
+
+	struct binding_capture { bool pad, alias; size_t action; };
+	std::optional<binding_capture> capture;
+	bool request = false, opened = false;
+	std::string error;
+	window_settings draft_window;
+	input_settings draft_input;
+	output_settings draft_output;
+
+	void receive_binding(std::string name)
+	{
+		if (name.empty()) return;
+		auto& bindings = capture->pad ? draft_input.gamepad : draft_input.keyboard;
+		auto& row = bindings[capture->action];
+		if (!capture->alias) row.clear();
+		if (std::find(row.begin(), row.end(), name) == row.end()) row.push_back(std::move(name));
+		capture.reset();
+		error.clear();
+	}
+
+	void bindings_table(bool pad, bool can_capture)
+	{
+		auto& bindings = pad ? draft_input.gamepad : draft_input.keyboard;
+		if (ImGui::BeginTable(pad ? "##pad" : "##keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+		{
+			ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 64);
+			ImGui::TableSetupColumn("Bindings", ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableSetupColumn("Edit", ImGuiTableColumnFlags_WidthFixed, 118);
+			ImGui::TableHeadersRow();
+			for (size_t i = 0; i < bindings.size(); ++i)
+			{
+				ImGui::PushID(static_cast<int>(i));
+				ImGui::TableNextRow();
+				ImGui::TableSetColumnIndex(0);
+				ImGui::TextUnformatted(frontend_preferences::actions[i]);
+				ImGui::TableSetColumnIndex(1);
+				auto& row = bindings[i];
+				for (size_t j = 0; j < row.size();)
+				{
+					ImGui::PushID(static_cast<int>(j));
+					ImGui::TextUnformatted(row[j].c_str());
+					bool remove = false;
+					if (row.size() > 1)
+					{
+						ImGui::SameLine();
+						remove = ImGui::SmallButton("Remove");
+					}
+					ImGui::PopID();
+					if (remove) row.erase(row.begin() + j);
+					else ++j;
+				}
+				ImGui::TableSetColumnIndex(2);
+				ImGui::BeginDisabled(!can_capture || capture.has_value());
+				if (ImGui::SmallButton("Set")) capture = binding_capture{pad, false, i};
+				ImGui::SameLine();
+				if (ImGui::SmallButton("Add")) capture = binding_capture{pad, true, i};
+				ImGui::EndDisabled();
+				ImGui::PopID();
+			}
+			ImGui::EndTable();
+		}
+		if (!can_capture) ImGui::TextWrapped("Pause or close the game before capturing controls.");
+		else ImGui::TextWrapped("Set replaces an action's bindings; Add keeps the existing ones.");
+		if (ImGui::Button(pad ? "Default gamepad bindings" : "Default keyboard bindings"))
+		{
+			const auto defaults = core_get_input_settings(true);
+			if (pad)
+			{
+				draft_input.gamepad = defaults.gamepad;
+				draft_input.rumble = defaults.rumble;
+				draft_input.motion_x.clear();
+				draft_input.motion_y.clear();
+			}
+			else draft_input.keyboard = defaults.keyboard;
+			capture.reset();
+			error.clear();
+		}
+	}
+
+	void axis_combo(const char* label, std::string& value)
+	{
+		static constexpr const char* names[] = {"", "leftx+", "leftx-", "lefty+", "lefty-",
+			"rightx+", "rightx-", "righty+", "righty-"};
+		if (ImGui::BeginCombo(label, value.empty() ? "Automatic" : value.c_str()))
+		{
+			for (const auto* name : names)
+				if (ImGui::Selectable(*name ? name : "Automatic", value == name)) value = name;
+			ImGui::EndCombo();
+		}
+	}
+
+public:
+	bool active() const { return opened || request; }
+
+	void open(const window_settings& window, const input_settings& input, const output_settings& output)
+	{
+		draft_window = window;
+		draft_input = input;
+		draft_output = output;
+		capture.reset();
+		error.clear();
+		request = opened = true;
+	}
+
+	// Capture is enabled only with no running cartridge. Never redirect a
+	// physical gamepad axis from an active guest/link into the editor.
+	bool event(const SDL_Event& event, bool can_capture)
+	{
+		if (!active() || !capture) return false;
+		if (!can_capture)
+		{
+			capture.reset();
+			return false;
+		}
+		if (event.type == SDL_EVENT_KEY_DOWN)
+		{
+			if (event.key.repeat) return true;
+			if (event.key.scancode == SDL_SCANCODE_ESCAPE) { capture.reset(); return true; }
+			if (!capture->pad)
+			{
+				if (event.key.scancode == SDL_SCANCODE_F5 || event.key.scancode == SDL_SCANCODE_F8 ||
+					event.key.scancode == SDL_SCANCODE_F11)
+					error = "F5, F8 and F11 are reserved for frontend shortcuts.";
+				else receive_binding(core_keyboard_name(event.key.scancode));
+				return true;
+			}
+		}
+		if (capture->pad)
+		{
+			if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)
+			{
+				receive_binding(core_gamepad_name(event.gbutton.button));
+				return true;
+			}
+			if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
+				std::abs(static_cast<int>(event.gaxis.value)) >= 20000)
+			{
+				receive_binding(core_gamepad_axis_name(static_cast<SDL_GamepadAxis>(event.gaxis.axis),
+					event.gaxis.value > 0));
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// apply() returns an error string on failure, so an unsuccessful save
+	// leaves the draft open rather than silently discarding it.
+	template<typename Apply>
+	void draw(bool can_capture, int chrome, Apply apply)
+	{
+		if (request)
+		{
+			ImGui::OpenPopup("Settings");
+			request = false;
+		}
+		if (!opened) return;
+		const auto viewport = ImGui::GetMainViewport();
+		ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
+			(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
+		if (!ImGui::BeginPopupModal("Settings", &opened)) return;
+		ImGui::TextWrapped("Display and audio changes apply on Save. Saved input changes take effect after restarting GoodBoy.");
+		if (capture)
+		{
+			ImGui::TextWrapped("Press a %s for %s (Esc cancels).",
+				capture->pad ? "gamepad button or move an axis" : "key",
+				frontend_preferences::actions[capture->action]);
+			if (ImGui::Button("Cancel capture")) capture.reset();
+		}
+		if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
+		if (ImGui::BeginChild("##settings-body", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 2)))
+		{
+			if (ImGui::BeginTabBar("##settings-tabs"))
+			{
+				if (ImGui::BeginTabItem("Display"))
+				{
+					int scale = draft_window.scale - 2;
+					const char* scales[] = {"2x", "3x", "4x", "5x", "6x"};
+					if (ImGui::Combo("Window size preset", &scale, scales, 5))
+					{
+						const bool fullscreen = draft_window.fullscreen;
+						draft_window = frontend_preferences::scaled_window(scale + 2, chrome);
+						draft_window.fullscreen = fullscreen;
+					}
+					ImGui::Checkbox("Fullscreen", &draft_window.fullscreen);
+					ImGui::InputInt("Windowed width", &draft_window.width);
+					ImGui::InputInt("Windowed height", &draft_window.height);
+					ImGui::TextWrapped("The LCD uses the largest integer scale that fits, with black borders.");
+					if (ImGui::BeginCombo("DMG palette", host_display::palette(draft_output.palette).name))
+					{
+						for (const auto& palette : host_display::palettes)
+							if (ImGui::Selectable(palette.name, draft_output.palette == palette.id))
+								draft_output.palette = palette.id;
+						ImGui::EndCombo();
+					}
+					ImGui::TextWrapped("Applies to DMG hardware modes only; CGB colors are unchanged.");
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Audio"))
+				{
+					ImGui::SliderInt("Volume", &draft_output.volume, 0, 100, "%d%%");
+					ImGui::Checkbox("Mute", &draft_output.muted);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Keyboard"))
+				{
+					bindings_table(false, can_capture);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Gamepad"))
+				{
+					bindings_table(true, can_capture);
+					ImGui::Separator();
+					ImGui::SliderInt("Rumble strength", &draft_input.rumble, 0, 100, "%d%%");
+					axis_combo("MBC7 motion X", draft_input.motion_x);
+					axis_combo("MBC7 motion Y", draft_input.motion_y);
+					ImGui::TextWrapped("Use Automatic for both axes, or select two distinct stick axes.");
+					ImGui::EndTabItem();
+				}
+				ImGui::EndTabBar();
+			}
+		}
+		ImGui::EndChild();
+		ImGui::BeginDisabled(capture.has_value());
+		if (ImGui::Button("Save", ImVec2(90, 0)))
+		{
+			error = apply(draft_window, draft_input, draft_output);
+			if (error.empty())
+			{
+				opened = false;
+				ImGui::CloseCurrentPopup();
+			}
+		}
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		if (ImGui::Button("Cancel", ImVec2(90, 0)))
+		{
+			opened = false;
+			capture.reset();
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::EndPopup();
+	}
+};
