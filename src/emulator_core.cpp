@@ -6,6 +6,7 @@
 #include "host_wait.h"
 #include "rtc.h"
 #include "mbc7.h"
+#include "cartridge_infrared.h"
 #include "host_motion.h"
 #include "cart.h"
 #include "cpu.h"
@@ -624,6 +625,7 @@ static bool core_previous_linked = false;
 // Cartridge hardware is fixed for the duration of a run.
 static bool core_cartridge_has_rtc = false;
 static bool core_cartridge_has_mbc7 = false;
+static bool core_cartridge_has_ir = false;
 static bool core_cartridge_has_rumble = false;
 // Already counts the cartridge oscillator's T-clocks, independent of CPU
 // HALT/STOP. RTC and rumble sample it on demand, not on each scheduling window.
@@ -831,6 +833,8 @@ void core_start()
 	core_cartridge_has_rtc = cart_has_rtc();
     core_cartridge_has_mbc7 = cartridge_header->cartridge_type == 0x22;
     if (core_cartridge_has_mbc7) mbc7_bind_frame_clock(frame_clock_counter);
+    core_cartridge_has_ir = cartridge_ir_attached();
+    if (core_cartridge_has_ir) cartridge_ir_bind_frame_clock(frame_clock_counter);
 	if (core_cartridge_has_rtc)
 	{
 		rtc_init();
@@ -888,6 +892,7 @@ void core_shutdown()
 	cart_close(); // zeroes current_rom
 	core_cartridge_has_rtc = false;
     core_cartridge_has_mbc7 = false;
+    core_cartridge_has_ir = false;
     core_cartridge_has_rumble = false;
 }
 
@@ -966,6 +971,7 @@ static GOODBOY_NOINLINE void core_account_frame_boundary()
     if (core_cartridge_has_rtc)
         rtc_frame_boundary(host_frame_pacer::clocks_per_frame);
     if (core_cartridge_has_mbc7) mbc7_frame_boundary(host_frame_pacer::clocks_per_frame);
+    if (core_cartridge_has_ir) cartridge_ir_frame_boundary(host_frame_pacer::clocks_per_frame);
     frame_clock_counter -= host_frame_pacer::clocks_per_frame;
     core_on_frame();
 }

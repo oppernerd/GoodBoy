@@ -7,6 +7,7 @@
 #include "mbc2.h"
 #include "mbc3.h"
 #include "mbc7.h"
+#include "huc1.h"
 
 #include <iostream>
 #include <fstream>
@@ -322,6 +323,8 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 	}
 
 	// Clear previous cartridge data.
+	cartridge_ir_detach();
+	huc1_reset();
 	memory_bus_reset_rumble();
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
@@ -433,6 +436,7 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 		(cartridge_rom_bank_count > 128 || cartridge_ram_bank_count > 4);
 
 	if (cart_info.type == CART_TYPE::MBC7) mbc7_reset(eram);
+	if (cart_info.type == CART_TYPE::HUC1) cartridge_ir_attach();
 
 	// Detect MBC1M multicart ROM layout.
 	if (cart_info.type == CART_TYPE::MBC1 &&
@@ -456,6 +460,8 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 
 void cart_close()
 {
+	cartridge_ir_detach();
+	huc1_reset();
 	memory_bus_reset_rumble();
 	current_rom.clear();
     current_hardware_model = default_dmg_model;
