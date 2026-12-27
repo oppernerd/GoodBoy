@@ -317,13 +317,12 @@ void rtc_advance_clocks(uint32_t clocks)
 
 // The frame's T-clocks have already been counted before the host waits
 // for their real-time deadline. Do not count that pacing wait again on load.
-void rtc_pacing_complete(rtc_clock::time_point deadline)
+bool rtc_pacing_complete(rtc_clock::time_point deadline)
 {
-	if (!rtc_halted())
-	{
-		last_walltime = wall_time_now(deadline - rtc_clock::now());
-		rtc_stamp_pending = false;
-	}
+	if (rtc_halted()) return false;
+	last_walltime = wall_time_now(deadline - rtc_clock::now());
+	rtc_stamp_pending = false;
+	return true;
 }
 
 uint8_t rtc_read(uint8_t reg)

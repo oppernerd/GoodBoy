@@ -692,6 +692,20 @@ static bool core_cartridge_has_rumble = false;
 // Already counts the cartridge oscillator's T-clocks, independent of CPU
 // HALT/STOP. RTC and rumble sample it on demand, not on each scheduling window.
 static uint32_t frame_clock_counter = 0;
+// Persistence only: wall-time coordinate of the last guest frame boundary.
+// The RTC already receives every completed T-clock directly.  This anchor
+// never feeds its divider, the scheduler, or the host frame pacer.
+static host_frame_pacer::time_point core_rtc_frame_anchor{};
+// Actual frame release, expressed at the same guest frame coordinate.
+// Separate wake jitter from the time spent executing the remaining clocks.
+static host_frame_pacer::time_point core_rtc_execution_anchor{};
+
+static std::chrono::nanoseconds core_rtc_frame_phase()
+{
+	return std::chrono::nanoseconds(
+		uint64_t(frame_clock_counter) * 1000000000ULL / host_frame_pacer::clocks_per_second);
+}
+
 
 bool core_init_gfx_contexts();
 void core_on_key_press(SDL_Scancode sym, bool down);
@@ -925,6 +939,7 @@ void core_start()
 	}
 	const auto now = host_frame_pacer::clock::now();
 	core_frame_pacer.reset(now);
+	if (core_cartridge_has_rtc) core_rtc_frame_anchor = core_rtc_execution_anchor = now;
 }
 
 // One frame or one bounded serial-reply service slice. The worker is
@@ -957,7 +972,25 @@ bool core_iterate()
 void core_shutdown()
 {
 	// Finish the same RTC/serial boundary work formerly done by core_run.
-	if (core_cartridge_has_rtc) rtc_checkpoint();
+	// A partially executed frame may be ahead of its wall-clock delivery.
+	// Pair its already-counted ticks with their projected delivery time,
+	// rather than sampling the CPU's much earlier execution time.
+	auto rtc_exit_deadline = host_frame_pacer::time_point{};
+	if (core_cartridge_has_rtc)
+	{
+		const auto now = host_frame_pacer::clock::now();
+		const auto phase = core_rtc_frame_phase();
+		const auto projected = core_rtc_frame_anchor + phase;
+		// Distinguish frame-wakeup jitter from late execution of this
+		// partial frame. Preserve the existing checkpoint for the latter,
+		// and for genuine peer holds; do not repay outstanding clock debt.
+		const bool peer_waited = link_bgb_take_host_wait();
+		if (!peer_waited && now <= core_rtc_execution_anchor + phase &&
+			rtc_pacing_complete(projected))
+			rtc_exit_deadline = projected;
+		else
+			rtc_checkpoint();
+	}
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_host_frame_pacing(false);
 	link_bgb_close();
@@ -969,6 +1002,11 @@ void core_shutdown()
 	}
 	if (core_cartridge_has_rtc)
 	{
+		// Usually audio/link/SRAM teardown has already covered this small
+		// interval.  Do not publish a future timestamp to an immediate
+		// reload; waiting here runs no guest clocks and is not frame pacing.
+		if (rtc_exit_deadline > host_frame_pacer::clock::now())
+			host_wait::sleep_until(rtc_exit_deadline);
 		rtc_save();
 	}
 	cart_close(); // zeroes current_rom
@@ -993,6 +1031,9 @@ void core_on_frame()
 	// Time spent with a peer must not become debt in a different session.
 	const bool linked = link_bgb_connected;
 	const auto now = host_frame_pacer::clock::now();
+	// If this frame needs no sleep, its completed clocks already correspond
+	// to the current host instant.  A scheduled delivery below replaces it.
+	if (core_cartridge_has_rtc) core_rtc_frame_anchor = now - core_rtc_frame_phase();
 	if (linked_before_poll != core_previous_linked || linked != linked_before_poll)
 	{
 		core_frame_pacer.reset(now);
@@ -1027,7 +1068,13 @@ void core_on_frame()
 		if (target > now)
 		{
 			core_sleep_until(target);
-			if (core_cartridge_has_rtc) rtc_pacing_complete(target);
+			if (core_cartridge_has_rtc)
+			{
+				core_rtc_frame_anchor = target;
+				// The admitted clock window may straddle a nominal frame
+				// boundary.  Include its already-executed overshoot.
+				rtc_pacing_complete(target + core_rtc_frame_phase());
+			}
 		}
 	}
 	// Enforce the separate six-frame peer gate after the ordinary host
@@ -1037,7 +1084,7 @@ void core_on_frame()
 	// Audio observes local PCM production independently of this gate.
 	if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
 		link_bgb_pace_peer_at_frame();
-	link_bgb_take_host_wait();
+	const bool rtc_peer_waited = link_bgb_take_host_wait();
 	// A transport failure can also occur during packet service or a hold.
 	if (linked != link_bgb_connected)
 	{
@@ -1045,7 +1092,15 @@ void core_on_frame()
 		apu_host_finish_catchup();
 	}
 	core_previous_linked = link_bgb_connected;
-	core_frame_pacer.frame_released(host_frame_pacer::clock::now());
+	const auto release = host_frame_pacer::clock::now();
+	core_frame_pacer.frame_released(release);
+	if (core_cartridge_has_rtc)
+	{
+		core_rtc_execution_anchor = release - core_rtc_frame_phase();
+		// An actual peer hold has no guest clocks. Do not project later
+		// clocks from a delivery time preceding that hold.
+		if (rtc_peer_waited) core_rtc_frame_anchor = core_rtc_execution_anchor;
+	}
 }
 
 static GOODBOY_NOINLINE void core_account_frame_boundary()

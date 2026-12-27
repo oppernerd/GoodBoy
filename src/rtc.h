@@ -10,7 +10,8 @@ void rtc_advance_clocks(uint32_t clocks);
 void rtc_advance_clocks(uint32_t clocks, bool defer_stamp);
 void rtc_checkpoint();
 // Settle host time already represented by T-clocks during frame pacing.
-void rtc_pacing_complete(std::chrono::steady_clock::time_point deadline);
+// Returns false for a halted RTC (there is no running clock to timestamp).
+bool rtc_pacing_complete(std::chrono::steady_clock::time_point deadline);
 uint8_t rtc_read(uint8_t reg);
 void rtc_write(uint8_t reg, uint8_t value);
 void rtc_latch(uint8_t value);
