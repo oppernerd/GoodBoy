@@ -282,6 +282,6 @@ const cart_type_info cart_type_data[256] =
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0xFB
 	{ CART_TYPE::POCKET_CAMERA,	false,	false,	false,	false,	false,	"Pocket Camera" },		// 0xFC
 	{ CART_TYPE::BANDAI_TAMA5,	false,	false,	false,	false,	false,	"Bandai Tama5" },		// 0xFD
-	{ CART_TYPE::HUC3,		false,	false,	false,	false,	false,	"HuC3" },						// 0xFE
+	{ CART_TYPE::HUC3,		true,	true,	true,	false,	false,	"HuC3 + RAM + Timer + Battery" },						// 0xFE
 	{ CART_TYPE::HUC1,		true,	true,	false,	false,	false,	"HuC1 + RAM + Battery" },		// 0xFF
 };

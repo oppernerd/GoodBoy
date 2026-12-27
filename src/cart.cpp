@@ -8,6 +8,7 @@
 #include "mbc3.h"
 #include "mbc7.h"
 #include "huc1.h"
+#include "huc3.h"
 
 #include <iostream>
 #include <fstream>
@@ -90,7 +91,7 @@ bool cart_has_battery()
 	return t == 0x03 || t == 0x06 || t == 0x09 || t == 0x0D ||
 		t == 0x0F || t == 0x10 || t == 0x13 || t == 0x1B ||
 		t == 0x1E || t == 0x1C || t == 0x1D || t == 0x22 ||
-		t == 0xFF; // extend as you add more MBC types
+		t == 0xFE || t == 0xFF;
 }
 
 void cart_load_sram()
@@ -188,7 +189,7 @@ bool cart_has_rtc()
 
 	const uint8_t type = cartridge_header->cartridge_type;
 
-	return type == 0x0F || type == 0x10;
+	return type == 0x0F || type == 0x10 || type == 0xFE;
 }
 
 // --------------------------------------------------
@@ -436,7 +437,8 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 		(cartridge_rom_bank_count > 128 || cartridge_ram_bank_count > 4);
 
 	if (cart_info.type == CART_TYPE::MBC7) mbc7_reset(eram);
-	if (cart_info.type == CART_TYPE::HUC1) cartridge_ir_attach();
+	if (cart_info.type == CART_TYPE::HUC1 || cart_info.type == CART_TYPE::HUC3) cartridge_ir_attach();
+	if (cart_info.type == CART_TYPE::HUC3) huc3_reset();
 
 	// Detect MBC1M multicart ROM layout.
 	if (cart_info.type == CART_TYPE::MBC1 &&

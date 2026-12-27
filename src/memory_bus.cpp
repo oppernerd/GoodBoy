@@ -10,6 +10,7 @@
 #include "mbc5.h"
 #include "mbc7.h"
 #include "huc1.h"
+#include "huc3.h"
 #include "timer.h"
 #include "interrupts.h"
 #include "ppu.h"
@@ -152,7 +153,7 @@ static void memory_bus_refresh_rom_mapping()
 
     if (type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
         type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::MBC7 &&
-        type != CART_TYPE::HUC1)
+        type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3)
         return;
 
     const uint16_t num_banks = cart_get_rom_bank_count();
@@ -170,6 +171,8 @@ static void memory_bus_refresh_rom_mapping()
         upper = mbc7_rom_bank();
     else if (type == CART_TYPE::HUC1)
         upper = huc1_rom_bank;
+    else if (type == CART_TYPE::HUC3)
+        upper = huc3_rom_bank();
     rom_windows[0] = cartridge_data + 0x4000u * (lower % num_banks);
     rom_windows[1] = cartridge_data + 0x4000u * (upper % num_banks);
 }
@@ -256,8 +259,9 @@ struct eram_window_mapping
     uint32_t* write_counter = nullptr;
     uint16_t mask = 0x1FFF;
     uint16_t limit = 0;
+    uint16_t write_limit = 0;
     uint8_t force_high = 0;
-    // 0: memory/undriven, 08-0C: RTC, FE: HuC1 IR, FF: MBC7.
+    // 0: memory/undriven, 08-0C: RTC, FD: HuC3, FE: HuC1 IR, FF: MBC7.
     uint8_t device_register = 0;
 };
 static eram_window_mapping eram_window;
@@ -280,6 +284,13 @@ static void memory_bus_refresh_eram_mapping()
         return;
     }
 
+    if (type == CART_TYPE::HUC3 && huc3_mode() != 0 && huc3_mode() != 0x0A)
+    {
+        if (huc3_mode() >= 0x0B && huc3_mode() <= 0x0E)
+            eram_window.device_register = huc3_register_window;
+        return;
+    }
+
     // RTC selection precedes physical RAM size/availability. It can exist
     // even on cartridges with no external RAM. Never cache RTC data.
     if (mbc3_rtc_selected())
@@ -296,14 +307,14 @@ static void memory_bus_refresh_eram_mapping()
         {
             eram_window.base = eram;
             eram_window.mask = mbc2_ram_mask;
-            eram_window.limit = mbc2_ram_size;
+            eram_window.limit = eram_window.write_limit = mbc2_ram_size;
             eram_window.force_high = mbc2_force_high;
         }
         return;
     }
 
     const uint16_t ram_banks = cart_get_ram_bank_count();
-    if (!ram_banks || (type != CART_TYPE::NO_MBC && type != CART_TYPE::HUC1 && !ram_enabled))
+    if (!ram_banks || (type != CART_TYPE::NO_MBC && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && !ram_enabled))
         return;
 
     uint16_t bank = 0;
@@ -324,6 +335,9 @@ static void memory_bus_refresh_eram_mapping()
     case CART_TYPE::HUC1:
         bank = huc1_ram_bank % ram_banks;
         break;
+    case CART_TYPE::HUC3:
+        bank = huc3_ram_bank() % ram_banks;
+        break;
     default:
         return;
     }
@@ -343,6 +357,7 @@ static void memory_bus_refresh_eram_mapping()
     const uint16_t span = eram_window.mask + 1;
     eram_window.base = eram + offset;
     eram_window.limit = static_cast<uint16_t>(remaining < span ? remaining : span);
+    eram_window.write_limit = (type == CART_TYPE::HUC3 && huc3_mode() == 0) ? 0 : eram_window.limit;
 
     // Keep diagnostic write counts indexed by the selected register,
     // not the physical bank after mirroring/modulo.
@@ -463,6 +478,7 @@ uint8_t memory_bus_read(
         {
             if (eram_window.device_register == mbc7_register_window) return mbc7_read_register(addr);
             if (eram_window.device_register == huc1_ir_window) return huc1_read_ir();
+            if (eram_window.device_register == huc3_register_window) return huc3_read_register();
             return rtc_read(eram_window.device_register);
         }
 
@@ -576,6 +592,14 @@ void memory_bus_write(uint16_t addr,
         case CART_TYPE::HUC1:
             huc1_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
             break;
+        case CART_TYPE::HUC3:
+            switch (huc3_write_control(addr, value))
+            {
+            case huc3_mapping_change::rom: memory_bus_refresh_rom_mapping(); break;
+            case huc3_mapping_change::external: memory_bus_refresh_eram_mapping(); break;
+            default: break;
+            }
+            break;
         case CART_TYPE::MBC7:
             switch (mbc7_write_control(addr, value))
             {
@@ -601,13 +625,15 @@ void memory_bus_write(uint16_t addr,
                 mbc7_write_register(addr, value);
             else if (eram_window.device_register == huc1_ir_window)
                 huc1_write_ir(value);
+            else if (eram_window.device_register == huc3_register_window)
+                huc3_write_register(value);
             else
                 rtc_write(eram_window.device_register, value);
             return;
         }
 
         const uint16_t offset = addr & eram_window.mask;
-        if (offset < eram_window.limit)
+        if (offset < eram_window.write_limit)
         {
             if (eram_window.write_counter)
                 ++*eram_window.write_counter;

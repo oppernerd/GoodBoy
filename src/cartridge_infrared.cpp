@@ -29,6 +29,8 @@ namespace
     }
 }
 
+uint64_t cartridge_clock_master_ticks() { return master_time(); }
+
 void cartridge_ir_attach()
 {
     cartridge_ir_detach();

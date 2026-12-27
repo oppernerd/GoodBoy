@@ -6,6 +6,8 @@
 // All functions (including external light changes and callbacks) are
 // emulation-worker operations. Times use 8,388,608 Hz master periods.
 using cartridge_ir_output_callback = void (*)(bool light, uint64_t master_ticks);
+// Shared cartridge oscillator coordinate, including on physical DMG.
+uint64_t cartridge_clock_master_ticks();
 void cartridge_ir_attach();
 void cartridge_ir_detach();
 bool cartridge_ir_attached();
