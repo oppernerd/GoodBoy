@@ -1497,9 +1497,11 @@ Core completed guest dots (4,194,304 Hz)
 ```
 
 The scheduler passes each completed clock batch directly to the RTC;
-there is no frame cursor or elapsed-time calculation from a frame
-counter. The same 4,194,304 Hz divider serves both console families
-at either CPU speed.
+there is no RTC frame cursor or calculation of elapsed guest time from
+a frame counter. The same 4,194,304 Hz divider serves both console
+families at either CPU speed. The core's existing frame counter is
+consulted at persistence boundaries only to **label** an already
+advanced state with the correct host timestamp, not to advance it.
 MBC3 retains its halt/latch and invalid binary-counter behavior.
 For HuC3 the shared rollover logic produces minutes and 12-bit
 day carries. The MCU can submit a timestamp write; its own master
@@ -1509,10 +1511,27 @@ accumulates RTC clocks nor holds a duplicate live calendar.
 
 Runtime host-clock sampling records an anchor for persistence only.
 No wall-clock difference drives guest calendar advancement while
-running. Offline elapsed time is applied when a versioned RTC file
-is loaded. A backward wall adjustment cannot rewind the RTC. Only
-RTC code encodes/decodes RTC save fields; the mapper provides its
-own MCU state as data.
+running. Offline elapsed time is applied once when a versioned RTC
+file is loaded. A backward wall adjustment cannot rewind the RTC.
+Only RTC code encodes/decodes RTC save fields; the mapper provides
+its actual RTC register data, not a wall clock or a second calendar.
+
+The original clock record preserves two distinct fractional quantities:
+
+- The Q0.32 guest divider remainder at byte offset 23 represents the
+  fraction of a guest second not yet carried into the live calendar.
+- The nanosecond field at byte offset 27 is the fractional part of the
+  Unix wall timestamp, paired with the whole Unix seconds at offset 15.
+  It is not a second guest divider.
+
+On load, the complete saved wall timestamp is subtracted from the
+current wall timestamp. Whole elapsed seconds and the fractional
+elapsed interval are applied to the guest clock and its saved
+remainder, retaining the original Q0.32 arithmetic. The timestamp
+nanoseconds are not added independently as guest time. The
+[shutdown timestamp path](#rtc-shutdown-checkpoint-and-frame-pacing)
+ensures that this wall anchor describes the same completed guest
+clocks as the divider and calendar.
 Both variants write one GBR v3 format through one save function.
 The common 31-byte clock record contains live/latched clock data,
 the original latch-edge state, wall timestamp and fractional phase.
@@ -1523,7 +1542,14 @@ state are not serialized. The original GBR v2 timing offsets and
 units are preserved. One loader accepts only GBR headers (versions
 1, 2 and 3).
 The file is named by appending `.rtc` to the full ROM filename.
-Future changes must increment the version and preserve compatible readers.
+A missing file is an ordinary new-save case. An existing unreadable or
+malformed file is rejected with a reason; the RTC blocks saving over
+that file for the session unless a valid load subsequently succeeds.
+A new cartridge session validates its RTC file again. The loader
+validates the payload before committing it. A change to
+timestamp handling does not change the file layout or units and does not
+require a version bump. Future changes to the serialized format must
+increment the version and preserve compatible readers.
 
 ## 9. The host boundary: frame pacing, audio and serial networking
 
@@ -1549,6 +1575,105 @@ cadence, audio budget and permitted overspeed. The default cap is
 percentage points above 100. No burst credit accumulates during
 a stall. Link connect/disconnect establishes a new host epoch
 so an unrelated session's debt is not carried forward.
+
+### RTC shutdown checkpoint and frame pacing
+
+The RTC is an example of why **executed guest clocks and host delivery
+time must remain separate, but the persistence record must pair them
+correctly**. All cartridge clocks have already been passed into
+`rtc_advance_clocks(clocks, true)` before the core reaches a frame
+boundary. Host pacing is not part of RTC advancement.
+
+At a completed frame, `rtc_checkpoint()` commits a pending wall
+timestamp before host waits. If the pacer schedules a sleep,
+`rtc_pacing_complete()` replaces that timestamp with the scheduled
+delivery time, including any guest-dot overshoot already counted
+when the clock window crossed the nominal frame boundary. No
+additional guest clocks are delivered to the RTC. The actual host
+wake/release instant is also recorded, since a host sleep can return
+late without the guest having executed any additional dots.
+
+At startup, the core initializes and loads RTC state after device
+initialization and immediately before establishing the frame-pacer
+epoch. This applies the offline interval at the transition into guest
+execution, not at an earlier UI/cartridge selection stage.
+
+```text
+Guest execution of a completed frame         Next partial frame
+ |----------------- dots ------------------|----- p dots -----X quit
+             RTC ticks counted                     RTC dots counted
+
+Host delivery                    scheduled target D
+                                 |  actual release R
+                                 |  |                 X shutdown
+                                 |  |---- guest execution ----|
+
+Saved timestamp, when the projection is valid: D + p / 4,194,304 s
+```
+
+Here, `p` is the **already-completed** dot position relative to the
+nominal frame boundary, including any admitted-window overshoot.
+For clarity, the diagram is schematic rather than a timing waveform.
+
+A final wall-clock sample alone is insufficient. Guest clocks may be
+executed more quickly than their nominal period. For example, 12,000
+dots correspond to approximately 2.861 ms of guest time; if that
+window executes in 0.300 ms and GoodBoy exits before normal pacing
+settles its timestamp, saving the earlier execution-time sample
+would count about 2.56 ms again as offline time next time the
+cartridge is loaded. Repetition produces a directional clock drift,
+even though the divider itself is accurate.
+
+#### Timestamp anchors, not a second RTC clock
+
+The RTC-specific host bookkeeping is kept in the core solely for
+persistence:
+
+- `core_rtc_frame_anchor` is a host steady-clock coordinate for the
+  guest frame boundary. It uses the actual scheduled delivery target
+  after pacing, or the current host instant adjusted for the completed
+  dot position when there is no sleep.
+- `core_rtc_execution_anchor` describes actual frame release at the
+  same guest coordinate. Comparing against it separates ordinary
+  wake jitter from late execution of the next partial frame.
+- `core_rtc_frame_phase()` converts the existing `frame_clock_counter`
+  to nanoseconds by dividing by 4,194,304 Hz. This is an offset with
+  which to label the current state; it is never fed to the divider.
+  Native CGB double speed still uses LCD dots, not CPU T-clocks.
+
+When no peer wait invalidates the projection and the partial window
+has not genuinely run late relative to its release coordinate, the
+core commits `core_rtc_frame_anchor + core_rtc_frame_phase()` through
+the existing `rtc_pacing_complete()` callback. This maps the projected
+steady-clock instant to a Unix wall timestamp. A genuine host or
+peer delay retains the established checkpoint behavior; an actual
+peer hold at the frame boundary re-establishes the projection
+coordinate from release rather than projecting through the hold.
+Outstanding wall-clock debt is not repaid by adding guest RTC clocks.
+
+On orderly shutdown, the timestamp is settled **before** closing
+link/audio devices and saving SRAM. If the projected timestamp is
+still in the future after that cleanup, the host waits until it arrives
+before publishing the RTC file, with no guest ticks during the wait.
+This prevents an immediate reload from encountering a future-dated
+persistence anchor. A halted RTC does not accept a running-clock
+projection and does not require that wait. `rtc_save()` retains the
+settled timestamp; it does not reanchor the already-committed state
+after ordinary shutdown I/O.
+
+This correction preserves all runtime clock and rollover arithmetic,
+all frame targets, overspeed and audio-catch-up limits, the BGB
+transport and the existing GBR file layout. The reuse of the
+existing frame counter is strictly a timestamp projection; the
+persistence correction never alters how many clocks the RTC receives.
+
+The deterministic lifetime tests reduce a partial-frame timestamp
+error of up to 14.199 ms to below 2 ns. Real Linux restarts show
+small remaining host timing variation rather than the previous
+systematic overcount. Repeated Pokémon Gold restarts under Windows
+also maintained synchronization in manual use, with minor
+bidirectional variation. See [the RTC shutdown tests](TESTING.md#rtc-shutdown-checkpoint-and-frame-pacing)
+for the separate lifecycle, real-host and regression results.
 
 ### Audio delivery
 
@@ -1616,7 +1741,7 @@ particular:
   optimized paths.
 - Keep hardware-reference accuracy distinct from differential
   stability. The 27 December 2026 integrated replay retained all
-  26,522 recorded endpoints; that is evidence of no new differential
+  27,383 recorded endpoints; that is evidence of no new differential
   regressions across the selected matrix, not a claim of hardware
   perfection. See [TESTING.md](TESTING.md#latest-integrated-regression)
   for raw reference results and focused tests.

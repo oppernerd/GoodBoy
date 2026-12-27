@@ -721,98 +721,111 @@ be silently substituted for the original test suite.
 
 ## Latest integrated regression
 
-**27 December 2026 — HuC1/HuC3, cartridge infrared, HuC3 MCU/alarm
-support and the shared original-baseline RTC.** This includes the earlier
-MBC30/MBC7, SDL controller mappings, configurable motion axes and
-boolean bitwise-warning cleanup. The final integrated source was built
-in Linux Release mode using GCC, C++20 and SDL 3.4.0.
-The regression selection consists of 26,419 available ROM/model
-configurations plus 103 supplemental source-built AGE configurations.
+**27 December 2026 — Shared RTC persistence, rejection diagnostics and
+shutdown timestamp correction.** This includes the preceding HuC1/HuC3,
+cartridge infrared, HuC3 MCU/alarm, MBC30/MBC7, SDL controller/motion and
+configuration work. The final source built successfully in Linux Release
+mode using GCC, C++20 and SDL 3.4.0. The final shutdown correction also
+received a manual Windows verification with Pokémon Gold.
+
+The reconstructed regression selection contains **27,383 ROM/model
+configurations**. All were freshly executed on the final candidate and
+matched the immediately preceding recorded endpoints.
 
 | Operating mode | Configurations | Unchanged endpoints |
 | --- | ---: | ---: |
-| Physical DMG (0/A/B/C) | 3,697 | 3,697 |
-| CGB monochrome compatibility | 1,548 | 1,548 |
-| Native CGB (0/A/B/C/D/E) | 21,277 | 21,277 |
-| **Total** | **26,522** | **26,522** |
+| Physical DMG (0/A/B/C) | 3,675 | 3,675 |
+| CGB monochrome compatibility | 2,184 | 2,184 |
+| Native CGB (0/A/B/C/D/E) | 21,524 | 21,524 |
+| **Total** | **27,383** | **27,383** |
 
-The initial input/mapper integration and warning cleanup replayed this
-matrix; subsequent HuC1, HuC3, alarm and RTC integration revisions
-also replayed it against their preceding integrated baselines. The
-final RTC candidate freshly executed all 26,522 configurations and
-matched their recorded results exactly. The totals describe one
-regression selection, not the combined number of program launches.
-The shared RTC uses the original emulated-clock divider; the later
-persistence correction restores direct clock delivery; see [shared RTC validation](#shared-rtc-implementation-and-persistence)
-for its additional direct original-versus-candidate check.
+The earlier input/mapper, HuC1/HuC3, alarm and ownership work used a
+26,522-configuration selection (26,419 available ROM/model configurations
+plus 103 supplemental source-built AGE configurations). All its endpoints
+were retained. The final RTC replay uses a reconstructed selection with
+different per-suite and per-model counts; it is not the sum of those two
+matrices or a claim that additional hardware-reference tests now pass.
+
+See [shared RTC validation](#shared-rtc-implementation-and-persistence)
+for direct clock-ownership and file-format checks, and
+[RTC shutdown checkpoint and frame pacing](#rtc-shutdown-checkpoint-and-frame-pacing)
+for the separately exercised pacing, persistence and restart paths.
 
 ### Coverage by suite
 
 | Test suite | Configurations | Unchanged endpoints |
 | --- | ---: | ---: |
-| Gambatte hardware tests | 22,382 | 22,382 |
-| GBMicrotest (rebuilt from source) | 1,024 | 1,024 |
-| Mooneye standard | 819 | 819 |
-| Mooneye (wilbertpol) | 896 | 896 |
-| SameSuite | 473 | 473 |
-| Mealybug Tearoom | 280 | 280 |
-| Blargg | 208 | 208 |
-| AGE (collection v7) | 162 | 162 |
-| AGE (additional source-built cases) | 103 | 103 |
+| Gambatte hardware tests | 23,058 | 23,058 |
+| GBMicrotest (rebuilt from source) | 1,026 | 1,026 |
+| Mooneye standard | 789 | 789 |
+| Mooneye (wilbertpol) | 860 | 860 |
+| SameSuite | 462 | 462 |
+| Mealybug Tearoom | 274 | 274 |
+| Blargg | 304 | 304 |
+| AGE (collection v7) | 296 | 296 |
+| AGE (additional source-built cases) | 139 | 139 |
 | Scribbltests | 80 | 80 |
 | Little Things GB | 20 | 20 |
 | Turtle tests | 20 | 20 |
 | MBC3 Tester | 10 | 10 |
 | dmg-acid2 | 10 | 10 |
-| RTC3test | 7 | 7 |
-| Bully | 7 | 7 |
-| cgb-acid-hell | 7 | 7 |
-| Strikethrough | 7 | 7 |
-| cgb-acid2 | 7 | 7 |
-| **Total** | **26,522** | **26,522** |
+| RTC3test | 11 | 11 |
+| Bully | 6 | 6 |
+| cgb-acid-hell | 6 | 6 |
+| Strikethrough | 6 | 6 |
+| cgb-acid2 | 6 | 6 |
+| **Total** | **27,383** | **27,383** |
 
 Coverage by physical model (includes native and compatibility
 configurations where applicable):
 
 | Model | Configurations |
 | --- | ---: |
-| DMG-0 | 207 |
+| DMG-0 | 43 |
 | DMG-A | 44 |
-| DMG-B | 2,607 |
-| DMG-C | 839 |
-| CGB-0 | 3,775 |
-| CGB-A | 3,775 |
-| CGB-B | 3,810 |
-| CGB-C | 3,880 |
-| CGB-D | 3,775 |
-| CGB-E | 3,810 |
-| **Total** | **26,522** |
+| DMG-B | 2,742 |
+| DMG-C | 846 |
+| CGB-0 | 3,951 |
+| CGB-A | 3,951 |
+| CGB-B | 3,951 |
+| CGB-C | 3,953 |
+| CGB-D | 3,951 |
+| CGB-E | 3,951 |
+| **Total** | **27,383** |
 
-GBMicrotest was rebuilt from source rather than relying on stale or
-defective distributed binaries. The differential matrix used 512 distinct
-binaries from that rebuild on each of DMG-B and DMG-C. AGE was additionally
-built using RGBDS 1.0.1: of 50 rebuilt ROMs, 28 were byte-identical to
-collection v7 and 22 differed; the supplemental selection adds 103
-ROM/model configurations, including development-stage tests. Six CGB
-acid-hell configurations previously missing from the mapper-era replay
-are included again. The 36 earlier synthetic clock-domain cases were not
-part of this selection.
+GBMicrotest uses the source rebuild rather than stale or defective
+distributed binaries. The reconstructed selection exercises 513 files on
+both DMG-B and DMG-C (512 unique binaries; the duplicate adds two
+configurations). The earlier AGE rebuild used RGBDS 1.0.1: 28 of 50
+rebuilt ROMs were byte-identical to collection v7 and 22 differed.
+The current supplemental selection contains 139 ROM/model
+configurations. Six native CGB acid-hell configurations are included.
+The 36 earlier synthetic clock-domain cases are separate evidence and
+are not added to this matrix.
 
 ### Interpretation
 
 The headless harness ran the production guest core at fixed emulated
-clock limits (or a recorded terminal PC where applicable). Endpoint
+clock limits (or a recorded terminal PC where applicable), bypassing
+real-time host delivery and loading clean guest state. Endpoint
 fingerprints cover CPU/register and memory state, final/partial
 framebuffer, native PCM and clock state. Known hardware-reference
 mismatches and unscored/manual or incomplete tests are included as
 stability checks; matching an endpoint does not convert it to a
 hardware-reference pass. Not every configuration is eligible for the
-same hardware oracle. Consequently the 26,522/26,522 result is a
+same hardware oracle. Consequently the 27,383/27,383 result is a
 **zero-new-regression result**, not a hardware-accuracy percentage.
 The separately scored reference results below retain their original
-denominators and revision-specific caveats. Earlier 25,106- and
-36,845-comparison matrices used different selections and are not
+denominators and revision-specific caveats. Earlier 25,106-, 26,522-
+and 36,845-comparison matrices used different selections and are not
 additive with this one.
+
+The RTC lifecycle harness is a separate test: it runs the production
+guest clock path and frame pacer with controlled host clocks, execution
+cost and sleep behavior, and performs actual file save/reload operations.
+The Linux desktop tests use real host clocks and SDL dummy audio/video.
+Neither result alone proves hardware-reference accuracy, Windows host
+timer behavior or live BGB interoperability.
 
 ### Focused mapper and input verification
 
@@ -830,7 +843,11 @@ additive with this one.
 | HuC1 initial integration | 450,851 direct checks across 22 model/mode configurations; 20/20 guest configurations |
 | Latest HuC3 banking, MCU and RTC | 450,453 direct checks across 22 configurations plus persistence and mirrors; 20/20 guest configurations |
 | HuC3 alarms and cartridge speaker | 88,667 direct checks across 22 configurations plus repeats, deferred commands and offline alarms; 20/20 alarm guest configurations |
-| Shared RTC/legacy persistence/clock ownership | 347 direct checks |
+| Earlier shared RTC/legacy persistence/clock ownership | 347 direct checks |
+| Final RTC progression, persistence and rejection diagnostics | 14,174 direct assertions |
+| RTC shutdown/pacing and immediate restart | 53/53 paired lifecycle cases; 53/53 immediate reloads |
+| RTC shutdown during injected peer waits | 8/8 unchanged save and clock endpoints |
+| Actual Linux SDL RTC restart cycles | 48 clean exits across four configurations, interleaved before/after |
 | MBC3 original RTC vs. extended RTC | 20,000 deterministic mixed operations; identical digest |
 
 The three focused SDL harnesses also passed with AddressSanitizer and
@@ -1842,7 +1859,7 @@ The valid capacity is up to 256 ROM banks (4 MiB) and eight RAM banks
 
 The earlier mapper integration replay excluded 42 then-unavailable
 configurations (36 synthetic clock-domain and six CGB acid-hell cases).
-The latest 26,522-configuration replay includes acid-hell again; see
+The latest 27,383-configuration replay includes six native CGB acid-hell cases; see
 [latest integrated regression](#latest-integrated-regression).
 These are unchanged-result counts, not a claim that all configurations
 pass their hardware oracles. The published raw hardware-reference totals
@@ -1887,8 +1904,8 @@ No host wall-clock or per-cycle EEPROM tick is used.
 | Integration-time timing regressions | 25,106/25,106 available configurations match the previous revision, including 293 freshly replayed pre-change endpoints. No new differential failures. |
 
 That integration-time differential regression covered 3,542 DMG,
-675 CGB compatibility and 20,889 native CGB configurations. The later
-integrated replay preserved all 26,522 endpoints, and the warning
+675 CGB compatibility and 20,889 native CGB configurations. The earlier
+26,522-configuration integrated replay preserved all endpoints, and the warning
 cleanup added a focused EEPROM recheck (28,534 assertions across 22
 model/mode configurations) and 20 separate guest latch diagnostics.
 See [latest integrated regression](#latest-integrated-regression).
@@ -1943,7 +1960,7 @@ measurement. The game harness removes only real-time frame pacing and uses
 the actual motion sampling and worker input code; a separate desktop smoke
 test exercises the unmodified host pacing path. The differential regression
 ran the production scheduler and frame input code with host pacing
-disabled. The later integrated run includes 26,522 unchanged endpoints
+disabled. The earlier integrated run included 26,522 unchanged endpoints
 and additional SDL mapping, motion-axis and actual MBC7-register checks
 (79/79, 125/125 and 178/178), with 40,000 randomized virtual-controller
 frames. See [latest integrated regression](#latest-integrated-regression)
@@ -2118,8 +2135,9 @@ artwork are not bundled.
 
 ### Shared RTC implementation and persistence
 
-The RTC uses the original pre-HuC3 divider, checkpoint, pacing
-anchor and offline Q0.32 fractional arithmetic. The core supplies the
+The RTC uses the original pre-HuC3 divider and offline Q0.32 fractional
+arithmetic. Checkpoint and pacing timestamp handling also accounts for
+a partial guest frame at shutdown. The core supplies the
 completed 4,194,304 Hz cartridge clocks directly to
 `rtc_advance_clocks(clocks, true)`; there is no RTC frame cursor.
 Normal and double-speed CGB both advance this domain by LCD dots.
@@ -2141,8 +2159,11 @@ offline intervals for each RTC variant (125 exact seconds),
 1,000 irregular nanosecond intervals for each compared against the
 original fractional arithmetic, guest clock-only progression, pacing
 anchors, backwards wall adjustments, halt, rollover, MCU timestamp
-writes, migration and malformed-file rejection. The whole hardware
-matrix has not been rerun for this correction.
+writes, migration and malformed-file rejection. The subsequent
+rejection-diagnostics and shutdown correction passed **14,174 targeted
+assertions**. The complete reconstructed 27,383-configuration guest
+matrix was rerun on the final revision; all endpoints are unchanged.
+Host shutdown and restart receive the separate tests below.
 
 | GoodBoy RTC format | Size | Compatibility |
 | --- | ---: | --- |
@@ -2150,11 +2171,19 @@ matrix has not been rerun for this correction.
 | MBC3/MBC30 GBR v2 | 31 bytes | Read; upgraded to v3 on save |
 | Shared GBR v3 | 31-byte clock record plus actual RTC register bytes (HuC3: 116 additional bytes) | One reader/writer; unchanged clock-field offsets, no mapper ID or separate header |
 
-The current format preserves the original unsigned Q0.32
-fractional-second fields and Unix seconds/nanoseconds anchor.
-The offline calculation is shared and unchanged. Only GBR headers
-are accepted; other file signatures are rejected without modifying
-RTC state. Calendar values are owned by the RTC, not duplicated in MCU RAM.
+The current format preserves two different fractional values from the
+original clock record: the unsigned Q0.32 guest divider remainder at
+byte offset 23, and the nanosecond part of the Unix timestamp at byte
+offset 27. The wall timestamp is subtracted from the current wall time;
+only the resulting elapsed interval is added to the guest divider
+remainder. The fraction in the timestamp is therefore not a second
+guest phase. The offline calculation is shared and unchanged.
+
+Only GBR headers are accepted. A missing file is a normal new-save
+case. An existing unreadable or malformed file is rejected with a
+diagnostic explaining the reason, without committing invalid RTC state;
+subsequent saving is blocked rather than overwriting the rejected file.
+Calendar values are owned by the RTC, not duplicated in MCU RAM.
 HuC3 stores its canonical live/latched calendar in the common clock
 payload and actual RTC alarm registers as packed nibbles following it.
 The cartridge header determines how many RTC registers exist, so no
@@ -2165,8 +2194,107 @@ internal to the clock controller, separate from external SRAM. The
 raw SRAM/EEPROM file and cartridge save path remain unchanged.
 
 The RTC filename appends `.rtc` to the complete ROM filename
-(`romname.gb.rtc` or `romname.gbc.rtc`). Only the full filename is consulted, both when loading and saving.
-This format is GoodBoy-specific.
+(`romname.gb.rtc` or `romname.gbc.rtc`). Only the full filename is
+consulted, both when loading and saving. This format is GoodBoy-specific.
+The shutdown timestamp correction does not change the format or require
+conversion of valid existing saves.
+
+#### RTC shutdown checkpoint and frame pacing
+
+The original issue was not double-counting the two saved fractions.
+The worker executes guest clocks before releasing their frame to the
+host. At a normal paced frame boundary, `rtc_checkpoint()` samples
+the clock and `rtc_pacing_complete()` subsequently associates the
+already-executed state with the scheduled delivery timestamp. If the
+worker exits partway through the next frame, an ordinary final
+checkpoint can assign an earlier wall time to a state whose guest
+clocks are already ahead. The difference is then added again as
+offline elapsed time on the next load.
+
+The corrected persistence path derives the shutdown timestamp from
+the last frame-delivery anchor plus the completed partial-frame dots
+at 4,194,304 Hz. Actual frame release is recorded separately from the
+scheduled timestamp to distinguish wakeup jitter from genuinely late
+execution. If execution is late or a peer wait invalidates the
+projection, the established checkpoint behavior is retained. The
+existing frame counter is used only to label the already-completed
+guest state; neither a second RTC cursor nor wall-based runtime
+advancement is introduced. If necessary, shutdown waits until the
+projected time before writing the file, with no guest clocks running;
+a halted RTC does not require that wait.
+
+See [the architecture description](ARCHITECTURE.md#rtc-shutdown-checkpoint-and-frame-pacing)
+for the exact host/guest boundary and ownership rules.
+
+##### Controlled lifetime tests
+
+The final candidate passed 53 paired shutdown scenarios and 53
+immediate reloads with the production guest core and frame pacer.
+The host steady clock, wall clock, execution cost and sleep overshoot
+were controlled for these tests. The scenarios cover MBC3 and HuC3
+on DMG and native CGB double speed (including speed-switch hold),
+as well as MBC3 in CGB compatibility mode. Before/after runs retained
+the same guest RTC registers, divider phase, completed clocks and
+pacer targets. No corrected save had a timestamp in the future when
+shutdown returned.
+
+| Scenario | Prior maximum absolute offset | Corrected maximum absolute offset |
+| --- | ---: | ---: |
+| Exit before first completed frame | 2.840 ms | <2 ns |
+| Partial frame after three frames | 2.623 ms | <2 ns |
+| Late in a partial frame | 14.199 ms | <2 ns |
+| Exit during frame pacing | 1.748 µs | <2 ns |
+| Small partial frame after sleep overshoot | 0.391 ms | <2 ns |
+| Larger partial frame after sleep overshoot | 1.786 ms | <2 ns |
+| Deliberately slow host | 35.981 ms lag | 35.981 ms lag |
+| Injected 500 ms final-frame stall | 497.377 ms lag | 497.377 ms lag |
+| Stall followed by recovery | 4.996 ms | 5.926 ms |
+| Halted RTC or no guest clocks | 0 | 0 |
+
+The normal controlled cases have a worst absolute timestamp error of
+1.776 ns; the worst immediate-reload quantization error is 19.112 ns.
+The largest measured additional **host-only** shutdown wait is
+14.199 ms, less than one nominal frame. The stall-then-recovery case retains the outstanding delivery-time
+debt (its absolute offset increases slightly) rather than converting
+it into guest clock advancement. Eight injected peer-wait cases preserve the prior
+save bytes, guest clocks and pacing endpoints; they are synthetic
+wait-signal tests, not live BGB sessions.
+
+A separate real-wall-clock-only persistence test performed 100
+save/reload cycles for each RTC implementation with no guest clock
+advancement. Accumulated error was −0.070610 µs for MBC3 and
++0.543900 µs for HuC3, consistent with the preserved fractional
+arithmetic rather than a duplicated timestamp fraction.
+
+##### Real desktop restarts
+
+The Linux Release SDL application was exercised with no-write RTC
+diagnostic ROMs, dummy audio/video devices and real host clocks and
+waits. The 48 clean process exits are interleaved before/after
+measurements: six launches for each revision and configuration.
+The offset is the change in guest clock (including its saved
+fraction) relative to the persisted wall timestamp; positive means
+the guest has gained time.
+
+| Configuration | Prior accumulated offset | Corrected accumulated offset |
+| --- | ---: | ---: |
+| DMG MBC3 | +8.326 ms | −0.665 ms |
+| Native CGB double-speed MBC3 | +23.926 ms | −0.836 ms |
+| DMG HuC3 | −2.648 ms | −2.213 ms |
+| Native CGB double-speed HuC3 | −1.041 ms | −0.879 ms |
+
+The measurements do not show zero host timing error. They demonstrate
+removal of the systematic partial-frame overcounting, while small
+sampling and scheduling differences remain.
+
+**Windows manual verification:** Pokémon Gold was tested by a
+developer across repeated restarts of the corrected build. Its RTC
+continued to track system time. Minor forward and backward deviations
+were observed without noticeable cumulative drift. This is a practical
+game/save verification, not a measured Windows timer-accuracy
+benchmark; the contribution of individual host-timing sources was not
+isolated. The final automated matrix and lifecycle measurements were
+performed on Linux.
 
 ### RTC and cartridge persistence
 
@@ -2185,9 +2313,16 @@ For the current emulated-clock implementation, additionally:
   of the guest CPU's DIV reset.
 - Compare a paced run to a host stopwatch; log the initial offset, elapsed
   duration, final offset, and actual emulated clock count if available.
-- Repeat short clean shutdown/restart cycles, including different fractional
-  second phases. Check that offline time is included once and that restarting
+- Repeat short clean shutdown/restart cycles, including quits during a
+  partial frame and during frame delivery, and different fractional second
+  phases. Check that offline time is included once and that restarting
   does not cause cumulative drift. Include a longer offline interval.
+- Compare the saved live/latched state, Q0.32 remainder and Unix timestamp.
+  Check that an orderly shutdown does not publish an anchor in the
+  future, that genuine host stalls retain the originally executed guest
+  clock count, and that halted RTCs do not incur a projected-delivery wait.
+  When instrumenting this path, retain the actual frame-pacer targets
+  and distinguish scheduled delivery from actual host wakeup.
 - Check both MBC3/MBC30 GBR v1 (23 bytes) and v2 (31 bytes) `.rtc` files,
   upgrading each to the shared GBR v3 on a subsequent
   save. Check the same GBR v3 format for HuC3, and verify that
@@ -2196,8 +2331,11 @@ For the current emulated-clock implementation, additionally:
   second/minute-boundary crossing, the MBC3 halted-clock case, and
   HuC3 alarm effects across a reload.
 - Test missing, truncated, invalid and future-dated RTC files on disposable
-  data. Verify validation before live-state mutation; a backward host
-  adjustment must not rewind the cartridge clock.
+  data. A genuinely missing file should be created on save. An existing
+  rejected file must remain byte-identical across shutdown, with the
+  rejection reason and blocked save reported. Verify validation before
+  live-state mutation; a backward host adjustment must not rewind the
+  cartridge clock.
 - Verify battery save/reload and mapper bank boundaries independently of
   RTC timing. Include mismatched ROM size headers, and verify that the
   actual file length and warning behavior are correct.
