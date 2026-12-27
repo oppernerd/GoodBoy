@@ -638,6 +638,64 @@ loop at `0x3772`. Confirm the terminal write (success value `0x55` at
 VRAM `0x8000`) rather than waiting for an HRAM flag it does not write.
 Use the generated symbols if the source or linker layout changes.
 
+### Wilbertpol v7 LY/LYC applicability (27 December 2026)
+
+The supplied v7 Wilbertpol binaries have six generic `-C` names for
+which the published [BDM emulator test results](https://mattcurrie.com/bdm-demo/test-results)
+use the more specific `-cgbDE` names. At the `0xED` completion marker
+(PC `485D`), the v7 ROMs' own expected values in WRAM at `C009..C010`
+are identical to all 48 corresponding register values reported by
+BDM's CGB-E runs. These are BDM **emulator** results, not physical
+hardware measurements. The original source rename and hardware
+applicability have not been independently verified.
+
+| v7 ROM (suffix `-C.gb`) | Expected F A C B E D L H | GoodBoy CGB-C / Gambatte generic CGB | GoodBoy D/E |
+| --- | --- | --- | --- |
+| `ly00_mode1_2` | `10 98 81 99 81 00 82 00` | `10 98 81 99 80 00 82 00` | Pass |
+| `ly_lyc` | `20 01 C6 C0 E2 E0 C2 C4` | `20 01 C6 C0 E2 E0 C2 C0` | Pass |
+| `ly_lyc_0` | `00 99 13 15 C6 55 C2 44` | `00 00 13 15 C6 54 C2 40` | Pass |
+| `ly_lyc_144` | `00 8F C5 C0 E3 E0 C1 C5` | `00 8F C5 C0 E3 E0 C1 C1` | Pass |
+| `ly_lyc_153` | `90 98 C5 C1 E3 E1 C1 C5` | `90 98 C5 C1 E3 E1 C1 C1` | Pass |
+| `ly_new_frame` | `10 98 81 99 81 99 81 00` | `10 98 81 99 81 00 81 00` | Pass |
+
+A fresh 78-run comparison on the current OAM-DMA-corrected tree
+covers GoodBoy's six CGB revisions, SameBoy 1.0.5's A through E with
+the supplied boot ROMs, and Gambatte Speedrun's generic CGB with the
+standard and E boot firmware. All six binaries use compatibility
+mode. GoodBoy and SameBoy each pass all 12 D/E configurations (96/96
+expected bytes); GoodBoy's six CGB-C readbacks match Gambatte exactly.
+SameBoy passes `ly00_mode1_2` on A/B/C but fails the other five; it
+also differs from the Gambatte/GoodBoy early-revision `ly_lyc_0`
+readback by one byte. Gambatte's E boot firmware does not select a
+distinct E silicon model. No CGB-0 firmware was available for
+independently booted reference comparisons.
+
+The evidence supports a provisional D/E applicability adjustment
+for these exact binaries, rather than modifying the core for the
+CGB-C failures. Preserve the original raw verdicts (six failures)
+and the older historical source-pinned audit. In a separate
+D/E-targeted v7 audit, replace those six CGB-C configurations with
+the twelve CGB-D/E configurations. Pin the applicability override
+to the six supplied ROM SHA-256 values rather than changing the
+interpretation of every `-C` suffix. Leave the unrelated three
+LY/LYC write tests and all expected values unchanged. For any external test runner, keep the original selection
+as the default and report the D/E selection separately.
+
+No production source code was modified for this investigation.
+The CGB-C versus D/E distinction introduced in the previously
+validated STAT timing correction is deliberately retained.
+
+| v7 core selection | Pass | Fail | Guest timeout | Image difference | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original raw selection (Strikethrough-final) | 1302 | 6 | 95 | 1 | 1404 |
+| Separate D/E-targeted replay | 1314 | 0 | 95 | 1 | 1410 |
+
+All 1398 shared rows of the complete replay are byte-identical as
+CSV records (including verdict, endpoint, fingerprint, ROM and
+reference hashes). Only the six removed and twelve added rows differ.
+The remaining timeouts and CGB-D Acid Hell image discrepancy are
+unchanged; this is not a claim that the entire suite is passing.
+
 ### PPU image comparisons
 
 Compare raw DMG shade indices or normalized grayscale pixels, not the
