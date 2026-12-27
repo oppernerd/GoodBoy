@@ -107,6 +107,7 @@ void apu_shutdown();
 unsigned apu_host_catchup_budget_ms(bool substantial);
 void apu_host_finish_catchup();
 void apu_host_set_paused(bool paused);
+void apu_host_set_volume(int volume, bool muted);
 // Host playback only; guest APU clocks and generated PCM are unchanged.
 
 void apu_on_frame_end();

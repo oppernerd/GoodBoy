@@ -14,9 +14,11 @@
 
 #include "emulator_core.h"
 #include "frontend_session.h"
+#include "frontend_chrome.h"
 #include "frontend_settings_ui.h"
 #include "options.h"
 #include "ppu.h"
+#include "apu.h"
 #include "host_path.h"
 
 namespace
@@ -28,7 +30,11 @@ namespace
 	frontend_status latest;
 	uint64_t presented_generation = UINT64_MAX;
 	bool lcd_ready = false, previous_paused = false, keyboard_captured = false;
-	frontend_preferences::window_settings window_settings, saved_window;
+	frontend_preferences::window_settings window_settings, saved_window, fullscreen_entry_window;
+	frontend_preferences::output_settings output_settings, saved_output;
+	bool redraw_lcd = false;
+	bool auto_hide_bars = false, saved_auto_hide_bars = false;
+	frontend_chrome chrome;
 	frontend_preferences::input_settings configured_input;
 	frontend_settings_ui settings_ui;
 	std::vector<std::string> recent_roms;
@@ -127,7 +133,7 @@ namespace
 
 	int window_chrome()
 	{
-		return int(2 * ImGui::GetFrameHeight() + 8);
+		return int(std::ceil(2 * ImGui::GetFrameHeight() + 4));
 	}
 
 	void read_window_size()
@@ -136,19 +142,92 @@ namespace
 		auto* window = gfx_render_ctx->window;
 		// Record normal size, not zero/minimized or temporary fullscreen
 		// dimensions. Manual resizing preserves the last chosen preset.
-		if (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))
+		const auto flags = SDL_GetWindowFlags(window);
+		const bool fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
+		if (fullscreen != window_settings.fullscreen)
+		{
+			// Also handle a window-manager initiated mode change.
+			if (fullscreen) fullscreen_entry_window = window_settings;
+			window_settings.fullscreen = fullscreen;
 			return;
+		}
+		if (fullscreen || (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED))) return;
 		auto next = window_settings;
 		if (SDL_GetWindowSize(window, &next.width, &next.height) && frontend_preferences::valid_window(next))
 			window_settings = next;
 	}
 
+	// Only the remembered windowed dimensions change when a preset is
+	// chosen in fullscreen. SDL's desktop fullscreen uses the display's
+	// current mode, never an exclusive resolution change.
+	bool apply_window_mode(const frontend_preferences::window_settings& next)
+	{
+		auto* window = gfx_render_ctx->window;
+		bool fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+		const bool was_fullscreen = fullscreen;
+		if (fullscreen && !next.fullscreen)
+		{
+			if (!SDL_SetWindowFullscreen(window, false) || !SDL_SyncWindow(window) ||
+				(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN)) return false;
+			fullscreen = false;
+		}
+		if (!fullscreen)
+		{
+			// Preserve a maximized state on a mode-only toggle. If the
+			// user selected different normal dimensions, restore first.
+			const auto& prior = was_fullscreen ? fullscreen_entry_window : window_settings;
+			const bool size_changed = next.width != prior.width || next.height != prior.height;
+			if ((SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) && size_changed)
+				if (!SDL_RestoreWindow(window) || !SDL_SyncWindow(window)) return false;
+			if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED))
+			{
+				int width = 0, height = 0;
+				if (!SDL_GetWindowSize(window, &width, &height)) return false;
+				if (width != next.width || height != next.height)
+				{
+					if (!SDL_SetWindowSize(window, next.width, next.height) || !SDL_SyncWindow(window))
+						return false;
+				}
+			}
+			if (next.fullscreen)
+			{
+				if (!SDL_SetWindowFullscreen(window, true) || !SDL_SyncWindow(window) ||
+					!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN)) return false;
+				fullscreen_entry_window = next;
+			}
+		}
+		return true;
+	}
+
 	bool resize_window(const frontend_preferences::window_settings& next)
 	{
 		if (!frontend_preferences::valid_window(next)) return false;
-		if (!SDL_SetWindowSize(gfx_render_ctx->window, next.width, next.height)) return false;
+		const auto previous = window_settings;
+		if (!apply_window_mode(next))
+		{
+			// A transition may have partially succeeded; restore the
+			// previous mode and desired window size where possible.
+			apply_window_mode(previous);
+			return false;
+		}
 		window_settings = next;
 		return true;
+	}
+
+	void toggle_fullscreen()
+	{
+		read_window_size();
+		auto next = window_settings;
+		next.fullscreen = !next.fullscreen;
+		if (!resize_window(next)) ui_error = "Could not change fullscreen mode.";
+	}
+
+	void apply_output(const frontend_preferences::output_settings& next)
+	{
+		if (next.palette != output_settings.palette) redraw_lcd = true;
+		ppu_host_set_dmg_palette(next.palette);
+		apu_host_set_volume(next.volume, next.muted);
+		output_settings = next;
 	}
 
 	bool persist(const frontend_preferences::changes& change, std::string& error)
@@ -156,6 +235,8 @@ namespace
 		frontend_preferences::settings saved;
 		if (!frontend_preferences::save(config_path, change, saved, error)) return false;
 		if (change.window) saved_window = saved.window;
+		if (change.output) saved_output = saved.output;
+		if (change.auto_hide_bars.has_value()) saved_auto_hide_bars = saved.auto_hide_bars;
 		// Only replace our list when it was updated, incorporating recent
 		// entries another instance may have written since startup.
 		if (change.clear_recent || change.recent_rom) recent_roms = std::move(saved.recent);
@@ -186,12 +267,15 @@ namespace
 		frontend_preferences::changes change;
 		change.recent_rom = path;
 		if (window_settings != saved_window) change.window = window_settings;
+		if (output_settings != saved_output) change.output = output_settings;
+		if (auto_hide_bars != saved_auto_hide_bars) change.auto_hide_bars = auto_hide_bars;
 		std::string error;
 		if (!persist(change, error)) ui_error = std::move(error);
 	}
 
 	std::string apply_settings(const frontend_preferences::window_settings& window,
-		const frontend_preferences::input_settings& input)
+		const frontend_preferences::input_settings& input,
+		const frontend_preferences::output_settings& output, bool hide_bars)
 	{
 		if (!frontend_preferences::valid_window(window))
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
@@ -210,13 +294,17 @@ namespace
 		// An explicit Save creates the unified file even with the default
 		// display settings; legacy bindings are migrated before writing.
 		change.window = window;
+		if (output != saved_output) change.output = output;
+		if (hide_bars != saved_auto_hide_bars) change.auto_hide_bars = hide_bars;
 		const auto previous_window = window_settings;
-		if (window != previous_window && !resize_window(window)) return "Could not resize the window.";
+		if (window != previous_window && !resize_window(window)) return "Could not change the window size or mode.";
 		if (!persist(change, error))
 		{
 			if (window != previous_window) resize_window(previous_window);
 			return error;
 		}
+		apply_output(output);
+		auto_hide_bars = hide_bars;
 		configured_input = input;
 		if (keyboard_changed || pad_changed) ui_error = "Controls saved. Restart GoodBoy to use them.";
 		return {};
@@ -309,14 +397,42 @@ namespace
 		}
 		if (ImGui::BeginMenu("View"))
 		{
+			if (ImGui::MenuItem("Fullscreen", "F11", window_settings.fullscreen, !dialog_open))
+				toggle_fullscreen();
+			if (ImGui::MenuItem("Auto-hide menu and status bars", nullptr, auto_hide_bars))
+				auto_hide_bars = !auto_hide_bars;
+			ImGui::Separator();
 			for (int scale = 2; scale <= 6; ++scale)
 			{
-				char label[20];
-				std::snprintf(label, sizeof(label), "%dx LCD size", scale);
+				char label[24];
+				std::snprintf(label, sizeof(label), "%dx window preset", scale);
 				if (ImGui::MenuItem(label, nullptr, window_settings.scale == scale))
-					if (!resize_window(frontend_preferences::scaled_window(scale, window_chrome())))
-						ui_error = "Could not resize the window.";
+				{
+					auto next = frontend_preferences::scaled_window(scale, window_chrome());
+					next.fullscreen = window_settings.fullscreen;
+					if (!resize_window(next)) ui_error = "Could not resize the window.";
+				}
 			}
+			if (ImGui::BeginMenu("DMG palette"))
+			{
+				for (const auto& palette : host_display::palettes)
+					if (ImGui::MenuItem(palette.name, nullptr, output_settings.palette == palette.id))
+					{
+						auto next = output_settings;
+						next.palette = palette.id;
+						apply_output(next);
+					}
+				ImGui::EndMenu();
+			}
+			ImGui::EndMenu();
+		}
+		if (ImGui::BeginMenu("Audio"))
+		{
+			auto next = output_settings;
+			ImGui::SetNextItemWidth(150);
+			ImGui::SliderInt("Volume", &next.volume, 0, 100, "%d%%");
+			if (ImGui::MenuItem("Mute", nullptr, next.muted)) next.muted = !next.muted;
+			if (next != output_settings) apply_output(next);
 			ImGui::EndMenu();
 		}
 		if (ImGui::BeginMenu("Settings", free))
@@ -325,7 +441,7 @@ namespace
 			{
 				read_window_size();
 				core_frontend_input_release();
-				settings_ui.open(window_settings, configured_input);
+				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars);
 			}
 			ImGui::EndMenu();
 		}
@@ -376,21 +492,44 @@ namespace
 		}
 	}
 
-	void draw_lcd_and_status()
+	// Modal dialogs and inactive cartridges always expose both bars.
+	bool keep_chrome_visible()
+	{
+		return !latest.loaded || latest.paused || latest.busy ||
+			dialog_open || settings_ui.active() || request_endpoint || !ui_error.empty() ||
+			ImGui::IsPopupOpen("BGB link");
+	}
+
+	frontend_chrome::visibility chrome_visibility()
+	{
+		const auto* viewport = ImGui::GetMainViewport();
+		const auto mouse = ImGui::GetIO().MousePos;
+		const float menu_height = ImGui::GetFrameHeight();
+		// Include nested menu popups, even when the pointer leaves the top
+		// edge. Skipping BeginMainMenuBar while a submenu is open would
+		// otherwise discard its interaction state.
+		const bool menu_open = ImGui::IsPopupOpen(nullptr,
+			ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+		return chrome.update(ImGui::GetTime(), auto_hide_bars, keep_chrome_visible(), menu_open,
+			mouse.x - viewport->Pos.x, mouse.y - viewport->Pos.y,
+			viewport->Size.x, viewport->Size.y, menu_height, menu_height + 4.0f);
+	}
+
+	void draw_lcd_and_status(bool status_visible)
 	{
 		const ImGuiViewport* viewport = ImGui::GetMainViewport();
 		const float bar = ImGui::GetFrameHeight() + 4.0f;
 		const float top = viewport->Pos.y + ImGui::GetFrameHeight();
 		const float bottom = viewport->Pos.y + viewport->Size.y - bar;
-		const float avail_h = (std::max)(1.0f, bottom-top);
-		const float fit = (std::min)(viewport->Size.x/LCD_PIXELS_WIDTH, avail_h/LCD_PIXELS_HEIGHT);
-		const float scale = fit >= 1.0f ? std::floor(fit) : fit;
-		const ImVec2 size(LCD_PIXELS_WIDTH*scale, LCD_PIXELS_HEIGHT*scale);
-		const ImVec2 pos(std::floor(viewport->Pos.x + (viewport->Size.x-size.x)*0.5f),
-			std::floor(top + (avail_h-size.y)*0.5f));
-		if (latest.loaded && lcd_ready)
+		const float avail_h = (std::max)(0.0f, bottom-top);
+		const auto dpi = ImGui::GetIO().DisplayFramebufferScale;
+		const bool overlay = frontend_chrome::overlay(auto_hide_bars, latest.loaded);
+		const auto rect = host_display::fit_lcd(viewport->Size.x, viewport->Size.y,
+			overlay ? 0.f : ImGui::GetFrameHeight(), overlay ? 0.f : bar, dpi.x, dpi.y);
+		const ImVec2 pos(viewport->Pos.x + rect.x, viewport->Pos.y + rect.y);
+		if (latest.loaded && lcd_ready && rect.width > 0 && rect.height > 0)
 			ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)(intptr_t)gfx_render_ctx->texture,
-				pos, ImVec2(pos.x+size.x, pos.y+size.y));
+				pos, ImVec2(pos.x+rect.width, pos.y+rect.height));
 		else if (!latest.loaded)
 		{
 			ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x*0.5f, top+avail_h*0.5f),
@@ -406,6 +545,8 @@ namespace
 			ImGui::EndDisabled();
 			ImGui::End();
 		}
+
+		if (!status_visible) return;
 
 		// Status bar is a host snapshot, not an unsynchronized guest read.
 		ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x, bottom));
@@ -491,14 +632,22 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	{
 		const auto settings = frontend_preferences::read(config);
 		window_settings = settings.window;
+		output_settings = settings.output;
+		auto_hide_bars = settings.auto_hide_bars;
 		recent_roms = settings.recent;
 	}
 	saved_window = window_settings;
+	saved_output = output_settings;
+	saved_auto_hide_bars = auto_hide_bars;
+	apply_output(output_settings);
 	configured_input = core_get_input_settings();
 	SDL_SetWindowResizable(gfx_render_ctx->window, true);
 	SDL_SetWindowMinimumSize(gfx_render_ctx->window, frontend_preferences::min_width, frontend_preferences::min_height);
-	if (!resize_window(window_settings))
-		std::fprintf(stderr, "[Config] Could not restore window size: %s\n", SDL_GetError());
+	// Set the normal window dimensions before restoring fullscreen.
+	const auto restored_window = window_settings;
+	window_settings.fullscreen = false;
+	if (!resize_window(restored_window))
+		std::fprintf(stderr, "[Config] Could not restore window size or mode: %s\n", SDL_GetError());
 	if (!init_imgui())
 	{
 		std::fprintf(stderr, "Could not initialize Dear ImGui: %s\n", SDL_GetError());
@@ -547,19 +696,23 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	}
 	check_dialog();
 	read_window_size();
-	lcd_ready |= core_frontend_present(new_generation);
+	const bool updated = core_frontend_present(new_generation || redraw_lcd);
+	lcd_ready |= updated;
+	if (updated) redraw_lcd = false;
 
 	ImGui_ImplSDLRenderer3_NewFrame();
 	ImGui_ImplSDL3_NewFrame();
 	ImGui::NewFrame();
-	menu();
-	draw_lcd_and_status();
+	const auto visible = chrome_visibility();
+	if (visible.menu) menu();
+	// A menu action can open a modal during this very frame.
+	draw_lcd_and_status(visible.status || !auto_hide_bars || keep_chrome_visible());
 	dialogs();
 	ImGui::Render();
 	SDL_Renderer* renderer = gfx_render_ctx->renderer;
 	const ImGuiIO& io = ImGui::GetIO();
 	SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
-	SDL_SetRenderDrawColor(renderer, 19, 21, 25, 255);
+	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
 	SDL_RenderClear(renderer);
 	ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
 	SDL_RenderPresent(renderer);
@@ -590,8 +743,15 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST)
 		core_frontend_input_release();
 
-	if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat && !dialog_open && !settings_ui.active() &&
-		!(ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput))
+	const bool shortcuts = !dialog_open && !settings_ui.active() &&
+		!(ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput);
+	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F11 && shortcuts)
+	{
+		// Never toggle repeatedly or forward an auto-repeat to the guest.
+		if (!event->key.repeat) toggle_fullscreen();
+		return SDL_APP_CONTINUE;
+	}
+	if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat && shortcuts)
 	{
 		if (event->key.scancode == SDL_SCANCODE_O && (event->key.mod & SDL_KMOD_CTRL))
 		{
@@ -637,10 +797,13 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult)
 	if (settings_ready)
 	{
 		read_window_size();
-		if (window_settings != saved_window)
+		if (window_settings != saved_window || output_settings != saved_output ||
+			auto_hide_bars != saved_auto_hide_bars)
 		{
 			frontend_preferences::changes change;
-			change.window = window_settings;
+			if (window_settings != saved_window) change.window = window_settings;
+			if (output_settings != saved_output) change.output = output_settings;
+			if (auto_hide_bars != saved_auto_hide_bars) change.auto_hide_bars = auto_hide_bars;
 			std::string error;
 			if (!persist(change, error)) std::fprintf(stderr, "[Config] %s\n", error.c_str());
 		}

@@ -128,5 +128,7 @@ void ppu_debug_capture_scroll_write(uint16_t addr);
 
 
 // Presentation thread only.
+namespace host_display { enum class palette_id; }
+void ppu_host_set_dmg_palette(host_display::palette_id palette);
 void ppu_present_frame(bool redraw);
 bool ppu_upload_frame(bool redraw);

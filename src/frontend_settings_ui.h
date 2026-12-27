@@ -10,6 +10,7 @@ class frontend_settings_ui
 {
 	using input_settings = frontend_preferences::input_settings;
 	using window_settings = frontend_preferences::window_settings;
+	using output_settings = frontend_preferences::output_settings;
 
 	struct binding_capture { bool pad, alias; size_t action; };
 	std::optional<binding_capture> capture;
@@ -17,6 +18,8 @@ class frontend_settings_ui
 	std::string error;
 	window_settings draft_window;
 	input_settings draft_input;
+	output_settings draft_output;
+	bool draft_auto_hide_bars = false;
 
 	void receive_binding(std::string name)
 	{
@@ -103,10 +106,12 @@ class frontend_settings_ui
 public:
 	bool active() const { return opened || request; }
 
-	void open(const window_settings& window, const input_settings& input)
+	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars)
 	{
 		draft_window = window;
 		draft_input = input;
+		draft_output = output;
+		draft_auto_hide_bars = auto_hide_bars;
 		capture.reset();
 		error.clear();
 		request = opened = true;
@@ -128,8 +133,9 @@ public:
 			if (event.key.scancode == SDL_SCANCODE_ESCAPE) { capture.reset(); return true; }
 			if (!capture->pad)
 			{
-				if (event.key.scancode == SDL_SCANCODE_F5 || event.key.scancode == SDL_SCANCODE_F8)
-					error = "F5 and F8 are reserved for frontend shortcuts.";
+				if (event.key.scancode == SDL_SCANCODE_F5 || event.key.scancode == SDL_SCANCODE_F8 ||
+					event.key.scancode == SDL_SCANCODE_F11)
+					error = "F5, F8 and F11 are reserved for frontend shortcuts.";
 				else receive_binding(core_keyboard_name(event.key.scancode));
 				return true;
 			}
@@ -167,7 +173,7 @@ public:
 		ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
 			(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
 		if (!ImGui::BeginPopupModal("Settings", &opened)) return;
-		ImGui::TextWrapped("Display changes apply immediately. Saved input changes take effect after restarting GoodBoy.");
+		ImGui::TextWrapped("Display and audio changes apply on Save. Saved input changes take effect after restarting GoodBoy.");
 		if (capture)
 		{
 			ImGui::TextWrapped("Press a %s for %s (Esc cancels).",
@@ -184,11 +190,32 @@ public:
 				{
 					int scale = draft_window.scale - 2;
 					const char* scales[] = {"2x", "3x", "4x", "5x", "6x"};
-					if (ImGui::Combo("LCD size preset", &scale, scales, 5))
+					if (ImGui::Combo("Window size preset", &scale, scales, 5))
+					{
+						const bool fullscreen = draft_window.fullscreen;
 						draft_window = frontend_preferences::scaled_window(scale + 2, chrome);
-					ImGui::InputInt("Window width", &draft_window.width);
-					ImGui::InputInt("Window height", &draft_window.height);
-					ImGui::TextWrapped("The LCD continues to use the largest integer scale that fits the window.");
+						draft_window.fullscreen = fullscreen;
+					}
+					ImGui::Checkbox("Fullscreen", &draft_window.fullscreen);
+					ImGui::Checkbox("Auto-hide menu and status bars", &draft_auto_hide_bars);
+					ImGui::TextWrapped("Move the mouse near either edge to reveal its bar while playing.");
+					ImGui::InputInt("Windowed width", &draft_window.width);
+					ImGui::InputInt("Windowed height", &draft_window.height);
+					ImGui::TextWrapped("The LCD fills the available area while preserving its aspect ratio.");
+					if (ImGui::BeginCombo("DMG palette", host_display::palette(draft_output.palette).name))
+					{
+						for (const auto& palette : host_display::palettes)
+							if (ImGui::Selectable(palette.name, draft_output.palette == palette.id))
+								draft_output.palette = palette.id;
+						ImGui::EndCombo();
+					}
+					ImGui::TextWrapped("Applies to DMG hardware modes only; CGB colors are unchanged.");
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Audio"))
+				{
+					ImGui::SliderInt("Volume", &draft_output.volume, 0, 100, "%d%%");
+					ImGui::Checkbox("Mute", &draft_output.muted);
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Keyboard"))
@@ -213,7 +240,7 @@ public:
 		ImGui::BeginDisabled(capture.has_value());
 		if (ImGui::Button("Save", ImVec2(90, 0)))
 		{
-			error = apply(draft_window, draft_input);
+			error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars);
 			if (error.empty())
 			{
 				opened = false;

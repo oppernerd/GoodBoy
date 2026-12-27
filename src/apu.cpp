@@ -9,6 +9,7 @@
 #include "cpu.h"
 #include "host_audio_pacing.h"
 #include "host_audio_stretch.h"
+#include "host_audio_output.h"
 #include "host_codegen.h"
 #include "memory_bus.h"
 #include "debug_log.h"
@@ -270,6 +271,12 @@ SDL_AudioStream* apu_stream = NULL;
 // The emulation worker submits native, filtered PCM to its input FIFO.
 // Access to the FIFO/state is serialized with SDL_LockAudioStream.
 static host_audio_stretch audio_stretch;
+static host_audio_output audio_output;
+
+void apu_host_set_volume(int volume, bool muted)
+{
+	audio_output.set(volume, muted);
+}
 static host_pcm_recovery audio_pcm_recovery;
 static float audio_splice_buffer[APU_OUT_SAMPLES_PER_FRAME * 2];
 static constexpr unsigned audio_splice_frames = APU_SAMPLE_RATE / 500;
@@ -286,11 +293,13 @@ static void SDLCALL apu_playback_callback(void*, SDL_AudioStream* stream,
 	if (additional_amount <= 0) return;
 	constexpr int frame_bytes = 2 * sizeof(float);
 	float output[1024 * 2];
+	const int gain = audio_output.gain();
 	unsigned remaining = (unsigned(additional_amount) + frame_bytes - 1) / frame_bytes;
 	while (remaining)
 	{
 		const unsigned n = std::min(remaining, 1024u);
 		audio_stretch.render(output, n);
+		host_audio_output::apply(output, n * 2, gain);
 		if (!SDL_PutAudioStreamData(stream, output, int(n * frame_bytes)))
 			break;
 		remaining -= n;

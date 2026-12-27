@@ -1,6 +1,7 @@
 #pragma once
 
 #include "host_config.h"
+#include "host_display.h"
 #include "host_path.h"
 #include <algorithm>
 #include <array>
@@ -25,7 +26,16 @@ namespace frontend_preferences
 	struct window_settings
 	{
 		int width = 960, height = 912, scale = 6;
+		bool fullscreen = false;
 		bool operator==(const window_settings&) const = default;
+	};
+
+	struct output_settings
+	{
+		int volume = 100;
+		bool muted = false;
+		host_display::palette_id palette = host_display::palette_id::original;
+		bool operator==(const output_settings&) const = default;
 	};
 
 	struct input_settings
@@ -137,6 +147,8 @@ namespace frontend_preferences
 	struct settings
 	{
 		window_settings window;
+		output_settings output;
+		bool auto_hide_bars = false;
 		std::vector<std::string> recent;
 	};
 
@@ -145,6 +157,7 @@ namespace frontend_preferences
 		settings result;
 		std::optional<int> width, height;
 		int scale = 6;
+		bool fullscreen = false;
 		if (const auto* entries = doc.find("options"))
 			for (const auto& line : *entries)
 			{
@@ -154,6 +167,11 @@ namespace frontend_preferences
 				if (key == "windowwidth") width = integer(value, min_width, max_size);
 				else if (key == "windowheight") height = integer(value, min_height, max_size);
 				else if (key == "windowscale") scale = integer(value, 2, 6).value_or(6);
+				else if (key == "fullscreen") fullscreen = integer(value, 0, 1).value_or(0) != 0;
+				else if (key == "volume") result.output.volume = integer(value, 0, 100).value_or(100);
+				else if (key == "mute") result.output.muted = integer(value, 0, 1).value_or(0) != 0;
+				else if (key == "dmgpalette") result.output.palette = host_display::palette_from_key(host_config::section_name(value));
+				else if (key == "autohidebars") result.auto_hide_bars = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "recentrom")
 				{
 					const auto path = decode_path(value);
@@ -163,6 +181,7 @@ namespace frontend_preferences
 				}
 			}
 		result.window = scaled_window(scale);
+		result.window.fullscreen = fullscreen;
 		if (width && height) { result.window.width = *width; result.window.height = *height; }
 		return result;
 	}
@@ -329,6 +348,8 @@ namespace frontend_preferences
 	struct changes
 	{
 		std::optional<window_settings> window;
+		std::optional<output_settings> output;
+		std::optional<bool> auto_hide_bars;
 		std::optional<std::string> recent_rom;
 		bool clear_recent = false;
 		std::optional<std::vector<std::string>> keyboard, joypad;
@@ -422,10 +443,28 @@ namespace frontend_preferences
 				const auto window = change.window.value_or(saved.window);
 				if (!valid_window(window)) { error = "Invalid window size or scale."; return false; }
 				saved.window = window;
-				replace(text, "options", {"windowwidth", "windowheight", "windowscale"}, {
+				replace(text, "options", {"windowwidth", "windowheight", "windowscale", "fullscreen"}, {
 					"WindowWidth = " + std::to_string(saved.window.width),
 					"WindowHeight = " + std::to_string(saved.window.height),
-					"WindowScale = " + std::to_string(saved.window.scale)});
+					"WindowScale = " + std::to_string(saved.window.scale),
+					"Fullscreen = " + std::to_string(saved.window.fullscreen)});
+			}
+			if (change.output || status == host_config::load_result::missing)
+			{
+				const auto output = change.output.value_or(saved.output);
+				if (output.volume < 0 || output.volume > 100) { error = "Invalid volume."; return false; }
+				if (host_display::palette(output.palette).id != output.palette) { error = "Invalid DMG palette."; return false; }
+				saved.output = output;
+				replace(text, "options", {"volume", "mute", "dmgpalette"}, {
+					"Volume = " + std::to_string(output.volume),
+					"Mute = " + std::to_string(output.muted),
+					std::string("DMGPalette = ") + host_display::palette(output.palette).key});
+			}
+			if (change.auto_hide_bars.has_value() || status == host_config::load_result::missing)
+			{
+				saved.auto_hide_bars = change.auto_hide_bars.value_or(saved.auto_hide_bars);
+				replace(text, "options", {"autohidebars"},
+					{"AutoHideBars = " + std::to_string(saved.auto_hide_bars)});
 			}
 			if (change.clear_recent || change.recent_rom)
 			{
