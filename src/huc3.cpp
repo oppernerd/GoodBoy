@@ -1,34 +1,43 @@
 #include "huc3.h"
 #include "cartridge_infrared.h"
-#include "cart.h"
 #include <array>
+#include <algorithm>
 #include <cstring>
-#include <fstream>
 
 namespace
 {
-    using steady_clock = std::chrono::steady_clock;
-    constexpr uint64_t nanos_per_second = 1000000000;
-    struct wall_stamp { uint64_t seconds = 0; uint32_t nanos = 0; };
     struct huc3_state
     {
         std::array<uint8_t, 256> io{};
         uint8_t rom_bank = 1, ram_bank = 0, mode = 0;
         uint8_t index = 0, send = 0x7F, response = 0, pending_command = 0;
-        bool busy = false, stamp_pending = false;
-        uint64_t cursor = 0, deadline = 0;
-        uint32_t phase = 0;
-        wall_stamp stamp{};
+        bool busy = false, finishing_tone = false;
+        uint64_t tone_end = 0;
+        uint64_t deadline = 0;
     } state;
 
-    wall_stamp wall_now(steady_clock::duration offset = {})
+    // Cartridge speaker, not the console APU. Keep a small history for
+    // audio blocks that straddle a command or minute boundary.
+    struct tone_event { uint64_t start = 0, end = 0; uint8_t selection = 0; };
+    std::array<tone_event, 16> tone_events{};
+    unsigned next_tone = 0;
+    constexpr uint64_t ms_ticks(unsigned ms)
     {
-        const auto elapsed = std::chrono::system_clock::now().time_since_epoch() +
-            std::chrono::duration_cast<std::chrono::system_clock::duration>(offset);
-        if (elapsed <= decltype(elapsed)::zero()) return {};
-        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
-        const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed - seconds);
-        return {static_cast<uint64_t>(seconds.count()), static_cast<uint32_t>(nanos.count())};
+        return uint64_t(ms) * huc3_master_frequency / 1000;
+    }
+    // Acoustic timing has not been measured. These are bounded generic
+    // alert sounds, not reconstructed firmware tones or custom melodies.
+    constexpr unsigned tone_duration(uint8_t selection)
+    {
+        if (selection >= 0x20) return 600;
+        constexpr unsigned lengths[] = {900, 600, 1200, 480};
+        return lengths[selection & 3] * (1 + ((selection >> 2) & 3));
+    }
+
+    uint64_t command_deadline(uint64_t at)
+    {
+        return at - at % huc3_crystal_period + huc3_crystal_period +
+            huc3_command_service_ticks;
     }
 
     uint16_t get12(unsigned addr)
@@ -47,43 +56,120 @@ namespace
         state.io[addr + 1] = value >> 4;
     }
 
-    // The later cartridge experiments identify an alarm-table end pointer.
-    // Recognize ordinary entries; actual alarm triggering, repeat formats
-    // and tone synthesis are separate, not implemented in this RTC model.
+    uint8_t get8(unsigned addr)
+    {
+        return uint8_t(state.io[addr] | (state.io[addr + 1] << 4));
+    }
+
+    struct alarm_entry
+    {
+        unsigned addr;
+        unsigned minute;
+        unsigned day;
+        unsigned period; // 0 for ordinary alarm; 1..7 days for repeat
+        uint8_t selection;
+        bool extended;
+        bool terminator;
+    };
+
+    // The 0x8xx "extended" repeat takes another entry's worth of
+    // memory. Its calendar rules are not sufficiently known to fire it.
+    alarm_entry read_alarm(unsigned addr)
+    {
+        const unsigned m = get12(addr), d = get12(addr + 3);
+        const uint8_t selection = get8(addr + 6);
+        const bool extended = (d & 0xF00) == 0x800;
+        return {addr, m & 0x7FF, d, (d & 0x800) ? ((d >> 8) & 7) : 0,
+            selection, extended, (m & 0x800) && selection >= 0x10};
+    }
+
+    // Includes the terminal entry. A disabled entry cannot terminate.
+    // Later cartridge tests confirmed that an unterminated list can fire.
+    unsigned scan_alarms(std::array<alarm_entry, 28>& list, uint8_t& end)
+    {
+        unsigned count = 0;
+        end = 7;
+        for (unsigned a = 0x20; a < 0x100;)
+        {
+            auto entry = read_alarm(a);
+            list[count++] = entry;
+            const unsigned next = a + (entry.extended ? 16 : 8);
+            if (entry.terminator && next <= 0x100)
+            {
+                end = uint8_t(next - 1);
+                break;
+            }
+            a = next;
+        }
+        return count;
+    }
+
     uint8_t alarm_end()
     {
-        for (unsigned i = 0x20; i < 0x100; i += 8)
-            if ((state.io[i + 2] & 8) && state.io[i + 7])
-                return uint8_t(i + 7);
-        return 7;
+        std::array<alarm_entry, 28> list;
+        uint8_t end;
+        scan_alarms(list, end);
+        return end;
     }
 
-    void advance_minutes(uint64_t elapsed)
+    void fire_alarm(unsigned addr, uint8_t end, uint64_t at, bool powered,
+                    bool manual)
     {
-        if (!elapsed) return;
-        // Only valid minute values (0..1439) are measured. Normalize other
-        // stored 12-bit values at the first elapsed minute, provisionally.
-        const uint64_t total = get12(0x10) + elapsed % 1440;
-        const uint64_t days = get12(0x13) + (elapsed / 1440) + total / 1440;
-        put12(0x10, uint16_t(total % 1440));
-        put12(0x13, uint16_t(days & 0xFFF));
-        put8(0x0A, alarm_end());
+        std::memset(state.io.data(), 0, 7);
+        put8(0x0E, end);
+        const uint8_t selection = get8(addr + 6);
+        if (selection < 0x10) return;
+
+        if (selection >= 0x20)
+        {
+            // Four-nibble custom tone header is observable. The actual
+            // command stream/firmware decoding remains unknown.
+            if (selection <= 0xFC)
+                for (unsigned i = 0; i < 4; ++i)
+                    state.io[0x1A + i] = state.io[selection + i];
+            else
+                for (unsigned i = 0; i < 4; ++i) state.io[0x1A + i] = 0;
+        }
+        if (!powered) return; // reconstruct MCU state, never replay stale audio
+        if (at < state.tone_end) return; // collision priority unmeasured
+        state.tone_end = at + ms_ticks(tone_duration(selection));
+        tone_events[next_tone] = {at, state.tone_end, selection};
+        next_tone = (next_tone + 1) % tone_events.size();
+        if (manual)
+        {
+            // The second 6E remains busy throughout the tone, whereas
+            // an automatic alarm leaves an idle semaphore ready.
+            state.busy = state.finishing_tone = true;
+            state.deadline = state.tone_end;
+        }
+        else if (state.busy && !state.finishing_tone && state.deadline >= at)
+            state.deadline = command_deadline(state.tone_end);
     }
 
-    void advance_ticks(uint64_t ticks)
+    // Minutes to the next matching entry, strictly after the old RTC
+    // time. Repeating alarms compare only the low eight day bits.
+    uint64_t alarm_distance(const alarm_entry& a, const rtc_calendar& current)
     {
-        if (!ticks) return;
-        const uint64_t total = uint64_t(state.phase) + ticks % huc3_minute_ticks;
-        state.phase = uint32_t(total % huc3_minute_ticks);
-        advance_minutes(ticks / huc3_minute_ticks + total / huc3_minute_ticks);
-        state.stamp_pending = true;
+        constexpr uint64_t never = UINT64_MAX;
+        if (a.extended || a.selection < 0x10 || a.minute >= 1440)
+            return never;
+        const unsigned mask = a.period ? 0xFF : 0xFFF;
+        const int day_delta = int((a.day - current.days) & mask);
+        int delta = day_delta * 1440 + int(a.minute) - int(current.minutes);
+        if (delta <= 0) delta += (int(mask) + 1) * 1440;
+        return delta > 0 ? uint64_t(delta) : never;
     }
 
-    uint8_t read_io(uint8_t addr)
+    uint8_t read_io(uint8_t addr, const rtc_calendar& current)
     {
         // Observed aliases to the live mailbox and address counter.
         if (addr == 0x08) return state.send & 15;
         if (addr == 0x09) return state.send >> 4;
+        // Calendar cells are outputs of the RTC, never a live MCU mirror.
+        if (addr >= 0x10 && addr <= 0x12)
+            return uint8_t((current.minutes >> (4 * (addr - 0x10))) & 15);
+        if (addr >= 0x13 && addr <= 0x15)
+            return uint8_t((current.days >> (4 * (addr - 0x13))) & 15);
         if (addr == 0x1E) return state.index & 15;
         if (addr == 0x1F) return state.index >> 4;
         return state.io[addr];
@@ -96,8 +182,9 @@ namespace
         else if (addr == 7) state.io[7] = uint8_t((state.io[7] & 2) | (value & 1));
     }
 
-    void execute(uint8_t command)
+    bool execute(uint8_t command, uint64_t at, const rtc_calendar& current, rtc_calendar& write)
     {
+        bool set_calendar = false;
         const uint8_t op = command >> 4;
         const uint8_t value = command & 15;
         const bool armed = (state.io[7] & 2) != 0;
@@ -108,7 +195,7 @@ namespace
         {
         case 0:
         case 1:
-            state.response = read_io(state.index);
+            state.response = read_io(state.index, current);
             if (op == 1) ++state.index;
             break;
         case 2:
@@ -126,28 +213,27 @@ namespace
             switch (value)
             {
             case 0: // RTC to scratch; preserve 06/07.
-                std::memcpy(state.io.data(), state.io.data() + 0x10, 6);
+                put12(0, current.minutes);
+                put12(3, current.days);
                 state.response = 1;
                 break;
             case 1:
                 // Later direct tests require 06=1 and 07 bit 0=0.
                 if (state.io[6] == 1 && !(state.io[7] & 1))
                 {
-                    std::memcpy(state.io.data() + 0x10, state.io.data(), 6);
+                    write = {get12(0), get12(3)};
                     state.io[6] = 0;
-                    state.phase = 0; // adopted from Gambatte; physical phase unknown
-                    state.stamp_pending = true;
+                    set_calendar = true;
                 }
                 state.response = 1;
                 break;
             case 2: // startup status, does not alter memory write permission
                 state.response = 1;
                 break;
-            case 0xE: // model the two-command arm/readback, not acoustic output
+            case 0xE: // double command starts the manual preview slot
                 if (armed)
                 {
-                    std::memset(state.io.data(), 0, 7);
-                    put8(0x0E, alarm_end());
+                    fire_alarm(0x20, alarm_end(), at, true, true);
                 }
                 else arm_after = true;
                 state.response = 1;
@@ -158,75 +244,18 @@ namespace
         default: break; // command 7: no response or memory change
         }
         state.io[7] = uint8_t((state.io[7] & 1) | (arm_after ? 2 : 0));
+        return set_calendar;
     }
 
-    void synchronize()
-    {
-        const uint64_t now = cartridge_clock_master_ticks();
-        if (now < state.cursor) // guard a new epoch, never underflow
-        {
-            state.cursor = now;
-            state.busy = false;
-            return;
-        }
-        // If a deferred command crossed a minute boundary, apply it at
-        // its service deadline, not at the later access that observes it.
-        if (state.busy && state.deadline <= now)
-        {
-            advance_ticks(state.deadline - state.cursor);
-            state.cursor = state.deadline;
-            state.busy = false;
-            execute(state.pending_command);
-        }
-        advance_ticks(now - state.cursor);
-        state.cursor = now;
-    }
 
-    void append_le(uint8_t* out, uint64_t value, unsigned count)
-    {
-        for (unsigned i = 0; i < count; ++i) out[i] = uint8_t(value >> (i * 8));
-    }
-    uint64_t take_le(const uint8_t* in, unsigned count)
-    {
-        uint64_t result = 0;
-        for (unsigned i = 0; i < count; ++i) result |= uint64_t(in[i]) << (8 * i);
-        return result;
-    }
-
-    void offline_advance(wall_stamp saved, wall_stamp now)
-    {
-        if (now.seconds < saved.seconds ||
-            (now.seconds == saved.seconds && now.nanos < saved.nanos)) return;
-        uint64_t seconds = now.seconds - saved.seconds;
-        uint64_t nanos = now.nanos;
-        if (nanos < saved.nanos) { --seconds; nanos += nanos_per_second; }
-        nanos -= saved.nanos;
-        advance_minutes(seconds / 60);
-        const uint64_t ticks = (seconds % 60) * huc3_master_frequency +
-            (nanos * huc3_master_frequency + nanos_per_second / 2) / nanos_per_second;
-        advance_ticks(ticks);
-    }
-
-    // HUC3 + version + 256 four-bit cells (one per byte), index, response,
-    // minute phase in master periods, Unix seconds and nanoseconds.
-    constexpr unsigned io_offset = 5, index_offset = io_offset + 256;
-    constexpr unsigned phase_offset = index_offset + 2;
-    constexpr unsigned stamp_offset = phase_offset + 4;
-    constexpr unsigned save_size = stamp_offset + 12;
 }
 
 void huc3_reset()
 {
     state = {};
+    tone_events = {};
+    next_tone = 0;
     state.io[0x0A] = 7;
-    state.cursor = cartridge_clock_master_ticks();
-}
-
-void huc3_start_clock()
-{
-    state.cursor = cartridge_clock_master_ticks();
-    state.stamp = wall_now();
-    state.stamp_pending = false;
 }
 
 uint8_t huc3_rom_bank() { return state.rom_bank; }
@@ -262,7 +291,7 @@ huc3_mapping_change huc3_write_control(uint16_t addr, uint8_t value)
 
 uint8_t huc3_read_register()
 {
-    synchronize();
+    rtc_synchronize_cartridge();
     // D7 is undriven. As for the existing cart decoder, use a nominal
     // pulled-high bit rather than inventing a new global open-bus circuit.
     switch (state.mode)
@@ -278,7 +307,7 @@ uint8_t huc3_read_register()
 
 void huc3_write_register(uint8_t value)
 {
-    synchronize();
+    const uint64_t now = rtc_synchronize_cartridge();
     switch (state.mode)
     {
     case 0xB: state.send = value & 0x7F; break;
@@ -288,10 +317,9 @@ void huc3_write_register(uint8_t value)
             state.pending_command = state.send;
             // Phase-aligned nominal service time. Repeated semaphore
             // clears while busy do not queue or restart the transaction.
-            const uint64_t now = state.cursor;
-            state.deadline = now - now % huc3_crystal_period +
-                huc3_crystal_period + huc3_command_service_ticks;
+            state.deadline = command_deadline(std::max(now, state.tone_end));
             state.busy = true;
+            state.finishing_tone = false;
         }
         break;
     case 0xE: cartridge_ir_write_led((value & 1) != 0); break;
@@ -299,68 +327,134 @@ void huc3_write_register(uint8_t value)
     }
 }
 
-void huc3_checkpoint()
+bool huc3_next_command_deadline(uint64_t& deadline)
 {
-    synchronize();
-    if (state.stamp_pending)
-    {
-        state.stamp = wall_now();
-        state.stamp_pending = false;
-    }
+    if (!state.busy) return false;
+    deadline = state.deadline;
+    return true;
 }
 
-void huc3_pacing_complete(steady_clock::time_point deadline)
+bool huc3_service_command(uint64_t at, const rtc_calendar& current, rtc_calendar& write)
 {
-    state.stamp = wall_now(deadline - steady_clock::now());
-    state.stamp_pending = false;
-}
-
-bool huc3_rtc_save()
-{
-    if (cart_rom_path().empty()) return false;
-    huc3_checkpoint();
-    auto path = cart_rom_path();
-    path.replace_extension(".rtc");
-    uint8_t data[save_size] = {'H','U','C','3',1};
-    std::memcpy(data + io_offset, state.io.data(), state.io.size());
-    data[index_offset] = state.index;
-    data[index_offset + 1] = state.response;
-    append_le(data + phase_offset, state.phase, 4);
-    append_le(data + stamp_offset, state.stamp.seconds, 8);
-    append_le(data + stamp_offset + 8, state.stamp.nanos, 4);
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file.write(reinterpret_cast<const char*>(data), sizeof data)) return false;
-    file.close();
-    return !file.fail();
-}
-
-bool huc3_rtc_load()
-{
-    if (cart_rom_path().empty()) return false;
-    auto path = cart_rom_path();
-    path.replace_extension(".rtc");
-    uint8_t data[save_size]{};
-    std::ifstream file(path, std::ios::binary);
-    if (!file.read(reinterpret_cast<char*>(data), sizeof data) ||
-        file.peek() != std::char_traits<char>::eof() || file.bad() ||
-        std::memcmp(data, "HUC3\1", 5) != 0) return false;
-    for (unsigned i = 0; i < 256; ++i)
-        if (data[io_offset + i] > 15) return false;
-    const uint64_t phase = take_le(data + phase_offset, 4);
-    const auto nanos = uint32_t(take_le(data + stamp_offset + 8, 4));
-    if (phase >= huc3_minute_ticks || nanos >= nanos_per_second ||
-        data[index_offset + 1] > 15 || (data[io_offset + 7] & ~3)) return false;
-    std::memcpy(state.io.data(), data + io_offset, 256);
-    state.io[7] &= 1; // reset cancels any in-flight sound arm
-    state.index = data[index_offset];
-    state.response = data[index_offset + 1];
-    state.send = 0x7F;
+    // An automatic alarm can extend a pending deadline during advancement.
+    if (!state.busy || state.deadline > at) return false;
     state.busy = false;
-    state.phase = uint32_t(phase);
-    state.cursor = cartridge_clock_master_ticks();
-    const auto now = wall_now();
-    offline_advance({take_le(data + stamp_offset, 8), nanos}, now);
-    state.stamp = now;
-    state.stamp_pending = false;
+    if (state.finishing_tone)
+    {
+        state.finishing_tone = false;
+        return false;
+    }
+    return execute(state.pending_command, at, current, write);
+}
+
+void huc3_cancel_pending_command()
+{
+    state.busy = state.finishing_tone = false;
+    state.tone_end = 0;
+    tone_events = {};
+    next_tone = 0;
+}
+
+huc3_alarm_event huc3_next_alarm(bool powered, const rtc_calendar& current)
+{
+    std::array<alarm_entry, 28> list;
+    uint8_t end;
+    const unsigned count = scan_alarms(list, end);
+    put8(0x0A, end);
+    huc3_alarm_event nearest{UINT64_MAX, 0};
+    if (powered && !(state.io[7] & 1)) return nearest;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const uint64_t distance = alarm_distance(list[i], current);
+        if (distance < nearest.minutes_until) nearest = {distance, uint8_t(list[i].addr)};
+    }
+    return nearest;
+}
+
+void huc3_trigger_alarm(uint8_t address, uint64_t at, bool powered, const rtc_calendar& current)
+{
+    std::array<alarm_entry, 28> list;
+    uint8_t end;
+    const unsigned count = scan_alarms(list, end);
+    // For simultaneous matches, retain the previous lowest-address
+    // priority and advance all matching repetitions.
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const auto& e = list[i];
+        const unsigned mask = e.period ? 0xFF : 0xFFF;
+        if (!e.extended && e.selection >= 0x10 && e.minute == current.minutes &&
+            ((e.day ^ current.days) & mask) == 0 && e.period)
+            put12(e.addr + 3, uint16_t((e.day & 0xF00) | ((e.day + e.period) & 0xFF)));
+    }
+    fire_alarm(address, uint8_t(address + 7), at, powered, false);
+}
+
+huc3_persistent_state huc3_capture_persistent_state()
+{
+    huc3_persistent_state snapshot{};
+    std::memcpy(snapshot.io, state.io.data(), state.io.size());
+    snapshot.index = state.index;
+    snapshot.response = state.response;
+    return snapshot;
+}
+
+bool huc3_restore_persistent_state(const huc3_persistent_state& snapshot)
+{
+    for (uint8_t value : snapshot.io)
+        if (value > 15) return false;
+    if (snapshot.response > 15 || (snapshot.io[7] & ~3)) return false;
+
+    std::memcpy(state.io.data(), snapshot.io, state.io.size());
+    // The RTC owns these values. No live register mirror is retained.
+    std::memset(state.io.data() + 0x10, 0, 6);
+    state.io[7] &= 1; // reset cancels any in-flight sound arm
+    state.index = snapshot.index;
+    state.response = snapshot.response;
+    state.send = 0x7F;
+    huc3_cancel_pending_command();
+    return true;
+}
+
+// Host PCM overlay. APU PCM, HPF/LPF state and digital channel taps are
+// untouched. Only the cartridge path invokes this once per output block.
+bool huc3_mix_audio(const float* pcm, float* mixed, unsigned frames, unsigned rate)
+{
+    if (!frames || !rate) return false;
+    const uint64_t now = rtc_synchronize_cartridge();
+    const uint64_t span = (uint64_t(frames) * huc3_master_frequency + rate - 1) / rate;
+    bool intersects = false;
+    for (const auto& event : tone_events)
+        if (event.end > event.start && event.start < now && event.end > (now > span ? now - span : 0))
+            intersects = true;
+    if (!intersects) return false;
+    for (unsigned i = 0; i < frames; ++i)
+    {
+        const uint64_t back = ((uint64_t(frames - i) * 2 - 1) * huc3_master_frequency) / (uint64_t(rate) * 2);
+        float tone = 0;
+        if (back <= now)
+        {
+            const uint64_t t = now - back;
+            for (const auto& e : tone_events)
+            {
+                if (t < e.start || t >= e.end) continue;
+                const uint64_t age = t - e.start;
+                const unsigned kind = e.selection >= 0x20 ? 1 : e.selection & 3;
+                constexpr unsigned hz[] = {1100, 460, 1520, 820};
+                constexpr unsigned cadence[] = {150, 300, 100, 240};
+                if ((age / ms_ticks(cadence[kind])) & 1) break;
+                // Quantized bipolar output, a generic approximation of
+                // the cartridge's three-bit transducer drive.
+                constexpr float wave[8] = {0, 0.5f, 1, 0.5f, 0, -0.5f, -1, -0.5f};
+                const unsigned phase = unsigned(age * hz[kind] * 8 / huc3_master_frequency) & 7;
+                const uint64_t within = age % ms_ticks(cadence[kind]);
+                const uint64_t edge = std::min(within, ms_ticks(cadence[kind]) - within);
+                const float envelope = float(std::min(edge, ms_ticks(3))) / float(ms_ticks(3));
+                tone = wave[phase] * 0.12f * envelope;
+                break;
+            }
+        }
+        mixed[2*i] = std::clamp(pcm[2*i] + tone, -1.0f, 1.0f);
+        mixed[2*i+1] = std::clamp(pcm[2*i+1] + tone, -1.0f, 1.0f);
+    }
     return true;
 }

@@ -7,7 +7,6 @@
 #include "rtc.h"
 #include "mbc7.h"
 #include "cartridge_infrared.h"
-#include "huc3.h"
 #include "host_motion.h"
 #include "cart.h"
 #include "cpu.h"
@@ -625,7 +624,6 @@ static host_frame_pacer core_frame_pacer;
 static bool core_previous_linked = false;
 // Cartridge hardware is fixed for the duration of a run.
 static bool core_cartridge_has_rtc = false;
-static bool core_cartridge_has_huc3 = false;
 static bool core_cartridge_has_mbc7 = false;
 static bool core_cartridge_has_ir = false;
 static bool core_cartridge_has_rumble = false;
@@ -832,8 +830,7 @@ void core_start()
     core_previous_linked = link_bgb_connected;
     link_bgb_take_host_wait();
 	// Load the RTC at the emulation boundary, after host initialization.
-	core_cartridge_has_huc3 = cartridge_header->cartridge_type == 0xFE;
-	core_cartridge_has_rtc = cart_has_rtc() && !core_cartridge_has_huc3;
+	core_cartridge_has_rtc = cart_has_rtc();
     core_cartridge_has_mbc7 = cartridge_header->cartridge_type == 0x22;
     if (core_cartridge_has_mbc7) mbc7_bind_frame_clock(frame_clock_counter);
     core_cartridge_has_ir = cartridge_ir_attached();
@@ -844,11 +841,6 @@ void core_start()
 		rtc_load();
 		rtc_bind_frame_clock(frame_clock_counter);
 	}
-    else if (core_cartridge_has_huc3)
-    {
-        huc3_start_clock();
-        huc3_rtc_load();
-    }
 	const auto now = host_frame_pacer::clock::now();
 	core_frame_pacer.reset(now);
 }
@@ -866,7 +858,6 @@ bool core_iterate()
         if (link_bgb_connected && link_bgb_poll_reply())
         {
             if (core_cartridge_has_rtc) rtc_checkpoint();
-            else if (core_cartridge_has_huc3) huc3_checkpoint();
             if (!core_link_wait_events(nullptr))
             {
                 link_bgb_close();
@@ -885,7 +876,6 @@ void core_shutdown()
 {
 	// Finish the same RTC/serial boundary work formerly done by core_run.
 	if (core_cartridge_has_rtc) rtc_checkpoint();
-    else if (core_cartridge_has_huc3) huc3_checkpoint();
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_host_frame_pacing(false);
 	link_bgb_close();
@@ -899,10 +889,8 @@ void core_shutdown()
 	{
 		rtc_save();
 	}
-    else if (core_cartridge_has_huc3) huc3_rtc_save();
 	cart_close(); // zeroes current_rom
 	core_cartridge_has_rtc = false;
-    core_cartridge_has_huc3 = false;
     core_cartridge_has_mbc7 = false;
     core_cartridge_has_ir = false;
     core_cartridge_has_rumble = false;
@@ -913,7 +901,6 @@ void core_on_frame()
     if (core_cartridge_has_rumble)
         memory_bus_rumble_frame_boundary(host_frame_pacer::clocks_per_frame);
 	if (core_cartridge_has_rtc) rtc_checkpoint();
-    else if (core_cartridge_has_huc3) huc3_checkpoint();
 	core_apply_input();
 	core_frame_completed = true;
     const bool linked_before_poll = link_bgb_connected;
@@ -959,7 +946,6 @@ void core_on_frame()
         {
             core_sleep_until(target);
             if (core_cartridge_has_rtc) rtc_pacing_complete(target);
-            else if (core_cartridge_has_huc3) huc3_pacing_complete(target);
         }
     }
     // Enforce the separate six-frame peer gate after the ordinary host

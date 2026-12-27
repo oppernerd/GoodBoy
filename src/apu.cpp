@@ -2,6 +2,8 @@
 #include "timing_debug.h"
 #include "clock_phase.h"
 #include "apu.h"
+#include "cart.h"
+#include "huc3.h"
 #include "apu_clock.h"
 #include "timer.h"
 #include "cpu.h"
@@ -1587,7 +1589,14 @@ void apu_on_frame_end()
             audio_pcm_recovery.discarded();
         else
         {
-            const float* playback = audio_pcm_recovery.prepare(apu_out_samples,
+            const float* host_pcm = apu_out_samples;
+            if (cartridge_loaded && cartridge_header->cartridge_type == 0xFE)
+            {
+                static float cartridge_pcm[APU_OUT_SAMPLES_PER_FRAME * 2];
+                if (huc3_mix_audio(apu_out_samples, cartridge_pcm, frames, APU_SAMPLE_RATE))
+                    host_pcm = cartridge_pcm;
+            }
+            const float* playback = audio_pcm_recovery.prepare(host_pcm,
                 frames, audio_splice_buffer, audio_splice_frames);
             submitted = audio_stretch.push(playback, frames);
             if (submitted) audio_pcm_recovery.submitted(playback, frames);
