@@ -175,6 +175,7 @@ struct diagnostics
 		unexpected_replies = 0, stale_stamps = 0, wraps = 0, pace_waits = 0;
 	int64_t pace_us = 0, reply_total_us = 0, reply_max_us = 0, reply_last_us = 0;
 	bool have_tx_byte = false, have_rx_byte = false;
+	bool have_reply_latency = false;
 	trace_event last_tx_byte{}, last_rx_byte{};
 	clock_type::time_point last_rx{}, last_stamp{}, request_start{};
 	clock_type::time_point rate_sample{};
@@ -1133,10 +1134,11 @@ void report_state(const char* label)
 }
 void record_reply(bool inactive)
 {
+	diag.reply_last_us = elapsed_us(diag.request_start, clock_type::now());
+	diag.have_reply_latency = true;
 	if (!trace_level) return;
 	if (inactive) ++diag.inactive_replies;
 	else ++diag.active_replies;
-	diag.reply_last_us = elapsed_us(diag.request_start, clock_type::now());
 	diag.reply_total_us += diag.reply_last_us;
 	if (diag.reply_last_us > diag.reply_max_us) diag.reply_max_us = diag.reply_last_us;
 	if (trace_level >= 2)
@@ -1586,11 +1588,8 @@ void on_control(uint8_t control, uint8_t outgoing, void*)
 	{
 		master_waiting = true;
 		master_deadline_valid = false;
-		if (trace_level)
-		{
-			++diag.master_requests;
-			diag.request_start = clock_type::now();
-		}
+		diag.request_start = clock_type::now();
+		if (trace_level) ++diag.master_requests;
 		send(make_packet(sync1, outgoing, master_wire_control(control), stamp()));
 	}
 	else if (deferred_passive.pending)
@@ -1891,6 +1890,23 @@ link_bgb_state link_bgb_get_state()
 	if (handshake != handshake_phase::idle) return link_bgb_state::handshaking;
 	if (stream.listener != bad_socket) return link_bgb_state::listening;
 	return link_bgb_state::disconnected;
+}
+
+link_bgb_info link_bgb_get_info()
+{
+	return {link_bgb_get_state(), stream.listener != bad_socket, reconnecting,
+		link_bgb_connected && remote_paused,
+		link_bgb_connected && diag.have_reply_latency,
+		diag.reply_last_us / 1000.0};
+}
+
+void link_bgb_cancel_listen()
+{
+	if (stream.listener == bad_socket) return;
+	close_socket(stream.listener);
+	stream.listener = bad_socket;
+	// Once accepted, the TCP connection owns a separate socket.
+	if (stream.socket == bad_socket) link_bgb_close();
 }
 
 // Call once per frame, even when no serial callbacks are installed.

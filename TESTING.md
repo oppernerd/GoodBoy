@@ -2463,6 +2463,60 @@ Recorded integration results on the infrared revision:
 - Native SDL3 Release build and the model/compatibility parsing and
   reset checks passed. This is not a physical infrared accessory test.
 
+### Dear ImGui frontend integration
+
+The frontend revision was compared against the immediately preceding
+reconnect-enabled source tree using the complete available 28,791-case
+differential manifest. It includes all ten physical DMG/CGB revisions,
+native and compatibility modes, source-rebuilt GBMicrotest and the
+attached AGE, SameSuite and Mooneye additions.
+
+| Test scope | Matched / executed |
+| --- | ---: |
+| Gambatte hardware tests | 23,058 / 23,058 |
+| Source-rebuilt GBMicrotest | 1,026 / 1,026 |
+| Mooneye (all selections) | 2,243 / 2,243 |
+| SameSuite (including source rebuild) | 1,064 / 1,064 |
+| Blargg | 438 / 438 |
+| Mealybug Tearoom | 280 / 280 |
+| AGE (including source rebuild) | 508 / 508 |
+| Other suites and image/cartridge/RTC tests | 174 / 174 |
+| **Total** | **28,791 / 28,791** |
+| Additional interactive RTC3test pages (DMG-B/CGB-C) | 6 / 6 |
+| BGB reconnect/listen/latency lifecycle cases | 23 / 23 |
+
+The differential runner uses the production scheduler and peripherals,
+matched dot budgets or terminal PCs, and compares CPU/domain state,
+memory, video frames, native PCM and console output. This proves no
+observed regression against the previous revision, not that every
+hardware-reference assertion passes. The previously documented
+revision-specific differences and raw reference results remain unchanged.
+
+GCC Release builds succeeded on Linux with SDL3 3.4.0 and 3.2.10.
+CMake performed the actual pinned ImGui download/verification for the
+3.4.0 build. The 3.2.10 build used a locally populated copy of that same
+release. SDL dummy audio/video and the SDL software renderer were used
+for deterministic frontend tests. The native SDL Zenity dialog
+integration was exercised using a controlled subprocess, not a visible
+desktop picker. Windows/MSVC and macOS were not exercised in this run.
+
+The frontend test exercised empty startup, ROM selection, texture
+upload, F5 pause/resume, F8 power cycle, invalid-file rejection without
+stopping the current game, a switch from DMG to native CGB, reset into
+CGB compatibility, RTC cartridge close while paused (normal GBR3 file),
+reopening a cartridge and listen/cancel/close. Additionally, three
+successive DMG/CGB lifetime pairs matched their initial run after 20
+guest frames, including native PCM and framebuffer hashes.
+
+Two actual frontend sessions connected over loopback while running
+the original double-speed CGB serial diagnostics. Both exchanged
+120/120 bytes, reported zero errors, and disconnected intentionally.
+A trace-disabled serial reply latency sample was displayed, and a
+separate independent wire peer confirmed that cancelling listen
+preserved the accepted connection and that latency was unavailable
+before a local master reply. No subjective audio quality or physical
+controller verification is claimed for this headless test.
+
 ## Before submitting a change
 
 1. Keep a known-good baseline and build the candidate with equivalent

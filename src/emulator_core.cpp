@@ -33,6 +33,7 @@
 #include <sstream>
 #include <string>
 #include "options.h"
+#include "presentation.h"
 
 uint16_t host_sync_dots;
 gfx_context* gfx_debug_ctx = nullptr;
@@ -57,9 +58,9 @@ struct core_pad_device_event
 	SDL_JoystickID device;
 };
 static std::mutex core_input_mutex;
-// Set once on the main thread, before the worker starts. Motion samples
+// Configured on the main thread for each cartridge session. Motion samples
 // use the same mailbox lock and frame boundary as the existing input.
-static bool core_motion_enabled = false;
+static std::atomic<bool> core_motion_enabled{false};
 static host_motion_mode core_motion_mode = host_motion_mode::automatic;
 static host_motion_axes core_motion_axes{}; // main-thread configuration
 static host_motion_sample core_pending_motion{};
@@ -712,7 +713,7 @@ void core_on_key_press(SDL_Scancode sym, bool down);
 void core_sleep_until(host_frame_pacer::clock::time_point targetTime);
 
 // Main thread only: SDL video, input and renderer creation.
-// The frontend selects/loads a cartridge before starting the worker.
+// The frontend may start without a cartridge; the worker owns cartridge load.
 int core_init()
 {
 	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
@@ -757,18 +758,42 @@ int core_init()
 	return 0;
 }
 
-void core_prepare_cartridge_input()
+void core_prepare_cartridge_input(bool mbc7)
 {
-	// Called after ROM selection and before creating the worker. Host
-	// configuration is immutable for this run, even during cart shutdown.
+	// Main thread only: existing controllers may need to change sensor mode
+	// when a different cartridge is loaded.
 	const char* mode = options::get("motion");
 	core_motion_mode = host_motion_mode::automatic;
 	if (mode && !std::strcmp(mode, "sensor")) core_motion_mode = host_motion_mode::sensor;
 	else if (mode && !std::strcmp(mode, "stick")) core_motion_mode = host_motion_mode::stick;
 	else if (mode && !std::strcmp(mode, "off")) core_motion_mode = host_motion_mode::off;
-	core_motion_enabled = cartridge_header->cartridge_type == 0x22 &&
-		core_motion_mode != host_motion_mode::off;
-	core_pending_motion = core_host_motion = {};
+	if (core_motion_enabled)
+		for (auto& pad : core_host_pads) pad.motion.close(pad.handle);
+	core_motion_enabled = mbc7 && core_motion_mode != host_motion_mode::off;
+	core_host_motion = {};
+	{
+		std::lock_guard<std::mutex> lock(core_input_mutex);
+		core_pending_motion = {};
+	}
+	for (auto& pad : core_host_pads)
+	{
+		if (core_motion_enabled) pad.motion.configure(pad.handle, core_motion_mode, core_motion_axes);
+		core_snapshot_pad(pad);
+	}
+	core_rumble_observing = false;
+}
+
+void core_prepare_cartridge_input()
+{
+	core_prepare_cartridge_input(cartridge_header->cartridge_type == 0x22);
+}
+
+void core_frontend_input_release()
+{
+	// Release keyboard sources even when ImGui consumes subsequent key-downs.
+	std::lock_guard<std::mutex> lock(core_input_mutex);
+	for (unsigned i = 1; i < core_key_bindings.size(); ++i)
+		if (core_key_bindings[i]) core_pending_input.push_back({core_input_kind::key, i, 0});
 }
 
 void core_request_quit()
@@ -795,6 +820,18 @@ void core_present()
 	gfx_present_debug(gfx_debug_ctx, redraw);
 #endif
 	presenting = false;
+}
+
+// Main thread: upload only newly published LCD frames; ImGui owns drawing.
+bool core_frontend_present(bool force_redraw)
+{
+	core_service_gamepads();
+	const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed) || force_redraw;
+	const bool updated = ppu_upload_frame(redraw);
+#if CORE_RENDER_PPU_DEBUG || CORE_RENDER_APU_DEBUG
+	gfx_present_debug(gfx_debug_ctx, redraw);
+#endif
+	return updated;
 }
 
 // After the worker has joined, or after partial host initialization.
@@ -867,13 +904,14 @@ void core_handle_event(const SDL_Event& event)
 
 static void core_apply_input()
 {
+	const bool motion_enabled = core_motion_enabled.load(std::memory_order_relaxed) && core_cartridge_has_mbc7;
 	host_motion_sample motion{};
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
 		core_frame_input.swap(core_pending_input);
-		if (core_motion_enabled) motion = core_pending_motion;
+		if (motion_enabled) motion = core_pending_motion;
 	}
-	if (core_motion_enabled) mbc7_set_acceleration(motion.x, motion.y);
+	if (motion_enabled) mbc7_set_acceleration(motion.x, motion.y);
 	for (const auto& event : core_frame_input)
 	{
 		if (event.kind == core_input_kind::key)
@@ -894,8 +932,28 @@ static bool core_link_wait_events(void*)
 }
 
 // Worker thread: all device initialization, guest clocks and persistence.
-void core_start()
+void core_prepare_new_session()
 {
+	core_held_keys = {};
+	core_held_count = {};
+	core_input_pads.clear();
+	{
+		std::lock_guard<std::mutex> lock(core_input_mutex);
+		core_pending_input.clear();
+		core_pending_motion = {};
+	}
+	core_frame_input.clear();
+	// Replace any older session's queued framebuffer, never its reader slot.
+	auto& lcd = lcd_presentation();
+	lcd.write() = {};
+	lcd.write().cgb_color = hardware_is_cgb();
+	lcd.publish();
+}
+
+void core_start(bool startup_link)
+{
+	frame_clock_counter = 0;
+	core_frame_completed = false;
 	// Host-only configuration, read once per worker start. Link epoch
 	// resets retain the same configured speed limit.
 	const bool valid_recovery_option = core_frame_pacer.configure_recovery_overspeed(
@@ -922,7 +980,7 @@ void core_start()
 	ppu_reset();
 	apu_reset();
 	link_bgb_set_host_frame_pacing(true);
-	link_bgb_open_from_options();
+	if (startup_link) link_bgb_open_from_options();
 	link_bgb_set_wait_callback(core_link_wait_events);
 	core_previous_linked = link_bgb_connected;
 	link_bgb_take_host_wait();
@@ -940,6 +998,28 @@ void core_start()
 	const auto now = host_frame_pacer::clock::now();
 	core_frame_pacer.reset(now);
 	if (core_cartridge_has_rtc) core_rtc_frame_anchor = core_rtc_execution_anchor = now;
+}
+
+// Intentional offline pause: guest clocks and audio consumption stop.
+// On resume, start a new delivery epoch (no intentional-pause debt).
+void core_set_paused(bool paused)
+{
+	if (paused)
+	{
+		if (core_cartridge_has_rtc) rtc_checkpoint();
+		apu_host_set_paused(true);
+		return;
+	}
+	const auto now = host_frame_pacer::clock::now();
+	const auto anchor = now - core_rtc_frame_phase();
+	core_frame_pacer.reset(anchor);
+	apu_host_finish_catchup();
+	if (core_cartridge_has_rtc)
+	{
+		rtc_pacing_complete(now);
+		core_rtc_frame_anchor = core_rtc_execution_anchor = anchor;
+	}
+	apu_host_set_paused(false);
 }
 
 // One frame or one bounded serial-reply service slice. The worker is

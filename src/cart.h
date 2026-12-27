@@ -5,6 +5,8 @@
 #include "hardware_model.h"
 #include <stddef.h>
 #include <filesystem>
+#include <vector>
+#include <string>
 
 constexpr size_t MAX_CART_SIZE = 8 * 1024 * 1024;
 extern uint8_t cartridge_data[MAX_CART_SIZE];
@@ -49,3 +51,16 @@ bool cart_has_battery();
 void cart_save_sram();
 void cart_load_sram();
 void cart_close();
+
+// Host lifecycle: read and validate before replacing the running cartridge.
+struct prepared_cartridge
+{
+	std::filesystem::path path;
+	std::string filename;
+	std::vector<uint8_t> bytes;
+	hardware_request model = hardware_request::automatic;
+	compatibility_request compatibility = compatibility_request::automatic;
+};
+bool cart_prepare(const char* filename, hardware_request request,
+	compatibility_request compatibility, prepared_cartridge& result);
+bool cart_commit(prepared_cartridge&& cartridge);

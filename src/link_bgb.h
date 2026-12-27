@@ -7,6 +7,20 @@
 // Numeric IPv4 endpoints only. No listener is opened by default.
 enum class link_bgb_state { disconnected, listening, connecting, handshaking, connected };
 link_bgb_state link_bgb_get_state();
+struct link_bgb_info
+{
+	link_bgb_state state = link_bgb_state::disconnected;
+	bool listener = false;
+	bool reconnecting = false;
+	bool peer_paused = false;
+	// Host elapsed time between a master request and matching reply.
+	// Not a network-only RTT: includes peer emulation and delivery.
+	bool have_reply_latency = false;
+	double reply_latency_ms = 0;
+};
+link_bgb_info link_bgb_get_info();
+// Stop accepting future clients, without closing an accepted connection.
+void link_bgb_cancel_listen();
 
 // Initiates an outgoing connection, returns immediately. true means the
 // attempt started, NOT that the handshake completed. timeout_ms bounds TCP

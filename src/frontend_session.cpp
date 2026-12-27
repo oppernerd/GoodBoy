@@ -1,0 +1,211 @@
+#include "frontend_session.h"
+#include "emulator_core.h"
+#include "cgb_clock.h"
+#include "options.h"
+#include "host_path.h"
+#include <cstdio>
+#include <utility>
+#include <system_error>
+
+frontend_session::~frontend_session() { stop(); }
+
+bool frontend_session::start(std::optional<prepared_cartridge> initial)
+{
+	try
+	{
+		snapshot_.busy = initial.has_value();
+		worker_ = std::thread(&frontend_session::run, this, std::move(initial));
+		return true;
+	}
+	catch (const std::system_error& error)
+	{
+		std::fprintf(stderr, "Could not start emulation worker: %s\n", error.what());
+		return false;
+	}
+}
+
+bool frontend_session::submit(frontend_command command)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (snapshot_.busy || pending_ || core_quitting()) return false;
+	// A deliberate close/disconnect must be able to leave a stalled
+	// peer gate or exact-edge byte wait. No other command interrupts it.
+	if (command.action == frontend_action::disconnect || command.action == frontend_action::close)
+		cancel_link_wait_.store(true, std::memory_order_relaxed);
+	pending_ = std::move(command);
+	snapshot_.busy = true;
+	changed_.notify_one();
+	return true;
+}
+
+frontend_status frontend_session::status()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return snapshot_;
+}
+
+void frontend_session::stop()
+{
+	if (!worker_.joinable()) return;
+	core_request_quit();
+	changed_.notify_one();
+	worker_.join();
+}
+
+void frontend_session::publish()
+{
+	if (guest_.loaded)
+	{
+		guest_.double_speed = cgb_clock.native_mode && cgb_clock.double_speed;
+		guest_.link = link_bgb_get_info();
+	}
+	else guest_.link = {};
+	std::lock_guard<std::mutex> lock(mutex_);
+	// A command can arrive while a completed frame is being published.
+	guest_.busy = pending_.has_value();
+	snapshot_ = guest_;
+}
+
+void frontend_session::close()
+{
+	if (!guest_.loaded) return;
+	if (guest_.paused) core_set_paused(false); // anchor a deliberate pause, no guest ticks
+	core_shutdown();
+	guest_.loaded = guest_.paused = guest_.mbc7 = false;
+	guest_.native_cgb = guest_.double_speed = false;
+	guest_.path.clear();
+	++guest_.generation;
+}
+
+void frontend_session::launch(prepared_cartridge&& cartridge)
+{
+	close();
+	std::string path = host_path_to_utf8(cartridge.path);
+	const auto requested_model = cartridge.model;
+	const auto requested_compat = cartridge.compatibility;
+	if (!cart_commit(std::move(cartridge)))
+	{
+		guest_.error = "Could not load ROM: " + path;
+		return;
+	}
+	core_prepare_new_session();
+	core_start(startup_link_);
+	// Same cancellation contract as the core's normal quit callback.
+	// Only explicit host disconnect/close changes the answer.
+	link_bgb_set_wait_callback([](void* context) {
+		auto* self = static_cast<frontend_session*>(context);
+		return !core_quitting() && !self->cancel_link_wait_.load(std::memory_order_relaxed);
+	}, this);
+	startup_link_ = false;
+	guest_.loaded = true;
+	guest_.paused = false;
+	guest_.path = std::move(path);
+	guest_.model = current_hardware_model;
+	guest_.native_cgb = hardware_native_cgb(cartridge_header->cgb_flag);
+	guest_.mbc7 = cartridge_header->cartridge_type == 0x22;
+	++guest_.generation;
+	std::fprintf(stderr, "[Hardware] %s%s (%s selection)\n", hardware_model_name(guest_.model),
+		hardware_is_cgb() && !guest_.native_cgb ? " compatibility mode" : "",
+		requested_model == hardware_request::automatic ? "automatic" : "explicit");
+	if (requested_compat != compatibility_request::automatic)
+	{
+		std::fprintf(stderr, "[Hardware] compatibility override: %s (boot A=%02X)\n",
+			compatibility_request_name(requested_compat),
+			requested_compat == compatibility_request::dmg ? 0x01 : 0x11);
+		if ((cartridge_header->cgb_flag & 0xC0) == 0xC0)
+			std::fprintf(stderr, "[Hardware] warning: CGB-only cartridge may not run with compatibility forced.\n");
+	}
+}
+
+void frontend_session::execute(frontend_command command)
+{
+	guest_.error.clear();
+	switch (command.action)
+	{
+	case frontend_action::load:
+	case frontend_action::reset:
+	{
+		const std::string path = command.action == frontend_action::reset ? guest_.path : command.value;
+		if (path.empty()) break;
+		prepared_cartridge cartridge;
+		// If not valid, leave the current game, RTC, saves and link untouched.
+		if (!cart_prepare(path.c_str(), command.model, command.compatibility, cartridge))
+			guest_.error = "Could not open ROM: " + path;
+		else launch(std::move(cartridge));
+		break;
+	}
+	case frontend_action::close:
+		close();
+		break;
+	case frontend_action::pause:
+		// Do not invent a pause/serial synchronization policy. Negotiated
+		// links, including pending attempts/listeners, remain unchanged.
+		if (guest_.loaded && !guest_.paused)
+		{
+			if (link_bgb_get_state() != link_bgb_state::disconnected)
+				guest_.error = "Disconnect or cancel the link before pausing.";
+			else
+			{
+				core_set_paused(true);
+				guest_.paused = true;
+			}
+		}
+		break;
+	case frontend_action::resume:
+		if (guest_.loaded && guest_.paused)
+		{
+			core_set_paused(false);
+			guest_.paused = false;
+		}
+		break;
+	case frontend_action::listen:
+	case frontend_action::connect:
+	{
+		if (!guest_.loaded || guest_.paused) break;
+		options::endpoint endpoint;
+		if (!options::parse_endpoint(command.value.c_str(), endpoint))
+			guest_.error = "Enter a numeric IPv4 address and port (e.g. 127.0.0.1:8765).";
+		else if (!(command.action == frontend_action::listen
+			? link_bgb_listen(endpoint.address.c_str(), endpoint.port)
+			: link_bgb_connect(endpoint.address.c_str(), endpoint.port)))
+			guest_.error = "Could not start link. See console for details.";
+		break;
+	}
+	case frontend_action::disconnect:
+		link_bgb_close();
+		break;
+	case frontend_action::cancel_listen:
+		link_bgb_cancel_listen();
+		break;
+	}
+}
+
+void frontend_session::run(std::optional<prepared_cartridge> initial)
+{
+	if (initial && !core_quitting()) launch(std::move(*initial));
+	publish();
+	while (!core_quitting())
+	{
+		std::optional<frontend_command> command;
+		{
+			std::unique_lock<std::mutex> lock(mutex_);
+			if (!guest_.loaded || guest_.paused)
+				changed_.wait(lock, [&]{ return pending_.has_value() || core_quitting(); });
+			if (core_quitting()) break;
+			command.swap(pending_);
+			if (command) cancel_link_wait_.store(false, std::memory_order_relaxed);
+		}
+		if (command)
+		{
+			execute(std::move(*command));
+			publish();
+		}
+		if (guest_.loaded && !guest_.paused && !core_quitting())
+		{
+			if (!core_iterate()) break;
+			publish();
+		}
+	}
+	close();
+	publish();
+}

@@ -1532,6 +1532,13 @@ void apu_tick()
 	else apu_clock_tick();
 }
 
+void apu_host_set_paused(bool paused)
+{
+	if (!apu_stream || !audio_playback_started) return;
+	if (paused) SDL_PauseAudioStreamDevice(apu_stream);
+	else SDL_ResumeAudioStreamDevice(apu_stream);
+}
+
 void apu_shutdown()
 {
 	apu_materialize_silent_noise();

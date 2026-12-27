@@ -41,6 +41,29 @@ if(NOT TARGET SDL3::SDL3)
 else()
 	message(STATUS "Using installed SDL3 ${SDL3_VERSION}")
 endif()
+# Dear ImGui is a host-only frontend, built with SDL3's existing renderer.
+# The pinned release is fetched automatically, just like SDL3.
+include(FetchContent)
+if(POLICY CMP0135)
+	cmake_policy(SET CMP0135 NEW)
+endif()
+FetchContent_Declare(imgui
+	URL https://codeload.github.com/ocornut/imgui/tar.gz/refs/tags/v1.92.5
+	URL_HASH SHA256=0eb50fe9aeba1a51f96b5843c7f630a32ed2e9362d693c61b87e4fa870cf826d
+	TLS_VERIFY TRUE
+)
+FetchContent_MakeAvailable(imgui)
+add_library(goodboy_imgui STATIC
+	"${imgui_SOURCE_DIR}/imgui.cpp"
+	"${imgui_SOURCE_DIR}/imgui_draw.cpp"
+	"${imgui_SOURCE_DIR}/imgui_tables.cpp"
+	"${imgui_SOURCE_DIR}/imgui_widgets.cpp"
+	"${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
+	"${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp")
+target_include_directories(goodboy_imgui PUBLIC
+	"${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
+target_link_libraries(goodboy_imgui PUBLIC SDL3::SDL3)
+set_target_properties(goodboy_imgui PROPERTIES FOLDER "Dear ImGui")
 find_package(Threads REQUIRED)
 
 # Discover production source files and headers in src/. Recheck these globs
@@ -60,7 +83,7 @@ set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT GoodBoy)
 
 target_compile_features(GoodBoy PRIVATE cxx_std_20)
 set_target_properties(GoodBoy PROPERTIES CXX_EXTENSIONS OFF)
-target_link_libraries(GoodBoy PRIVATE SDL3::SDL3 Threads::Threads)
+target_link_libraries(GoodBoy PRIVATE SDL3::SDL3 Threads::Threads goodboy_imgui)
 if(WIN32)
 	target_link_libraries(GoodBoy PRIVATE ws2_32)
 	target_compile_definitions(GoodBoy PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -101,5 +124,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 		# library paths for explicitly selected SDL3 installation prefixes.
 		set_target_properties(GoodBoy PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
 	endif()
+	install(FILES "${imgui_SOURCE_DIR}/LICENSE.txt"
+		DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/GoodBoy"
+		RENAME Dear-ImGui-LICENSE.txt)
 	install(TARGETS GoodBoy RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()

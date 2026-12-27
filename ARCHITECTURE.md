@@ -6,7 +6,7 @@ of output are different things**. The guest has hardware clocks and signals;
 a CPU bus operation observes them at particular boundaries; the host
 displays frames and plays sound at a pace determined by its own clock.
 
-The core is written in C++20. SDL3 supplies the desktop frontend and host
+The core is written in C++20. SDL3 and Dear ImGui supply the desktop frontend and host
 devices. The physical revision and operating mode are chosen at cartridge
 load; the timing model is not switched to a less accurate one during
 gameplay. GoodBoy uses hardware research (including netlist-informed DMG
@@ -66,7 +66,7 @@ once, even when several devices observe the same edge.
 
 | Responsibility | Implementation |
 | --- | --- |
-| Application lifecycle, worker, presentation, input and frame accounting | [main.cpp](src/main.cpp), [emulator_core.cpp](src/emulator_core.cpp), [gfx.cpp](src/gfx.cpp), [presentation.h](src/presentation.h) |
+| Application lifecycle, worker, presentation, input and frame accounting | [main.cpp](src/main.cpp), [frontend_session.cpp](src/frontend_session.cpp), [emulator_core.cpp](src/emulator_core.cpp), [gfx.cpp](src/gfx.cpp), [presentation.h](src/presentation.h) |
 | CPU instruction execution, machine-cycle and bus timing | [cpu.cpp](src/cpu.cpp), [cpu_instructions.cpp](src/cpu_instructions.cpp), [cpu_routines.h](src/cpu_routines.h) |
 | Explicit clock positions, shared signal primitives, DMG scheduler | [clock_phase.h](src/clock_phase.h), [peripheral_clock.h](src/peripheral_clock.h) |
 | Physical revision and CGB clock domains | [hardware_model.h](src/hardware_model.h), [cgb_clock.h](src/cgb_clock.h), [cgb_peripheral_clock.h](src/cgb_peripheral_clock.h) |
@@ -75,6 +75,51 @@ once, even when several devices observe the same edge.
 | Video and audio hardware | [ppu.cpp](src/ppu.cpp), [apu.cpp](src/apu.cpp), [apu_clock.h](src/apu_clock.h) |
 | Cartridge, mapper and persistent RTC | [cart.cpp](src/cart.cpp), mapper files under [src](src/), [rtc.cpp](src/rtc.cpp) |
 | Host timing, audio delivery and networking | [host_pacing.h](src/host_pacing.h), [host_audio_pacing.h](src/host_audio_pacing.h), [host_audio_stretch.h](src/host_audio_stretch.h), [link_bgb.cpp](src/link_bgb.cpp) |
+
+### Desktop frontend and session boundaries
+
+Dear ImGui uses the existing SDL3 renderer on the SDL main thread.
+The UI is a consumer, never a guest clock source. It reads a snapshot of
+the active session, including model, compatibility, CPU speed and link
+state, and draws the latest LCD texture from the existing presentation
+mailbox. The framebuffer packing is shared with the legacy presentation
+entry point; emulated PPU fetch, FIFO and shifter work is unchanged.
+
+Menu commands cross a host-only command mailbox to the emulation worker.
+The worker executes commands between complete frames or bounded serial
+service slices. When no ROM is running, or during an offline pause, it
+sleeps on a condition variable rather than ticking the guest. The
+frontend does not read mutable CPU, cartridge, RTC or socket structures.
+SDL events pushed from other threads are copied for delivery on the UI
+thread. Keyboard input consumed by the GUI does not become a game key
+press, and key releases remain available to prevent stuck controls.
+
+A ROM replacement first reads and validates the new ROM into a staging
+buffer. Only then does the worker run the existing shutdown path, ending
+the old link and saving RTC/SRAM, commit the new ROM and restore the
+normal initialization state. New cartridge sessions reset the mapper
+bank/enable latches and backing RAM before loading existing battery data.
+The LCD mailbox publishes a new blank frame rather than displaying a
+frame from the previous cartridge. Reset is the same power-cycle path;
+model/compatibility choices are applied at load/reset rather than changing
+hardware domains in flight.
+
+Offline pause stops both guest clock advancement and the host audio
+consumer. Resume uses the existing frame pacer reset at the current guest
+frame coordinate and stamps the already-counted RTC time at the new host
+epoch through `rtc_pacing_complete()`. No paused interval is added to
+the RTC divider or treated as clock debt. The ordinary running-frame
+pacer, RTC serialization/progression, APU stretching and recovery
+algorithms are unchanged. Link pause is not implemented; actively linked
+or connecting games have to disconnect before deliberate pause.
+
+The network controls call the existing BGB functions on the worker,
+including their negotiated reconnect behavior. Cancelling a listener
+closes only its accepting socket, not an accepted peer. Explicit close
+or disconnect can cancel an existing host-only peer wait through the
+same cancellation callback used for quitting. The displayed serial
+reply latency is observational host timing at the matching SYNC1 and
+reply, not a phase-correction input or an RTT-based pacing controller.
 
 ## 2. Clock phases: time is not the same as an observation
 

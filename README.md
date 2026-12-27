@@ -1,7 +1,7 @@
 # GoodBoy
 
 GoodBoy is a Game Boy and Game Boy Color emulator written in C++20 with an
-SDL3 desktop frontend. Maintained by oppernerd, it is a fork of the original
+SDL3 and Dear ImGui desktop frontend. Maintained by oppernerd, it is a fork of the original
 [GoodBoy by TheDrudgerist](https://github.com/TheDrudgerist/GoodBoy).
 
 The project aims to reproduce how the hardware works, not merely how it
@@ -48,6 +48,7 @@ produce different results on CGB-0.
 | Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared with core optical input/output hooks |
 | Audio output | 48 kHz stereo output, adaptive pitch-preserving playback, crossfaded catch-up recovery and approximate HuC3 cartridge alarm/buzzer output |
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, configurable bindings, accelerometer and configurable analog-stick tilt for MBC7 |
+| Desktop frontend | ROM open/close/recent, offline pause/resume, power-cycle reset, hardware/compatibility choices, BGB link controls, resizable integer-scaled LCD and live hardware/link status |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
 ### Scope and limitations
@@ -95,7 +96,7 @@ Requirements:
 - A C++20-capable toolchain (MSVC, GCC or Clang) and a C compiler for
   building SDL3 when necessary.
 - The platform's usual development tools and libraries.
-- Internet access for the first build if a compatible SDL3 is not installed.
+- Internet access for the first build to download Dear ImGui and, if necessary, SDL3.
 
 **SDL3 is managed automatically.** CMake first looks for an installed SDL3
 package compatible with version 3.2 or newer. If it cannot find one, it
@@ -104,6 +105,14 @@ checksum, and builds SDL3 as part of the same project. Subsequent builds in
 the same build directory reuse the downloaded source and build artifacts.
 There is no need to download an SDK, copy headers or configure library
 paths by hand.
+
+**Dear ImGui is also managed automatically.** CMake downloads and
+SHA-256-verifies Dear ImGui v1.92.5 and builds its SDL3 platform and
+SDL_Renderer3 backends into GoodBoy. It uses the same SDL renderer as the
+LCD: no additional graphics SDK, runtime DLL or GUI toolkit is needed.
+CMake caches the download in the build directory. For an offline build
+using a previously obtained copy of the exact release, CMake accepts
+`-DFETCHCONTENT_SOURCE_DIR_IMGUI=/path/to/imgui-1.92.5`.
 
 #### Windows
 
@@ -127,10 +136,10 @@ now defaults to Release when no build type is specified. To choose another
 configuration explicitly, pass e.g. `-DCMAKE_BUILD_TYPE=Debug` at configure
 time.
 
-The last command opens the file chooser. If you prefer the Visual Studio
+The last command opens the frontend; use **File → Open ROM** (Ctrl+O) to choose a cartridge. If you prefer the Visual Studio
 IDE, open the CMake-generated solution in `build/`. GoodBoy is the default
 startup project, with `Source Files` and `Header Files` filters; automatically
-built SDL3 targets are grouped in an `SDL3` solution folder. CMake's utility
+built SDL3 targets are grouped in an `SDL3` solution folder, and the ImGui target in a `Dear ImGui` folder. CMake's utility
 projects handle build coordination and regeneration and can be left alone.
 
 To build for 32-bit Windows,
@@ -245,7 +254,7 @@ GoodBoy -rom "/path/to/game.gb"
 
 The executable is installed as `GoodBoy` (case-sensitive) in the prefix's
 `bin` directory. Run it from any working directory where that directory is
-on `PATH`. Launch `GoodBoy` without arguments to open the file chooser.
+on `PATH`. Launch `GoodBoy` without arguments to open the desktop frontend.
 For installation without administrator privileges, use a per-user prefix:
 
 ```sh
@@ -258,10 +267,10 @@ If needed, add `$HOME/.local/bin` to your shell's `PATH`. You can also set
 build, add `--config Release` to the install command.
 
 When CMake built its own shared SDL3, installation includes the required
-SDL3 runtime and license in the installation prefix. The library lives in
+SDL3 runtime and license in the installation prefix. The SDL3 library lives in
 GoodBoy's private library directory, with a relative runtime search path;
 it does not replace a distribution's SDL3 package or require access to the
-build directory. If CMake found an already-installed SDL3, GoodBoy continues
+build directory. The Dear ImGui license is also installed. If CMake found an already-installed SDL3, GoodBoy continues
 to use that installation. A statically linked SDL3 requires no separate
 runtime library.
 
@@ -293,8 +302,8 @@ these Linux verification runs.
 
 ### Running a game
 
-Launch without arguments to select a ROM through the SDL3 file chooser,
-or open a ROM directly from a terminal. For example, from the repository
+Launch without arguments to open the desktop frontend. Choose **Open ROM...**
+to use the native SDL3 file chooser, or open a ROM directly from a terminal. For example, from the repository
 root after the CMake Release build:
 
 **Linux (single-configuration generator):**
@@ -311,8 +320,8 @@ root after the CMake Release build:
 
 For the remaining examples, substitute the appropriate path to your built
 executable for `./GoodBoy`. Close the emulator normally to persist
-battery-backed cartridge data. Both startup paths load the ROM before
-starting the emulation worker. The desktop application starts from an initialized post-boot state for
+battery-backed cartridge data. The worker owns cartridge initialization and teardown. A ROM can be opened,
+closed or changed without restarting the application. The desktop application starts from an initialized post-boot state for
 the selected model; no separate Nintendo boot ROM is required. The CGB
 initialization models cartridge-header-dependent handoff timing and
 register state, not the boot animation or user-selected boot palettes.
@@ -320,6 +329,40 @@ The model's initial divider and APU phases are preserved instead of
 normalizing them to another revision. An alternative boot firmware or
 a generic skip-boot initializer may produce a different timing-dependent
 test result even when the running hardware model is unchanged.
+
+#### Desktop menus and status
+
+| Menu | Controls |
+| --- | --- |
+| File | Open ROM (Ctrl+O), recently opened ROMs (current application session), close ROM, exit |
+| Emulation | Pause/resume (F5), reset/power cycle (F8), model revision and compatibility override for the next load or reset |
+| Link | Listen, connect, disconnect, cancel listen and cancel reconnect |
+| View | Resize the window for 2×–6× LCD presentation; the window can also be resized manually |
+
+The LCD remains native 160 × 144 with nearest-neighbor sampling and
+integer scaling whenever the available space permits. The status bar reports
+the active physical hardware revision, native CGB or compatibility mode,
+CPU speed in native CGB, pause/run state and link state. When the local
+emulator initiates a serial transfer, it also reports the most recent
+request-to-reply latency, including remote processing and socket delivery.
+This is **not a pure network RTT**; BGB has no standalone echo/ping packet,
+and a passive-only endpoint has no such round-trip measurement.
+
+Changing the model or compatibility menu selection is not a live hardware
+mutation: it applies on the next ROM load or reset. Reset uses GoodBoy's
+normal save/close/load/start lifecycle, ends any active link and restores
+the selected post-boot state. Command-line link settings open on the first
+loaded cartridge; subsequent link sessions can be opened from the menu.
+The native file picker can be cancelled without closing the current game.
+An invalid replacement path is rejected before the existing game is stopped.
+
+Pause is deliberately restricted to an offline session (including no
+pending listen/connect/reconnect). This avoids inventing a linked pause
+protocol or suspending an in-flight serial byte. Pausing stops guest clocks
+and local audio playback; resuming establishes a new host delivery epoch,
+without counting the deliberate pause as catch-up debt. Disconnect or
+cancel the link first if you need to pause. Neither input bindings nor
+persistent configuration formats change.
 
 #### Choosing the hardware model
 
@@ -1143,7 +1186,7 @@ there updates the generated project; keep standalone test programs outside
 | [src/host_pacing.h](src/host_pacing.h), [src/host_audio_pacing.h](src/host_audio_pacing.h), [src/host_audio_stretch.h](src/host_audio_stretch.h) | Host frame pacing and adaptive audio |
 | [src/emulator_core.cpp](src/emulator_core.cpp), [src/main.cpp](src/main.cpp) | Core integration, input, worker and SDL application lifecycle |
 | [src/options.cpp](src/options.cpp), [src/options.h](src/options.h) | Command-line parsing, validation and shared startup configuration |
-| [CMakeLists.txt](CMakeLists.txt) | Cross-platform build and automatic SDL3 dependency resolution |
+| [CMakeLists.txt](CMakeLists.txt) | Cross-platform build and automatic SDL3/ImGui dependency resolution |
 
 The optional PPU and APU debug windows and the PPU pixel trace are
 compile-time settings in [src/emulator_core.h](src/emulator_core.h):

@@ -3,7 +3,7 @@
 > Configuration note: the current GoodBoy uses command-line switches. Earlier experiments used environment variables with the same option semantics; the switch spellings are shown here for reproducibility.
 
 **Unofficial implementation notes — findings from GoodBoy ↔ BGB testing**  
-23 December 2026 · Protocol version 1.4 · Normal-speed DMG serial
+23 December 2026 (updated 27 December 2026) · Protocol version 1.4 · Normal-speed DMG serial
 
 This reference covers the clock arithmetic, timing and synchronization policies
 developed through local GoodBoy–BGB interoperability tests, independent
@@ -35,6 +35,14 @@ The original decisive experiment changed only reference acquisition, leaving tim
 Reverse-role testing revealed a second, independent problem: BGB may supply frequent standalone timestamps in one session and none at all in another. In the latter case, the last real serial request timestamp is not an authoritative measurement of its current clock. Separating clock-stream authority from the serial reference eliminated false stalls in a controlled replay of the event-only session (Test 11). A separate real BGB master session achieved 97.4% nominal speed over 165.5 seconds, with a continuous incoming clock stream; Test 12 predates (or lacks diagnostics for) the latest stream-authority patch, so it is not direct validation of that patch. See §9.5–9.7. The subsequent level-3 field experiments completed all four combinations of lower/upper-half BGB clock and lower/upper-half GoodBoy wire origin. A continuous stream was present with low BGB clocks regardless of GoodBoy's origin, and absent with high BGB clocks regardless of GoodBoy's origin. A previously established stream continued across the 512-second boundary; natural rollover in Test 10 and a reset in Test 15 restored publication without reconnecting. The final recovery savestate independently corroborates that BGB's internal clock advanced at approximately nominal speed even while standalone clock packets were entirely absent. These observations strongly favour a BGB-side clock-position-dependent publication-initialization or deadline defect over a deliberate protocol mode switch or a simple relative-clock-distance rule. The exact threshold and implementation cause remain unconfirmed (§9.6.1–9.6.3).
 
 A later network stress audit exposed an independent sender-side failure: an otherwise correct continuous-clock receiver withdrew its pacing authority when the serial master stopped sending standalone timestamps during mandatory reply waits. The small publisher-service fix (§4.1) kept the sampled slave lead near six frames at nominal 75 ms RTT with ±20 ms jitter (previously 52 frames); in an isolated 20-second 100 ms RTT / ±30 ms trial, it reduced the peak from 347 to 8 frames. This preserved synchronization despite necessarily slower serial gameplay. Genuine transport silence and serial timeouts still impose limits. See §9.8 for measurements, failed trials and experimental scope.
+
+The reconnect tests also expose an important distinction between two ways of
+ending a real BGB session on Windows: closing the application produced a
+stopped STATUS and TCP reset, without a received WANTDISCONNECT, whereas
+explicitly disconnecting through BGB's link menu delivered WANTDISCONNECT
+immediately before a TCP reset. GoodBoy retried only the former connection.
+Do not infer disconnect intent from STATUS flags or socket error codes alone.
+See §2.2 and §9.9.
 
 ## 2. Wire-format essentials
 
@@ -91,10 +99,16 @@ sends the following STATUS immediately after validating VERSION:
 
 ```text
 6C 05 00 00 00 00 00 00    running + supports reconnect
+```
+
+The intentional disconnect notice is a separate command, not part of the
+initial handshake:
+
+```text
 6D 00 00 00 00 00 00 00    intentional disconnect notice
 ```
 
-The latter packet is sent only on an explicit local close if the peer has
+GoodBoy sends the latter packet only on an explicit local close if the peer has
 previously advertised STATUS bit 2 in this TCP session. Remember the
 capability even if later STATUS packets omit it. Do not send STATUS in
 response to STATUS, or acknowledge WANTDISCONNECT with a serial response.
@@ -104,7 +118,13 @@ A received WANTDISCONNECT records the peer's intent pending actual TCP
 closure. It is not a new clock sample, serial event, or instruction to
 rewind the emulator. On unexpected transport failure, check any immediately
 available complete packets for a final notice before deciding to retry.
-A new TCP handshake must negotiate the capability again.
+A new TCP handshake must negotiate the capability again. In particular,
+a stopped STATUS (`0x04` when reconnect support is advertised) is not
+WANTDISCONNECT. Neither a reset nor an orderly socket EOF establishes
+the user's intention by itself. A real Windows comparison confirmed that
+BGB's application-close and link-menu disconnect paths can both report
+Winsock 10054 at GoodBoy, with different received protocol notifications
+(§9.9).
 
 | Established session ends because of… | Outgoing connection | Listening endpoint |
 |---|---|---|
@@ -574,13 +594,14 @@ An arbitrary backwards timestamp *without* a corresponding STATUS or connection 
 
 ## 9. Experimental results
 
-**Test numbering.** Tests 1–17 are the chronological real-BGB field
+**Test numbering.** Tests 1–20 are the chronological real-BGB field
 sessions. Their numbers identify the same experiments throughout this
 document, not filenames or downloadable test inputs. The first twelve
 sessions are summarized in §9.6.1; the later clock-range experiments are
 described in §9.6.2, including the reset observation (Test 15).
-Controlled replays, socket checks and GoodBoy-to-GoodBoy stress trials are
-described separately in §9.7–9.8.
+Tests 18–20 investigate reconnect capability and intentional disconnect
+on Windows (§9.9). Controlled replays, socket checks and GoodBoy-to-GoodBoy
+stress trials are described separately in §9.7–9.9.
 
 ### 9.1 Isolating the decisive change
 
@@ -922,6 +943,97 @@ All seven groups of recorded results from 2,594 hardware ROM executions matched 
 
 This investigation verifies the usefulness of truthful periodic timestamps throughout a mandatory wait in an emulator using BGB protocol 1.4 and GoodBoy's continuous-stream policy. It does not show that BGB uses the same freshness timer, that the earlier suspected BGB rollover/publication defect and this GoodBoy wait-path defect share an internal cause, or that BGB has identical WAN tolerance. Native GoodBoy ↔ BGB testing with this patch, startup latency, true packet loss/retransmission and long-duration WAN play remain separate coverage.
 
+### 9.9 Reconnect capability and intentional disconnect on real BGB
+
+On 27 December 2026, three additional direct local TCP sessions on Windows
+tested the reconnect extension. GoodBoy was the outgoing TCP client,
+BGB was the listening endpoint and acted as the serial master, and the
+guest was normal-speed DMG (GoodBoy DMG-B). All three sessions negotiated
+VERSION 1.4 on the wire. The exact BGB executable version was not captured.
+Times below are host elapsed times reported by GoodBoy's full packet log;
+disconnect times are detection times, not independent wire-capture timestamps.
+
+| Test | GoodBoy initial STATUS | BGB initial STATUS | Termination | Final received notification | TCP reset detected | GoodBoy retry outcome |
+|---|---|---|---|---|---:|---|
+| 18 | `0x01` | `0x07`, then `0x05` | Initial capability check, older GoodBoy build | `STATUS 0x04` at 29.379219 s; no WANTDISCONNECT received | 29.475114 s | No retry recorded |
+| 19 | `0x05` | `0x05` | Close BGB application | `STATUS 0x04` at 26.565362 s; no WANTDISCONNECT received | 26.743754 s | Retry scheduled after 1,000 ms; TCP attempt observed |
+| 20 | `0x05` | `0x05` | Disconnect through BGB link menu | WANTDISCONNECT at 43.262901 s | 43.263408 s | No retry scheduled or attempted in the recorded session |
+
+**Test 18: capability negotiation matters.** The older executable sent
+`6C 01 00 00 00 00 00 00`; it advertised running status but not
+reconnect support. BGB's running/paused STATUS values retained its own
+capability bit. After receiving the stopped STATUS, no more complete
+incoming packets were logged before the reset. This is consistent with
+the official feature-negotiation rule: a peer that has not seen the
+other endpoint advertise reconnect support must not send WANTDISCONNECT.
+This control session does not test the new automatic reconnect code.
+
+**Test 19: closing the application.** After rebuilding GoodBoy, both
+endpoints advertised `6C 05 00 00 00 00 00 00`. The user closed BGB
+entirely. The final incoming command was:
+
+```text
++26565.362 ms RX STATUS  6C 04 00 00 00 00 00 00
+peer status=0x04 running=0 paused=0 reconnect=1
+```
+
+No subsequent complete RX command was recorded before the socket reset
+178.392 ms later. No partially received command was left in GoodBoy's
+parser. The reconnect capability persisted, so GoodBoy scheduled a retry
+after one second and started another connection attempt. The recorded
+session ends at that attempt; a successful BGB reconnection is not
+established by this test.
+
+**Test 20: explicit link-menu disconnect.** Both peers again advertised
+running and reconnect support. The receiver also observed normal pause
+and resume STATUS transitions. BGB was paused when the user selected
+the link-menu disconnect operation. This time the exact notification
+arrived before the transport failed:
+
+```text
++43262.901 ms RX WANTDISCONNECT 6D 00 00 00 00 00 00 00
+peer requested no reconnect (command 109)
++43263.051 ms TX TIMESTAMP  6A 00 00 00 00 70 5A 05
+connection lost
+transport: recv: system call failed (Winsock 10054)
+```
+
+The disconnect report was emitted at 43.263408 s, just 0.507 ms after
+receipt of the notification. GoodBoy recorded the peer's explicit intent
+but continued normal transport service until closure. No reconnect was
+scheduled or attempted in the recorded session. The repeated notice in
+the final packet-history dump is the same command, not a second reception.
+
+**Interpretation.** Both shutdown paths produced Windows socket error
+10054 (connection reset by peer), so the error code cannot distinguish
+intent. The stopped STATUS in Test 19 also cannot be treated as an
+implicit WANTDISCONNECT: it conveys emulation state and the capability
+bit, not the user's wish about reconnecting. The link-menu operation in
+Test 20 positively verifies both BGB's transmission of command 109 and
+GoodBoy's decision to suppress automatic reconnect. The application-close
+test establishes only that no complete WANTDISCONNECT reached GoodBoy;
+without an independent wire capture, it cannot distinguish a notice
+not sent by BGB from one lost during abortive TCP shutdown. Do not
+generalize this observation to all BGB versions or every way of quitting.
+
+The adopted receiver policy remains that of §2.2: remember negotiated
+capability and explicit intent, handle any final complete packet before
+teardown, and base the retry decision on those protocol observations,
+not on Windows-specific errors. While attempting reconnect GoodBoy
+continues offline; a new session starts a fresh host pacing epoch and
+does not inherit the previous connection's wall-clock debt. The existing
+guest clock rates, peer lead limits, frame pacer and APU recovery are
+unchanged.
+
+Separate GoodBoy-to-GoodBoy tests verified actual recovery of the
+transport and resumed serial traffic during three established multiplayer
+sessions (Tetris with each TCP/serial-master arrangement, and Dr. Mario).
+Each session endured three forced resets with outages of 0.15, 2.5 and
+6 seconds, for nine successful reconnections. These were local relay
+experiments, not BGB reconnection trials; the Windows field tests above
+verify capability negotiation, retry initiation and explicit disconnect
+handling, not recovery of a BGB multiplayer game after a network outage.
+
 ## 10. Debugging checklist
 
 Log at least these values per periodic report:
@@ -943,6 +1055,7 @@ Log at least these values per periodic report:
 | Serial requests, successful/inactive/unexpected replies | Distinguish genuine serial activity from chatter |
 | Peer-gate count and duration | Distinguish synchronization throttling from nominal host sleeps |
 | Reply latency, receive age, partial reads, queued writes | Diagnose actual transport problems |
+| Initial and subsequent STATUS flags, received WANTDISCONNECT, close/reset error, retry decision | Distinguish negotiated capability and explicit user intent from transport failure (§9.9) |
 
 Useful failure signatures:
 
@@ -961,6 +1074,7 @@ Useful failure signatures:
 | Master slows under latency while slave runs ahead, link stays connected; large stalls/inactive replies on recovery | Check whether mandatory serial reply waits service the paced publisher as well as TCP. Verify truthful duplicate TX SYNC3(0) during the wait and corresponding live RX stream (§4.1, §9.8); do not extend the byte deadline or fabricate guest progress. |
 | Passive byte declines during overlapping transactions, or both emulators freeze at gameplay onset | Previous slave byte still shifting; defer one unresolved request, then allow bounded turnaround for real completion/rearm if a live peer gate holds. |
 | Normal play becomes slower merely above catch-up limit | Conflating accelerated recovery eligibility with ordinary-speed stall enforcement. |
+| BGB closes or resets TCP and no WANTDISCONNECT appears | Check that both peers advertised STATUS bit 2; distinguish quitting BGB from the link-menu operation. A stopped STATUS or reset alone is not a no-reconnect notice (§9.9). |
 
 GoodBoy's diagnostic knobs include `-bgb-trace 2` for serial/reference events and periodic diagnostics; it omits ordinary SYNC3(0) from per-packet logging. Level 3 prints the timestamp traffic, which may itself affect timing. Inspect cumulative packet counters and align them with unique explicitly logged packets before concluding that no heartbeat stream exists; see §9.6. Avoid retaining the earlier diagnostic 5,000 ms stall override when verifying the normal policy.
 
@@ -979,6 +1093,12 @@ Suggested interoperability tests for another emulator:
 - Force a real delayed serial reply longer than the stream freshness window; verify the master continues sending appropriately spaced truthful timestamps at the mandatory edge, the byte/IRQ timing is unchanged, and the original absolute timeout still fires when no reply arrives. Then inject actual transport silence separately.
 - Stress established two-player gameplay at rising delay/jitter, then restore low latency and measure both frame rates, normalized lead, stream authority, inactive responses and audio held grains; perform connection-start impairment separately. Do not infer lockstep or audio quality from TCP survival alone.
 - Verify that host catch-up, watchdog behaviour and audio buffering do not modify guest hardware clocks.
+- With both peers advertising reconnect support, deliberately disconnect
+  through BGB's link menu, close the BGB application in a separate
+  session, and interrupt TCP independently. Verify receipt or absence
+  of command 109 and observe the retry decision separately from the
+  socket error. Repeat in both TCP roles; use an independent packet
+  capture if a final notification is missing (§9.9).
 
 ## 11. What is known and what remains uncertain
 
@@ -987,6 +1107,15 @@ The official document already specifies relative timestamps and modular wraparou
 It does **not** establish that BGB itself uses GoodBoy's 60-frame idle condition, two-sample estimator, 50 ms acquisition or freshness windows, two-advance stream qualification, 2/6-frame limits, 250 ms watchdog, 4,096-T rearm allowance, 8,192-T turnaround credit, or 2,048-tick nominal publication quantum. Those are implementation choices. Nor does zero normalized lead prove BGB's own internal reference equals GoodBoy's measured reference; it means the observed external relationship was adopted successfully. The complete-packet accounting in Test 10 establishes that standalone clock publication can begin during the same running connection after a period of genuine absence. The four later configurations show that the absent stream tracks BGB's high modular clock position, not GoodBoy's chosen wire half. Established streams can pass bit 30 normally, and the final recovery snapshot independently supports nominal guest-clock progression throughout a prolonged event-only idle interval. The leading hypothesis is a BGB-side publication/deadline initialization defect (§9.6.1–9.6.3), rather than two deliberate synchronization modes or a simple relative-distance/sign rule. The precise threshold, internal expression and any subtler relative-clock or history dependence remain unverified; no BGB source inspection or finely bracketed counter-boundary test has established them.
 
 Remaining coverage includes version-specific replication beyond the recovery-identified BGB 1.6.7 w64, direct BGB slave-role testing of the final clock-stream patch (and repeated live-stream disappearance/requalification in both roles), finely bracketed clock-boundary tests and matched-state offset alternation to investigate the suspected publication defect, the remaining inactive responses under actual gameplay, CGB high-speed/double-speed modes, silent clock resets, multi-peer configurations, WAN latency/loss, and broader version-specific compatibility. The real-world BGB tests used a local TCP connection. The later GoodBoy-to-GoodBoy relay experiments (§9.8) demonstrate tolerance to substantial artificial RTT and jitter in established gameplay after repairing heartbeat publication inside mandatory serial waits, but also expose deadline failures and temporary loss of pacing authority. Native BGB stress, true WAN conditions and connection-start jitter remain unverified. These experiments do not establish that different acquisition windows or timeouts are required; the tested improvement came without changing them.
+
+The Windows reconnect experiments verify BGB's advertised reconnect
+capability, receipt of its link-menu WANTDISCONNECT and suppression of
+GoodBoy's retries on that notice. Closing BGB instead produced no
+received notice and triggered a GoodBoy retry. The tests do not establish
+whether BGB transmitted an unreceived final notice on application exit,
+whether other versions behave identically, or whether a real BGB game
+can resume after a failed connection. Successful repeated reconnects have
+been demonstrated separately between GoodBoy instances (§9.9).
 
 The new sender-side evidence confirms that continuity of **reporting** is different from continuity of **guest-clock advancement**. A mandatory serial wait should leave the running peer informed of actual frozen guest time. Repeated truthful heartbeats preserve qualified stream authority, not progress; genuine silence must still expire that authority.
 
@@ -1061,6 +1190,13 @@ To investigate the mechanism independently:
    device callback continuity from subjective audio quality; results from
    a headless GoodBoy-to-GoodBoy run are not evidence of native BGB
    performance or arbitrary WAN compatibility.
+6. To reproduce the reconnect observations in §9.9, confirm the
+   initial STATUS capability bit on both peers. Disconnect through BGB's
+   link menu and verify command 109 before transport closure; establish
+   a separate session and close BGB entirely. Record the last incoming
+   command, socket error, and any retry. Test unexpected transport loss
+   separately, and do not assume that a missing final notice proves it
+   was never transmitted.
 
 When measuring a repeat test, calculate a local interval rate as `(T_end − T_start) / (4,194,304 × host_seconds)`. For a peer within the same running epoch, compute its unwrapped timestamp progression and divide by `2,097,152 × host_seconds`. Where raw signed offsets do not cross a modular discontinuity, peer progression is also local timestamp progression minus the change in raw offset. Compare cumulative stall counters at the two interval boundaries. Exclude duplicated last-packet history printed at disconnect when counting actual serial transactions. With trace level 2, subtract unique explicitly logged RX packets up to the exact report boundary from the cumulative RX counter to account for suppressed routine standalone timestamps; this is valid only when the log is otherwise complete. Treat combined peer-timestamp rates during event-only periods as sample progression rather than a measured continuously running peer speed.
 

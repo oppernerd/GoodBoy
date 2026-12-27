@@ -13,12 +13,17 @@ extern gfx_context* gfx_render_ctx;
 // Main thread: initialize and release host resources.
 int core_init();
 void core_prepare_cartridge_input();
+void core_prepare_cartridge_input(bool mbc7);
+void core_frontend_input_release();
+bool core_frontend_present(bool force_redraw = false);
 void core_release_host();
 void core_present();
 void core_request_quit();
 bool core_quitting();
 // Worker thread: hardware lifetime and execution.
-void core_start();
+void core_prepare_new_session();
+void core_start(bool startup_link = true);
+void core_set_paused(bool paused);
 bool core_iterate();
 void core_handle_event(const SDL_Event& event);
 void core_shutdown();

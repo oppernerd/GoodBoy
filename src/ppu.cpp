@@ -3508,34 +3508,17 @@ void render_frame()
 }
 
 // SDL thread: draw a completed snapshot, never read live PPU registers.
-void ppu_present_frame(bool redraw)
+// Host presentation thread only. Blank LCDs use the same texture as
+// active frames so the frontend can compose menus without clearing them.
+bool ppu_upload_frame(bool redraw)
 {
 	const auto* frame = lcd_presentation().consume(redraw);
-	if (!frame || !gfx_render_ctx) return;
-	SDL_Renderer* renderer = gfx_render_ctx->renderer;
+	if (!frame || !gfx_render_ctx) return false;
 	SDL_Texture* texture = gfx_render_ctx->texture;
-
-	const bool blank = frame->blank;
-	if (blank || !gfx_covers_output(gfx_render_ctx,
-		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE, LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE))
-	{
-		const SDL_Color clear = frame->cgb_color ? SDL_Color{255,255,255,255} : ppu_lcd_color_lit;
-		SDL_SetRenderDrawColor(renderer, clear.r, clear.g, clear.b, clear.a);
-
-		if (!SDL_RenderClear(renderer)) return;
-	}
-
-	// Present a blank LCD without locking the texture.
-	if (blank)
-	{
-		SDL_RenderPresent(renderer);
-		return;
-	}
-
 	void* pixels = nullptr;
 	int pitch = 0;
 
-	if (!SDL_LockTexture(texture, nullptr, &pixels, &pitch)) return;
+	if (!SDL_LockTexture(texture, nullptr, &pixels, &pitch)) return false;
 
 
 	// Map the four opaque colors to the actual packed texture format.
@@ -3557,7 +3540,12 @@ void ppu_present_frame(bool redraw)
 	{
 		uint32_t* row = reinterpret_cast<uint32_t*>(dst);
 
-		if (frame->cgb_color)
+		if (frame->blank)
+		{
+			const SDL_Color clear = frame->cgb_color ? SDL_Color{255,255,255,255} : ppu_lcd_color_lit;
+			std::fill_n(row, LCD_PIXELS_WIDTH, SDL_MapRGBA(format, nullptr, clear.r, clear.g, clear.b, clear.a));
+		}
+		else if (frame->cgb_color)
 		{
 			// RGB555 -> full-range RGB888; LCD color correction is host policy.
 			auto expand = [](uint8_t v) { return uint8_t((v << 3) | (v >> 2)); };
@@ -3576,6 +3564,21 @@ void ppu_present_frame(bool redraw)
 	}
 
 	SDL_UnlockTexture(texture);
+
+	return true;
+}
+
+void ppu_present_frame(bool redraw)
+{
+	if (!ppu_upload_frame(redraw)) return;
+	SDL_Renderer* renderer = gfx_render_ctx->renderer;
+	SDL_Texture* texture = gfx_render_ctx->texture;
+	if (!gfx_covers_output(gfx_render_ctx,
+		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE, LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE))
+	{
+		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+		SDL_RenderClear(renderer);
+	}
 
 	// Explicitly scale the output to the configured resolution.
 	const SDL_FRect src_rect =

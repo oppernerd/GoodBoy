@@ -265,7 +265,7 @@ void cart_print_info()
 // LOAD ROM
 // --------------------------------------------------
 
-bool cart_load(const char* filename, hardware_request request, compatibility_request compatibility)
+bool cart_prepare(const char* filename, hardware_request request, compatibility_request compatibility, prepared_cartridge& result)
 {
 	if (!valid_hardware_request(request, compatibility))
 	{
@@ -323,7 +323,40 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 		return false;
 	}
 
-	// Clear previous cartridge data.
+	// The old session is still intact, including battery-backed data.
+	prepared_cartridge next;
+	next.bytes.resize(size);
+	file.seekg(0, std::ios::beg);
+	file.read(reinterpret_cast<char*>(next.bytes.data()), static_cast<std::streamsize>(size));
+	if (!file || static_cast<size_t>(file.gcount()) != size)
+	{
+		printf("Failed to read complete ROM.\n");
+		return false;
+	}
+	next.path = std::move(rom_path);
+	next.filename = filename;
+	next.model = request;
+	next.compatibility = compatibility;
+	result = std::move(next);
+	return true;
+}
+
+bool cart_load(const char* filename, hardware_request request, compatibility_request compatibility)
+{
+	prepared_cartridge next;
+	return cart_prepare(filename, request, compatibility, next) && cart_commit(std::move(next));
+}
+
+// The caller has stopped the previous session and saved it. Reset only
+// cartridge power-on state here; SRAM is loaded by the normal core startup.
+bool cart_commit(prepared_cartridge&& next)
+{
+	const size_t size = next.bytes.size();
+	if (size < 0x150 || size > MAX_CART_SIZE ||
+		!valid_hardware_request(next.model, next.compatibility)) return false;
+	const auto request = next.model;
+	const auto compatibility = next.compatibility;
+	const char* filename = next.filename.c_str();
 	cartridge_ir_detach();
 	huc1_reset();
 	memory_bus_reset_rumble();
@@ -331,24 +364,13 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 	cartridge_mbc30 = false;
 	mbc7_detach();
 	memset(cartridge_data, 0, MAX_CART_SIZE);
-
-	file.seekg(0, std::ios::beg);
-
-	file.read(
-		reinterpret_cast<char*>(cartridge_data),
-		static_cast<std::streamsize>(size));
-
-	if (!file || static_cast<size_t>(file.gcount()) != size)
-	{
-		printf("Failed to read complete ROM.\n");
-
-		cartridge_loaded = false;
-		cartridge_rom_size = 0;
-		cartridge_rom_bank_count = 0;
-		memory_bus_refresh_cartridge_mapping();
-
-		return false;
-	}
+	memcpy(cartridge_data, next.bytes.data(), size);
+	memset(eram, 0, ERAM_SIZE);
+	rom_bank_number = 1;
+	mbc1_bank_high = 0;
+	ram_bank_number = 0;
+	ram_enabled = false;
+	rom_ram_mode_select = false;
 
 	cartridge_rom_size = size;
 
@@ -424,7 +446,7 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 		return false;
 	}
 
-	current_rom = std::move(rom_path);
+	current_rom = std::move(next.path);
 
 	// Resolve only after the ROM has been successfully read and validated.
 	current_hardware_model = resolve_hardware(request, cartridge_header->cgb_flag, compatibility);
@@ -466,6 +488,9 @@ void cart_close()
 	huc1_reset();
 	memory_bus_reset_rumble();
 	current_rom.clear();
+	cartridge_loaded = false;
+	cartridge_rom_size = cartridge_ram_size = 0;
+	cartridge_rom_bank_count = cartridge_ram_bank_count = 0;
 	current_hardware_model = default_dmg_model;
 	current_compatibility_request = compatibility_request::automatic;
 	cgb_clock.reset(false);

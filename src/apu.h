@@ -106,6 +106,7 @@ void apu_shutdown();
 // Host-only catch-up budget; large deficits can use selective PCM removal.
 unsigned apu_host_catchup_budget_ms(bool substantial);
 void apu_host_finish_catchup();
+void apu_host_set_paused(bool paused);
 // Host playback only; guest APU clocks and generated PCM are unchanged.
 
 void apu_on_frame_end();
