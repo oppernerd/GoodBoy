@@ -119,7 +119,12 @@ struct debug_presentation_frame
 		value.x = x;
 		value.y = y;
 		value.color = color;
-		std::snprintf(value.text, sizeof(value.text), format, args...);
+		// With no formatting arguments, the caller supplied an unformatted label.
+		// Copy it as text rather than interpreting any percent sequences.
+		if constexpr (sizeof...(Args) == 0)
+			std::snprintf(value.text, sizeof(value.text), "%s", format);
+		else
+			std::snprintf(value.text, sizeof(value.text), format, args...);
 		labels.push_back(value);
 	}
 };
