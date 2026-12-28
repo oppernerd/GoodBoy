@@ -5645,11 +5645,12 @@ static SDL_Color ppu_debug_output_color(const ppu_debug_pixel& pixel, bool cgb)
 	}
 }
 
-static SDL_Color ppu_debug_obj_outline(unsigned x, unsigned y, SDL_Color original)
+static SDL_Color ppu_debug_obj_highlight(unsigned x, unsigned y, SDL_Color original)
 {
 	// Outline the actual visible OBJ source, not its OAM bounding box.
-	// Never overwrite a BG/window pixel; interiors retain their exact
-	// game colors. Choose the red edge's brightness against its neighbors.
+	// Never overwrite a BG/window pixel. Tint the entire visible OBJ in
+	// warm red tones, preserving its captured shading and some game color.
+	// Choose a high-contrast edge against the surrounding final sources.
 	unsigned brightness = 0, count = 0;
 	const auto neighbor = [&](int nx, int ny)
 	{
@@ -5667,9 +5668,22 @@ static SDL_Color ppu_debug_obj_outline(unsigned x, unsigned y, SDL_Color origina
 	neighbor(int(x) + 1, y);
 	neighbor(x, int(y) - 1);
 	neighbor(x, int(y) + 1);
-	if (!count) return original;
-	return brightness >= 1280 * count ? SDL_Color{120, 0, 0, 255} :
-		SDL_Color{255, 96, 96, 255};
+	if (count)
+		return brightness >= 1280 * count ? SDL_Color{96, 0, 0, 255} :
+			SDL_Color{255, 180, 112, 255};
+
+	// Vary the tint with the original brightness so details within a
+	// sprite remain visible instead of becoming a flat source mask.
+	const unsigned shade = (3 * unsigned(original.r) + 6 * unsigned(original.g) + original.b) / 10;
+	const unsigned red = 112 + 143 * shade / 255;
+	const unsigned green = 12 + 160 * shade / 255;
+	const unsigned blue = 8 + 104 * shade / 255;
+	return {
+		uint8_t((original.r + 2 * red) / 3),
+		uint8_t((original.g + 2 * green) / 3),
+		uint8_t((original.b + 2 * blue) / 3),
+		255
+	};
 }
 
 static void render_debug_output(void* pixels, int pitch)
@@ -5683,7 +5697,7 @@ static void render_debug_output(void* pixels, int pitch)
 			if (pixel.source == ppu_debug_source::unseen) continue;
 			SDL_Color color = ppu_debug_output_color(pixel, cgb);
 			if (cgb && pixel.source == ppu_debug_source::obj)
-				color = ppu_debug_obj_outline(x, y, color);
+				color = ppu_debug_obj_highlight(x, y, color);
 			ppu_debug_put_pixel(pixels, pitch, 256 + x, 112 + y, color);
 		}
 	}
@@ -5810,8 +5824,11 @@ void render_debug()
 	frame.set_color(90, 140, 255, 255);
 	frame.text(424, 134, "Window");
 
-	frame.set_color(255, 90, 90, 255);
-	frame.text(424, 148, hardware_is_cgb() ? "OBJ edge" : "OBJ");
+	if (hardware_is_cgb())
+		frame.set_color(255, 140, 96, 255);
+	else
+		frame.set_color(255, 90, 90, 255);
+	frame.text(424, 148, hardware_is_cgb() ? "OBJ tint" : "OBJ");
 
 	frame.set_color(225, 180, 90, 255);
 	frame.text(424, 162, "Blank");
