@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
-project(GoodBoy LANGUAGES CXX)
+# Keep this version equal to the intended release tag.
+project(GoodBoy VERSION 1.1.0 LANGUAGES CXX)
 
 # Enable solution folders even with older CMake releases.
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
@@ -90,10 +91,20 @@ if(WIN32)
 	# Explicit resource include paths also work in out-of-source builds.
 	enable_language(RC)
 	set(goodboy_icon_dir "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons")
+	# The fixed Win32 version fields have four numeric components; normal
+	# three-part release tags use a zero revision. The string fields keep
+	# the project version as declared, without a separate version constant.
+	set(goodboy_version_revision "${GoodBoy_VERSION_TWEAK}")
+	if(goodboy_version_revision STREQUAL "")
+		set(goodboy_version_revision 0)
+	endif()
+	configure_file("${goodboy_icon_dir}/goodboy_version.h.in"
+		"${CMAKE_CURRENT_BINARY_DIR}/goodboy_version.h" @ONLY)
 	target_sources(GoodBoy PRIVATE "${goodboy_icon_dir}/goodboy.rc")
-	target_include_directories(GoodBoy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${goodboy_icon_dir}")
+	target_include_directories(GoodBoy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+		"${goodboy_icon_dir}" "${CMAKE_CURRENT_BINARY_DIR}")
 	set_property(SOURCE "${goodboy_icon_dir}/goodboy.rc" PROPERTY OBJECT_DEPENDS
-		"${goodboy_icon_dir}/goodboy.ico;${goodboy_icon_dir}/gb-rom.ico;${goodboy_icon_dir}/gbc-rom.ico")
+		"${goodboy_icon_dir}/goodboy.ico;${goodboy_icon_dir}/gb-rom.ico;${goodboy_icon_dir}/gbc-rom.ico;${CMAKE_CURRENT_BINARY_DIR}/goodboy_version.h")
 	source_group("Resource Files" FILES "${goodboy_icon_dir}/goodboy.rc")
 
 	# Debug keeps its development console. Other configurations start as
