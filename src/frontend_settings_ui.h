@@ -99,12 +99,6 @@ class frontend_settings_ui
 		}
 	}
 
-	static void input_lock_notice(bool can_capture)
-	{
-		if (!can_capture)
-			ImGui::TextWrapped("Input settings are locked while a game is running to avoid interrupting active controls or link play. Pause an offline game or close the ROM to edit them.");
-	}
-
 	void axis_combo(const char* label, std::string& value)
 	{
 		static constexpr const char* names[] = {"", "leftx+", "leftx-", "lefty+", "lefty-",
@@ -132,8 +126,7 @@ public:
 		request = opened = true;
 	}
 
-	// Capture is enabled only with no running cartridge. Never redirect a
-	// physical gamepad axis from an active guest/link into the editor.
+	// Capture is enabled only once the worker acknowledges the pause.
 	bool event(const SDL_Event& event, bool can_capture)
 	{
 		if (!active() || !capture) return false;
@@ -189,7 +182,18 @@ public:
 		ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
 			(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
 		if (!ImGui::BeginPopupModal("Settings", &opened)) return;
-		ImGui::TextWrapped("Changes apply on Save.");
+		if (!can_capture)
+		{
+			ImGui::TextWrapped("Waiting for emulation to pause...");
+			if (ImGui::Button("Cancel"))
+			{
+				opened = false;
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::EndPopup();
+			return;
+		}
+		ImGui::TextWrapped("Changes apply on Save. Emulation stays paused until Preferences closes.");
 		if (capture)
 		{
 			ImGui::TextWrapped("Press a %s for %s (Esc cancels).",
@@ -249,7 +253,6 @@ public:
 				}
 				if (ImGui::BeginTabItem("Keyboard"))
 				{
-					input_lock_notice(can_capture);
 					ImGui::BeginDisabled(!can_capture);
 					bindings_table(false, can_capture);
 					ImGui::EndDisabled();
@@ -257,7 +260,6 @@ public:
 				}
 				if (ImGui::BeginTabItem("Gamepad"))
 				{
-					input_lock_notice(can_capture);
 					ImGui::BeginDisabled(!can_capture);
 					bindings_table(true, can_capture);
 					ImGui::Separator();

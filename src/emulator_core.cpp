@@ -1148,6 +1148,7 @@ bool core_iterate()
 	core_frame_completed = false;
 	while (!core_frame_completed && !core_quitting())
 	{
+		if (link_bgb_connected && link_bgb_pause_pending()) break;
 		if (link_bgb_connected && link_bgb_resume_turnaround() && core_quitting())
 			break;
 		if (link_bgb_connected && link_bgb_poll_reply())
@@ -1162,6 +1163,7 @@ bool core_iterate()
 				break;
 			continue;
 		}
+		if (link_bgb_connected && link_bgb_pause_pending()) break;
 		cpu_tick(uint32_t(host_frame_pacer::clocks_per_frame - frame_clock_counter));
 	}
 	return !core_quitting();

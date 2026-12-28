@@ -640,11 +640,11 @@ tcp_stream stream;
 enum class handshake_phase { idle, connecting, send_version, receive_version, send_status, send_timestamp };
 handshake_phase handshake = handshake_phase::idle;
 // Transport availability is independent of cartridge/guest availability.
-bool local_running = true;
+bool local_running = true, local_paused = false;
 uint8_t handshake_status = status_running | status_support_reconnect;
 uint8_t local_status_flags()
 {
-	return status_support_reconnect | (local_running ? status_running : 0);
+	return status_support_reconnect | (local_running ? status_running : 0) | (local_paused ? status_paused : 0);
 }
 clock_type::time_point connect_deadline{}, handshake_deadline{};
 unsigned handshake_timeout_ms = 10000;
@@ -668,6 +668,9 @@ bool host_wait_pending = false;
 bool host_frame_pacing = false;
 link_bgb_wait_callback host_wait_callback = nullptr;
 void* host_wait_context = nullptr;
+link_bgb_pause_requested pause_requested = nullptr;
+link_bgb_pause_service pause_service = nullptr;
+void* pause_context = nullptr;
 // A conservative instruction-boundary scheduling hint, not a hardware
 // timing constant. If an instruction still crosses the edge, exchange_bit
 // retains its exact-edge fallback.
@@ -732,6 +735,24 @@ bool turnaround_due(uint64_t at)
 		deferred_passive.id == turnaround.request_id && at >= turnaround.until;
 }
 bool remote_running = false, remote_paused = false, have_remote_time = false;
+clock_type::time_point pause_started{};
+bool serial_paused() { return local_paused || (remote_running && remote_paused); }
+clock_type::time_point reply_clock()
+{
+	return serial_paused() ? pause_started : clock_type::now();
+}
+void update_pause_clock(bool was_paused)
+{
+	const auto now = clock_type::now();
+	if (!was_paused && serial_paused()) pause_started = now;
+	else if (was_paused && !serial_paused())
+	{
+		const auto held = now - pause_started;
+		if (master_deadline_valid) master_deadline += held;
+		if (deferred_passive.pending) deferred_passive.deadline += held;
+		pause_started = {};
+	}
+}
 uint32_t previous_remote_stamp = 0;
 int64_t remote_elapsed = 0;
 uint64_t local_origin = 0;
@@ -952,7 +973,7 @@ struct serial_reference_acquisition
 	bool pending() const { return stage == serial_reference_stage::awaiting; }
 } serial_reference;
 bool peer_status_seen = false;
-bool paced_timestamps() { return local_running && host_frame_pacing && remote_running && !remote_paused; }
+bool paced_timestamps() { return local_running && !local_paused && host_frame_pacing && remote_running && !remote_paused; }
 uint32_t stamp() { return wire_stamp(clocks / 2); }
 int64_t signed_stamp_delta(uint32_t local, uint32_t remote)
 {
@@ -1161,6 +1182,7 @@ void reset_state()
 	deferred_passive = {};
 	next_passive_id = 0;
 	remote_running = remote_paused = false;
+	pause_started = local_paused ? clock_type::now() : clock_type::time_point{};
 	invalidate_peer_reference();
 	peer_status_seen = false;
 	peer_supports_reconnect = peer_wants_disconnect = false;
@@ -1295,7 +1317,7 @@ void observe_timestamp(uint32_t value)
 	// A stopped/paused peer has no running-clock reference. Its next
 	// active epoch may start at a different guest timestamp (new ROM,
 	// reset, debugger resume). Do not carry that time into our lead.
-	if (!local_running || !remote_running || remote_paused) return;
+	if (!local_running || local_paused || !remote_running || remote_paused) return;
 	value &= timestamp_mask;
 	if (!have_remote_time)
 	{
@@ -1343,7 +1365,7 @@ void observe_clock_timestamp(uint32_t value)
 {
 	// Keep the original timestamp and serial phase handling intact.
 	observe_timestamp(value);
-	if (!have_remote_time || !remote_running || remote_paused) return;
+	if (local_paused || !have_remote_time || !remote_running || remote_paused) return;
 	// Map the periodic watermark into the existing unwrapped epoch. It
 	// may trail a more recent serial event; rollover/stale handling for
 	// the serial/reference estimator remains unchanged.
@@ -1394,8 +1416,8 @@ void defer_passive(const packet& p)
 	// Use the existing mandatory reply timeout rather than aborting a
 	// real pending byte after only 50 ms of host scheduling delay. The
 	// guest deadline and the six-frame/turnaround limits are unchanged;
-	// the original DMG host deferral is unchanged as well.	
-	deferred_passive.deadline = now + (hardware_is_cgb() ?
+	// the original DMG host deferral is unchanged as well.
+	deferred_passive.deadline = reply_clock() + (hardware_is_cgb() ?
 		milliseconds(reply_timeout_ms) : passive_deferral_window);
 	if (trace_level)
 	{
@@ -1407,7 +1429,7 @@ void defer_passive(const packet& p)
 }
 bool service_deferred_passive()
 {
-	if (!deferred_passive.pending) return true;
+	if (!deferred_passive.pending || serial_paused()) return true;
 	const auto now = clock_type::now();
 	if (now >= deferred_passive.deadline)
 		return decline_deferred_passive("deferred host deadline");
@@ -1442,19 +1464,24 @@ void handle(const packet& p)
 	{
 	case status:
 	{
+		const bool was_running = remote_running, was_paused = serial_paused();
 		const bool was_active = remote_running && !remote_paused;
 		peer_status_seen = true;
 		remote_running = (p[1] & status_running) != 0;
 		remote_paused = (p[1] & status_paused) != 0;
+		update_pause_clock(was_paused);
 		// Negotiation is sticky for this TCP session, not a running flag.
 		peer_supports_reconnect = peer_supports_reconnect || (p[1] & status_support_reconnect) != 0;
 		const bool is_active = remote_running && !remote_paused;
-		if (was_active != is_active)
+		if (was_running != remote_running || was_active != is_active)
 		{
-			// A request from the old peer-clock epoch must not arm a
-			// byte after pause, reset or resume. It still needs a reply.
-			if (!decline_deferred_passive("deferred peer status changed")) break;
-			slave_rearm_until = 0;
+			// Pause/resume preserves a byte in flight; stop/start may
+			// instead represent cartridge replacement.
+			if (was_running != remote_running)
+			{
+				if (!decline_deferred_passive("deferred peer status changed")) break;
+				slave_rearm_until = 0;
+			}
 			invalidate_peer_reference();
 		}
 		if (trace_level)
@@ -1620,7 +1647,7 @@ bool service_reply(unsigned wait_ms)
 	auto now = clock_type::now();
 	if (!master_deadline_valid)
 	{
-		master_deadline = now + milliseconds(reply_timeout_ms);
+		master_deadline = reply_clock() + milliseconds(reply_timeout_ms);
 		master_deadline_valid = true;
 		if (trace_level >= 2)
 			std::fprintf(stderr, "[BGB trace] reply wait started T=%llu guard=%u\n",
@@ -1628,14 +1655,14 @@ bool service_reply(unsigned wait_ms)
 	}
 	if (wait_ms > max_reply_slice_ms) wait_ms = max_reply_slice_ms;
 	auto slice = now + milliseconds(wait_ms);
-	if (slice > master_deadline) slice = master_deadline;
+	if (!serial_paused() && slice > master_deadline) slice = master_deadline;
 
 	// First read may wait a short host-only slice if requested. All
 	// subsequent reads are nonblocking; cap timestamp chatter per poll.
 	for (unsigned i = 0; i < 32 && link_bgb_connected && master_waiting; ++i)
 	{
 		const auto service_now = clock_type::now();
-		if (service_now >= master_deadline) break;
+		if (!serial_paused() && service_now >= master_deadline) break;
 
 		// A mandatory serial wait freezes guest time, not the heartbeat
 		// stream. Keep advertising only already executed clocks, including
@@ -1651,7 +1678,7 @@ bool service_reply(unsigned wait_ms)
 			read_until = (std::min)(read_until, delivery.next_due);
 		if (!pump(read_until)) break;
 	}
-	if (link_bgb_connected && master_waiting && clock_type::now() >= master_deadline)
+	if (link_bgb_connected && master_waiting && !serial_paused() && clock_type::now() >= master_deadline)
 	{
 		std::fprintf(stderr, "[BGB link] reply deadline exceeded (%u ms at serial wait boundary)\n", reply_timeout_ms);
 		detach("byte reply timed out");
@@ -1669,6 +1696,7 @@ bool exchange_bit(bool, void*)
 	// socket I/O and, optionally, host events in short slices.
 	while (link_bgb_connected && master_waiting)
 	{
+		if (pause_service && link_bgb_pause_pending()) pause_service(pause_context);
 		// Fast path: consume an already available reply before servicing
 		// the host. This also starts the shared absolute deadline.
 		if (!service_reply(0)) break;
@@ -1678,6 +1706,15 @@ bool exchange_bit(bool, void*)
 			return true;
 		}
 		service_reply(max_reply_slice_ms);
+	}
+	if (pause_service && link_bgb_pause_pending())
+	{
+		pause_service(pause_context);
+		if (host_wait_callback && !host_wait_callback(host_wait_context))
+		{
+			link_bgb_close();
+			return true;
+		}
 	}
 	if (!link_bgb_connected) return true;
 
@@ -1693,7 +1730,7 @@ void attach_serial()
 }
 void announce_local_status()
 {
-	if (send(make_packet(status, local_status_flags())) && local_running)
+	if (send(make_packet(status, local_status_flags())) && local_running && !local_paused)
 		send(make_packet(sync3, 0, 0, stamp()));
 }
 void activate_link()
@@ -1944,7 +1981,8 @@ void link_bgb_set_local_running(bool running)
 	if (!running)
 	{
 		if (link_bgb_get_state() != link_bgb_state::disconnected) link_bgb_close();
-		local_running = false;
+		local_running = local_paused = false;
+		pause_started = {};
 		return;
 	}
 	// Requests already queued before the cartridge was started cannot
@@ -1962,12 +2000,41 @@ void link_bgb_set_local_running(bool running)
 	}
 }
 
+void link_bgb_set_local_paused(bool paused)
+{
+	paused = paused && local_running;
+	if (local_paused == paused) return;
+	const bool was_paused = serial_paused();
+	local_paused = paused;
+	update_pause_clock(was_paused);
+	invalidate_peer_reference();
+	if (link_bgb_connected) announce_local_status();
+}
+
+bool link_bgb_peer_paused()
+{
+	return link_bgb_connected && remote_running && remote_paused;
+}
+
+bool link_bgb_pause_pending()
+{
+	return link_bgb_peer_paused() || (pause_requested && pause_requested(pause_context));
+}
+
+void link_bgb_set_pause_callbacks(link_bgb_pause_requested requested,
+	link_bgb_pause_service service, void* context)
+{
+	pause_requested = requested;
+	pause_service = service;
+	pause_context = context;
+}
+
 // Call once per frame, or from the idle frontend worker.
 void link_bgb_poll()
 {
 	if (link_bgb_connected)
 	{
-		if (local_running) flush_outgoing();
+		if (local_running && !serial_paused()) flush_outgoing();
 		else
 			for (unsigned i = 0; i < 32 && link_bgb_connected; ++i)
 				if (!pump(clock_type::now(), false)) break;
@@ -2145,7 +2212,7 @@ static void host_wait_slice(clock_type::time_point deadline)
 	{
 		if (!publish_due_timestamp(now)) return;
 	}
-	else if (link_bgb_connected && local_running && remote_running && !remote_paused &&
+	else if (link_bgb_connected && local_running && !local_paused && remote_running && !remote_paused &&
 		now - delivery.last_tx >= frozen_timestamp_interval)
 		if (!send(make_packet(sync3, 0, 0, stamp()))) return;
 	auto next = (std::min)(deadline, now + milliseconds(1));
@@ -2197,7 +2264,7 @@ unsigned link_bgb_catchup_budget_ms()
 
 static bool peer_gate_needed()
 {
-	return link_bgb_connected && have_remote_time && remote_running &&
+	return link_bgb_connected && !local_paused && have_remote_time && remote_running &&
 		!remote_paused && !phase.unconfirmed() &&
 		clock_stream.live(clock_type::now()) && peer_clock_lead() >= stall_lead_ticks;
 }
@@ -2256,10 +2323,10 @@ static void pace_peer_impl(unsigned max_wait_ms, bool allow_turnaround)
 		deadline = turnaround.progress_deadline;
 		last_progress = turnaround.last_progress;
 	}
-	while (wait_ms && peer_gate_needed())
+	while (wait_ms && peer_gate_needed() && !link_bgb_pause_pending())
 	{
 		service_host_packets();
-		if (!peer_gate_needed()) break;
+		if (!peer_gate_needed() || link_bgb_pause_pending()) break;
 		const auto now = clock_type::now();
 		expire_serial_reference(now);
 		// Renew only on actual periodic clock progress. A still-live

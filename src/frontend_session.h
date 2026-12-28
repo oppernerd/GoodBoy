@@ -20,6 +20,7 @@ struct frontend_command
 struct frontend_status
 {
 	bool loaded = false, paused = false, busy = false, mbc7 = false;
+	bool manual_paused = false, preferences_open = false;
 	bool native_cgb = false, double_speed = false;
 	hardware_model model = default_dmg_model;
 	std::string path, error;
@@ -35,6 +36,7 @@ public:
 	bool submit(frontend_command command);
 	frontend_status status();
 	void notify_host_change();
+	void set_preferences_open(bool open);
 	void stop();
 private:
 	void run(std::optional<prepared_cartridge> initial);
@@ -42,6 +44,9 @@ private:
 	void execute(frontend_command command);
 	void launch(prepared_cartridge&& cartridge);
 	void close();
+	void sync_pause();
+	void service_pause_at_edge();
+	bool pause_changed() const;
 	std::mutex mutex_;
 	std::condition_variable changed_;
 	std::optional<frontend_command> pending_;
@@ -49,4 +54,5 @@ private:
 	frontend_status snapshot_, guest_;
 	bool startup_link_ = true;
 	std::atomic<bool> cancel_link_wait_{false};
+	std::atomic<bool> manual_requested_{false}, preferences_requested_{false};
 };

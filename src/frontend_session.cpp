@@ -30,6 +30,20 @@ bool frontend_session::submit(frontend_command command)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if (snapshot_.busy || pending_ || core_quitting()) return false;
+	if (command.action == frontend_action::pause || command.action == frontend_action::resume)
+	{
+		if (!snapshot_.loaded || preferences_requested_) return false;
+		const bool requested = command.action == frontend_action::pause;
+		if (manual_requested_ == requested) return false;
+		manual_requested_ = requested;
+		snapshot_.busy = true;
+		changed_.notify_one();
+		return true;
+	}
+	// A paused exact-edge wait owns the live serial call stack.
+	if (snapshot_.paused && snapshot_.link.state != link_bgb_state::disconnected &&
+		(command.action == frontend_action::load || command.action == frontend_action::reset))
+		return false;
 	// A deliberate close/disconnect must be able to leave a stalled
 	// peer gate or exact-edge byte wait. No other command interrupts it.
 	if (command.action == frontend_action::disconnect || command.action == frontend_action::close)
@@ -44,6 +58,63 @@ frontend_status frontend_session::status()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return snapshot_;
+}
+
+void frontend_session::set_preferences_open(bool open)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	preferences_requested_ = open;
+	changed_.notify_one();
+}
+
+bool frontend_session::pause_changed() const
+{
+	return guest_.manual_paused != manual_requested_ ||
+		guest_.preferences_open != preferences_requested_;
+}
+
+void frontend_session::sync_pause()
+{
+	const bool manual = guest_.loaded && manual_requested_;
+	if (manual != guest_.manual_paused) guest_.error.clear();
+	guest_.manual_paused = manual;
+	guest_.preferences_open = preferences_requested_;
+	const bool local = guest_.loaded && (guest_.manual_paused || guest_.preferences_open);
+	link_bgb_set_local_paused(local);
+	const bool paused = guest_.loaded && (local || link_bgb_peer_paused());
+	if (paused != guest_.paused)
+	{
+		core_set_paused(paused);
+		guest_.paused = paused;
+	}
+}
+
+// A serial-bit callback cannot unwind an unanswered edge. Keep its
+// stack alive and service host-only events until all pause reasons clear.
+void frontend_session::service_pause_at_edge()
+{
+	while (!core_quitting() && !cancel_link_wait_)
+	{
+		sync_pause();
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (guest_.paused && pending_ &&
+				(pending_->action == frontend_action::load || pending_->action == frontend_action::reset))
+			{
+				pending_.reset();
+				guest_.error = "Resume or disconnect the link before replacing the ROM.";
+			}
+		}
+		publish();
+		if (!guest_.paused) break;
+		{
+			std::unique_lock<std::mutex> lock(mutex_);
+			changed_.wait_for(lock, std::chrono::milliseconds(2), [&]{
+				return pause_changed() || core_quitting() || cancel_link_wait_;
+			});
+		}
+		if (!core_quitting() && !cancel_link_wait_) link_bgb_poll();
+	}
 }
 
 void frontend_session::notify_host_change()
@@ -73,7 +144,7 @@ void frontend_session::publish()
 	guest_.link = link_bgb_get_info();
 	std::lock_guard<std::mutex> lock(mutex_);
 	// A command can arrive while a completed frame is being published.
-	guest_.busy = pending_.has_value();
+	guest_.busy = pending_.has_value() || pause_changed();
 	snapshot_ = guest_;
 }
 
@@ -82,7 +153,8 @@ void frontend_session::close()
 	if (!guest_.loaded) return;
 	if (guest_.paused) core_set_paused(false); // anchor a deliberate pause, no guest ticks
 	core_shutdown();
-	guest_.loaded = guest_.paused = guest_.mbc7 = false;
+	manual_requested_ = false;
+	guest_.loaded = guest_.paused = guest_.manual_paused = guest_.mbc7 = false;
 	guest_.native_cgb = guest_.double_speed = false;
 	guest_.path.clear();
 	++guest_.generation;
@@ -106,6 +178,12 @@ void frontend_session::launch(prepared_cartridge&& cartridge)
 	link_bgb_set_wait_callback([](void* context) {
 		auto* self = static_cast<frontend_session*>(context);
 		return !core_quitting() && !self->cancel_link_wait_.load(std::memory_order_relaxed);
+	}, this);
+	link_bgb_set_pause_callbacks([](void* context) {
+		auto* self = static_cast<frontend_session*>(context);
+		return self->manual_requested_.load() || self->preferences_requested_.load();
+	}, [](void* context) {
+		static_cast<frontend_session*>(context)->service_pause_at_edge();
 	}, this);
 	startup_link_ = false;
 	guest_.loaded = true;
@@ -149,26 +227,8 @@ void frontend_session::execute(frontend_command command)
 		close();
 		break;
 	case frontend_action::pause:
-		// Do not invent a pause/serial synchronization policy. Negotiated
-		// links, including pending attempts/listeners, remain unchanged.
-		if (guest_.loaded && !guest_.paused)
-		{
-			if (link_bgb_get_state() != link_bgb_state::disconnected)
-				guest_.error = "Disconnect or cancel the link before pausing.";
-			else
-			{
-				core_set_paused(true);
-				guest_.paused = true;
-			}
-		}
-		break;
 	case frontend_action::resume:
-		if (guest_.loaded && guest_.paused)
-		{
-			core_set_paused(false);
-			guest_.paused = false;
-		}
-		break;
+		break; // independent pause requests are handled by sync_pause()
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
@@ -203,6 +263,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		if (!link_bgb_open_from_options())
 			guest_.error = "Could not start link. See console for details.";
 	}
+	sync_pause();
 	publish();
 	while (!core_quitting())
 	{
@@ -211,8 +272,8 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			std::unique_lock<std::mutex> lock(mutex_);
 			if (!guest_.loaded || guest_.paused)
 			{
-				auto wake = [&]{ return pending_.has_value() || core_quitting() || ppu_debug_request_pending(); };
-				if (!guest_.loaded && link_bgb_get_state() != link_bgb_state::disconnected)
+				auto wake = [&]{ return pending_.has_value() || pause_changed() || core_quitting() || ppu_debug_request_pending(); };
+				if (link_bgb_get_state() != link_bgb_state::disconnected)
 					changed_.wait_for(lock, std::chrono::milliseconds(2), wake);
 				else
 					changed_.wait(lock, wake);
@@ -224,25 +285,29 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		if (command)
 		{
 			execute(std::move(*command));
-			publish();
 		}
+		sync_pause();
+		publish();
 		if (!core_quitting()) ppu_debug_sync_request(guest_.loaded);
 		if (guest_.loaded && !guest_.paused && !core_quitting())
 		{
 			if (!core_iterate()) break;
+			sync_pause();
 			publish();
 		}
-		else if (!guest_.loaded && !core_quitting() &&
+		else if (!core_quitting() &&
 			link_bgb_get_state() != link_bgb_state::disconnected)
 		{
-			// Service only the transport: there is no guest clock or serial
-			// hardware to advance until a cartridge has started.
+			// Service only transport while empty or paused; no guest
+			// CPU, peripheral or serial clocks advance.
 			link_bgb_poll();
+			sync_pause();
 			publish();
 		}
 	}
 	if (guest_.loaded) close();
 	else link_bgb_close();
 	link_bgb_set_wait_callback(nullptr);
+	link_bgb_set_pause_callbacks(nullptr, nullptr);
 	publish();
 }

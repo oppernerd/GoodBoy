@@ -40,6 +40,17 @@ bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout_ms = 10000)
 // without reopening an existing transport. Stopping a running cartridge
 // closes its link. Default running preserves direct core-only callers.
 void link_bgb_set_local_running(bool running);
+// STATUS advertises only an independently requested local pause, not a
+// hold caused by our peer. Never echo received pause status.
+void link_bgb_set_local_paused(bool paused);
+bool link_bgb_peer_paused();
+bool link_bgb_pause_pending();
+// Separate from cancellation: hold an exact-edge call stack while the
+// host services pause/resume and TCP, without ticking guest hardware.
+using link_bgb_pause_requested = bool (*)(void*);
+using link_bgb_pause_service = void (*)(void*);
+void link_bgb_set_pause_callbacks(link_bgb_pause_requested requested,
+	link_bgb_pause_service service, void* context = nullptr);
 
 // Call once per frame, or regularly while stopped, even when disconnected.
 // Advances accept, outbound connect/retry and partial handshake without blocking.

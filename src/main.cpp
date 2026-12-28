@@ -112,7 +112,8 @@ namespace
 
 	void open_rom()
 	{
-		if (dialog_open || latest.busy) return;
+		if (dialog_open || latest.busy || settings_ui.active() ||
+			(latest.paused && latest.link.state != link_bgb_state::disconnected)) return;
 		note_cursor_activity();
 		dialog_open = true;
 		core_frontend_input_release();
@@ -134,8 +135,8 @@ namespace
 
 	void toggle_pause()
 	{
-		if (latest.loaded && !latest.busy && link_idle())
-			send(latest.paused ? frontend_action::resume : frontend_action::pause);
+		if (latest.loaded && !latest.busy && !settings_ui.active())
+			send(latest.manual_paused ? frontend_action::resume : frontend_action::pause);
 	}
 
 	void check_dialog()
@@ -310,7 +311,7 @@ namespace
 		if (!persist(change, error)) ui_error = std::move(error);
 	}
 
-	bool input_editable() { return !latest.busy && (!latest.loaded || latest.paused); }
+	bool input_editable() { return latest.preferences_open && !latest.busy && (!latest.loaded || latest.paused); }
 
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
@@ -327,7 +328,7 @@ namespace
 		std::optional<prepared_input_settings> prepared_input;
 		if (keyboard_changed || pad_changed)
 		{
-			if (!input_editable()) return "Pause an offline game or close the ROM before changing input settings.";
+			if (!input_editable()) return "Wait for emulation to pause before changing input settings.";
 			prepared_input.emplace();
 			if (!core_prepare_input_settings(input, *prepared_input, error)) return error;
 			if (keyboard_changed) change.keyboard = frontend_preferences::input_lines(input, false);
@@ -359,12 +360,13 @@ namespace
 
 	void menu()
 	{
-		const bool free = !latest.busy && !dialog_open;
+		const bool free = !latest.busy && !dialog_open && !settings_ui.active();
+		const bool replace_rom = free && (!latest.paused || link_idle());
 		if (!ImGui::BeginMainMenuBar()) return;
 		if (ImGui::BeginMenu("File"))
 		{
-			if (ImGui::MenuItem("Open ROM...", "Ctrl+O", false, free)) open_rom();
-			if (ImGui::BeginMenu("Recent ROMs", free && !recent_roms.empty()))
+			if (ImGui::MenuItem("Open ROM...", "Ctrl+O", false, replace_rom)) open_rom();
+			if (ImGui::BeginMenu("Recent ROMs", replace_rom && !recent_roms.empty()))
 			{
 				for (const auto& path : recent_roms)
 					if (ImGui::MenuItem(path.c_str())) send(frontend_action::load, path);
@@ -385,9 +387,9 @@ namespace
 		}
 		if (ImGui::BeginMenu("Emulation"))
 		{
-			if (ImGui::MenuItem(latest.paused ? "Resume" : "Pause", "F5", false,
-				free && latest.loaded && link_idle())) toggle_pause();
-			if (ImGui::MenuItem("Reset / power cycle", "F8", false, free && latest.loaded))
+			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", "F5", false,
+				free && latest.loaded)) toggle_pause();
+			if (ImGui::MenuItem("Reset / power cycle", "F8", false, replace_rom && latest.loaded))
 				send(frontend_action::reset);
 			ImGui::Separator();
 			if (ImGui::BeginMenu("Hardware for next load/reset", free))
@@ -434,11 +436,11 @@ namespace
 				endpoint_action = frontend_action::connect;
 				request_endpoint = true;
 			}
-			if (ImGui::MenuItem("Disconnect", nullptr, false, ready && !link_idle()))
+			if (ImGui::MenuItem("Disconnect", nullptr, false, free && !link_idle()))
 				send(frontend_action::disconnect);
 			if (ImGui::MenuItem("Cancel listen", nullptr, false, ready && latest.link.listener))
 				send(frontend_action::cancel_listen);
-			if (ImGui::MenuItem("Cancel reconnect", nullptr, false, ready && latest.link.reconnecting))
+			if (ImGui::MenuItem("Cancel reconnect", nullptr, false, free && latest.link.reconnecting))
 				send(frontend_action::disconnect);
 			ImGui::EndMenu();
 		}
@@ -496,6 +498,8 @@ namespace
 				read_window_size();
 				core_frontend_input_release();
 				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed);
+				latest.preferences_open = false;
+				session.set_preferences_open(true);
 			}
 			ImGui::EndMenu();
 		}
@@ -530,7 +534,9 @@ namespace
 			if (cancel) ImGui::CloseCurrentPopup();
 			ImGui::EndPopup();
 		}
+		const bool was_open = settings_ui.active();
 		settings_ui.draw(input_editable(), window_chrome(), apply_settings);
+		if (was_open && !settings_ui.active()) session.set_preferences_open(false);
 		if (!ui_error.empty() && !settings_ui.active()) ImGui::OpenPopup("GoodBoy message");
 		if (ImGui::BeginPopupModal("GoodBoy message", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 		{
@@ -911,11 +917,11 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		}
 		if (event->key.scancode == SDL_SCANCODE_F8)
 		{
-			if (latest.loaded && !latest.busy) send(frontend_action::reset);
+			if (latest.loaded && !latest.busy && (!latest.paused || link_idle())) send(frontend_action::reset);
 			return SDL_APP_CONTINUE;
 		}
 	}
-	const bool gameplay = latest.loaded && !latest.paused && !latest.busy && !dialog_open;
+	const bool gameplay = latest.loaded && !latest.paused && !latest.busy && !dialog_open && !settings_ui.active();
 	switch (event->type)
 	{
 	case SDL_EVENT_KEY_DOWN:
@@ -923,7 +929,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 			core_handle_event(*event);
 		break;
 	case SDL_EVENT_KEY_UP:
-		if (latest.loaded) core_handle_event(*event);
+		if (latest.loaded && !settings_ui.active()) core_handle_event(*event);
 		break;
 	case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 	case SDL_EVENT_GAMEPAD_BUTTON_UP:
