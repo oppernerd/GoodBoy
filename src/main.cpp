@@ -159,6 +159,17 @@ namespace
 			send(frontend_action::frame_advance);
 	}
 
+	void request_state(bool load)
+	{
+		if (!latest.loaded || latest.busy || dialog_open || settings_ui.active()) return;
+		if (!frontend_can_save_state(latest))
+		{
+			ui_error = "Disconnect the link to use save states.";
+			return;
+		}
+		send(load ? frontend_action::load_state : frontend_action::save_state, std::to_string(state_slot));
+	}
+
 	// Use one fit calculation for the rendered LCD and screenshot
 	// dimensions. Auto-hidden bars overlay it, even when revealed.
 	host_display::lcd_rect lcd_render_rect()
@@ -493,10 +504,8 @@ namespace
 			{
 				const bool ready = frontend_can_save_state(latest);
 				if (!ready) ImGui::TextUnformatted("Disconnect the link to use save states.");
-				if (ImGui::MenuItem("Save state", nullptr, false, ready))
-					send(frontend_action::save_state, std::to_string(state_slot));
-				if (ImGui::MenuItem("Load state", nullptr, false, ready))
-					send(frontend_action::load_state, std::to_string(state_slot));
+				if (ImGui::MenuItem("Save state", "F2", false, ready)) request_state(false);
+				if (ImGui::MenuItem("Load state", "F3", false, ready)) request_state(true);
 				ImGui::Separator();
 				for (unsigned slot = 1; slot <= 9; ++slot)
 				{
@@ -1086,6 +1095,13 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F12 && shortcuts)
 	{
 		if (!event->key.repeat) save_screenshot();
+		return SDL_APP_CONTINUE;
+	}
+	if (event->type == SDL_EVENT_KEY_DOWN && shortcuts &&
+		(event->key.scancode == SDL_SCANCODE_F2 || event->key.scancode == SDL_SCANCODE_F3))
+	{
+		// A held shortcut must not queue repeated slot writes or loads.
+		if (!event->key.repeat) request_state(event->key.scancode == SDL_SCANCODE_F3);
 		return SDL_APP_CONTINUE;
 	}
 	// F6 steps a paused guest only. Ignore key repeat and leave any F6

@@ -145,9 +145,10 @@ public:
 			if (event.key.scancode == SDL_SCANCODE_ESCAPE) { capture.reset(); return true; }
 			if (!capture->pad)
 			{
-				if (event.key.scancode == SDL_SCANCODE_F5 || event.key.scancode == SDL_SCANCODE_F8 ||
+				if (event.key.scancode == SDL_SCANCODE_F2 || event.key.scancode == SDL_SCANCODE_F3 ||
+					event.key.scancode == SDL_SCANCODE_F5 || event.key.scancode == SDL_SCANCODE_F8 ||
 					event.key.scancode == SDL_SCANCODE_F11 || event.key.scancode == SDL_SCANCODE_F12)
-					error = "F5, F8, F11 and F12 are reserved for frontend shortcuts.";
+					error = "F2, F3, F5, F8, F11 and F12 are reserved for frontend shortcuts.";
 				else receive_binding(core_keyboard_name(event.key.scancode));
 				return true;
 			}

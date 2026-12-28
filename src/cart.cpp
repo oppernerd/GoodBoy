@@ -299,7 +299,7 @@ static bool cartridge_save_filename(const std::filesystem::path& path)
 		name.pop_back();
 	for (const char* suffix : {".sav", ".srm", ".sram", ".eep", ".eeprom", ".rtc", ".state", ".gbst"})
 		if (name.ends_with(suffix)) return true;
-	// GoodBoy numbered save-state files, e.g. game.gb.state1.
+	// Older numbered save-state files are not cartridges either.
 	const auto state = name.rfind(".state");
 	if (state != std::string::npos && state + 6 < name.size())
 	{
@@ -434,7 +434,8 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 		report_file_error(errors, std::string("Could not read complete ROM: ") + filename);
 		return false;
 	}
-	if (std::memcmp(next.bytes.data(), "GBST", 4) == 0)
+	if (std::memcmp(next.bytes.data(), "GBSA", 4) == 0 ||
+		std::memcmp(next.bytes.data(), "GBST", 4) == 0)
 	{
 		report_file_error(errors, std::string("This is a GoodBoy save state, not a Game Boy ROM: ") + filename);
 		return false;

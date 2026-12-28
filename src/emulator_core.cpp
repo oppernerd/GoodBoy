@@ -1,6 +1,7 @@
 #include "host_console.h"
 #include "debug_log.h"
 #include "save_state.h"
+#include "state_storage.h"
 #include <fstream>
 #include "timing_debug.h"
 #include "emulator_core.h"
@@ -1567,57 +1568,8 @@ static void core_state_fields(state_archive& ar, bool restore_rtc)
 
 namespace
 {
+	// Guest payload schema, distinct from the host archive version.
 	constexpr uint32_t state_version = 1;
-	constexpr size_t max_state_size = 1024 * 1024;
-	uint64_t state_hash(const uint8_t* bytes, size_t count)
-	{
-		uint64_t hash = 14695981039346656037ULL;
-		for (size_t i = 0; i < count; ++i)
-			hash = (hash ^ bytes[i]) * 1099511628211ULL;
-		return hash;
-	}
-
-	// File header: fixed magic, schema version, ROM byte count and hash,
-	// model, compatibility selection, payload size and payload hash.
-	void state_header(state_archive& ar, uint32_t& magic, uint32_t& version,
-		uint32_t& rom_size, uint64_t& rom_hash, uint8_t& model, uint8_t& compatibility,
-		uint32_t& length, uint64_t& checksum)
-	{
-		ar(magic, version, rom_size, rom_hash, model, compatibility, length, checksum);
-	}
-
-	bool state_write_atomic(const std::filesystem::path& path, const std::vector<uint8_t>& header,
-		const std::vector<uint8_t>& payload, std::string& error)
-	{
-		std::error_code ec;
-		std::filesystem::path temporary;
-		for (unsigned i = 0; i < 16; ++i)
-		{
-			temporary = path;
-			temporary += ".tmp-" + std::to_string(host_frame_pacer::clock::now().time_since_epoch().count()) +
-				"-" + std::to_string(i);
-			if (std::filesystem::create_directory(temporary, ec)) break;
-			if (ec || i == 15) { error = "Cannot create temporary save state."; return false; }
-		}
-		const auto file = temporary / "state";
-		{
-			std::ofstream out(file, std::ios::binary | std::ios::trunc);
-			out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
-			out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-			out.close();
-			if (!out)
-			{
-				std::filesystem::remove_all(temporary, ec);
-				error = "Cannot write save state.";
-				return false;
-			}
-		}
-		std::filesystem::rename(file, path, ec);
-		const bool ok = !ec;
-		std::filesystem::remove_all(temporary, ec);
-		if (!ok) error = "Cannot replace save state; the previous file was not removed.";
-		return ok;
-	}
 }
 
 bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& error)
@@ -1630,7 +1582,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 		error = "Save states require a loaded ROM and a disconnected link.";
 		return false;
 	}
-	if (slot < 1 || slot > 9) { error = "Invalid save state slot."; return false; }
+	if (slot < 1 || slot > state_storage::slot_count) { error = "Invalid save state slot."; return false; }
 	// core_iterate returns after a normal host-frame boundary (including
 	// the final instruction's usual overshoot), or early for a link hold.
 	// Only the former and the initial frame-zero boundary may be saved.
@@ -1642,48 +1594,29 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 
 	try
 	{
-		auto path = cart_rom_path();
-		path += ".state" + std::to_string(slot);
-		const auto expected_hash = state_hash(cartridge_data, cartridge_rom_size);
-		std::vector<uint8_t> header, payload;
-		uint32_t magic = 0x54534247u, version = state_version, rom_size = uint32_t(cartridge_rom_size), length = 0;
-		uint64_t rom_hash = expected_hash, checksum = 0;
-		uint8_t model = uint8_t(current_hardware_model), compatibility = uint8_t(current_compatibility_request);
+		const state_storage::rom_identity identity = {uint32_t(cartridge_rom_size),
+			state_storage::hash(cartridge_data, cartridge_rom_size)};
+		state_storage::slot_record record;
 		if (!load)
 		{
 			core_catch_up_paused_rtc();
-			payload.reserve(max_state_size);
-			state_archive capture(state_archive::mode::write, payload);
+			record.schema_version = state_version;
+			record.model = uint8_t(current_hardware_model);
+			record.compatibility = uint8_t(current_compatibility_request);
+			record.payload.reserve(state_storage::max_payload_size);
+			state_archive capture(state_archive::mode::write, record.payload);
 			core_state_fields(capture, false);
-			if (!capture.complete() || payload.size() > max_state_size)
+			if (!capture.complete() || record.payload.size() > state_storage::max_payload_size)
 			{ error = "Could not capture save state."; return false; }
-			length = uint32_t(payload.size());
-			checksum = state_hash(payload.data(), payload.size());
-			state_archive writer(state_archive::mode::write, header);
-			state_header(writer, magic, version, rom_size, rom_hash, model, compatibility, length, checksum);
-			return state_write_atomic(path, header, payload, error);
+			return state_storage::save(cart_rom_path(), identity, slot, std::move(record), error);
 		}
-		std::ifstream in(path, std::ios::binary | std::ios::ate);
-		const std::streamoff size = in.tellg();
-		constexpr size_t header_size = 34;
-		if (!in || size < std::streamoff(header_size) || size > std::streamoff(header_size + max_state_size))
-		{ error = "Save state is missing, unreadable or has an invalid size."; return false; }
-		header.resize(header_size);
-		in.seekg(0);
-		in.read(reinterpret_cast<char*>(header.data()), header.size());
-		state_archive reader(state_archive::mode::read, header);
-		state_header(reader, magic, version, rom_size, rom_hash, model, compatibility, length, checksum);
-		if (!reader.complete() || magic != 0x54534247u || version != state_version)
-		{ error = "Unsupported save state format or version."; return false; }
-		if (rom_size != cartridge_rom_size || rom_hash != expected_hash ||
-			model != uint8_t(current_hardware_model) || compatibility != uint8_t(current_compatibility_request))
-		{ error = "Save state belongs to a different ROM or hardware configuration."; return false; }
-		if (length != size - std::streamoff(header_size))
-		{ error = "Invalid save state payload size."; return false; }
-		payload.resize(length);
-		in.read(reinterpret_cast<char*>(payload.data()), payload.size());
-		if (!in || checksum != state_hash(payload.data(), payload.size()))
-		{ error = "Save state is damaged."; return false; }
+		if (!state_storage::load(cart_rom_path(), identity, slot, record, error)) return false;
+		if (record.schema_version != state_version)
+		{ error = "Unsupported save state payload version."; return false; }
+		if (record.model != uint8_t(current_hardware_model) ||
+			record.compatibility != uint8_t(current_compatibility_request))
+		{ error = "Save state belongs to a different hardware configuration."; return false; }
+		auto& payload = record.payload;
 
 		// Check every field and the exact schema size before touching guest state.
 		state_archive validate(state_archive::mode::validate, payload);
