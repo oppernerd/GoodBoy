@@ -24,6 +24,7 @@
 #include "frontend_session.h"
 #include "frontend_chrome.h"
 #include "frontend_settings_ui.h"
+#include "frontend_about_ui.h"
 #include "options.h"
 #include "ppu.h"
 #include "apu.h"
@@ -58,6 +59,7 @@ namespace
 	bool cursor_owns_imgui_flag = false;
 	frontend_preferences::input_settings configured_input;
 	frontend_settings_ui settings_ui;
+	frontend_about_ui about_ui;
 	std::vector<std::string> recent_roms;
 	std::string config_path;
 	bool settings_ready = false;
@@ -146,7 +148,7 @@ namespace
 
 	bool request_fast_forward(bool enable)
 	{
-		if (enable && (latest.busy || dialog_open || settings_ui.active() || request_endpoint ||
+		if (enable && (latest.busy || dialog_open || settings_ui.active() || about_ui.active() || request_endpoint ||
 			!frontend_can_fast_forward(latest))) return false;
 		if (!session.set_fast_forward(enable ? unsigned(fast_forward_speed) : 1, fast_forward_rtc))
 			return false;
@@ -161,7 +163,7 @@ namespace
 
 	bool can_replace_rom()
 	{
-		return !dialog_open && !latest.busy && !settings_ui.active() &&
+		return !dialog_open && !latest.busy && !settings_ui.active() && !about_ui.active() &&
 			(!latest.paused || latest.link.state == link_bgb_state::disconnected);
 	}
 
@@ -614,7 +616,7 @@ namespace
 
 	void menu()
 	{
-		const bool free = !latest.busy && !dialog_open && !settings_ui.active();
+		const bool free = !latest.busy && !dialog_open && !settings_ui.active() && !about_ui.active();
 		const bool replace_rom = can_replace_rom();
 		if (!ImGui::BeginMainMenuBar()) return;
 		if (ImGui::BeginMenu("File"))
@@ -802,6 +804,15 @@ namespace
 			}
 			ImGui::EndMenu();
 		}
+		if (ImGui::BeginMenu("Help", free))
+		{
+			if (ImGui::MenuItem("About GoodBoy..."))
+			{
+				core_frontend_input_release();
+				about_ui.open();
+			}
+			ImGui::EndMenu();
+		}
 		ImGui::EndMainMenuBar();
 	}
 
@@ -836,7 +847,9 @@ namespace
 		const bool was_open = settings_ui.active();
 		settings_ui.draw(input_editable(), window_chrome(), apply_settings);
 		if (was_open && !settings_ui.active()) session.set_preferences_open(false);
-		if ((!ui_error.empty() || !ui_file_errors.empty()) && !settings_ui.active()) ImGui::OpenPopup("GoodBoy message");
+		about_ui.draw();
+		if ((!ui_error.empty() || !ui_file_errors.empty()) && !settings_ui.active() && !about_ui.active())
+			ImGui::OpenPopup("GoodBoy message");
 		if (ImGui::BeginPopupModal("GoodBoy message", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 		{
 			ImGui::PushTextWrapPos(420);
@@ -857,7 +870,7 @@ namespace
 	bool keep_chrome_visible()
 	{
 		return !latest.loaded || latest.paused || latest.busy ||
-			dialog_open || settings_ui.active() || request_endpoint || !ui_error.empty() || !ui_file_errors.empty() ||
+			dialog_open || settings_ui.active() || about_ui.active() || request_endpoint || !ui_error.empty() || !ui_file_errors.empty() ||
 			ImGui::IsPopupOpen("BGB link");
 	}
 
@@ -871,7 +884,7 @@ namespace
 	{
 		// Drag-and-drop is another Open ROM entry point, not a way to
 		// bypass the native picker, Preferences, or another modal dialog.
-		return latest.busy || dialog_open || settings_ui.active() || request_endpoint ||
+		return latest.busy || dialog_open || settings_ui.active() || about_ui.active() || request_endpoint ||
 			!ui_error.empty() || !ui_file_errors.empty() ||
 			(ImGui::GetCurrentContext() && chrome_popup_open()) || core_quitting();
 	}
@@ -1395,7 +1408,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		core_frontend_input_release();
 	}
 	const bool has_context = ImGui::GetCurrentContext() != nullptr;
-	const bool shortcuts = !dialog_open && !settings_ui.active() && !request_endpoint &&
+	const bool shortcuts = !dialog_open && !settings_ui.active() && !about_ui.active() && !request_endpoint &&
 		ui_error.empty() && ui_file_errors.empty() &&
 		!(has_context && (ImGui::GetIO().WantTextInput || chrome_popup_open()));
 	const bool keyboard_shortcuts = shortcuts && !(has_context && ImGui::GetIO().WantCaptureKeyboard);
@@ -1410,7 +1423,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	switch (event->type)
 	{
 	case SDL_EVENT_KEY_DOWN:
-		if (gameplay && !settings_ui.active() && !(ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureKeyboard))
+		if (gameplay && !about_ui.active() && !(ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureKeyboard))
 			core_handle_event(*event);
 		break;
 	case SDL_EVENT_KEY_UP:

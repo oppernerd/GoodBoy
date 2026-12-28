@@ -28,11 +28,11 @@ BEGIN
 		BEGIN
 			VALUE "CompanyName",      "oppernerd\0"
 			VALUE "FileDescription",  "GoodBoy - Game Boy and Game Boy Color emulator\0"
-			VALUE "FileVersion",      GOODBOY_VERSION_STRING
+			VALUE "FileVersion",      GOODBOY_VERSION_RESOURCE_STRING
 			VALUE "InternalName",     "GoodBoy\0"
 			VALUE "OriginalFilename", "GoodBoy.exe\0"
 			VALUE "ProductName",      "GoodBoy\0"
-			VALUE "ProductVersion",   GOODBOY_VERSION_STRING
+			VALUE "ProductVersion",   GOODBOY_VERSION_RESOURCE_STRING
 		END
 	END
 	BLOCK "VarFileInfo"

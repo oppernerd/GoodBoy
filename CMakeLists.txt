@@ -82,6 +82,16 @@ source_group("Source Files" REGULAR_EXPRESSION "[.]cpp$")
 # Select the emulator, not ALL_BUILD, in newly generated Visual Studio solutions.
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT GoodBoy)
 
+# Generate a shared version header for the About dialog on all platforms
+# and the Windows VERSIONINFO resource. Three-part tags use revision zero.
+set(goodboy_version_revision "${GoodBoy_VERSION_TWEAK}")
+if(goodboy_version_revision STREQUAL "")
+	set(goodboy_version_revision 0)
+endif()
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/goodboy_version.h.in"
+	"${CMAKE_CURRENT_BINARY_DIR}/goodboy_version.h" @ONLY)
+target_include_directories(GoodBoy PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 target_compile_features(GoodBoy PRIVATE cxx_std_20)
 target_compile_definitions(GoodBoy PRIVATE $<$<CONFIG:Debug>:DEBUG>)
 set_target_properties(GoodBoy PROPERTIES CXX_EXTENSIONS OFF)
@@ -91,18 +101,9 @@ if(WIN32)
 	# Explicit resource include paths also work in out-of-source builds.
 	enable_language(RC)
 	set(goodboy_icon_dir "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons")
-	# The fixed Win32 version fields have four numeric components; normal
-	# three-part release tags use a zero revision. The string fields keep
-	# the project version as declared, without a separate version constant.
-	set(goodboy_version_revision "${GoodBoy_VERSION_TWEAK}")
-	if(goodboy_version_revision STREQUAL "")
-		set(goodboy_version_revision 0)
-	endif()
-	configure_file("${goodboy_icon_dir}/goodboy_version.h.in"
-		"${CMAKE_CURRENT_BINARY_DIR}/goodboy_version.h" @ONLY)
 	target_sources(GoodBoy PRIVATE "${goodboy_icon_dir}/goodboy.rc")
 	target_include_directories(GoodBoy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
-		"${goodboy_icon_dir}" "${CMAKE_CURRENT_BINARY_DIR}")
+		"${goodboy_icon_dir}")
 	set_property(SOURCE "${goodboy_icon_dir}/goodboy.rc" PROPERTY OBJECT_DEPENDS
 		"${goodboy_icon_dir}/goodboy.ico;${goodboy_icon_dir}/gb-rom.ico;${goodboy_icon_dir}/gbc-rom.ico;${CMAKE_CURRENT_BINARY_DIR}/goodboy_version.h")
 	source_group("Resource Files" FILES "${goodboy_icon_dir}/goodboy.rc")

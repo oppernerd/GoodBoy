@@ -17,7 +17,82 @@ legitimately produce different results.
 
 ## Current release test matrix
 
-**27 December 2026 — runtime-fixed release candidate (supplied v7).**
+### 1.1.0 release regression — 28 December 2026
+
+The final 1.1.0 source was compared with the tagged 1.0.0 release in a
+fresh headless GCC/C++20 audit. It exercised the supplied v7.0 ROMs,
+513 GBMicrotest sources rebuilt with the supplied WLA-DX 10.9a checkout,
+78 SameSuite and 50 AGE sources rebuilt with RGBDS 1.0.4. The comparison
+is independent of the historical manifests below.
+
+| Operating mode | ROM/model configurations | Matching endpoints |
+| --- | ---: | ---: |
+| Physical DMG (0/A/B/C) | 4,208 | 4,208 |
+| CGB monochrome compatibility | 1,965 | 1,965 |
+| Native CGB (0/A/B/C/D/E) | 21,702 | 21,702 |
+| **Total** | **27,875** | **27,875** |
+
+| Suite | Matching / exercised |
+| --- | ---: |
+| Gambatte hardware (including image-labelled ROMs) | **21,992/21,992** |
+| Mooneye standard / Wilbertpol | **1,150/1,150** / **1,210/1,210** |
+| GBMicrotest, source-built (DMG-B/C) | **1,026/1,026** |
+| SameSuite, v7 / source-built | **488/488** / **469/469** |
+| AGE, v7 / source-built | **338/338** / **286/286** |
+| Blargg | **400/400** |
+| Mealybug Tearoom | **338/338** |
+| Other ROMs (Scribbltests, Little Things GB, Turtle, MBC3 Tester, RTC3test, Bully, both acid2 tests, acid-hell and Strikethrough) | **178/178** |
+
+The test harness bypassed host pacing only, and compared CPU registers,
+main memory, VRAM bank 1, execution status, the last published LCD frame
+and native PCM buffer at matching terminal markers or bounded guest-clock
+endpoints. Extended register runs were used for long tests; 28,009 paired
+executions include 134 longer-budget repeats. This is a stability matrix,
+not a new hardware-accuracy percentage. Some tests have manual or
+model-specific oracles, and bounded endpoints do not establish that a
+long-running test completed.
+
+| Independently re-scored reference selection | Matching / exercised |
+| --- | ---: |
+| Gambatte numeric | **19,703/19,789** |
+| Gambatte images | **1,253/1,321** |
+| Gambatte audio activity | **788/875** |
+| SameSuite APU v7, raw / suffix-eligible | **314/420** / **310/386** |
+| SameSuite APU, unmodified RGBDS 1.0.4, raw / suffix-eligible | **287/420** / **286/386** |
+| AGE named register / image references | **95/95** / **24/24** |
+| Mealybug named reference images | **71/71** |
+| dmg-acid2 / cgb-acid2 | **10/10** / **6/6** |
+| cgb-acid-hell | **5/6** |
+| Strikethrough | **10/10** |
+| Bully | **5/6** |
+| GBMicrotest, scored DMG-B / DMG-C | **481/483** / **481/483** |
+| Wilbertpol, DMG-B | **95/95** |
+
+The per-model Gambatte and SameSuite matrices below reproduce their
+previous results exactly. The two GBMicrotest failures remain the known
+oracle discrepancies; 30 manual ROMs per model are unscored. The remaining
+historical reference selections, including the original combined core
+score and Blargg's standalone/combined-ROM verdicts, are retained as
+recorded reference results with fresh paired stability coverage, not
+advertised as newly re-scored completion verdicts.
+
+| Release feature regression | Result |
+| --- | --- |
+| Save-state replay (all 22 model/mode combinations, diagnostics on/off) | **132/132** |
+| Fast-forward at 1×, 2× and 16×, including RTC and diagnostics | **176/176** configurations |
+| Instrumented PPU/APU quiet-path comparisons at 1× and 16×, runtime diagnostics opened/closed | **176/176** |
+| MBC3/HuC3 RTC save-state policy | **2/2** |
+| State slots, ROM validation, configuration/toasts, drag/drop, About | **5/5** focused probes |
+| BGB-compatible TCP peer, pause/resume, frame step and fast-forward/link exclusion | **PASS** |
+| GoodBoy ↔ BGB on Windows | **PASS** — maintainer verified 28 December 2026 |
+
+The final headless build used SDL3/ImGui test stubs; the native Windows
+frontend and live BGB interoperability were verified by the maintainer,
+not by this headless runner. Fresh physical hardware, native Linux GUI
+and physical controller measurements were not part of this audit.
+
+### Hardware-reference baseline (27 December 2026)
+
 The historical source-built and integrated-regression selections below
 retain their original denominators.
 
@@ -44,7 +119,7 @@ retain their original denominators.
 | Strikethrough | **10/10** | Exact images |
 | BullyGB | 5/6 | CGB-0 launch DIV expectation |
 
-### Current per-model matrix
+### Current per-model matrix (reproduced 28 December 2026)
 
 | Model | Gambatte numeric | Gambatte images | Gambatte audio | SameSuite APU, raw | SameSuite APU, eligible |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -775,6 +850,9 @@ physical console**. Diagnostic ROMs with changed expected values must not
 be silently substituted for the original test suite.
 
 ## Latest integrated regression
+
+See [the 1.1.0 release regression](#110-release-regression--28-december-2026)
+for the final candidate audit.
 
 **Historical integrated regression — 27 December 2026, shared RTC
 persistence, rejection diagnostics and shutdown timestamp correction.** This includes the preceding HuC1/HuC3,
@@ -2576,8 +2654,10 @@ control flags and timestamps. They are not a full BGB conformance suite.
 | GoodBoy internal-clock master → BGB external-clock slave | 720/720 bytes in six spaced runs; all data values correct and no inactive replies. |
 | Earlier tight GoodBoy → BGB speed sweep | 26/27 replies active; third fast byte explicitly rejected (INACTIVE); connection remained alive. |
 | GoodBoy ↔ BGB connected before ROM load (DMG-B, Tetris) | **PASS** — verified in the Windows GUI; connection retained after ROM load. |
+| GoodBoy ↔ BGB on Windows, release 1.1.0 candidate | **PASS** — maintainer verified. |
+| GoodBoy ↔ BGB-compatible localhost wire peer | **PASS** — link pause/resume and fast-forward exclusion. |
 
-**Last tested with BGB:** 27 December 2026.
+**Last tested with BGB:** 28 December 2026.
 
 The successful live BGB slave sessions included a spaced four-mode
 sweep, three normal-speed fast-serial gaps, and double-fast transfers
