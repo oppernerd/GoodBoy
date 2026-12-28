@@ -285,6 +285,10 @@ static host_pcm_recovery audio_pcm_recovery;
 static float audio_splice_buffer[APU_OUT_SAMPLES_PER_FRAME * 2];
 static constexpr unsigned audio_splice_frames = APU_SAMPLE_RATE / 500;
 static bool audio_playback_started = false;
+// Only the worker changes these host-delivery flags. Native mixing,
+// filters and the diagnostic capture run regardless of either flag.
+static bool audio_frame_stepping = false;
+static bool audio_discard_step_partial = false;
 static constexpr double audio_queue_bytes_per_second =
 	APU_SAMPLE_RATE * 2.0 * sizeof(float);
 
@@ -465,6 +469,7 @@ void apu_init()
 	spec.format = SDL_AUDIO_F32;
 	spec.freq = APU_SAMPLE_RATE;
 	apu_reset_queue_control();
+	audio_frame_stepping = audio_discard_step_partial = false;
 	apu_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, apu_playback_callback, NULL);
 	if (!apu_stream)
 	{
@@ -1532,6 +1537,29 @@ void apu_host_set_paused(bool paused)
 	else SDL_ResumeAudioStreamDevice(apu_stream);
 }
 
+void apu_host_set_frame_step(bool stepping)
+{
+	audio_frame_stepping = stepping;
+	if (stepping)
+	{
+		// The guest remains paused. Start a fresh host playback epoch
+		// rather than queueing old audio for release after several steps.
+		if (apu_stream) SDL_PauseAudioStreamDevice(apu_stream);
+		if (apu_stream && SDL_LockAudioStream(apu_stream))
+		{
+			SDL_ClearAudioStream(apu_stream);
+			apu_reset_queue_control();
+			SDL_UnlockAudioStream(apu_stream);
+		}
+	}
+	else
+	{
+		// The native PCM block need not align with the host frame.
+		// Drop a mixed stepped/resumed block on the host side only.
+		audio_discard_step_partial = apu_out_sample_index != 0 || apu_out_accumulator != 0;
+	}
+}
+
 void apu_shutdown()
 {
 	apu_materialize_silent_noise();
@@ -1569,7 +1597,9 @@ void apu_on_frame_end()
 		apu_debug_partial = false;
 	}
 
-	if (apu_stream && SDL_LockAudioStream(apu_stream))
+	const bool discard_step_audio = audio_frame_stepping || audio_discard_step_partial;
+	audio_discard_step_partial = false;
+	if (!discard_step_audio && apu_stream && SDL_LockAudioStream(apu_stream))
 	{
 		const unsigned frames = apu_out_sample_index / 2;
 		audio_stretch.produced(frames);

@@ -216,6 +216,35 @@ static bool rtc_halted()
 	return !rtc_is_huc3 && (live[4] & 0x40);
 }
 
+// Shared by disk-load and the optional idle-pause policy. The existing
+// wall anchor and Q32 conversion are the only source of offline time;
+// the running scheduler still supplies every emulated RTC clock.
+static uint32_t rtc_apply_offline_elapsed(uint32_t phase, rtc_wall_time stamp, rtc_wall_time now)
+{
+	rtc_wall_time elapsed{};
+	uint64_t total_phase = phase;
+	if (!rtc_halted() && wall_elapsed(now, stamp, elapsed))
+	{
+		total_phase += phase_from_nanoseconds(elapsed.nanoseconds);
+		const uint64_t whole_seconds = elapsed.seconds + total_phase / phase_scale;
+		if (rtc_is_huc3)
+			rtc_advance_huc3_seconds(whole_seconds, 0, false);
+		else
+			advance(whole_seconds);
+	}
+	const auto remainder = static_cast<uint32_t>(total_phase % phase_scale);
+	return phase_to_clocks(remainder);
+}
+
+void rtc_catch_up_paused()
+{
+	const auto now = wall_time_now();
+	const auto phase = static_cast<uint32_t>(uint64_t(fractional_clocks) * phase_units_per_clock);
+	fractional_clocks = rtc_apply_offline_elapsed(phase, last_walltime, now);
+	last_walltime = now;
+	rtc_stamp_pending = false;
+}
+
 void rtc_init()
 {
 	rtc_save_blocked = false;
@@ -559,20 +588,7 @@ bool rtc_load()
 	const auto now = wall_time_now();
 	auto elapsed_now = now;
 	if (version == 1) elapsed_now.nanoseconds = 0; // Legacy whole-second timestamp.
-	rtc_wall_time elapsed{};
-	uint64_t total_phase = phase;
-	if (!rtc_halted() && wall_elapsed(elapsed_now, stamp, elapsed))
-	{
-		total_phase += phase_from_nanoseconds(elapsed.nanoseconds);
-		const uint64_t whole_seconds = elapsed.seconds + total_phase / phase_scale;
-		if (rtc_is_huc3)
-			rtc_advance_huc3_seconds(whole_seconds, 0, false);
-		else
-			advance(whole_seconds);
-	}
-
-	const auto remainder = static_cast<uint32_t>(total_phase % phase_scale);
-	fractional_clocks = phase_to_clocks(remainder);
+	fractional_clocks = rtc_apply_offline_elapsed(phase, stamp, elapsed_now);
 	last_walltime = now;
 	rtc_stamp_pending = false;
 	rtc_save_blocked = false;

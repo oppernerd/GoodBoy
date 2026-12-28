@@ -9,7 +9,7 @@
 #include <thread>
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
-enum class frontend_action { load, close, reset, pause, resume, listen, connect, disconnect, cancel_listen };
+enum class frontend_action { load, close, reset, pause, resume, frame_advance, listen, connect, disconnect, cancel_listen };
 struct frontend_command
 {
 	frontend_action action;
@@ -28,6 +28,14 @@ struct frontend_status
 	uint64_t generation = 0;
 };
 
+// Shared UI/worker eligibility; callers separately gate pending commands.
+inline bool frontend_can_frame_advance(const frontend_status& status)
+{
+	return status.loaded && status.paused && status.manual_paused && !status.preferences_open &&
+		status.link.state == link_bgb_state::disconnected && !status.link.listener &&
+		!status.link.reconnecting && !status.link.peer_paused;
+}
+
 class frontend_session
 {
 public:
@@ -37,6 +45,7 @@ public:
 	frontend_status status();
 	void notify_host_change();
 	void set_preferences_open(bool open);
+	void set_rtc_while_paused(bool enabled);
 	void stop();
 private:
 	void run(std::optional<prepared_cartridge> initial);
@@ -55,4 +64,6 @@ private:
 	bool startup_link_ = true;
 	std::atomic<bool> cancel_link_wait_{false};
 	std::atomic<bool> manual_requested_{false}, preferences_requested_{false};
+	std::atomic<bool> rtc_pause_requested_{false};
+	bool rtc_pause_applied_ = false;
 };

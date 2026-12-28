@@ -29,7 +29,11 @@ bool core_quitting();
 void core_prepare_new_session();
 void core_start(bool startup_link = true);
 void core_set_paused(bool paused);
+// Worker-only preference; the default freezes the RTC during a pause.
+void core_set_rtc_while_paused(bool enabled);
 bool core_iterate();
+// A single normal host-frame boundary while manually paused/offline.
+bool core_advance_frame();
 void core_handle_event(const SDL_Event& event);
 void core_shutdown();
 void core_on_frame();

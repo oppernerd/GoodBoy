@@ -34,6 +34,7 @@ namespace
 	frontend_preferences::output_settings output_settings, saved_output;
 	bool redraw_lcd = false;
 	bool auto_hide_bars = false, saved_auto_hide_bars = false;
+	bool rtc_while_paused = false;
 	uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
 	frontend_chrome chrome;
 	frontend_cursor cursor;
@@ -137,6 +138,13 @@ namespace
 	{
 		if (latest.loaded && !latest.busy && !settings_ui.active())
 			send(latest.manual_paused ? frontend_action::resume : frontend_action::pause);
+	}
+
+	void advance_frame()
+	{
+		if (!latest.busy && !dialog_open && !settings_ui.active() &&
+			frontend_can_frame_advance(latest))
+			send(frontend_action::frame_advance);
 	}
 
 	void check_dialog()
@@ -315,7 +323,7 @@ namespace
 
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
-		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed)
+		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed, bool rtc_pause)
 	{
 		if (!frontend_preferences::valid_window(window))
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
@@ -339,6 +347,7 @@ namespace
 		change.window = window;
 		if (output != saved_output) change.output = output;
 		if (hide_bars != saved_auto_hide_bars) change.auto_hide_bars = hide_bars;
+		if (rtc_pause != rtc_while_paused) change.rtc_while_paused = rtc_pause;
 		// Compare with the effective runtime value so an unrelated Save
 		// never writes a one-launch command-line override into the file.
 		if (overspeed != recovery_overspeed) change.recovery_overspeed = overspeed;
@@ -353,6 +362,8 @@ namespace
 		auto_hide_bars = hide_bars;
 		recovery_overspeed = overspeed;
 		core_host_set_recovery_overspeed(recovery_overspeed);
+		rtc_while_paused = rtc_pause;
+		session.set_rtc_while_paused(rtc_while_paused);
 		if (prepared_input) core_apply_input_settings(*prepared_input);
 		configured_input = input;
 		return {};
@@ -389,6 +400,11 @@ namespace
 		{
 			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", "F5", false,
 				free && latest.loaded)) toggle_pause();
+			const bool can_step = free && frontend_can_frame_advance(latest);
+			if (ImGui::MenuItem("Frame advance", "F6", false, can_step))
+				advance_frame();
+			if (!can_step && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+				ImGui::SetTooltip("Pause the ROM and disconnect the link before advancing a frame.");
 			if (ImGui::MenuItem("Reset / power cycle", "F8", false, replace_rom && latest.loaded))
 				send(frontend_action::reset);
 			ImGui::Separator();
@@ -504,7 +520,7 @@ namespace
 			{
 				read_window_size();
 				core_frontend_input_release();
-				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed);
+				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed, rtc_while_paused);
 				latest.preferences_open = false;
 				session.set_preferences_open(true);
 			}
@@ -729,6 +745,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		output_settings = settings.output;
 		auto_hide_bars = settings.auto_hide_bars;
 		recovery_overspeed = settings.recovery_overspeed;
+		rtc_while_paused = settings.rtc_while_paused;
 		recent_roms = settings.recent;
 	}
 	// CLI takes precedence for this launch only; a preference edit can
@@ -737,6 +754,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		recovery_overspeed = host_frame_pacer::parse_recovery_overspeed(override_value).
 			value_or(host_frame_pacer::default_recovery_overspeed);
 	core_host_set_recovery_overspeed(recovery_overspeed);
+	session.set_rtc_while_paused(rtc_while_paused);
 	saved_window = window_settings;
 	saved_output = output_settings;
 	saved_auto_hide_bars = auto_hide_bars;
@@ -908,6 +926,14 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	{
 		// Never toggle repeatedly or forward an auto-repeat to the guest.
 		if (!event->key.repeat) toggle_fullscreen();
+		return SDL_APP_CONTINUE;
+	}
+	// F6 steps a paused guest only. Ignore key repeat and leave any F6
+	// gameplay binding alone while running.
+	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F6 &&
+		latest.paused && shortcuts)
+	{
+		if (!event->key.repeat) advance_frame();
 		return SDL_APP_CONTINUE;
 	}
 	if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat && shortcuts)

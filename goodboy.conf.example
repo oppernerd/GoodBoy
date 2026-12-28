@@ -46,6 +46,10 @@
 # WindowScale = 6
 # Fullscreen = 0
 # AutoHideBars = 0
+# Maximum percentage points above nominal speed while catching up.
+# MaxRecoveryOverspeed = 15
+# Keep the battery RTC synchronized through idle pauses (0 = freeze).
+# RTCWhilePaused = 0
 # Volume = 100
 # Mute = 0
 # DMGPalette = original

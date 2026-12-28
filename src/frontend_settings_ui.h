@@ -21,6 +21,7 @@ class frontend_settings_ui
 	input_settings draft_input;
 	output_settings draft_output;
 	bool draft_auto_hide_bars = false;
+	bool draft_rtc_while_paused = false;
 	// Enough for every uint64_t decimal, including pasted larger values.
 	char draft_recovery_overspeed[64]{};
 
@@ -114,12 +115,13 @@ class frontend_settings_ui
 public:
 	bool active() const { return opened || request; }
 
-	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed)
+	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused)
 	{
 		draft_window = window;
 		draft_input = input;
 		draft_output = output;
 		draft_auto_hide_bars = auto_hide_bars;
+		draft_rtc_while_paused = rtc_while_paused;
 		set_recovery_draft(recovery_overspeed);
 		capture.reset();
 		error.clear();
@@ -249,6 +251,10 @@ public:
 					ImGui::TextWrapped("0 disables overspeed; 15 allows up to 115%% of normal speed. "
 						"Enter a larger nonnegative integer for values above the slider range. "
 						"Audio and link limits still apply.");
+					ImGui::Separator();
+					ImGui::Checkbox("Keep RTC running while paused", &draft_rtc_while_paused);
+					ImGui::TextWrapped("Apply normal offline clock catch-up to paused time. "
+						"Leave disabled to freeze the RTC for deterministic debugging.");
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Keyboard"))
@@ -281,7 +287,7 @@ public:
 			if (!percent)
 				error = "Maximum recovery overspeed must be a nonnegative whole number.";
 			else
-				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent);
+				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused);
 			if (error.empty())
 			{
 				opened = false;

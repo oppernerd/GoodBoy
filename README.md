@@ -255,8 +255,30 @@ using a previously obtained copy of the exact release, CMake accepts
 #### Windows
 
 Install Visual Studio 2022 (or its Build Tools) with the **Desktop
-development with C++** workload, Windows SDK and CMake tools. From a
-PowerShell in the repository root:
+development with C++** workload, Windows SDK and CMake tools.
+
+Open the repository folder in Visual Studio (rather than a generated
+solution) to use the included `CMakePresets.json`. Select **Windows x64**
+or **Windows x86 (Win32)** in the configure-preset dropdown, then choose
+the matching Release or Debug build preset. Both presets manage their
+own architecture-specific cache under `out/build/`; there is no need to
+create or switch build directories manually. If the presets are not
+shown, enable CMake
+presets in **Tools → Options → CMake → General** and reopen the folder.
+
+The same presets can be used from PowerShell in the repository root:
+
+```powershell
+cmake --preset windows-x64
+cmake --build --preset windows-x64-release --parallel
+.\out\build\windows-x64\Release\GoodBoy.exe
+
+cmake --preset windows-x86
+cmake --build --preset windows-x86-release --parallel
+.\out\build\windows-x86\Release\GoodBoy.exe
+```
+
+The existing manual CMake commands also remain supported:
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64

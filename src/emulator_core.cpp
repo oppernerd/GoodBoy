@@ -693,6 +693,9 @@ static void core_service_gamepads()
 
 // Frame boundary and all guest state are owned by the worker.
 static bool core_frame_completed = false;
+static bool core_frame_stepping = false;
+static bool core_guest_paused = false;
+static bool core_rtc_while_paused = false;
 static host_frame_pacer core_frame_pacer;
 static host_recovery_setting core_recovery_setting;
 
@@ -1114,6 +1117,8 @@ void core_start(bool startup_link)
 {
 	frame_clock_counter = 0;
 	core_frame_completed = false;
+	core_frame_stepping = false;
+	core_guest_paused = false;
 	// Host-only configuration survives cartridge and link epoch resets.
 	core_recovery_setting.apply(core_frame_pacer);
 	std::fprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
@@ -1161,16 +1166,42 @@ void core_start(bool startup_link)
 	if (core_cartridge_has_rtc) core_rtc_frame_anchor = core_rtc_execution_anchor = now;
 }
 
-// Intentional offline pause: guest clocks and audio consumption stop.
-// On resume, start a new delivery epoch (no intentional-pause debt).
+// No guest CPU/peripheral clocks are dispatched by an idle pause.
+// If requested, settle just the battery RTC using its existing saved
+// timestamp and offline catch-up, without opening a second timebase.
+static void core_catch_up_paused_rtc()
+{
+	if (core_guest_paused && core_cartridge_has_rtc && core_rtc_while_paused)
+		rtc_catch_up_paused();
+}
+
+void core_set_rtc_while_paused(bool enabled)
+{
+	if (enabled == core_rtc_while_paused) return;
+	core_catch_up_paused_rtc(); // settle the old policy before switching
+	core_rtc_while_paused = enabled;
+	if (enabled && core_guest_paused && core_cartridge_has_rtc)
+		rtc_pacing_complete(host_frame_pacer::clock::now());
+}
+
+// Pause stops guest clocks and sound. Resume starts a fresh delivery
+// epoch; no intentional-pause or frame-step debt enters the pacer.
 void core_set_paused(bool paused)
 {
 	if (paused)
 	{
-		if (core_cartridge_has_rtc) rtc_checkpoint();
+		core_guest_paused = true;
+		if (core_cartridge_has_rtc)
+		{
+			rtc_checkpoint();
+			if (core_rtc_while_paused)
+				rtc_pacing_complete(host_frame_pacer::clock::now());
+		}
 		apu_host_set_paused(true);
 		return;
 	}
+	core_catch_up_paused_rtc();
+	core_guest_paused = false;
 	const auto now = host_frame_pacer::clock::now();
 	const auto anchor = now - core_rtc_frame_phase();
 	core_frame_pacer.reset(anchor);
@@ -1212,8 +1243,36 @@ bool core_iterate()
 	return !core_quitting();
 }
 
+bool core_advance_frame()
+{
+	// A listener, handshake or automatic reconnect is as ineligible as
+	// an established link. Do not disturb transport or its pause state.
+	if (!core_guest_paused || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected)
+		return false;
+	core_catch_up_paused_rtc(); // idle time before, not during, this step
+	apu_host_set_frame_step(true);
+	core_frame_stepping = true;
+	const bool ok = core_iterate();
+	core_frame_stepping = false;
+	apu_host_set_frame_step(false);
+	// Preserve the normal instruction-boundary overshoot. No guest
+	// clock, DMA or peripheral latch is reset for a paused delivery.
+	const auto now = host_frame_pacer::clock::now();
+	const auto anchor = now - core_rtc_frame_phase();
+	core_frame_pacer.reset(anchor);
+	if (core_cartridge_has_rtc)
+	{
+		rtc_checkpoint(); // also cover any clocks after the frame boundary
+		if (core_rtc_while_paused)
+			rtc_pacing_complete(now); // new offline anchor, step ticks already counted
+		core_rtc_frame_anchor = core_rtc_execution_anchor = anchor;
+	}
+	return ok && core_frame_completed;
+}
+
 void core_shutdown()
 {
+	core_catch_up_paused_rtc();
 	// Finish the same RTC/serial boundary work formerly done by core_run.
 	// A partially executed frame may be ahead of its wall-clock delivery.
 	// Pair its already-counted ticks with their projected delivery time,
@@ -1270,6 +1329,9 @@ void core_on_frame()
 	if (core_cartridge_has_rtc) rtc_checkpoint();
 	core_apply_input();
 	core_frame_completed = true;
+	// Stepping runs all normal guest frame work above. It deliberately
+	// does not enter the real-time/audio recovery or BGB delivery gates.
+	if (core_frame_stepping) return;
 	const bool linked_before_poll = link_bgb_connected;
 	if (!core_quit_requested.load(std::memory_order_relaxed))
 		link_bgb_poll_listener();

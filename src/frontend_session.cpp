@@ -41,6 +41,9 @@ bool frontend_session::submit(frontend_command command)
 		changed_.notify_one();
 		return true;
 	}
+	if (command.action == frontend_action::frame_advance &&
+		(!frontend_can_frame_advance(snapshot_) || !manual_requested_ || preferences_requested_))
+		return false;
 	// A paused exact-edge wait owns the live serial call stack.
 	if (snapshot_.paused && snapshot_.link.state != link_bgb_state::disconnected &&
 		(command.action == frontend_action::load || command.action == frontend_action::reset))
@@ -68,14 +71,28 @@ void frontend_session::set_preferences_open(bool open)
 	changed_.notify_one();
 }
 
+void frontend_session::set_rtc_while_paused(bool enabled)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	rtc_pause_requested_ = enabled;
+	changed_.notify_one();
+}
+
 bool frontend_session::pause_changed() const
 {
 	return guest_.manual_paused != manual_requested_ ||
-		guest_.preferences_open != preferences_requested_;
+		guest_.preferences_open != preferences_requested_ ||
+		rtc_pause_applied_ != rtc_pause_requested_;
 }
 
 void frontend_session::sync_pause()
 {
+	const bool rtc_policy = rtc_pause_requested_;
+	if (rtc_policy != rtc_pause_applied_)
+	{
+		core_set_rtc_while_paused(rtc_policy);
+		rtc_pause_applied_ = rtc_policy;
+	}
 	const bool manual = guest_.loaded && manual_requested_;
 	if (manual != guest_.manual_paused) guest_.error.clear();
 	guest_.manual_paused = manual;
@@ -100,10 +117,13 @@ void frontend_session::service_pause_at_edge()
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (guest_.paused && pending_ &&
-				(pending_->action == frontend_action::load || pending_->action == frontend_action::reset))
+				(pending_->action == frontend_action::load || pending_->action == frontend_action::reset ||
+					pending_->action == frontend_action::frame_advance))
 			{
+				const bool step = pending_->action == frontend_action::frame_advance;
 				pending_.reset();
-				guest_.error = "Resume or disconnect the link before replacing the ROM.";
+				guest_.error = step ? "Disconnect the link before advancing a frame." :
+					"Resume or disconnect the link before replacing the ROM.";
 			}
 		}
 		publish();
@@ -230,6 +250,20 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::pause:
 	case frontend_action::resume:
 		break; // independent pause requests are handled by sync_pause()
+	case frontend_action::frame_advance:
+		// Recheck on the worker, including every live transport state.
+		// Keep manual pause asserted; never advertise a link resume.
+		guest_.link = link_bgb_get_info();
+		if (!frontend_can_frame_advance(guest_) || !manual_requested_ || preferences_requested_)
+			guest_.error = "Frame advance requires a manually paused ROM with no active link.";
+		else if (!core_quitting())
+		{
+			ppu_debug_sync_request(true);
+			apu_debug_sync_request(true);
+			if (!core_advance_frame() && !core_quitting())
+				guest_.error = "Could not advance a frame.";
+		}
+		break;
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{

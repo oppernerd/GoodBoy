@@ -4,11 +4,15 @@
 
 void rtc_init();
 // Completed cartridge-domain clocks (4,194,304 Hz), supplied directly
-// by the emulator scheduler. No frame cursor or wall-based ticking.
+// by the emulator scheduler. No frame cursor or running wall-based ticking.
 void rtc_advance_clocks(uint32_t clocks);
 // Core batches defer host sampling until a frame, link wait or run exit.
 void rtc_advance_clocks(uint32_t clocks, bool defer_stamp);
 void rtc_checkpoint();
+// Apply the same offline catch-up as file load, from the existing
+// timestamp to now. Call only at an idle-pause boundary, never while
+// supplying emulated clocks or servicing guest HuC3 commands.
+void rtc_catch_up_paused();
 // Settle host time already represented by T-clocks during frame pacing.
 // Returns false for a halted RTC (there is no running clock to timestamp).
 bool rtc_pacing_complete(std::chrono::steady_clock::time_point deadline);
