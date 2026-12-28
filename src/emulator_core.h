@@ -21,6 +21,7 @@ bool core_frontend_present(bool force_redraw = false);
 bool core_ppu_debug_visible();
 bool core_set_ppu_debug_visible(bool visible);
 bool core_close_debug_window(SDL_WindowID id);
+void core_handle_debug_window_event(const SDL_Event& event);
 void core_release_host();
 void core_present();
 void core_request_quit();

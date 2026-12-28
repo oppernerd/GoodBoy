@@ -39,6 +39,10 @@
 uint16_t host_sync_dots;
 gfx_context* gfx_debug_ctx = nullptr;
 static gfx_context* gfx_ppu_debug_ctx = nullptr;
+// SDL main-thread state only. The bank selection is not the guest VBK register.
+static unsigned core_ppu_debug_bank = 0;
+static bool core_ppu_debug_has_bank1 = false;
+static bool core_ppu_debug_redraw = false;
 gfx_context* gfx_render_ctx = nullptr;
 extern uint8_t cpu_halt_count;
 
@@ -855,6 +859,17 @@ bool core_quitting()
 	return core_quit_requested.load(std::memory_order_relaxed);
 }
 
+static void core_present_ppu_debug(bool redraw)
+{
+	if (!gfx_ppu_debug_ctx) return;
+	const auto* frame = ppu_debug_presentation().consume(redraw || core_ppu_debug_redraw);
+	core_ppu_debug_redraw = false;
+	if (!frame) return;
+	core_ppu_debug_has_bank1 = frame->has_bank1();
+	if (!core_ppu_debug_has_bank1) core_ppu_debug_bank = 0;
+	gfx_present_ppu_debug_frame(gfx_ppu_debug_ctx, frame, core_ppu_debug_bank);
+}
+
 // Main thread only. Expose may be nested inside a native render/message
 // call, so do not acquire a second consumer slot in a reentrant callback.
 void core_present()
@@ -865,9 +880,7 @@ void core_present()
 	core_service_gamepads();
 	const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed);
 	ppu_present_frame(redraw);
-	if (gfx_ppu_debug_ctx)
-		if (const auto* frame = ppu_debug_presentation().consume(redraw))
-			gfx_present_debug_frame(gfx_ppu_debug_ctx, frame);
+	core_present_ppu_debug(redraw);
 #if CORE_RENDER_APU_DEBUG
 	if (gfx_debug_ctx) gfx_present_debug(gfx_debug_ctx, redraw);
 #endif
@@ -880,9 +893,7 @@ bool core_frontend_present(bool force_redraw)
 	core_service_gamepads();
 	const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed) || force_redraw;
 	const bool updated = ppu_upload_frame(redraw);
-	if (gfx_ppu_debug_ctx)
-		if (const auto* frame = ppu_debug_presentation().consume(redraw))
-			gfx_present_debug_frame(gfx_ppu_debug_ctx, frame);
+	core_present_ppu_debug(redraw);
 #if CORE_RENDER_APU_DEBUG
 	if (gfx_debug_ctx) gfx_present_debug(gfx_debug_ctx, redraw);
 #endif
@@ -903,16 +914,33 @@ bool core_set_ppu_debug_visible(bool visible)
 		gfx_ppu_debug_ctx = gfx_init(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT,
 			"GoodBoy - PPU diagnostics", VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, true);
 		if (!gfx_ppu_debug_ctx) return false;
-		gfx_present_debug_frame(gfx_ppu_debug_ctx, nullptr);
-		core_redraw_requested.store(true, std::memory_order_relaxed);
+		gfx_present_ppu_debug_frame(gfx_ppu_debug_ctx, nullptr, 0);
+		core_ppu_debug_redraw = true;
 	}
 	else
 	{
 		gfx_destroy(gfx_ppu_debug_ctx);
 		gfx_ppu_debug_ctx = nullptr;
+		core_ppu_debug_redraw = false;
 	}
+	core_ppu_debug_bank = 0;
+	core_ppu_debug_has_bank1 = false;
 	ppu_debug_request(visible);
 	return true;
+}
+
+void core_handle_debug_window_event(const SDL_Event& event)
+{
+	if (!gfx_ppu_debug_ctx || !core_ppu_debug_has_bank1 ||
+		event.type != SDL_EVENT_MOUSE_BUTTON_DOWN || event.button.button != SDL_BUTTON_LEFT ||
+		event.button.windowID != SDL_GetWindowID(gfx_ppu_debug_ctx->window))
+		return;
+	const int bank = gfx_ppu_debug_bank_at(gfx_ppu_debug_ctx, event.button.x, event.button.y);
+	if (bank >= 0 && unsigned(bank) != core_ppu_debug_bank)
+	{
+		core_ppu_debug_bank = unsigned(bank);
+		core_ppu_debug_redraw = true;
+	}
 }
 
 bool core_close_debug_window(SDL_WindowID id)

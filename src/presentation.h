@@ -122,9 +122,35 @@ inline presentation_mailbox<debug_presentation_frame>& debug_presentation()
 }
 
 
-// Independent consumers: the optional APU build-time viewer can coexist.
-inline presentation_mailbox<debug_presentation_frame>& ppu_debug_presentation()
+// Bank 0 is in the normal diagnostic bitmap. Bank 1 is a separate,
+// compact atlas from the same worker snapshot. Switching it on the SDL
+// thread needs neither a new capture nor guest clocks (even while paused).
+struct ppu_debug_presentation_frame : debug_presentation_frame
 {
-	static presentation_mailbox<debug_presentation_frame> frames;
+	static constexpr unsigned atlas_x = 256, atlas_y = 0;
+	static constexpr unsigned atlas_width = 256, atlas_height = 96;
+	static constexpr size_t atlas_bytes = atlas_width * atlas_height * 4;
+	std::vector<uint8_t> bank1_tiles;
+
+	void begin(unsigned w, unsigned h, SDL_Color bg, bool opaque = false, bool cgb = false)
+	{
+		debug_presentation_frame::begin(w, h, bg, opaque);
+		if (cgb)
+			bank1_tiles.resize(atlas_bytes);
+		else
+			bank1_tiles.clear();
+	}
+
+	bool has_bank1() const
+	{
+		return width >= atlas_x + atlas_width && height >= atlas_y + atlas_height &&
+			bank1_tiles.size() == atlas_bytes;
+	}
+};
+
+// Independent consumers: the optional APU build-time viewer can coexist.
+inline presentation_mailbox<ppu_debug_presentation_frame>& ppu_debug_presentation()
+{
+	static presentation_mailbox<ppu_debug_presentation_frame> frames;
 	return frames;
 }

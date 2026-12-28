@@ -860,6 +860,8 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	{
 		if (event->type == SDL_EVENT_WINDOW_EXPOSED)
 			core_handle_event(*event);
+		else
+			core_handle_debug_window_event(*event);
 		return SDL_APP_CONTINUE;
 	}
 	// Restore immediately on the main thread, including mouse button/

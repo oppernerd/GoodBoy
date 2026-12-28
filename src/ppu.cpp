@@ -5311,11 +5311,11 @@ static void ppu_debug_put_pixel(
 	int pitch,
 	int x,
 	int y,
-	const SDL_Color& color)
+	const SDL_Color& color,
+	int width = VRAM_DEBUG_WIDTH,
+	int height = PPU_DEBUG_HEIGHT)
 {
-	if (x < 0 || y < 0 ||
-		x >= (int)VRAM_DEBUG_WIDTH ||
-		y >= (int)PPU_DEBUG_HEIGHT)
+	if (x < 0 || y < 0 || x >= width || y >= height)
 		return;
 
 	const uint32_t packed =
@@ -5384,13 +5384,13 @@ struct ppu_debug_tile_palette
 	bool referenced = false;
 };
 
-static std::array<ppu_debug_tile_palette, 384> ppu_debug_vram_palettes()
+static std::array<ppu_debug_tile_palette, 384> ppu_debug_vram_palettes(bool bank1 = false)
 {
 	// A VRAM tile has no palette of its own. Use the first reference in the
 	// active BG map, then the enabled window map, then visible OAM entries
 	// for tiles not already mapped. Unreferenced tiles use BG palette 0.
-	// This atlas intentionally shows raw bank 0 tiles; map snapshots can
-	// display either bank with their actual per-cell palette and flips.
+	// Match references to the bank being decoded. In compatibility mode
+	// the references all address bank 0, so bank 1 uses the fallback.
 	std::array<ppu_debug_tile_palette, 384> palettes{};
 	const auto assign = [&](unsigned tile, uint8_t palette, bool obj)
 	{
@@ -5402,7 +5402,7 @@ static std::array<ppu_debug_tile_palette, 384> ppu_debug_vram_palettes()
 		for (unsigned i = 0; i < 1024; ++i)
 		{
 			const uint8_t attr = cgb_clock.native_mode ? cgb_vram_bank1[map - 0x8000 + i] : 0;
-			if (attr & 8) continue; // This reference selects bank 1.
+			if (bool(attr & 8) != bank1) continue;
 			const unsigned tile = (ppu_debug_tile_address(memory[map + i]) - 0x8000) / 16;
 			assign(tile, attr & 7, false);
 		}
@@ -5420,7 +5420,7 @@ static std::array<ppu_debug_tile_palette, 384> ppu_debug_vram_palettes()
 			if (!oam[1] || oam[1] >= 168 || unsigned(oam[0]) + height <= 16 || oam[0] >= 160)
 				continue;
 			const uint8_t attr = oam[3];
-			if (cgb_clock.native_mode && (attr & 8)) continue;
+			if ((cgb_clock.native_mode && (attr & 8)) != bank1) continue;
 			const uint8_t palette = cgb_clock.native_mode ? attr & 7 : (attr >> 4) & 1;
 			const unsigned tile = height == 16 ? oam[2] & 0xFE : oam[2];
 			assign(tile, palette, true);
@@ -5430,10 +5430,12 @@ static std::array<ppu_debug_tile_palette, 384> ppu_debug_vram_palettes()
 	return palettes;
 }
 
-static void render_debug_vram(void* pixels, int pitch)
+static void render_debug_vram(void* atlas, int pitch, bool bank1)
 {
-	// 384 raw bank-0 tiles, 32 per row: 256 x 96 in the upper-right panel.
-	const auto palettes = hardware_is_cgb() ? ppu_debug_vram_palettes() :
+	// 384 raw tiles, 32 per row. The destination starts at the atlas
+	// origin, with either the full diagnostic bitmap or compact pitch.
+	using frame = ppu_debug_presentation_frame;
+	const auto palettes = hardware_is_cgb() ? ppu_debug_vram_palettes(bank1) :
 		std::array<ppu_debug_tile_palette, 384>{};
 	for (uint16_t tile = 0; tile < 384; ++tile)
 	{
@@ -5443,9 +5445,9 @@ static void render_debug_vram(void* pixels, int pitch)
 		{
 			for (uint8_t x = 0; x < 8; ++x)
 			{
-				const uint8_t color = ppu_debug_tile_pixel(0x8000 + tile * 16, y, x);
-				ppu_debug_put_pixel(pixels, pitch, 256 + (tile % 32) * 8 + x,
-					(tile / 32) * 8 + y, colors[color]);
+				const uint8_t color = ppu_debug_tile_pixel(0x8000 + tile * 16, y, x, bank1);
+				ppu_debug_put_pixel(atlas, pitch, (tile % 32) * 8 + x,
+					(tile / 32) * 8 + y, colors[color], frame::atlas_width, frame::atlas_height);
 			}
 		}
 	}
@@ -5711,13 +5713,17 @@ void render_debug()
 {
 	auto& mailbox = ppu_debug_presentation();
 	auto& frame = mailbox.write();
-	frame.begin(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, {16, 16, 16, 255}, true);
+	frame.begin(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, {16, 16, 16, 255}, true, hardware_is_cgb());
 	void* pixels = frame.pixels.data();
 	const int pitch = VRAM_DEBUG_WIDTH * 4;
 
 	render_debug_background(pixels, pitch);
 	render_debug_viewport(pixels, pitch);
-	render_debug_vram(pixels, pitch);
+	using ppu_frame = ppu_debug_presentation_frame;
+	render_debug_vram(frame.pixels.data() + ppu_frame::atlas_y * pitch + ppu_frame::atlas_x * 4,
+		pitch, false);
+	if (frame.has_bank1())
+		render_debug_vram(frame.bank1_tiles.data(), ppu_frame::atlas_width * 4, true);
 	render_debug_output(pixels, pitch);
 	render_debug_timing(pixels, pitch);
 	render_debug_scroll(pixels, pitch);
@@ -5728,7 +5734,7 @@ void render_debug()
 		0, 258, "BG map (yellow: viewport)");
 
 	frame.text(
-		256, 258, hardware_is_cgb() ? "VRAM bank 0 (mapped palettes)" : "VRAM tiles snapshot");
+		256, 258, frame.has_bank1() ? "VRAM bank:" : "VRAM tiles snapshot");
 
 	frame.text(
 		256, 98,

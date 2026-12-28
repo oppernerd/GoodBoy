@@ -22,3 +22,8 @@ void gfx_present_debug(gfx_context* context, bool redraw);
 
 struct debug_presentation_frame;
 void gfx_present_debug_frame(gfx_context* context, const debug_presentation_frame* frame);
+
+struct ppu_debug_presentation_frame;
+void gfx_present_ppu_debug_frame(gfx_context* context, const ppu_debug_presentation_frame* frame, unsigned bank);
+// Return 0/1 when a window-coordinate click hits a bank button, or -1.
+int gfx_ppu_debug_bank_at(gfx_context* context, float window_x, float window_y);

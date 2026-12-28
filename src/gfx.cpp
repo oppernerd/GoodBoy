@@ -143,7 +143,56 @@ void gfx_present_debug(gfx_context* ctx, bool redraw)
 		gfx_present_debug_frame(ctx, frame);
 }
 
-void gfx_present_debug_frame(gfx_context* ctx, const debug_presentation_frame* frame)
+// The bank buttons share the same logical coordinates as the atlas and
+// the label beneath it. Input is converted to these render coordinates.
+static constexpr SDL_FRect gfx_ppu_bank_buttons[2] = {
+	{344, 256, 34, 14}, {384, 256, 34, 14}
+};
+
+int gfx_ppu_debug_bank_at(gfx_context* ctx, float window_x, float window_y)
+{
+	float x, y;
+	if (!ctx || !SDL_RenderCoordinatesFromWindow(ctx->renderer, window_x, window_y, &x, &y))
+		return -1;
+	for (int bank = 0; bank < 2; ++bank)
+	{
+		const auto& rect = gfx_ppu_bank_buttons[bank];
+		if (x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h)
+			return bank;
+	}
+	return -1;
+}
+
+static void gfx_draw_ppu_bank_buttons(gfx_context* ctx, unsigned selected)
+{
+	for (unsigned bank = 0; bank < 2; ++bank)
+	{
+		const auto& rect = gfx_ppu_bank_buttons[bank];
+		const SDL_Color bg = bank == selected ? SDL_Color{51, 102, 160, 255} :
+			SDL_Color{54, 54, 60, 255};
+		SDL_SetRenderDrawColor(ctx->renderer, bg.r, bg.g, bg.b, bg.a);
+		SDL_RenderFillRect(ctx->renderer, &rect);
+		SDL_SetRenderDrawColor(ctx->renderer, 255, 255, 255, 255);
+		SDL_RenderDebugTextFormat(ctx->renderer, rect.x + 13, rect.y + 3, "%u", bank);
+	}
+}
+
+static bool gfx_upload_debug_pixels(SDL_PixelFormat format, const uint8_t* src,
+	unsigned width, unsigned height, uint8_t* dst, int pitch)
+{
+	const unsigned row_bytes = width * 4;
+	if (format == SDL_PIXELFORMAT_RGBA8888)
+	{
+		for (unsigned y = 0; y < height; ++y)
+			memcpy(dst + y * pitch, src + y * row_bytes, row_bytes);
+		return true;
+	}
+	return SDL_ConvertPixels(width, height, SDL_PIXELFORMAT_RGBA8888,
+		src, row_bytes, format, dst, pitch);
+}
+
+static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentation_frame* frame,
+	const ppu_debug_presentation_frame* ppu, unsigned bank)
 {
 	if (!ctx) return;
 	if (!frame || !frame->width || !frame->height)
@@ -167,16 +216,20 @@ void gfx_present_debug_frame(gfx_context* ctx, const debug_presentation_frame* f
 		SDL_UnlockTexture(ctx->texture);
 		return;
 	}
-	bool uploaded = true;
-	if (ctx->texture->format == SDL_PIXELFORMAT_RGBA8888)
+	auto* dst = static_cast<uint8_t*>(pixels);
+	const auto format = ctx->texture->format;
+	bool uploaded = gfx_upload_debug_pixels(format, frame->pixels.data(),
+		frame->width, frame->height, dst, pitch);
+	const bool has_bank1 = ppu && ppu->has_bank1();
+	if (uploaded && has_bank1 && bank == 1)
 	{
-		for (unsigned y = 0; y < frame->height; ++y)
-			memcpy(static_cast<uint8_t*>(pixels) + y * pitch,
-				frame->pixels.data() + y * row_bytes, row_bytes);
+		// Replace only the atlas while the texture is locked. All other
+		// panels use the exact same immutable snapshot, including on pause.
+		using atlas = ppu_debug_presentation_frame;
+		uploaded = gfx_upload_debug_pixels(format, ppu->bank1_tiles.data(),
+			atlas::atlas_width, atlas::atlas_height,
+			dst + atlas::atlas_y * pitch + atlas::atlas_x * 4, pitch);
 	}
-	else
-		uploaded = SDL_ConvertPixels(frame->width, frame->height, SDL_PIXELFORMAT_RGBA8888,
-			frame->pixels.data(), row_bytes, ctx->texture->format, pixels, pitch);
 	SDL_UnlockTexture(ctx->texture);
 	if (!uploaded) return;
 
@@ -194,5 +247,16 @@ void gfx_present_debug_frame(gfx_context* ctx, const debug_presentation_frame* f
 		SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
 		SDL_RenderDebugTextFormat(ctx->renderer, label.x, label.y, "%s", label.text);
 	}
+	if (has_bank1) gfx_draw_ppu_bank_buttons(ctx, bank == 1 ? 1 : 0);
 	SDL_RenderPresent(ctx->renderer);
+}
+
+void gfx_present_debug_frame(gfx_context* ctx, const debug_presentation_frame* frame)
+{
+	gfx_present_debug_frame_impl(ctx, frame, nullptr, 0);
+}
+
+void gfx_present_ppu_debug_frame(gfx_context* ctx, const ppu_debug_presentation_frame* frame, unsigned bank)
+{
+	gfx_present_debug_frame_impl(ctx, frame, frame, bank);
 }
