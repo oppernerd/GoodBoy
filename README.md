@@ -438,7 +438,7 @@ GoodBoy uses a single CMake build for Windows and Linux, also intended for
 macOS. The hardware core is shared across platforms; SDL3 handles desktop
 windows, native file selection, audio and gamepads. The repository contains
 source code and documentation rather than prebuilt binaries, generated IDE
-projects or a bundled SDL SDK. For prebuilt Windows binaries and stable source code.
+projects or a bundled SDL SDK. For prebuilt Windows binaries and stable source code,
 see [Releases](https://github.com/oppernerd/GoodBoy/releases)
 
 Requirements:
