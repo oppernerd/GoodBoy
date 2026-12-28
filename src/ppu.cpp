@@ -5679,9 +5679,9 @@ static SDL_Color ppu_debug_obj_highlight(unsigned x, unsigned y, SDL_Color origi
 	const unsigned green = 12 + 160 * shade / 255;
 	const unsigned blue = 8 + 104 * shade / 255;
 	return {
-		uint8_t((original.r + 2 * red) / 3),
-		uint8_t((original.g + 2 * green) / 3),
-		uint8_t((original.b + 2 * blue) / 3),
+		uint8_t((original.r + 5 * red) / 6),
+		uint8_t((original.g + 5 * green) / 6),
+		uint8_t((original.b + 5 * blue) / 6),
 		255
 	};
 }
