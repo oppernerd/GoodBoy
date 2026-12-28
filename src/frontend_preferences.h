@@ -153,6 +153,7 @@ namespace frontend_preferences
 		window_settings window;
 		output_settings output;
 		bool auto_hide_bars = false;
+		bool toast_notifications = true;
 		bool rtc_while_paused = false;
 		bool rtc_state_restore = false;
 		uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
@@ -181,6 +182,7 @@ namespace frontend_preferences
 				else if (key == "mute") result.output.muted = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "dmgpalette") result.output.palette = host_display::palette_from_key(host_config::section_name(value));
 				else if (key == "autohidebars") result.auto_hide_bars = integer(value, 0, 1).value_or(0) != 0;
+				else if (key == "toastnotifications") result.toast_notifications = integer(value, 0, 1).value_or(1) != 0;
 				else if (key == "rtcstaterestore") result.rtc_state_restore = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "rtcwhilepaused") result.rtc_while_paused = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "fastforwardspeed") result.fast_forward_speed = integer(value,
@@ -368,6 +370,7 @@ namespace frontend_preferences
 		std::optional<window_settings> window;
 		std::optional<output_settings> output;
 		std::optional<bool> auto_hide_bars;
+		std::optional<bool> toast_notifications;
 		std::optional<bool> rtc_while_paused;
 		std::optional<bool> rtc_state_restore;
 		std::optional<uint64_t> recovery_overspeed;
@@ -488,6 +491,12 @@ namespace frontend_preferences
 				saved.auto_hide_bars = change.auto_hide_bars.value_or(saved.auto_hide_bars);
 				replace(text, "options", {"autohidebars"},
 					{"AutoHideBars = " + std::to_string(saved.auto_hide_bars)});
+			}
+			if (change.toast_notifications.has_value() || status == host_config::load_result::missing)
+			{
+				saved.toast_notifications = change.toast_notifications.value_or(saved.toast_notifications);
+				replace(text, "options", {"toastnotifications"},
+					{"ToastNotifications = " + std::to_string(saved.toast_notifications)});
 			}
 			if (change.rtc_state_restore.has_value() || status == host_config::load_result::missing)
 			{

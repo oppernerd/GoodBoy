@@ -464,7 +464,7 @@ namespace
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
 		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed, bool rtc_pause, bool rtc_restore,
-		int ff_speed, bool ff_toggle, bool ff_rtc, const host_hotkeys::settings& hotkeys)
+		int ff_speed, bool ff_toggle, bool ff_rtc, const host_hotkeys::settings& hotkeys, bool toast_notifications)
 	{
 		if (!frontend_preferences::valid_window(window))
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
@@ -500,6 +500,7 @@ namespace
 		change.window = window;
 		if (output != saved_output) change.output = output;
 		if (hide_bars != saved_auto_hide_bars) change.auto_hide_bars = hide_bars;
+		if (toast_notifications != toasts.enabled()) change.toast_notifications = toast_notifications;
 		if (rtc_pause != rtc_while_paused) change.rtc_while_paused = rtc_pause;
 		if (rtc_restore != rtc_state_restore) change.rtc_state_restore = rtc_restore;
 		if (ff_speed != fast_forward_speed) change.fast_forward_speed = ff_speed;
@@ -515,6 +516,7 @@ namespace
 			if (window != previous_window) resize_window(previous_window);
 			return error;
 		}
+		toasts.set_enabled(toast_notifications);
 		apply_output(output);
 		auto_hide_bars = hide_bars;
 		recovery_overspeed = overspeed;
@@ -780,7 +782,7 @@ namespace
 				core_frontend_input_release();
 				stop_fast_forward();
 				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed,
-					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc, configured_hotkeys);
+					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc, configured_hotkeys, toasts.enabled());
 				latest.preferences_open = false;
 				session.set_preferences_open(true);
 			}
@@ -985,11 +987,12 @@ namespace
 	// menu/status hiding, focus, guest pacing and the screenshot pixels.
 	void draw_toasts()
 	{
-		if (toasts.items().empty()) return;
+		if (!toasts.has_visible_items()) return;
 		const auto* viewport = ImGui::GetMainViewport();
 		float desired_width = 180.f;
 		for (const auto& t : toasts.items())
 		{
+			if (!t.overlay) continue;
 			desired_width = (std::max)(desired_width, ImGui::CalcTextSize(t.title.c_str()).x + 24.f);
 			if (!t.detail.empty())
 				desired_width = (std::max)(desired_width, ImGui::CalcTextSize(t.detail.c_str()).x + 24.f);
@@ -1007,6 +1010,7 @@ namespace
 			bool first = true;
 			for (const auto& t : toasts.items())
 			{
+				if (!t.overlay) continue;
 				if (!first) ImGui::Separator();
 				first = false;
 				ImGui::TextWrapped("%s", t.title.c_str());
@@ -1077,6 +1081,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		window_settings = settings.window;
 		output_settings = settings.output;
 		auto_hide_bars = settings.auto_hide_bars;
+		toasts.set_enabled(settings.toast_notifications);
 		recovery_overspeed = settings.recovery_overspeed;
 		rtc_while_paused = settings.rtc_while_paused;
 		rtc_state_restore = settings.rtc_state_restore;

@@ -22,6 +22,7 @@ class frontend_settings_ui
 	host_hotkeys::settings draft_hotkeys;
 	output_settings draft_output;
 	bool draft_auto_hide_bars = false;
+	bool draft_toast_notifications = true;
 	bool draft_rtc_while_paused = false;
 	bool draft_rtc_state_restore = false;
 	int draft_fast_forward_speed = host_fast_forward_pacer::default_speed;
@@ -170,13 +171,14 @@ public:
 
 	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused, bool rtc_state_restore,
 		int fast_forward_speed = host_fast_forward_pacer::default_speed, bool fast_forward_toggle = false, bool fast_forward_rtc = true,
-		const host_hotkeys::settings& hotkeys = host_hotkeys::defaults())
+		const host_hotkeys::settings& hotkeys = host_hotkeys::defaults(), bool toast_notifications = true)
 	{
 		draft_window = window;
 		draft_input = input;
 		draft_hotkeys = hotkeys;
 		draft_output = output;
 		draft_auto_hide_bars = auto_hide_bars;
+		draft_toast_notifications = toast_notifications;
 		draft_rtc_while_paused = rtc_while_paused;
 		draft_rtc_state_restore = rtc_state_restore;
 		draft_fast_forward_speed = fast_forward_speed;
@@ -284,6 +286,7 @@ public:
 					ImGui::Checkbox("Fullscreen", &draft_window.fullscreen);
 					ImGui::Checkbox("Auto-hide menu and status bars", &draft_auto_hide_bars);
 					ImGui::TextWrapped("Move the mouse near either edge to reveal its bar while playing.");
+					ImGui::Checkbox("Show toast notifications", &draft_toast_notifications);
 					ImGui::InputInt("Windowed width", &draft_window.width);
 					ImGui::InputInt("Windowed height", &draft_window.height);
 					ImGui::TextWrapped("The LCD fills the available area while preserving its aspect ratio.");
@@ -377,7 +380,7 @@ public:
 				error = "Maximum recovery overspeed must be a nonnegative whole number.";
 			else
 				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore,
-					draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys);
+					draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys, draft_toast_notifications);
 			if (error.empty())
 			{
 				opened = false;

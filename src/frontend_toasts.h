@@ -20,7 +20,29 @@ public:
 		toast_kind kind;
 		std::string title, detail, tooltip;
 		uint64_t until;
+		bool overlay;
 	};
+
+	bool enabled() const { return enabled_; }
+
+	void set_enabled(bool enabled)
+	{
+		if (enabled_ == enabled) return;
+		enabled_ = enabled;
+		if (!enabled_)
+		{
+			// Hide existing overlays immediately. Retain the brief
+			// status-bar confirmations (including the filename tooltip),
+			// but never replay these as overlays when re-enabled.
+			std::erase_if(items_, [](const toast& t) { return !has_status_notice(t.kind); });
+			for (auto& t : items_) t.overlay = false;
+		}
+	}
+
+	bool has_visible_items() const
+	{
+		return enabled_ && std::any_of(items_.begin(), items_.end(), [](const toast& t) { return t.overlay; });
+	}
 
 	void expire(uint64_t now)
 	{
@@ -39,6 +61,7 @@ public:
 		// New slot selections, volume changes and repeated commands
 		// replace their own toast rather than flooding the screen.
 		remove(kind);
+		if (!enabled_ && !has_status_notice(kind)) return;
 		if (items_.size() >= 4)
 		{
 			// A screenshot must retain its filename even if other
@@ -48,7 +71,7 @@ public:
 			items_.erase(std::prev(old.base()));
 		}
 		items_.insert(items_.begin(), {kind, std::move(title), std::move(detail),
-			std::move(tooltip), now + (kind == toast_kind::screenshot ? 5000u : 2200u)});
+			std::move(tooltip), now + (kind == toast_kind::screenshot ? 5000u : 2200u), enabled_});
 	}
 
 	const std::vector<toast>& items() const { return items_; }
@@ -63,6 +86,11 @@ public:
 	}
 
 private:
+	static bool has_status_notice(toast_kind kind)
+	{
+		return kind == toast_kind::screenshot || kind == toast_kind::command;
+	}
+	bool enabled_ = true;
 	std::vector<toast> items_;
 };
 
