@@ -21,6 +21,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdlib>
+#include <atomic>
 
 // Keep uncommon or lower-frequency work out of the per-T dispatcher.
 // This boundary affects host code generation, not the emulated clocks.
@@ -173,17 +174,16 @@ template<bool Cgb> static void apu_tick_trigger_latches();
 template<bool Cgb> static void apu_tick_period_latches();
 
 
-#if CORE_RENDER_APU_DEBUG
-#include "ppu.h"
-void render_debug_output_waves(void* pixels);
-void render_debug_channels(void* pixels);
-void apu_render_debug();
-uint8_t sq1_sample_buffer[APU_SAMPLES_PER_FRAME];
-uint8_t sq2_sample_buffer[APU_SAMPLES_PER_FRAME];
-uint8_t wave_sample_buffer[APU_SAMPLES_PER_FRAME];
-uint8_t noise_sample_buffer[APU_SAMPLES_PER_FRAME];
-uint32_t raw_buffer_index = 0;
-#endif
+static std::atomic<bool> apu_debug_requested{false};
+static bool apu_debug_active = false;
+static bool apu_debug_partial = false;
+static void apu_render_debug(bool completed_pcm);
+static uint8_t sq1_sample_buffer[APU_SAMPLES_PER_FRAME];
+static uint8_t sq2_sample_buffer[APU_SAMPLES_PER_FRAME];
+static uint8_t wave_sample_buffer[APU_SAMPLES_PER_FRAME];
+static uint8_t noise_sample_buffer[APU_SAMPLES_PER_FRAME];
+static uint32_t raw_buffer_index = 0;
+static uint32_t apu_debug_pcm_start = 0;
 
 
 uint8_t sq1_sample_latest = 0;
@@ -545,9 +545,9 @@ void apu_reset()
 	prev_sampleL = prev_sampleR = 0.f;
 	memset(apu_dacs, 0, sizeof(apu_dacs));
 	mixer_cache = {};
-#if CORE_RENDER_APU_DEBUG
 	raw_buffer_index = 0;
-#endif
+	apu_debug_pcm_start = 0;
+	apu_debug_partial = false;
 
 	audio_registers->nr1[0] = 0;
 	// The DMG boot ROM writes NR11 = $80; the read mask supplies $3F.
@@ -1273,7 +1273,13 @@ static GOODBOY_NOINLINE void apu_complete_analog_interval()
 // advance on the original T phases.
 static inline void apu_certify_raw_quiet()
 {
-#if !CORE_RENDER_APU_DEBUG
+	// A diagnostic capture needs every individual four-dot digital
+	// sample; leave all other valid clock/analog certificates intact.
+	if (apu_debug_active) [[unlikely]]
+	{
+		apu_raw_quiet_samples = 0;
+		return;
+	}
 	if (mixer_cache.key == apu_mixer_cache::invalid_key ||
 		(APU_POWER_STATUS && !apu_control_quiet.armed()))
 	{
@@ -1296,7 +1302,6 @@ static inline void apu_certify_raw_quiet()
 		}
 	}
 	apu_raw_quiet_samples = uint8_t(samples);
-#endif
 }
 
 // One full raw sample, after channel transitions, whenever the quiet
@@ -1360,8 +1365,7 @@ static inline void apu_tick_raw_sample_model()
 		noise_sample_latest = 0;
 	}
 
-#if CORE_RENDER_APU_DEBUG
-	if (raw_buffer_index < APU_SAMPLES_PER_FRAME)
+	if (apu_debug_active && raw_buffer_index < APU_SAMPLES_PER_FRAME) [[unlikely]]
 	{
 		sq1_sample_buffer[raw_buffer_index] = sq1_sample_latest;
 		sq2_sample_buffer[raw_buffer_index] = sq2_sample_latest;
@@ -1370,7 +1374,6 @@ static inline void apu_tick_raw_sample_model()
 
 		raw_buffer_index++;
 	}
-#endif
 
 	apu_update_mixer();
 
@@ -1560,17 +1563,14 @@ void apu_on_frame_end()
 		apu_out_samples[i * 2 + 1] = prev_sampleR;
 	}
 
-#if CORE_RENDER_APU_DEBUG
-	// Display the same filtered stereo samples that are sent to SDL.
-	apu_render_debug();
-
-	raw_buffer_index = 0;
-
-	memset(sq1_sample_buffer, 0, sizeof(sq1_sample_buffer));
-	memset(sq2_sample_buffer, 0, sizeof(sq2_sample_buffer));
-	memset(wave_sample_buffer, 0, sizeof(wave_sample_buffer));
-	memset(noise_sample_buffer, 0, sizeof(noise_sample_buffer));
-#endif
+	if (apu_debug_active) [[unlikely]]
+	{
+		// Native filtered stereo, before host volume/tempo/catch-up.
+		apu_render_debug(true);
+		raw_buffer_index = 0;
+		apu_debug_pcm_start = 0;
+		apu_debug_partial = false;
+	}
 
 	if (apu_stream && SDL_LockAudioStream(apu_stream))
 	{
@@ -3206,124 +3206,63 @@ void apu_write(uint16_t addr, uint8_t value)
 }
 
 
-#if CORE_RENDER_APU_DEBUG
-void render_debug_output_waves(void* pixels)
+// RGBA8888 in native integer byte order, just like the LCD and PPU
+// snapshots. The SDL thread converts to its renderer's opaque format.
+static inline void apu_debug_pixel(debug_presentation_frame& frame,
+	unsigned x, int y, uint32_t rgba)
 {
-	const int32_t CENTER_L = 304;
-	const int32_t CENTER_R = 432;
+	if (x < frame.width && y >= 0 && unsigned(y) < frame.height)
+		std::memcpy(frame.pixels.data() + (size_t(y) * frame.width + x) * 4,
+			&rgba, sizeof(rgba));
+}
 
-	const uint32_t sample_count = apu_out_sample_index / 2;
-
-	if (sample_count == 0)
-		return;
-
-	// Keep the signed, filtered waveform inside its own 128-pixel lane.
-	const auto sample_to_pixel = [](float sample, int32_t center)
-		{
-			if (sample <= -1.f) return center - 64;
-			if (sample >= 1.f) return center + 63;
-
-			return (int32_t)(center + sample * 64.f);
-		};
-
-	int32_t last_pixel_ly = 0;
-	int32_t last_pixel_ry = 0;
-
-	for (uint16_t x = 0; x < VRAM_DEBUG_WIDTH; x++)
+template<typename SampleY>
+static void apu_debug_plot(debug_presentation_frame& frame, unsigned count,
+	uint32_t color, SampleY sample_y)
+{
+	if (!count) return;
+	int previous = sample_y(0);
+	for (unsigned x = 0; x < frame.width; ++x)
 	{
-		const uint32_t index = x * sample_count / VRAM_DEBUG_WIDTH;
-
-		const float sampleL = apu_out_samples[index * 2];
-		const float sampleR = apu_out_samples[index * 2 + 1];
-
-		const int32_t pixel_L = sample_to_pixel(sampleL, CENTER_L);
-		const int32_t pixel_R = sample_to_pixel(sampleR, CENTER_R);
-
-		const uint32_t pixel_address_centerL =
-			(4 * ((CENTER_L * VRAM_DEBUG_WIDTH) + x));
-
-		const uint32_t pixel_address_centerR =
-			(4 * ((CENTER_R * VRAM_DEBUG_WIDTH) + x));
-
-		const uint32_t pixel_address_L =
-			(4 * ((pixel_L * VRAM_DEBUG_WIDTH) + x));
-
-		const uint32_t pixel_address_R =
-			(4 * ((pixel_R * VRAM_DEBUG_WIDTH) + x));
-
-		uint8_t* base = ((uint8_t*)pixels) + pixel_address_centerL;
-		base[0] = 255; base[2] = 127;
-
-		base = ((uint8_t*)pixels) + pixel_address_centerR;
-		base[0] = 255; base[3] = 127;
-
-		base = ((uint8_t*)pixels) + pixel_address_L;
-		base[0] = 255; base[2] = 255;
-
-		uint16_t y = last_pixel_ly < pixel_L ? last_pixel_ly : pixel_L;
-		uint16_t y2 = last_pixel_ly < pixel_L ? pixel_L : last_pixel_ly;
-
-		if (x != 0 && last_pixel_ly != pixel_L)
-		{
-			for (; y < y2; y++)
-			{
-				base = ((uint8_t*)pixels) +
-					(4 * ((y * VRAM_DEBUG_WIDTH) + x));
-
-				base[0] = 255; base[2] = 255;
-			}
-		}
-
-		base = ((uint8_t*)pixels) + pixel_address_R;
-		base[0] = 255; base[3] = 255;
-
-		y = last_pixel_ry < pixel_R ? last_pixel_ry : pixel_R;
-		y2 = last_pixel_ry < pixel_R ? pixel_R : last_pixel_ry;
-
-		if (x != 0 && last_pixel_ry != pixel_R)
-		{
-			for (; y < y2; y++)
-			{
-				base = ((uint8_t*)pixels) +
-					(4 * ((y * VRAM_DEBUG_WIDTH) + x));
-
-				base[0] = 255; base[3] = 255;
-			}
-		}
-
-		last_pixel_ly = pixel_L;
-		last_pixel_ry = pixel_R;
+		const int y = sample_y(x * count / frame.width);
+		for (int pos = std::min(previous, y); pos <= std::max(previous, y); ++pos)
+			apu_debug_pixel(frame, x, pos, color);
+		previous = y;
 	}
 }
 
-void render_debug_channel(void* pixels, uint8_t* samples, uint16_t position_y)
+static void render_debug_output_waves(debug_presentation_frame& frame, bool completed_pcm)
 {
-	const uint8_t CHANNEL_SCALE = 2;
-	const float sample_view_rate = (float)raw_buffer_index / VRAM_DEBUG_WIDTH;
-	int32_t last_pixel_y = 0;
-	for (uint16_t x = 0; x < VRAM_DEBUG_WIDTH; x++)
+	constexpr int centers[] = {320, 468};
+	constexpr uint32_t colors[] = {0x69ed81ff, 0xff7171ff};
+	constexpr uint32_t axes[] = {0x327140ff, 0x7d3939ff};
+	const unsigned pcm_end = completed_pcm ? apu_out_sample_index / 2 : 0;
+	const unsigned first = std::min(pcm_end, apu_debug_pcm_start);
+	for (unsigned channel = 0; channel < 2; ++channel)
 	{
-		const uint32_t index = x * sample_view_rate;
-		const uint8_t sample = samples[index];
-		const int32_t pixel_y = position_y - (sample * CHANNEL_SCALE);
-		const uint32_t pixel_address = (4 * ((pixel_y * VRAM_DEBUG_WIDTH) + x));
-		uint8_t* base = ((uint8_t*)pixels) + pixel_address;
-		base[0] = 255; base[1] = 192; base[2] = 192; base[3] = 192;
-		uint16_t y = last_pixel_y < pixel_y ? last_pixel_y : pixel_y;
-		uint16_t y2 = last_pixel_y < pixel_y ? pixel_y : last_pixel_y;
-		if (x != 0 && last_pixel_y != pixel_y)
-		{
-			for (; y < y2; y++)
-			{
-				base = ((uint8_t*)pixels) + (4 * ((y * VRAM_DEBUG_WIDTH) + x));
-				base[0] = 255; base[1] = 192; base[2] = 192; base[3] = 192;
-			}
-		}
-		last_pixel_y = pixel_y;
+		for (unsigned x = 0; x < frame.width; ++x)
+			apu_debug_pixel(frame, x, centers[channel], axes[channel]);
+		apu_debug_plot(frame, pcm_end - first, colors[channel], [&](unsigned i) {
+			const float pcm = apu_out_samples[(first + i) * 2 + channel];
+			const float sample = std::isfinite(pcm) ? std::clamp(pcm, -1.f, 1.f) : 0.f;
+			return centers[channel] + std::clamp(int(sample * 64.f), -64, 63);
+		});
 	}
+	frame.set_color(105, 237, 129, 255);
+	frame.text(8, 244, "Left - native filtered PCM");
+	frame.set_color(255, 113, 113, 255);
+	frame.text(8, 392, "Right - native filtered PCM");
 }
 
-void render_channels_debug_info(debug_presentation_frame& frame)
+static void render_debug_channel(debug_presentation_frame& frame,
+	const uint8_t* samples, int baseline)
+{
+	apu_debug_plot(frame, raw_buffer_index, 0xc0c0c0ff, [&](unsigned i) {
+		return baseline - int(samples[i]) * 2;
+	});
+}
+
+static void render_channels_debug_info(debug_presentation_frame& frame)
 {
 	frame.set_color(255, 255, 255, 255);
 	frame.text(8, 4, "SQ1 - Status: %s, %s, Sweep P: %s%i, S: %i, Duty: %i",
@@ -3348,7 +3287,7 @@ void render_channels_debug_info(debug_presentation_frame& frame)
 		(unsigned)SQ1_ENV_PERIOD,
 		(unsigned)(7 - sq1_env_counter)
 	);
-	frame.text(8, 52, "SQ2 - Status: %s, %s, Duty: %i",
+	frame.text(8, 64, "SQ2 - Status: %s, %s, Duty: %i",
 		APU_STATUS_SQ2 ? "1" : "0",
 		!APU_ENABLE_SQ2_LEFT && !APU_ENABLE_SQ2_RIGHT ? "Disabled" :
 		APU_ENABLE_SQ2_LEFT && APU_ENABLE_SQ2_RIGHT ? "Left+Right" :
@@ -3356,7 +3295,7 @@ void render_channels_debug_info(debug_presentation_frame& frame)
 		APU_ENABLE_SQ2_RIGHT ? "Right" : "",
 		SQ2_DUTY);
 	frame.text(
-		8, 62,
+		8, 74,
 		"Len: %u/%u %s, Env: %s%u Actual: %u P: %u C: %u",
 		(unsigned)SQ2_LENGTH_LOAD,
 		(unsigned)sq2_length_counter,
@@ -3367,19 +3306,19 @@ void render_channels_debug_info(debug_presentation_frame& frame)
 		(unsigned)SQ2_ENV_PERIOD,
 		(unsigned)(7 - sq2_env_counter)
 	);
-	frame.text(8, 100, "Wave - Status: %s, %s, DAC: %s",
+	frame.text(8, 124, "Wave - Status: %s, %s, DAC: %s",
 		APU_STATUS_WAVE ? "1" : "0",
 		!APU_ENABLE_WAVE_LEFT && !APU_ENABLE_WAVE_RIGHT ? "Disabled" :
 		APU_ENABLE_WAVE_LEFT && APU_ENABLE_WAVE_RIGHT ? "Left+Right" :
 		APU_ENABLE_WAVE_LEFT ? "Left" :
 		APU_ENABLE_WAVE_RIGHT ? "Right" : "",
 		WAVE_DAC_POWER ? "1" : "0");
-	frame.text(8, 110, "Length Load: %i %s, Vol Code: %i, Freq: %i",
+	frame.text(8, 134, "Length Load: %i %s, Vol Code: %i, Freq: %i",
 		WAVE_LENGTH_LOAD,
 		WAVE_LENGTH_ENABLE ? "Enabled" : "Disabled",
 		WAVE_VOLUME_CODE,
 		WAVE_FREQUENCY);
-	frame.text(8, 152, "Noise - Status: %s, %s, Divisor: %i, Width Mode: %i",
+	frame.text(8, 184, "Noise - Status: %s, %s, Divisor: %i, Width Mode: %i",
 		APU_STATUS_NOISE ? "1" : "0",
 		!APU_ENABLE_NOISE_LEFT && !APU_ENABLE_NOISE_RIGHT ? "Disabled" :
 		APU_ENABLE_NOISE_LEFT && APU_ENABLE_NOISE_RIGHT ? "Left+Right" :
@@ -3387,7 +3326,7 @@ void render_channels_debug_info(debug_presentation_frame& frame)
 		APU_ENABLE_NOISE_RIGHT ? "Right" : "",
 		NOISE_DIVISOR_CODE,
 		NOISE_WIDTH_MODE);
-	frame.text(8, 162, "Length Load: %i %s, Env Vol: %s%i, Period: %i, Clk Shift: %i",
+	frame.text(8, 194, "Length Load: %i %s, Env Vol: %s%i, Period: %i, Clk Shift: %i",
 		NOISE_LENGTH_LOAD,
 		NOISE_LENGTH_ENABLE ? "Enabled" : "Disabled",
 		NOISE_ENV_ADD ? "+" : "-",
@@ -3396,22 +3335,72 @@ void render_channels_debug_info(debug_presentation_frame& frame)
 		NOISE_CLOCK_SHIFT);
 }
 
-void render_debug_channels(void* pixels, debug_presentation_frame& frame)
+static void apu_render_debug(bool completed_pcm)
 {
-	render_debug_channel(pixels, sq1_sample_buffer, 48);
-	render_debug_channel(pixels, sq2_sample_buffer, 96);
-	render_debug_channel(pixels, wave_sample_buffer, 144);
-	render_debug_channel(pixels, noise_sample_buffer, 192);
-	render_channels_debug_info(frame);
-}
-
-void apu_render_debug()
-{
-	auto& mailbox = debug_presentation();
+	auto& mailbox = apu_debug_presentation();
 	auto& frame = mailbox.write();
-	frame.begin(VRAM_DEBUG_WIDTH, VRAM_DEBUG_HEIGHT, {32, 32, 32, 255});
-	render_debug_output_waves(frame.pixels.data());
-	render_debug_channels(frame.pixels.data(), frame);
+	frame.begin(APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT, {32, 32, 32, 255}, true);
+	render_debug_channel(frame, sq1_sample_buffer, 52);
+	render_debug_channel(frame, sq2_sample_buffer, 112);
+	render_debug_channel(frame, wave_sample_buffer, 172);
+	render_debug_channel(frame, noise_sample_buffer, 232);
+	render_channels_debug_info(frame);
+	render_debug_output_waves(frame, completed_pcm);
+	frame.set_color(220, 220, 220, 255);
+	if (!completed_pcm)
+		frame.text(8, 538, "Waiting for audio samples");
+	else if (apu_debug_partial)
+		frame.text(8, 538, "Partial capture");
 	mailbox.publish();
 }
-#endif
+
+void apu_debug_request(bool enabled)
+{
+	apu_debug_requested.store(enabled, std::memory_order_relaxed);
+}
+
+bool apu_debug_request_pending()
+{
+	return apu_debug_requested.load(std::memory_order_relaxed) != apu_debug_active;
+}
+
+void apu_debug_clear_presentation()
+{
+	auto& mailbox = apu_debug_presentation();
+	mailbox.write().begin(0, 0, {32, 32, 32, 255});
+	mailbox.publish();
+}
+
+// The worker calls this at scheduler boundaries, including while paused.
+// Materialize only elapsed CGB quiet dots before revoking raw-sample
+// credit; never add a guest tick or reset a guest latch/mixer.
+void apu_debug_sync_request(bool loaded)
+{
+	const bool next = apu_debug_requested.load(std::memory_order_relaxed);
+	if (next == apu_debug_active) return;
+	if (loaded)
+	{
+		apu_cgb_flush_quiet();
+		apu_raw_quiet_samples = 0;
+	}
+	apu_debug_active = next;
+	raw_buffer_index = 0;
+	apu_debug_pcm_start = 0;
+	apu_debug_partial = false;
+	if (next && loaded)
+	{
+		// Do not plot pre-activation PCM as though it had a matching
+		// raw-channel history. The first audio block may be partial.
+		apu_debug_pcm_start = apu_out_sample_index / 2 + unsigned(apu_out_accumulator != 0);
+		apu_debug_partial = apu_out_sample_index || apu_out_accumulator || apu_sample_clock;
+		apu_render_debug(false);
+	}
+	else
+		apu_debug_clear_presentation();
+}
+
+void apu_debug_session_started()
+{
+	if (apu_debug_active)
+		apu_render_debug(false);
+}

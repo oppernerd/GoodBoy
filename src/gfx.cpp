@@ -135,14 +135,6 @@ void gfx_destroy(gfx_context* ctx)
 
 
 
-// All SDL work, including debug texture uploads and text, stays on the
-// main thread. The published CPU-side snapshot cannot be changed here.
-void gfx_present_debug(gfx_context* ctx, bool redraw)
-{
-	if (const auto* frame = debug_presentation().consume(redraw))
-		gfx_present_debug_frame(ctx, frame);
-}
-
 // The bank buttons share the same logical coordinates as the atlas and
 // the label beneath it. Input is converted to these render coordinates.
 static constexpr SDL_FRect gfx_ppu_bank_buttons[2] = {
@@ -192,14 +184,14 @@ static bool gfx_upload_debug_pixels(SDL_PixelFormat format, const uint8_t* src,
 }
 
 static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentation_frame* frame,
-	const ppu_debug_presentation_frame* ppu, unsigned bank)
+	const ppu_debug_presentation_frame* ppu, unsigned bank, const char* waiting)
 {
 	if (!ctx) return;
 	if (!frame || !frame->width || !frame->height)
 	{
 		gfx_clear(ctx, {16, 16, 16, 255});
 		SDL_SetRenderDrawColor(ctx->renderer, 255, 255, 255, 255);
-		SDL_RenderDebugTextFormat(ctx->renderer, 8, 8, "%s", "Waiting for PPU capture");
+		SDL_RenderDebugTextFormat(ctx->renderer, 8, 8, "%s", waiting);
 		gfx_update(ctx);
 		return;
 	}
@@ -251,12 +243,12 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 	SDL_RenderPresent(ctx->renderer);
 }
 
-void gfx_present_debug_frame(gfx_context* ctx, const debug_presentation_frame* frame)
+void gfx_present_apu_debug_frame(gfx_context* ctx, const debug_presentation_frame* frame)
 {
-	gfx_present_debug_frame_impl(ctx, frame, nullptr, 0);
+	gfx_present_debug_frame_impl(ctx, frame, nullptr, 0, "Waiting for APU capture");
 }
 
 void gfx_present_ppu_debug_frame(gfx_context* ctx, const ppu_debug_presentation_frame* frame, unsigned bank)
 {
-	gfx_present_debug_frame_impl(ctx, frame, frame, bank);
+	gfx_present_debug_frame_impl(ctx, frame, frame, bank, "Waiting for PPU capture");
 }

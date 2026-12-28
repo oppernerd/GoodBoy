@@ -457,6 +457,13 @@ namespace
 				else
 					session.notify_host_change();
 			}
+			if (ImGui::MenuItem("APU diagnostics", nullptr, core_apu_debug_visible()))
+			{
+				if (!core_set_apu_debug_visible(!core_apu_debug_visible()))
+					ui_error = "Could not open APU diagnostics.";
+				else
+					session.notify_host_change();
+			}
 			ImGui::Separator();
 			for (int scale = 2; scale <= 6; ++scale)
 			{

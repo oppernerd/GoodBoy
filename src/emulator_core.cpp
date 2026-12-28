@@ -37,7 +37,7 @@
 #include "presentation.h"
 
 uint16_t host_sync_dots;
-gfx_context* gfx_debug_ctx = nullptr;
+static gfx_context* gfx_apu_debug_ctx = nullptr;
 static gfx_context* gfx_ppu_debug_ctx = nullptr;
 // SDL main-thread state only. The bank selection is not the guest VBK register.
 static unsigned core_ppu_debug_bank = 0;
@@ -859,6 +859,13 @@ bool core_quitting()
 	return core_quit_requested.load(std::memory_order_relaxed);
 }
 
+static void core_present_apu_debug(bool redraw)
+{
+	if (!gfx_apu_debug_ctx) return;
+	if (const auto* frame = apu_debug_presentation().consume(redraw))
+		gfx_present_apu_debug_frame(gfx_apu_debug_ctx, frame);
+}
+
 static void core_present_ppu_debug(bool redraw)
 {
 	if (!gfx_ppu_debug_ctx) return;
@@ -881,9 +888,7 @@ void core_present()
 	const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed);
 	ppu_present_frame(redraw);
 	core_present_ppu_debug(redraw);
-#if CORE_RENDER_APU_DEBUG
-	if (gfx_debug_ctx) gfx_present_debug(gfx_debug_ctx, redraw);
-#endif
+	core_present_apu_debug(redraw);
 	presenting = false;
 }
 
@@ -894,9 +899,7 @@ bool core_frontend_present(bool force_redraw)
 	const bool redraw = core_redraw_requested.exchange(false, std::memory_order_relaxed) || force_redraw;
 	const bool updated = ppu_upload_frame(redraw);
 	core_present_ppu_debug(redraw);
-#if CORE_RENDER_APU_DEBUG
-	if (gfx_debug_ctx) gfx_present_debug(gfx_debug_ctx, redraw);
-#endif
+	core_present_apu_debug(redraw);
 	return updated;
 }
 
@@ -929,6 +932,30 @@ bool core_set_ppu_debug_visible(bool visible)
 	return true;
 }
 
+bool core_apu_debug_visible()
+{
+	return gfx_apu_debug_ctx != nullptr;
+}
+
+bool core_set_apu_debug_visible(bool visible)
+{
+	if (visible == core_apu_debug_visible()) return true;
+	if (visible)
+	{
+		gfx_apu_debug_ctx = gfx_init(APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT,
+			"GoodBoy - APU diagnostics", APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT, true);
+		if (!gfx_apu_debug_ctx) return false;
+		gfx_present_apu_debug_frame(gfx_apu_debug_ctx, nullptr);
+	}
+	else
+	{
+		gfx_destroy(gfx_apu_debug_ctx);
+		gfx_apu_debug_ctx = nullptr;
+	}
+	apu_debug_request(visible);
+	return true;
+}
+
 void core_handle_debug_window_event(const SDL_Event& event)
 {
 	if (!gfx_ppu_debug_ctx || !core_ppu_debug_has_bank1 ||
@@ -947,12 +974,8 @@ bool core_close_debug_window(SDL_WindowID id)
 {
 	if (gfx_ppu_debug_ctx && SDL_GetWindowID(gfx_ppu_debug_ctx->window) == id)
 		return core_set_ppu_debug_visible(false);
-	if (gfx_debug_ctx && SDL_GetWindowID(gfx_debug_ctx->window) == id)
-	{
-		gfx_destroy(gfx_debug_ctx);
-		gfx_debug_ctx = nullptr;
-		return true;
-	}
+	if (gfx_apu_debug_ctx && SDL_GetWindowID(gfx_apu_debug_ctx->window) == id)
+		return core_set_apu_debug_visible(false);
 	return false;
 }
 
@@ -964,8 +987,7 @@ void core_release_host()
 	gfx_destroy(gfx_render_ctx);
 	gfx_render_ctx = nullptr;
 	core_set_ppu_debug_visible(false);
-	gfx_destroy(gfx_debug_ctx);
-	gfx_debug_ctx = nullptr;
+	core_set_apu_debug_visible(false);
 	SDL_Quit();
 }
 
@@ -1054,6 +1076,7 @@ static bool core_link_wait_events(void*)
 void core_prepare_new_session()
 {
 	ppu_debug_clear_presentation();
+	apu_debug_clear_presentation();
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
 		core_active_input.reset(core_configured_maps);
@@ -1096,6 +1119,7 @@ void core_start(bool startup_link)
 	ppu_reset();
 	ppu_debug_session_started();
 	apu_reset();
+	apu_debug_session_started();
 	link_bgb_set_host_frame_pacing(true);
 	link_bgb_set_local_running(true);
 	if (startup_link) link_bgb_open_from_options();
@@ -1211,6 +1235,7 @@ void core_shutdown()
 		rtc_save();
 	}
 	ppu_debug_clear_presentation();
+	apu_debug_clear_presentation();
 	cart_close(); // zeroes current_rom
 	core_cartridge_has_rtc = false;
 	core_cartridge_has_mbc7 = false;
@@ -1378,13 +1403,6 @@ bool core_init_gfx_contexts()
 {
 	const SDL_Color COLOR_BLACK = { 0, 0, 0, 0 };
 
-#if CORE_RENDER_APU_DEBUG
-	gfx_debug_ctx = gfx_init(VRAM_DEBUG_WIDTH, VRAM_DEBUG_HEIGHT, "GoodBoy - APU diagnostics");
-	if (!gfx_debug_ctx) return false;
-	gfx_clear(gfx_debug_ctx, COLOR_BLACK);
-	gfx_update(gfx_debug_ctx);
-#endif
-
 	gfx_render_ctx = gfx_init(
 		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE,
 		LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE,
@@ -1397,10 +1415,6 @@ bool core_init_gfx_contexts()
 	if (!gfx_render_ctx) return false;
 	gfx_clear(gfx_render_ctx, COLOR_BLACK);
 	gfx_update(gfx_render_ctx);
-#if CORE_RENDER_PPU_DEBUG
-	if (!core_set_ppu_debug_visible(true))
-		std::fprintf(stderr, "Could not open PPU diagnostics.\n");
-#endif
 	return true;
 }	
 

@@ -112,6 +112,16 @@ void apu_host_set_volume(int volume, bool muted);
 
 void apu_on_frame_end();
 
+// Runtime APU diagnostics. Only the worker acknowledges requests and
+// captures guest state; the SDL thread consumes immutable snapshots.
+inline constexpr unsigned APU_DEBUG_WIDTH = 512;
+inline constexpr unsigned APU_DEBUG_HEIGHT = 552;
+void apu_debug_request(bool enabled);
+bool apu_debug_request_pending();
+void apu_debug_sync_request(bool loaded);
+void apu_debug_clear_presentation();
+void apu_debug_session_started();
+
 // CPU read strobe, separate from the final data-bus sample/debug reads.
 void apu_open_wave_cpu_read(uint16_t addr);
 void apu_close_wave_cpu_read();

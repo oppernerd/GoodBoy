@@ -115,7 +115,7 @@ struct debug_presentation_frame
 	}
 };
 
-inline presentation_mailbox<debug_presentation_frame>& debug_presentation()
+inline presentation_mailbox<debug_presentation_frame>& apu_debug_presentation()
 {
 	static presentation_mailbox<debug_presentation_frame> frames;
 	return frames;
@@ -148,7 +148,7 @@ struct ppu_debug_presentation_frame : debug_presentation_frame
 	}
 };
 
-// Independent consumers: the optional APU build-time viewer can coexist.
+// Independent mailbox from the runtime APU viewer.
 inline presentation_mailbox<ppu_debug_presentation_frame>& ppu_debug_presentation()
 {
 	static presentation_mailbox<ppu_debug_presentation_frame> frames;
