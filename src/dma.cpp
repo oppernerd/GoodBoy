@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "dma.h"
 #include "clock_phase.h"
 #include "cpu.h"
@@ -656,4 +657,21 @@ bool cgb_vram_dma_speed_select()
 	vdma.stopped_transfer = true;
 	cgb_vram_dma_begin();
 	return true;
+}
+
+
+
+void dma_state(state_archive& ar)
+{
+	ar(dma_active, dma_source_addr);
+	ar.bounded(dma_transfer_index, dma_transfer_bytes);
+	ar.bounded(dma_clock_counter, uint8_t(3));
+	ar(dma_data_latch);
+	ar(cgb_oam_stop_tail, dma_ppu_run, dma_events, cgb_vram_dma_request, cgb_vram_dma_running);
+	ar(cgb_vram_dma_pending_edge, vdma.source, vdma.sampled_source, vdma.destination, vdma.blocks);
+	ar.bounded(vdma.byte, uint8_t(16));
+	ar(vdma.source_latch, vdma.first_sample, vdma.hblank, vdma.release);
+	ar(vdma.next_dot, vdma.hblank_dot, vdma.hblank_at_sleep, vdma.hblank_valid, vdma.hblank_line);
+	ar(vdma.stopped_transfer, vdma.switch_request, vdma.pin_evaluated, vdma.block_transfer, vdma.pending_hblank);
+	ar(vdma.oam_write_pending, vdma.request_cpu_edge);
 }

@@ -334,6 +334,7 @@ class clock_retained_latch
 {
 	T held;
 public:
+	template<class Archive> void state_fields(Archive& ar) { ar(held); }
 	explicit constexpr clock_retained_latch(T initial = T{}) : held(initial) {}
 	T level() const { return held; }
 	void sample(T value) { held = value; }
@@ -349,6 +350,7 @@ class clock_precharged_bus
 	static constexpr T charged = T(~T{});
 	clock_retained_latch<T> lines{ charged };
 public:
+	template<class Archive> void state_fields(Archive& ar) { ar(lines); }
 	void precharge() { lines.sample(charged); }
 	void observe(T value, T mask)
 	{
@@ -381,6 +383,7 @@ class clock_transparent_latch
 	clock_retained_latch<T> storage;
 	bool transparent = false;
 public:
+	template<class Archive> void state_fields(Archive& ar) { ar(storage, transparent); }
 	bool is_open() const { return transparent; }
 	T level() const { return storage.level(); }
 	void drive(T value)
@@ -494,6 +497,16 @@ class clock_delayed_events
 	}
 
 public:
+	template<class Archive> void state_fields(Archive& ar)
+	{
+		ar(delays);
+		if (ar.loading())
+		{
+			armed = 0;
+			for (unsigned i = 0; i < count; ++i)
+				if (delays[i]) armed |= uint32_t(1) << i;
+		}
+	}
 	struct due_events
 	{
 		uint32_t mask;
@@ -537,6 +550,7 @@ class clock_pulse_latch
 {
 	bool held = false;
 public:
+	template<class Archive> void state_fields(Archive& ar) { ar(held); }
 	void sample(bool value = true) { held = value; }
 	void clear() { sample(false); }
 	bool pending() const { return held; }
@@ -555,6 +569,7 @@ class clock_pulse_bank
 {
 	uint8_t held = 0;
 public:
+	template<class Archive> void state_fields(Archive& ar) { ar(held); }
 	void sample(uint8_t mask, bool value)
 	{
 		held = (held & ~mask) | (value ? mask : 0);
@@ -577,6 +592,7 @@ class clock_data_latch
 	T data = {};
 	bool held = false;
 public:
+	template<class Archive> void state_fields(Archive& ar) { ar(data, held); }
 	void capture(const T& value)
 	{
 		data = value;

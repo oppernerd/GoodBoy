@@ -48,8 +48,8 @@ uint16_t cart_get_ram_bank_count();
 bool cart_has_rtc();
 
 bool cart_has_battery();
-void cart_save_sram();
-void cart_load_sram();
+void cart_save_sram(std::string* errors = nullptr);
+void cart_load_sram(std::string* errors = nullptr);
 void cart_close();
 
 // Host lifecycle: read and validate before replacing the running cartridge.
@@ -62,5 +62,5 @@ struct prepared_cartridge
 	compatibility_request compatibility = compatibility_request::automatic;
 };
 bool cart_prepare(const char* filename, hardware_request request,
-	compatibility_request compatibility, prepared_cartridge& result);
-bool cart_commit(prepared_cartridge&& cartridge);
+	compatibility_request compatibility, prepared_cartridge& result, std::string* errors = nullptr);
+bool cart_commit(prepared_cartridge&& cartridge, std::string* errors = nullptr);

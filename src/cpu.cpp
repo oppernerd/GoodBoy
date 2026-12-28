@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "cart.h"
 #include "cgb_boot.h"
 #include "apu_clock.h"
@@ -996,7 +997,7 @@ void cpu_stop()
 	cpu_stop_operand = operand;
 	if (operand != 0)
 	{
-		debug_log(
+		dbgprintf(
 			"CPU - Corrupted STOP at PC: %04X, "
 			"should have operand 0x00\n",
 			cpu_registers.pc);
@@ -3892,3 +3893,22 @@ void cpu_cb_set_7_a()
 	cpu_routine_set_n_8(7, cpu_registers.a);
 }
 
+
+
+
+void cpu_state(state_archive& ar)
+{
+	ar(cpu_registers.af, cpu_registers.bc, cpu_registers.de, cpu_registers.hl, cpu_registers.sp);
+	ar(cpu_registers.pc);
+	ar.bounded(cpu_halt_count, uint8_t(3));
+	ar(cpu_halt_bug);
+	ar(cpu_crashed, cpu_pending_fetch_clocks, cpu_halt_decode_pending, cpu_dma_prefetch_pending, cpu_dma_prefetch_credit);
+	ar(cpu_dma_prefetch_advance_pc, cpu_dma_retiring_prefetch, cpu_dma_prefetched, cpu_stop_operand, cpu_stop_irq_pending);
+	if (ar.loading())
+	{
+		// These are host instruction diagnostics / a decoded handler, not
+		// retained CPU state. The next fetch selects its own instruction.
+		cpu_current_instruction_execute = nullptr;
+		cpu_current_op_code = 0;
+	}
+}

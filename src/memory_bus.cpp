@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "cgb_clock.h"
 #include "boot_ram.h"
 #include "cgb_infrared.h"
@@ -758,4 +759,40 @@ void memory_bus_write(uint16_t addr,
 		interrupt_enable_write(value);
 	else
 		memory[addr] = value;
+}
+
+
+
+void memory_bus_state(state_archive& ar)
+{
+	ar(rom_bank_number, mbc1_bank_high, ram_bank_number, ram_enabled, rom_ram_mode_select);
+	// ROM and echo windows are decoded aliases, not additional RAM.
+	ar.ram(memory + 0x8000, 0x2000); // VRAM bank zero
+	ar.ram(memory + 0xC000, 0x2000); // WRAM banks zero and one
+	ar.ram(memory + 0xFE00, 0x0200); // OAM, auxiliary cells, I/O, HRAM, IE
+	if (hardware_is_cgb())
+	{
+		ar(cgb_vram_bank1);
+		ar.bounded(cgb_vbk, uint8_t(1));
+		ar(cgb_wram_extra);
+		ar.bounded(cgb_svbk, uint8_t(7));
+		ar(infrared_receiver);
+	}
+	ar.ram(eram, cartridge_ram_size);
+	ar(huc1_rom_bank, huc1_ram_bank);
+	ar(huc1_ir_selected, rumble_active);
+}
+
+
+void memory_bus_state_rebind()
+{
+	cpu_vram_window = cgb_vbk ? cgb_vram_bank1 : memory + 0x8000;
+	wram_windows[1] = cgb_svbk <= 1 ? memory + 0xD000 : cgb_wram_extra[cgb_svbk - 2];
+	memory_bus_refresh_rom_mapping();
+	memory_bus_refresh_eram_mapping();
+	// Reset host duty integration. Only the motor's hardware output latch
+	// is restored; replaying accumulated host vibration would be incorrect.
+	rumble_cursor = rumble_frame_clock ? *rumble_frame_clock : 0;
+	rumble_on_clocks = rumble_frames = 0;
+	rumble_published.store(0, std::memory_order_relaxed);
 }

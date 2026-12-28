@@ -1,3 +1,6 @@
+#include "debug_log.h"
+#include "save_state.h"
+#include <fstream>
 #include "timing_debug.h"
 #include "emulator_core.h"
 #include "peripheral_clock.h"
@@ -247,7 +250,7 @@ static void core_load_gamepad_mapping_file(const std::string& path, bool optiona
 		std::fprintf(stderr, "[Input] Cannot load SDL gamepad mappings from %s: %s\n",
 			path.c_str(), SDL_GetError());
 	else
-		std::printf("[Input] Loaded %s (%d new SDL gamepad mapping%s).\n",
+		dbgprintf("[Input] Loaded %s (%d new SDL gamepad mapping%s).\n",
 			path.c_str(), added, added == 1 ? "" : "s");
 }
 
@@ -319,7 +322,7 @@ static void core_load_config_mappings(const std::string& directory,
 		std::fprintf(stderr, "[Input] Cannot load inline SDL mappings from %s: %s\n",
 			path.c_str(), SDL_GetError());
 	else
-		std::printf("[Input] Loaded %s [gamecontrollerdb] (%d new SDL gamepad mapping%s).\n",
+		dbgprintf("[Input] Loaded %s [gamecontrollerdb] (%d new SDL gamepad mapping%s).\n",
 			path.c_str(), added, added == 1 ? "" : "s");
 }
 
@@ -405,7 +408,7 @@ static bool core_apply_bindings(const std::string& path, const char* kind,
 	bindings = explicit_bindings;
 	if (rumble) *rumble = strength;
 	if (motion) *motion = axes;
-	if (!validation_error) std::printf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
+	if (!validation_error) dbgprintf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
 	return true;
 }
 
@@ -546,11 +549,12 @@ static memory_bus_rumble_sample core_rumble_previous{};
 static Uint16 core_rumble_strength = 0;
 static Uint64 core_rumble_last_frame = 0;
 static bool core_rumble_observing = false;
+static std::atomic<bool> core_rumble_state_loaded{false};
 
 static Uint16 core_sample_rumble(Uint64 now)
 {
 	const auto sample = memory_bus_rumble_snapshot();
-	if (!core_rumble_observing)
+	if (core_rumble_state_loaded.exchange(false) || !core_rumble_observing)
 	{
 		// Do not play historical pulses on a newly attached controller.
 		core_rumble_previous = sample;
@@ -693,6 +697,7 @@ static void core_service_gamepads()
 
 // Frame boundary and all guest state are owned by the worker.
 static bool core_frame_completed = false;
+static bool core_state_input_resync = false;
 static bool core_frame_stepping = false;
 static bool core_guest_paused = false;
 static bool core_rtc_while_paused = false;
@@ -1083,6 +1088,12 @@ static void core_apply_input()
 		core_default_keys[action - 1].set_pressed(down);
 	});
 	core_frame_input.clear();
+	if (core_state_input_resync)
+	{
+		for (unsigned action = 1; action <= 8; ++action)
+			core_default_keys[action - 1].set_pressed(core_active_input.pressed(action));
+		core_state_input_resync = false;
+	}
 }
 
 static bool core_link_wait_events(void*)
@@ -1113,17 +1124,22 @@ void core_prepare_new_session()
 	lcd.publish();
 }
 
-void core_start(bool startup_link)
+void core_start(bool startup_link, std::string* errors)
 {
 	frame_clock_counter = 0;
 	core_frame_completed = false;
+	core_state_input_resync = false;
 	core_frame_stepping = false;
 	core_guest_paused = false;
 	// Host-only configuration survives cartridge and link epoch resets.
 	core_recovery_setting.apply(core_frame_pacer);
-	std::fprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
-		static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
-	if (cart_has_battery()) cart_load_sram();
+	if (options::get("max-recovery-overspeed"))
+		std::fprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
+			static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
+	else
+		dbgfprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
+			static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
+	if (cart_has_battery()) cart_load_sram(errors);
 	cart_print_info();
 	memset(memory, 0, MEMORY_SIZE);
 	memory_bus_init_wram();
@@ -1159,7 +1175,7 @@ void core_start(bool startup_link)
 	if (core_cartridge_has_rtc)
 	{
 		rtc_init();
-		rtc_load();
+		rtc_load(errors);
 	}
 	const auto now = host_frame_pacer::clock::now();
 	core_frame_pacer.reset(now);
@@ -1270,7 +1286,7 @@ bool core_advance_frame()
 	return ok && core_frame_completed;
 }
 
-void core_shutdown()
+void core_shutdown(std::string* errors)
 {
 	core_catch_up_paused_rtc();
 	// Finish the same RTC/serial boundary work formerly done by core_run.
@@ -1301,7 +1317,7 @@ void core_shutdown()
 
 	if (cart_has_battery())
 	{
-		cart_save_sram();
+		cart_save_sram(errors);
 	}
 	if (core_cartridge_has_rtc)
 	{
@@ -1310,7 +1326,7 @@ void core_shutdown()
 		// reload; waiting here runs no guest clocks and is not frame pacing.
 		if (rtc_exit_deadline > host_frame_pacer::clock::now())
 			host_wait::sleep_until(rtc_exit_deadline);
-		rtc_save();
+		rtc_save(errors);
 	}
 	ppu_debug_clear_presentation();
 	apu_debug_clear_presentation();
@@ -1515,4 +1531,184 @@ void core_sleep_until(host_frame_pacer::clock::time_point targetTime)
 		// Keep servicing the peer during the blocking portion of a host wait.
 		if (link_bgb_connected) link_bgb_service_until(wake);
 	});
+}
+
+// Save states are taken only between scheduler slices, never from a
+// serial callback, peripheral observation or partially executed opcode.
+
+
+static void core_state_fields(state_archive& ar, bool restore_rtc)
+{
+	ar.bounded(frame_clock_counter, uint32_t(host_frame_pacer::clocks_per_frame - 1));
+	ar(cgb_clock.master_ticks, cgb_clock.cpu_edges, cgb_clock.dot_edges,
+		cgb_clock.native_mode, cgb_clock.double_speed, cgb_clock.armed);
+	ar.bounded(cgb_clock.dot_phase, uint8_t(1));
+	ar.bounded(cgb_clock.stage, cgb_speed_stage::cpu_hold);
+	ar.bounded(cgb_clock.remaining_cpu_clocks, cgb_clock_domains::hold_cpu_clocks);
+	cpu_state(ar);
+	interrupts_state(ar);
+	dma_state(ar);
+	if (core_cartridge_has_mbc7) mbc7_state_fields(ar);
+	if (cartridge_header->cartridge_type == 0xFE) huc3_state_fields(ar);
+	if (core_cartridge_has_ir) cartridge_ir_state(ar);
+	memory_bus_state(ar);
+	timer_state(ar);
+	joypad_state(ar);
+	serial_state(ar);
+	if (core_cartridge_has_rtc) rtc_state(ar, restore_rtc);
+	ppu_state(ar);
+	apu_state(ar);
+	if (ar.loading()) memory_bus_state_rebind();
+}
+
+namespace
+{
+	constexpr uint32_t state_version = 1;
+	constexpr size_t max_state_size = 1024 * 1024;
+	uint64_t state_hash(const uint8_t* bytes, size_t count)
+	{
+		uint64_t hash = 14695981039346656037ULL;
+		for (size_t i = 0; i < count; ++i)
+			hash = (hash ^ bytes[i]) * 1099511628211ULL;
+		return hash;
+	}
+
+	// File header: fixed magic, schema version, ROM byte count and hash,
+	// model, compatibility selection, payload size and payload hash.
+	void state_header(state_archive& ar, uint32_t& magic, uint32_t& version,
+		uint32_t& rom_size, uint64_t& rom_hash, uint8_t& model, uint8_t& compatibility,
+		uint32_t& length, uint64_t& checksum)
+	{
+		ar(magic, version, rom_size, rom_hash, model, compatibility, length, checksum);
+	}
+
+	bool state_write_atomic(const std::filesystem::path& path, const std::vector<uint8_t>& header,
+		const std::vector<uint8_t>& payload, std::string& error)
+	{
+		std::error_code ec;
+		std::filesystem::path temporary;
+		for (unsigned i = 0; i < 16; ++i)
+		{
+			temporary = path;
+			temporary += ".tmp-" + std::to_string(host_frame_pacer::clock::now().time_since_epoch().count()) +
+				"-" + std::to_string(i);
+			if (std::filesystem::create_directory(temporary, ec)) break;
+			if (ec || i == 15) { error = "Cannot create temporary save state."; return false; }
+		}
+		const auto file = temporary / "state";
+		{
+			std::ofstream out(file, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+			out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+			out.close();
+			if (!out)
+			{
+				std::filesystem::remove_all(temporary, ec);
+				error = "Cannot write save state.";
+				return false;
+			}
+		}
+		std::filesystem::rename(file, path, ec);
+		const bool ok = !ec;
+		std::filesystem::remove_all(temporary, ec);
+		if (!ok) error = "Cannot replace save state; the previous file was not removed.";
+		return ok;
+	}
+}
+
+bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& error)
+{
+	error.clear();
+	const auto link = link_bgb_get_info();
+	if (!cartridge_loaded || core_quitting() || core_frame_stepping ||
+		link.state != link_bgb_state::disconnected || link.listener || link.reconnecting || link.peer_paused)
+	{
+		error = "Save states require a loaded ROM and a disconnected link.";
+		return false;
+	}
+	if (slot < 1 || slot > 9) { error = "Invalid save state slot."; return false; }
+	// core_iterate returns after a normal host-frame boundary (including
+	// the final instruction's usual overshoot), or early for a link hold.
+	// Only the former and the initial frame-zero boundary may be saved.
+	if (!load && !core_frame_completed && frame_clock_counter != 0)
+	{
+		error = "Advance one frame or resume before saving a state.";
+		return false;
+	}
+
+	try
+	{
+		auto path = cart_rom_path();
+		path += ".state" + std::to_string(slot);
+		const auto expected_hash = state_hash(cartridge_data, cartridge_rom_size);
+		std::vector<uint8_t> header, payload;
+		uint32_t magic = 0x54534247u, version = state_version, rom_size = uint32_t(cartridge_rom_size), length = 0;
+		uint64_t rom_hash = expected_hash, checksum = 0;
+		uint8_t model = uint8_t(current_hardware_model), compatibility = uint8_t(current_compatibility_request);
+		if (!load)
+		{
+			core_catch_up_paused_rtc();
+			payload.reserve(max_state_size);
+			state_archive capture(state_archive::mode::write, payload);
+			core_state_fields(capture, false);
+			if (!capture.complete() || payload.size() > max_state_size)
+			{ error = "Could not capture save state."; return false; }
+			length = uint32_t(payload.size());
+			checksum = state_hash(payload.data(), payload.size());
+			state_archive writer(state_archive::mode::write, header);
+			state_header(writer, magic, version, rom_size, rom_hash, model, compatibility, length, checksum);
+			return state_write_atomic(path, header, payload, error);
+		}
+		std::ifstream in(path, std::ios::binary | std::ios::ate);
+		const std::streamoff size = in.tellg();
+		constexpr size_t header_size = 34;
+		if (!in || size < std::streamoff(header_size) || size > std::streamoff(header_size + max_state_size))
+		{ error = "Save state is missing, unreadable or has an invalid size."; return false; }
+		header.resize(header_size);
+		in.seekg(0);
+		in.read(reinterpret_cast<char*>(header.data()), header.size());
+		state_archive reader(state_archive::mode::read, header);
+		state_header(reader, magic, version, rom_size, rom_hash, model, compatibility, length, checksum);
+		if (!reader.complete() || magic != 0x54534247u || version != state_version)
+		{ error = "Unsupported save state format or version."; return false; }
+		if (rom_size != cartridge_rom_size || rom_hash != expected_hash ||
+			model != uint8_t(current_hardware_model) || compatibility != uint8_t(current_compatibility_request))
+		{ error = "Save state belongs to a different ROM or hardware configuration."; return false; }
+		if (length != size - std::streamoff(header_size))
+		{ error = "Invalid save state payload size."; return false; }
+		payload.resize(length);
+		in.read(reinterpret_cast<char*>(payload.data()), payload.size());
+		if (!in || checksum != state_hash(payload.data(), payload.size()))
+		{ error = "Save state is damaged."; return false; }
+
+		// Check every field and the exact schema size before touching guest state.
+		state_archive validate(state_archive::mode::validate, payload);
+		core_state_fields(validate, restore_rtc);
+		if (!validate.complete()) { error = "Invalid save state payload."; return false; }
+
+		core_catch_up_paused_rtc();
+		state_archive restore(state_archive::mode::read, payload);
+		apu_host_set_frame_step(true);
+		core_state_fields(restore, restore_rtc);
+		core_rumble_state_loaded.store(true);
+		core_frame_completed = true; // restored completed-frame boundary
+		core_state_input_resync = true;
+		apu_host_set_frame_step(false);
+		apu_host_set_paused(core_guest_paused);
+		const auto now = host_frame_pacer::clock::now();
+		const auto anchor = now - core_rtc_frame_phase();
+		core_frame_pacer.reset(anchor);
+		core_rtc_frame_anchor = core_rtc_execution_anchor = anchor;
+		if (core_cartridge_has_rtc) rtc_state_reanchor();
+		// Viewer allocation is a presentation concern after the guest commit.
+		// A capture failure must not report that the state itself was rejected.
+		try { ppu_state_refresh_debug(); apu_state_refresh_debug(); }
+		catch (const std::exception& e) { std::fprintf(stderr, "Could not refresh state diagnostics: %s\n", e.what()); }
+		return true;
+	}
+	catch (const std::exception& e)
+	{
+		error = std::string("Save state I/O failed: ") + e.what();
+		return false;
+	}
 }

@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "joypad.h"
 #include "memory_bus.h"
 #include "interrupts.h"
@@ -145,4 +146,11 @@ void on_joypad_dpad_up(bool pressed)
 void on_joypad_dpad_down(bool pressed)
 {
 	joypad_set_button(joy_dpad_down, pressed);
+}
+
+
+void joypad_state(state_archive& ar)
+{
+	ar(joy_button_a, joy_button_b, joy_button_select, joy_button_start, joy_dpad_right);
+	ar(joy_dpad_left, joy_dpad_up, joy_dpad_down);
 }

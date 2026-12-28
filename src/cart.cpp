@@ -1,4 +1,6 @@
 
+#include "host_file_error.h"
+#include "debug_log.h"
 #include "cart.h"
 #include "cgb_clock.h"
 #include "host_path.h"
@@ -94,7 +96,7 @@ bool cart_has_battery()
 		t == 0xFE || t == 0xFF;
 }
 
-void cart_load_sram()
+void cart_load_sram(std::string* errors)
 {
 	if (cartridge_ram_size == 0 ||
 		cartridge_ram_size > ERAM_SIZE  ||
@@ -106,25 +108,34 @@ void cart_load_sram()
 	auto sav_path = current_rom;
 	sav_path.replace_extension(".sav");
 
-	printf("Loading persistent SRAM: %s\n", host_path_to_utf8(sav_path).c_str());
+	dbgprintf("Loading persistent SRAM: %s\n", host_path_to_utf8(sav_path).c_str());
 
 	std::ifstream file(sav_path,
 		std::ios::binary | std::ios::ate);
 
 	if (!file.is_open())
 	{
-		printf("SRAM file could not be opened.\n");
+		// A new battery-backed game normally has no save yet.
+		std::error_code ec;
+		const auto status = std::filesystem::symlink_status(sav_path, ec);
+		if (status.type() == std::filesystem::file_type::not_found &&
+			(!ec || ec == std::errc::no_such_file_or_directory))
+			dbgprintf("No SRAM file yet.\n");
+		else
+			report_file_error(errors, "Could not open SRAM file: " + host_path_to_utf8(sav_path)
+				+ (ec ? " (" + ec.message() + ")" : ""));
 		return;
 	}
 
 	const std::streamoff file_size = file.tellg();
 
-	printf("SRAM file size: %lld bytes\n",
+	dbgprintf("SRAM file size: %lld bytes\n",
 		static_cast<long long>(file_size));
 
 	if (file_size != cartridge_ram_size)
 	{
-		printf("SRAM file size mismatch!\n");
+		report_file_error(errors, "Invalid SRAM file size: " + host_path_to_utf8(sav_path) +
+			" (expected " + std::to_string(cartridge_ram_size) + " bytes, got " + std::to_string(file_size) + ")");
 		return;
 	}
 
@@ -133,15 +144,15 @@ void cart_load_sram()
 	if (!file.read(reinterpret_cast<char*>(eram),
 		static_cast<std::streamsize>(cartridge_ram_size)))
 	{
-		printf("SRAM read failed!\n");
+		report_file_error(errors, "Could not read SRAM file: " + host_path_to_utf8(sav_path));
 	}
 
-	printf("SRAM bytes loaded: %lld / %u\n",
+	dbgprintf("SRAM bytes loaded: %lld / %u\n",
 		static_cast<long long>(file.gcount()),
 		static_cast<unsigned>(cartridge_ram_size));
 
 }
-void cart_save_sram()
+void cart_save_sram(std::string* errors)
 {
 	// Commit any completed programming cycle before saving the EEPROM.
 	if (cartridge_header->cartridge_type == 0x22) mbc7_synchronize();
@@ -153,20 +164,20 @@ void cart_save_sram()
 
 	auto sav_path = current_rom;
 	sav_path.replace_extension(".sav");
-	printf("Saving persistent SRAM: %s.\n", host_path_to_utf8(sav_path).c_str());
+	dbgprintf("Saving persistent SRAM: %s.\n", host_path_to_utf8(sav_path).c_str());
 
 	std::ofstream file(sav_path, std::ios::binary);
 
 	if (!file.is_open())
 	{
-		printf("SRAM file could not be opened.\n");
+		report_file_error(errors, "Could not open SRAM file for writing: " + host_path_to_utf8(sav_path));
 		return;
 	}
 
 	if (!file.write(reinterpret_cast<const char*>(eram),
 		static_cast<std::streamsize>(cartridge_ram_size)))
 	{
-		printf("SRAM write failed!\n");
+		report_file_error(errors, "Could not write SRAM file: " + host_path_to_utf8(sav_path));
 		return;
 	}
 
@@ -174,11 +185,11 @@ void cart_save_sram()
 
 	if (!file)
 	{
-		printf("SRAM file flush or close failed!\n");
+		report_file_error(errors, "Could not flush or close SRAM file: " + host_path_to_utf8(sav_path));
 		return;
 	}
 
-	printf("SRAM bytes saved: %u\n",
+	dbgprintf("SRAM bytes saved: %u\n",
 		static_cast<unsigned>(cartridge_ram_size));
 }
 
@@ -201,62 +212,62 @@ void cart_print_info()
 	if (!cartridge_loaded)
 		return;
 
-	printf("Entry point: %.2X%.2X%.2X%.2X\n",
+	dbgprintf("Entry point: %.2X%.2X%.2X%.2X\n",
 		cartridge_header->entry_point[0],
 		cartridge_header->entry_point[1],
 		cartridge_header->entry_point[2],
 		cartridge_header->entry_point[3]);
 
-	printf("Title: %.*s\n",
+	dbgprintf("Title: %.*s\n",
 		15,
 		reinterpret_cast<const char*>(
 			cartridge_header->title));
 
-	printf("CGB Flag: %.2X\n",
+	dbgprintf("CGB Flag: %.2X\n",
 		cartridge_header->cgb_flag);
 
-	printf("New Licensee code: %.2X%.2X\n",
+	dbgprintf("New Licensee code: %.2X%.2X\n",
 		cartridge_header->new_licensee_code[0],
 		cartridge_header->new_licensee_code[1]);
 
-	printf("SGB Flag: %.2X\n",
+	dbgprintf("SGB Flag: %.2X\n",
 		cartridge_header->sgb_flag);
 
-	printf("Type: %.2X (%s%s)\n",
+	dbgprintf("Type: %.2X (%s%s)\n",
 		cartridge_header->cartridge_type,
 		cart_type_data[
 			cartridge_header->cartridge_type
 		].readable_name, cartridge_mbc30 ? "; MBC30" : "");
 
-	printf("ROM Size: %.2X\n",
+	dbgprintf("ROM Size: %.2X\n",
 		cartridge_header->rom_size);
 
-	printf("RAM Size: %.2X\n",
+	dbgprintf("RAM Size: %.2X\n",
 		cartridge_header->ram_size);
 
-	printf("Actual ROM size: %zu bytes\n",
+	dbgprintf("Actual ROM size: %zu bytes\n",
 		cartridge_rom_size);
 
-	printf("Cartridge RAM size: %zu bytes\n",
+	dbgprintf("Cartridge RAM size: %zu bytes\n",
 		cartridge_ram_size);
-	printf("ROM banks: %u\n",
+	dbgprintf("ROM banks: %u\n",
 		cartridge_rom_bank_count);
-	printf("RAM banks: %u\n",
+	dbgprintf("RAM banks: %u\n",
 		cartridge_ram_bank_count);
 
-	printf("Destination code: %.2X\n",
+	dbgprintf("Destination code: %.2X\n",
 		cartridge_header->destination_code);
 
-	printf("Old Licensee code: %.2X\n",
+	dbgprintf("Old Licensee code: %.2X\n",
 		cartridge_header->old_licensee_code);
 
-	printf("Version: %.2X\n",
+	dbgprintf("Version: %.2X\n",
 		cartridge_header->mask_rom_version_number);
 
-	printf("Header Checksum: %.2X\n",
+	dbgprintf("Header Checksum: %.2X\n",
 		cartridge_header->header_checksum);
 
-	printf("Global Checksum: %.2X%.2X\n",
+	dbgprintf("Global Checksum: %.2X%.2X\n",
 		cartridge_header->global_checksum_hi,
 		cartridge_header->global_checksum_lo);
 }
@@ -265,15 +276,18 @@ void cart_print_info()
 // LOAD ROM
 // --------------------------------------------------
 
-bool cart_prepare(const char* filename, hardware_request request, compatibility_request compatibility, prepared_cartridge& result)
+bool cart_prepare(const char* filename, hardware_request request, compatibility_request compatibility, prepared_cartridge& result, std::string* errors)
 {
 	if (!valid_hardware_request(request, compatibility))
 	{
-		std::fprintf(stderr, "Compatibility override requires CGB hardware; omit the explicit DMG model.\n");
+		report_file_error(errors, "Compatibility override requires CGB hardware; omit the explicit DMG model.");
 		return false;
 	}
 	if (filename == nullptr || !*filename)
+	{
+		report_file_error(errors, "No ROM path was supplied.");
 		return false;
+	}
 
 	// SDL passes UTF-8 paths, including on Windows. Do not truncate paths.
 	std::filesystem::path rom_path;
@@ -283,19 +297,19 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 	}
 	catch (const std::filesystem::filesystem_error& error)
 	{
-		std::fprintf(stderr, "Invalid ROM path: %s (%s)\n", filename, error.what());
+		report_file_error(errors, std::string("Invalid ROM path: ") + filename + " (" + error.what() + ")");
 		return false;
 	}
 	std::error_code ec;
 	rom_path = std::filesystem::absolute(rom_path, ec);
-	if (ec) { std::fprintf(stderr, "Invalid ROM path: %s\n", filename); return false; }
+	if (ec) { report_file_error(errors, std::string("Invalid ROM path: ") + filename + " (" + ec.message() + ")"); return false; }
 	std::ifstream file(
 		rom_path,
 		std::ios::binary | std::ios::ate);
 
 	if (!file.is_open())
 	{
-		printf("Failed to load file %s\n", filename);
+		report_file_error(errors, std::string("Could not open ROM: ") + filename);
 		return false;
 	}
 
@@ -303,7 +317,7 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 
 	if (file_size < 0)
 	{
-		printf("Failed to determine ROM size.\n");
+		report_file_error(errors, std::string("Could not determine ROM size: ") + filename);
 		return false;
 	}
 
@@ -313,13 +327,13 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 	// Minimum size required to contain the cartridge header.
 	if (size < 0x150)
 	{
-		printf("Invalid ROM: file is too small.\n");
+		report_file_error(errors, std::string("Invalid ROM (file is too small): ") + filename);
 		return false;
 	}
 
 	if (size > MAX_CART_SIZE)
 	{
-		printf("ROM exceeds maximum supported size.\n");
+		report_file_error(errors, std::string("ROM exceeds maximum supported size: ") + filename);
 		return false;
 	}
 
@@ -330,7 +344,7 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 	file.read(reinterpret_cast<char*>(next.bytes.data()), static_cast<std::streamsize>(size));
 	if (!file || static_cast<size_t>(file.gcount()) != size)
 	{
-		printf("Failed to read complete ROM.\n");
+		report_file_error(errors, std::string("Could not read complete ROM: ") + filename);
 		return false;
 	}
 	next.path = std::move(rom_path);
@@ -349,11 +363,15 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 
 // The caller has stopped the previous session and saved it. Reset only
 // cartridge power-on state here; SRAM is loaded by the normal core startup.
-bool cart_commit(prepared_cartridge&& next)
+bool cart_commit(prepared_cartridge&& next, std::string* errors)
 {
 	const size_t size = next.bytes.size();
 	if (size < 0x150 || size > MAX_CART_SIZE ||
-		!valid_hardware_request(next.model, next.compatibility)) return false;
+		!valid_hardware_request(next.model, next.compatibility))
+	{
+		report_file_error(errors, "Invalid prepared ROM: " + next.filename);
+		return false;
+	}
 	const auto request = next.model;
 	const auto compatibility = next.compatibility;
 	const char* filename = next.filename.c_str();
@@ -386,11 +404,11 @@ bool cart_commit(prepared_cartridge&& next)
 	if (declared_size != cartridge_rom_size)
 	{
 		if (declared_banks == 0)
-			printf("Warning: unknown ROM size header %.2X; file has %zu bytes. Using %u banks.\n",
+			dbgprintf("Warning: unknown ROM size header %.2X; file has %zu bytes. Using %u banks.\n",
 				cartridge_header->rom_size, cartridge_rom_size,
 				static_cast<unsigned>(cartridge_rom_bank_count));
 		else
-			printf("Warning: ROM size header %.2X declares %zu bytes; file has %zu bytes. Using %u banks.\n",
+			dbgprintf("Warning: ROM size header %.2X declares %zu bytes; file has %zu bytes. Using %u banks.\n",
 				cartridge_header->rom_size, declared_size, cartridge_rom_size,
 				static_cast<unsigned>(cartridge_rom_bank_count));
 
@@ -400,7 +418,7 @@ bool cart_commit(prepared_cartridge&& next)
 		{
 			if (rom_banks_from_size_code(code) == cartridge_rom_bank_count)
 			{
-				printf("Effective ROM size code: %.2X\n", code);
+				dbgprintf("Effective ROM size code: %.2X\n", code);
 				break;
 			}
 		}
@@ -434,7 +452,7 @@ bool cart_commit(prepared_cartridge&& next)
 
 	if (cartridge_ram_size > ERAM_SIZE)
 	{
-		printf("Cartridge RAM exceeds maximum supported size.\n");
+		report_file_error(errors, "Cartridge RAM exceeds maximum supported size: " + next.filename);
 
 		cartridge_loaded = false;
 		cartridge_rom_size = 0;
@@ -474,7 +492,7 @@ bool cart_commit(prepared_cartridge&& next)
 
 	memory_bus_refresh_cartridge_mapping();
 
-	printf(
+	dbgprintf(
 		"ROM %s loaded, size: %zu bytes\n",
 		filename,
 		cartridge_rom_size);

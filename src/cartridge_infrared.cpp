@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "cartridge_infrared.h"
 #include "cgb_clock.h"
 
@@ -83,4 +84,11 @@ bool cartridge_ir_led() { return port.led; }
 void cartridge_ir_set_output_callback(cartridge_ir_output_callback callback)
 {
 	output_callback = callback;
+}
+
+
+
+void cartridge_ir_state(state_archive& ar)
+{
+	ar(port.attached, port.selected, port.input, port.led, port.frame_base);
 }

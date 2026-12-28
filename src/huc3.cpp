@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "huc3.h"
 #include "cartridge_infrared.h"
 #include <array>
@@ -475,4 +476,39 @@ bool huc3_mix_audio(const float* pcm, float* mixed, unsigned frames, unsigned ra
 		mixed[2*i+1] = std::clamp(pcm[2*i+1] + tone, -1.0f, 1.0f);
 	}
 	return true;
+}
+
+
+
+void huc3_state_fields(state_archive& ar)
+{
+	ar(state.io, state.rom_bank, state.ram_bank, state.mode, state.index);
+	ar(state.send, state.response, state.pending_command, state.busy, state.finishing_tone);
+	ar(state.tone_end, state.deadline);
+	// Retain the currently sounding transducer's phase/selection, not
+	// the host PCM history ring. Earlier completed tones are not hardware.
+	tone_event sounding{};
+	bool active = false;
+	if (ar.saving())
+	{
+		const auto now = cartridge_clock_master_ticks();
+		for (const auto& event : tone_events)
+			if (event.end == state.tone_end && event.end > now && event.end > event.start)
+			{
+				sounding = event;
+				active = true;
+				break;
+			}
+	}
+	ar(active, sounding.start, sounding.selection);
+	if (ar.loading())
+	{
+		tone_events = {};
+		next_tone = 0;
+		if (active)
+		{
+			sounding.end = state.tone_end;
+			tone_events[next_tone++] = sounding;
+		}
+	}
 }

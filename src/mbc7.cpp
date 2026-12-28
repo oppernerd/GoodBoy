@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "mbc7.h"
 #include "cgb_clock.h"
 #include <algorithm>
@@ -318,4 +319,21 @@ void mbc7_write_register(uint16_t addr, uint8_t value)
 	case 8: write_pins(value); break;
 	default: break;
 	}
+}
+
+
+
+void mbc7_state_fields(state_archive& ar)
+{
+	ar(state.rom_bank, state.enable1, state.enable2, state.source_x, state.source_y);
+	ar(state.latched_x, state.latched_y, state.latch_ready, state.cs, state.clk);
+	ar(state.di, state.data_out, state.write_enabled);
+	ar.bounded(state.phase, transfer::ignore);
+	ar.bounded(state.staged, operation::write_all);
+	ar.bounded(state.pending, operation::write_all);
+	ar(state.shift, state.data);
+	ar.bounded(state.bits, 16u);
+	ar.bounded(state.address, uint8_t(127));
+	ar.bounded(state.pending_address, uint8_t(127));
+	ar(state.pending_data, state.busy_until, state.frame_base);
 }

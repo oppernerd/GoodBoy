@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include <stdio.h>
 #include "interrupts.h"
 #include "clock_phase.h"
@@ -281,4 +282,12 @@ void interrupt_service_routine()
 	// Accept interrupt dispatch, but defer vector selection and
 	// acknowledgement to the existing T18/T19 entry phases.
 	interrupt_jump_to(0);
+}
+
+
+
+void interrupts_state(state_archive& ar)
+{
+	ar(interrupt_master_enable, interrupt_enable_ime_delay, interrupt_stat_signal, interrupt_ack_mask, interrupt_cgb_ack_release_edge);
+	ar(cpu_irq_request);
 }

@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "cgb_clock.h"
 #include "timing_debug.h"
 #include <stdio.h>
@@ -5837,4 +5838,91 @@ void render_debug()
 	render_debug_scroll_recent(frame, 1, 842);
 
 	mailbox.publish();
+}
+
+
+static void state_fields(state_archive& ar, ppu_horizontal_address_phases& v) { ar(v.count, v.address_h, v.fine_compare_leads_shifter, v.terminal_decode_edge, v.write_aperture_edge); }
+static void state_fields(state_archive& ar, ppu_dmg_mode_signals& v) { ar(v.vbl, v.mode1, v.vclk, v.stop_mode3, v.oam_parsing, v.mode3, v.events); }
+static void state_fields(state_archive& ar, ppu_oam_sram_row& v) { ar(v.bytes); }
+static void state_fields(state_archive& ar, ppu_oam_sram_handoff& v) { ar(v.selected_rows, v.bit_lines, v.bit_lines_live, v.cpu_read_address, v.parser_release_address); }
+static void state_fields(state_archive& ar, ppu_bus_clock_samples& v) { ar(v.render_before_dot, v.scan_before_dot, v.scan_two_dots_ago, v.sram, v.render_pair, v.obj_y_data, v.obj_x_data, v.release_read_latched, v.release_data); }
+static void state_fields(state_archive& ar, ppu_clock_latches& v) { ar(v.sampled_mode, v.bus, v.lyc_source, v.source_pins, v.hclk_reset_phase, v.lyc_comparator, v.comparator_valid, v.obj_enable_rise); }
+static void state_fields(state_archive& ar, ppu_cgb_lyc_irq_latch& v) { ar(v.source, v.target, v.captured_match, v.comparison, v.deadline, v.pending_rise); }
+static void state_fields(state_archive& ar, cgb_palette_ram& v) { ar(v.bytes, v.index); }
+static void state_fields(state_archive& ar, cgb_lcdc_fetch_select& v) { ar(v.ready_at, v.previous); }
+static void state_fields(state_archive& ar, cgb_bg_high_select_state& v) { ar(v.ready_at, v.residue); }
+static void state_fields(state_archive& ar, sprite_fifo_data& v) { ar(v.color, v.palette, v.bg_priority, v.sprite_x, v.oam_id); }
+static void state_fields(state_archive& ar, ppu_output_latch_data& v) { ar(v.screen_index, v.signals, v.attributes); }
+static void state_fields(state_archive& ar, ppu_cgb_bg_fetch_state& v) { ar(v.map_row_address, v.phase, v.tile_number, v.tile_data, v.bg_y, v.column, v.address_h, v.attributes, v.tileset, v.first_scanline_steps, v.high_address_held, v.high_select); }
+static void state_fields(state_archive& ar, palette_transition& v) { ar(v.addr, v.bits); }
+static void state_fields(state_archive& ar, oam_buffer_data& v) { ar(v.oam_id, v.drawn, v.x, v.row); }
+static void state_fields(state_archive& ar, pixel_fifo_data& v) { ar(v.color, v.from_sprite); }
+
+void ppu_state(state_archive& ar)
+{
+	lcd_presentation_frame displayed{};
+	if (ar.saving()) lcd_presentation().copy_latest(displayed);
+	ar(displayed.blank, displayed.cgb_color, displayed.pixels, displayed.colors);
+	ar(ppu_total_clocks, ppu_fetcher_sprite_alignment_clocks, ppu_fetcher_saved_bg_clock, ppu_fetcher_saved_bg_tile_no, ppu_fetcher_tile_map_row_address);
+	ar(ppu_fetcher_bg_y, ppu_horizontal, ppu_fetcher_saved_bg_tile_data, ppu_fetcher_last_sprite_x, ppu_final_vblank_line);
+	ar(ppu_post_boot_vblank_tail, ppu_fetcher_bg_tileset, dmg_modes, ppu_clocks, cgb_lyc_irq);
+	ar(cgb_stat_irq_aperture_active, cgb_stat_irq_boundary_pending, cgb_stat_irq_aperture_enables, frame_pixels, cgb_frame_pixels);
+	ar(cgb_bg_palette, cgb_obj_palette, cgb_palette_release_at, cgb_lcd_started_double_speed);
+	ar(cgb_render_cpu_hold_until, cgb_mode0_irq_ready, cgb_mode2_irq_lead, cgb_stat_line_tail, cgb_compat_stat_coincidence_tail);
+	ar(cgb_fine_scx_value, cgb_fine_scx_until, cgb_opri, cgb_bg_attributes, cgb_saved_bg_attributes);
+	ar(ppu_scanline_dot, ppu_first_frame_after_lcd_enable);
+	ar.bounded(ppu_oam_buffer_count, uint8_t(10));
+	ar(ppu_oam_buffer, ppu_fetcher_internal_clock, ppu_fetcher_sprite_active);
+	ar.bounded(ppu_oam_sprite_fetcher_index, uint8_t(9));
+	ar(ppu_fetcher_tile_no, ppu_fetcher_sprite_flags, ppu_bg_high_address_held, ppu_fetcher_window_pixels);
+	ar(ppu_fetcher_internal_x_pos, ppu_fetcher_window_line_counter, ppu_window_start_pending, cgb_window_refill, cgb_wy_ready_at);
+	ar(cgb_wy_previous, cgb_scy_ready_at, cgb_scy_previous, cgb_scx_map_ready_at, cgb_scx_map_previous);
+	ar(cgb_lcdc_map_select, cgb_lcdc_data_select, cgb_tile_data_bus, cgb_bg_high_select, ppu_window_select_request);
+	ar(ppu_window_previous_match, ppu_window_nunu_match, ppu_window_terminal_latch, ppu_window_terminal_match, ppu_window_reselected_before_hreset);
+	ar(ppu_window_blank_suppressed, ppu_window_start_delay, ppu_previous_wx, ppu_wx_changed, ppu_fetcher_tile_data);
+	ar.bounded(ppu_pixel_fifo_cursor, uint8_t(15));
+	ar(ppu_pixel_fifo, ppu_output_latch, ppu_pending_window_shift, ppu_sprite_fifo);
+	ar.bounded(ppu_pixel_fifo_occupancy, uint8_t(16));
+	ar(ppu_fetcher_first_scanline_steps, cgb_retained_bg_fetch, ppu_shifter_pixel_x, ppu_fine_count);
+	ar(ppu_scx_discard_pending, ppu_window_y_triggered, ppu_wy_sample, ppu_wy_before_hclk, ppu_ly_compare_input);
+	ar(lcd_palette_sample, lcd_palette_transition, active_palette_transition, lcd_palette_line_writes, ppu_obj_size_pin);
+	ar(cgb_obj_fetch_size_ready_at, cgb_obj_fetch_size_previous, cgb_obj_scan_large_dot, ppu_obj_fetch_pin);
+	if (ar.loading())
+	{
+		// Rebuild combinational palette/OBJ lookup tables from the restored
+		// hardware registers and the actual retained OAM selection.
+		std::fill_n(cgb_compat_colors, 16, uint16_t(0));
+		if (hardware_is_cgb() && !cgb_clock.native_mode)
+			for (unsigned shade = 0; shade < 4; ++shade)
+			{
+				cgb_compat_colors[4 + shade] = cgb_bg_palette.color(shade);
+				cgb_compat_colors[8 + shade] = cgb_obj_palette.color(shade);
+				cgb_compat_colors[12 + shade] = cgb_obj_palette.color(4 + shade);
+			}
+		std::fill_n(ppu_palette_shades, 16, uint8_t(0));
+		std::fill_n(ppu_compat_shades, 16, ppu_compat_shade{});
+		extract_palette(0xFF47, background_palette);
+		extract_palette(0xFF48, sprite_palette_0);
+		extract_palette(0xFF49, sprite_palette_1);
+		ppu_obj_x_candidates.clear();
+		for (unsigned i = 0; i < ppu_oam_buffer_count; ++i)
+			ppu_obj_x_candidates.add(ppu_oam_buffer[i].x);
+		// No certificate or its probe schedule belongs to the file.
+		ppu_quiet_span.invalidate();
+		ppu_bg_quiet_span.invalidate();
+		ppu_quiet_drawing = false;
+		ppu_bg_next_probe = 0;
+		lcd_presentation().write() = displayed;
+		lcd_presentation().publish();
+		if (ppu_debug_active)
+		{
+			ppu_debug_clear_capture();
+			ppu_debug_partial_capture = true;
+		}
+	}
+}
+
+void ppu_state_refresh_debug()
+{
+	if (ppu_debug_active) render_debug();
 }

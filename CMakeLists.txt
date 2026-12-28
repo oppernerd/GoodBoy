@@ -82,6 +82,7 @@ source_group("Source Files" REGULAR_EXPRESSION "[.]cpp$")
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT GoodBoy)
 
 target_compile_features(GoodBoy PRIVATE cxx_std_20)
+target_compile_definitions(GoodBoy PRIVATE $<$<CONFIG:Debug>:DEBUG>)
 set_target_properties(GoodBoy PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(GoodBoy PRIVATE SDL3::SDL3 Threads::Threads goodboy_imgui)
 if(WIN32)

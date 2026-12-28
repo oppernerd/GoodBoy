@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "cgb_clock.h"
 #include "cart.h"
 #include "cgb_boot.h"
@@ -261,4 +262,16 @@ void timer_on_tac_write(const uint8_t value)
 
 	timer_drive_input(prev_signal, curr_signal);
 	timer_rearm_deadline();
+}
+
+
+void timer_state(state_archive& ar)
+{
+	ar(timer_previous_msb, timer_internal_sysclk, timer_reload_cycle);
+	if (ar.loading())
+	{
+		timer_reload_sample_pending = timer_reload_cycle.level() ||
+			timer_previous_msb.level() != bool(timer_registers->timer_tima & 0x80);
+		timer_rearm_deadline();
+	}
 }

@@ -153,6 +153,7 @@ namespace frontend_preferences
 		output_settings output;
 		bool auto_hide_bars = false;
 		bool rtc_while_paused = false;
+		bool rtc_state_restore = false;
 		uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
 		std::vector<std::string> recent;
 	};
@@ -177,6 +178,7 @@ namespace frontend_preferences
 				else if (key == "mute") result.output.muted = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "dmgpalette") result.output.palette = host_display::palette_from_key(host_config::section_name(value));
 				else if (key == "autohidebars") result.auto_hide_bars = integer(value, 0, 1).value_or(0) != 0;
+				else if (key == "rtcstaterestore") result.rtc_state_restore = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "rtcwhilepaused") result.rtc_while_paused = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "maxrecoveryoverspeed")
 					result.recovery_overspeed = host_frame_pacer::parse_recovery_overspeed(value).
@@ -360,6 +362,7 @@ namespace frontend_preferences
 		std::optional<output_settings> output;
 		std::optional<bool> auto_hide_bars;
 		std::optional<bool> rtc_while_paused;
+		std::optional<bool> rtc_state_restore;
 		std::optional<uint64_t> recovery_overspeed;
 		std::optional<std::string> recent_rom;
 		bool clear_recent = false;
@@ -476,6 +479,12 @@ namespace frontend_preferences
 				saved.auto_hide_bars = change.auto_hide_bars.value_or(saved.auto_hide_bars);
 				replace(text, "options", {"autohidebars"},
 					{"AutoHideBars = " + std::to_string(saved.auto_hide_bars)});
+			}
+			if (change.rtc_state_restore.has_value() || status == host_config::load_result::missing)
+			{
+				saved.rtc_state_restore = change.rtc_state_restore.value_or(saved.rtc_state_restore);
+				replace(text, "options", {"rtcstaterestore"},
+					{"RTCStateRestore = " + std::to_string(saved.rtc_state_restore)});
 			}
 			if (change.rtc_while_paused.has_value() || status == host_config::load_result::missing)
 			{

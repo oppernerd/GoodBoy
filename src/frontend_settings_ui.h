@@ -22,6 +22,7 @@ class frontend_settings_ui
 	output_settings draft_output;
 	bool draft_auto_hide_bars = false;
 	bool draft_rtc_while_paused = false;
+	bool draft_rtc_state_restore = false;
 	// Enough for every uint64_t decimal, including pasted larger values.
 	char draft_recovery_overspeed[64]{};
 
@@ -115,13 +116,14 @@ class frontend_settings_ui
 public:
 	bool active() const { return opened || request; }
 
-	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused)
+	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused, bool rtc_state_restore)
 	{
 		draft_window = window;
 		draft_input = input;
 		draft_output = output;
 		draft_auto_hide_bars = auto_hide_bars;
 		draft_rtc_while_paused = rtc_while_paused;
+		draft_rtc_state_restore = rtc_state_restore;
 		set_recovery_draft(recovery_overspeed);
 		capture.reset();
 		error.clear();
@@ -255,6 +257,8 @@ public:
 					ImGui::Checkbox("Keep RTC running while paused", &draft_rtc_while_paused);
 					ImGui::TextWrapped("Apply normal offline clock catch-up to paused time. "
 						"Leave disabled to freeze the RTC for deterministic debugging.");
+					ImGui::Checkbox("Rewind RTC with save states", &draft_rtc_state_restore);
+					ImGui::TextWrapped("Leave disabled to retain the live battery clock and its divider phase on load.");
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Keyboard"))
@@ -287,7 +291,7 @@ public:
 			if (!percent)
 				error = "Maximum recovery overspeed must be a nonnegative whole number.";
 			else
-				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused);
+				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore);
 			if (error.empty())
 			{
 				opened = false;

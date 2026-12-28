@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "cgb_clock.h"
 #include "timing_debug.h"
 #include "clock_phase.h"
@@ -473,7 +474,7 @@ void apu_init()
 	apu_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, apu_playback_callback, NULL);
 	if (!apu_stream)
 	{
-		debug_log("APU Failed to create SDL audio stream\n");
+		std::fprintf(stderr, "APU failed to create SDL audio stream: %s\n", SDL_GetError());
 		return;
 	}
 }
@@ -3447,4 +3448,88 @@ void apu_debug_session_started()
 {
 	if (apu_debug_active)
 		apu_render_debug(false);
+}
+
+
+static void state_fields(state_archive& ar, apu_envelope_latch& v) { ar(v.tick, v.stopped); }
+static void state_fields(state_archive& ar, cgb_square_reload& v) { ar(v.period, v.pwm_rise); }
+static void state_fields(state_archive& ar, wave_fetch_pipeline& v) { ar(v.position, v.access_index, v.wordline, v.data, v.data_latch, v.access_tail); }
+static void state_fields(state_archive& ar, wave_cpu_port& v) { ar(v.read_index, v.write_index); }
+static void state_fields(state_archive& ar, wave_clock_pipeline& v) { ar(v.fozu, v.gyta, v.gyra, v.frequency_enabled, v.restart_pending, v.length_terminal_pending); }
+static void state_fields(state_archive& ar, apu_dac_state& v) { ar(v.last_level, v.decay_remaining); }
+
+void apu_state(state_archive& ar)
+{
+	// Resolve already elapsed deferred hardware work before capture. This
+	// does not execute a guest tick or advance any oscillator.
+	if (ar.saving())
+	{
+		apu_cgb_flush_quiet();
+		if (hardware_is_cgb()) apu_flush_square_clocks<true>(apu_sample_clock);
+		else
+		{
+			apu_flush_square_clocks<false>(apu_sample_clock);
+			apu_materialize_silent_noise();
+			apu_materialize_noise_clock();
+		}
+		apu_flush_analog_run<false>();
+	}
+	ar.bounded(apu_sample_clock, uint8_t(3));
+	ar.bounded(apu_phase, uint8_t(7));
+	ar(apu_trigger_write, apu_trigger_start, apu_trigger_sr);
+	ar(apu_restart_high, apu_div_latched, cgb_apu_div_sample_hold, apu_frame_ripple, env1_latch);
+	ar(env2_latch, env4_latch, sweep_tick_latch, sweep_adder_a, sweep_adder_b);
+	ar(sweep_shift_operand, sweep_shift_count, sweep_fare, sweep_fyte, sweep_previous_restart);
+	ar(sweep_femu, sweep_byte, sweep_shift_clock, sweep_clock_pending, cgb_sweep_restart_release);
+	ar(cgb_sq1_alt_reload, cgb_sq2_alt_reload, cgb_sq1_trigger_bit10_fall, cgb_sq1_cold_alt_aperture, cgb_sq1_start_double_speed);
+	ar(cgb_sq1_bank_step, cgb_sq1_bank_position, cgb_sq1_pwm_suppressed, cgb_sq1_terminal_hold, cgb_sq1_start_period);
+	ar(cgb_sq1_trigger_write_phase, cgb_sq2_trigger_write_phase, cgb_sq1_reload, cgb_sq2_reload);
+	ar(sq1_clock_enabled);
+	ar(sq2_clock_enabled, sq1_pwm_latch, sq2_pwm_latch, sq1_sample_latest, sq2_sample_latest);
+	ar(wave_sample_latest, wave_sample_latch, wave_fetch, wave_cpu, wave_sram_dout);
+	ar(wave_clock, noise_sample_latest);
+	ar(sq1_freq_counter, sq1_length_counter);
+	ar.bounded(sq1_phase, uint8_t(7));
+	ar(sq1_env_volume, sq1_env_counter, sq1_sweep_counter, sq1_sweep_frequency, sq1_sweep_enabled);
+	ar(sq2_freq_counter, sq2_length_counter);
+	ar.bounded(sq2_phase, uint8_t(7));
+	ar(sq2_env_volume, sq2_env_counter);
+	ar(wave_freq_counter, wave_length_counter);
+	ar.bounded(wave_position, uint8_t(31));
+	ar(wave_table, noise_clock);
+	ar(noise_length_counter, cgb_noise_countdown, cgb_noise_reload_extra, cgb_noise_ripple, cgb_noise_just_reloaded);
+	ar(cgb_noise_reload_dot, noise_prng, noise_env_volume, noise_env_counter);
+	ar(apu_dacs, hpf_capacitorL, hpf_capacitorR);
+	if (ar.loading())
+	{
+		// The cold paths will reacquire these certificates as soon as
+		// their ordinary hardware conditions allow. Never restore an
+		// optimization's private coordinates or the host monitor mask.
+		cgb_quiet_credit = 0;
+		apu_raw_quiet_samples = 0;
+		apu_control_quiet.invalidate();
+		noise_silent_deferred = false;
+		noise_silent_checkpoint = 0;
+		noise_live_phases = 0xff;
+		wave_counter_quiet = false;
+		wave_clock_pending = true;
+		mixer_cache = {};
+		// Output-rate integration and PCM queues are host projections.
+		// Keep the hardware sample phase and analog charge, start an
+		// entirely fresh output epoch with checkpoints at this boundary.
+		apu_out_sample_index = apu_out_accumulator = analog_run_start = 0;
+		apu_mix_sumL = apu_mix_sumR = 0.0;
+		prev_sampleL = prev_sampleR = 0.f;
+		std::fill_n(apu_out_samples, APU_OUT_SAMPLES_PER_FRAME * 2, 0.f);
+		square_clock_checkpoint = apu_sample_clock;
+		square_clock_raw_checkpoint = 0;
+		raw_buffer_index = 0;
+		apu_debug_pcm_start = 0;
+		apu_debug_partial = true;
+	}
+}
+
+void apu_state_refresh_debug()
+{
+	if (apu_debug_active) apu_render_debug(false);
 }

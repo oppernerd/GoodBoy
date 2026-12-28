@@ -1,3 +1,5 @@
+#include "host_file_error.h"
+#include "debug_log.h"
 #include "frontend_session.h"
 #include "emulator_core.h"
 #include "ppu.h"
@@ -44,6 +46,8 @@ bool frontend_session::submit(frontend_command command)
 	if (command.action == frontend_action::frame_advance &&
 		(!frontend_can_frame_advance(snapshot_) || !manual_requested_ || preferences_requested_))
 		return false;
+	if (frontend_is_state_action(command.action) &&
+		(!frontend_can_save_state(snapshot_) || preferences_requested_)) return false;
 	// A paused exact-edge wait owns the live serial call stack.
 	if (snapshot_.paused && snapshot_.link.state != link_bgb_state::disconnected &&
 		(command.action == frontend_action::load || command.action == frontend_action::reset))
@@ -62,6 +66,21 @@ frontend_status frontend_session::status()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return snapshot_;
+}
+
+std::string frontend_session::take_file_errors()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	std::string errors;
+	errors.swap(file_errors_);
+	return errors;
+}
+
+void frontend_session::queue_file_errors(const std::string& errors)
+{
+	if (errors.empty()) return;
+	std::lock_guard<std::mutex> lock(mutex_);
+	append_file_error(file_errors_, errors);
 }
 
 void frontend_session::set_preferences_open(bool open)
@@ -118,11 +137,13 @@ void frontend_session::service_pause_at_edge()
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (guest_.paused && pending_ &&
 				(pending_->action == frontend_action::load || pending_->action == frontend_action::reset ||
-					pending_->action == frontend_action::frame_advance))
+					pending_->action == frontend_action::frame_advance || frontend_is_state_action(pending_->action)))
 			{
 				const bool step = pending_->action == frontend_action::frame_advance;
+				const bool state = frontend_is_state_action(pending_->action);
 				pending_.reset();
-				guest_.error = step ? "Disconnect the link before advancing a frame." :
+				guest_.error = state ? "Disconnect the link before using save states." :
+					step ? "Disconnect the link before advancing a frame." :
 					"Resume or disconnect the link before replacing the ROM.";
 			}
 		}
@@ -169,31 +190,39 @@ void frontend_session::publish()
 	snapshot_ = guest_;
 }
 
-void frontend_session::close()
+void frontend_session::close(bool command_line)
 {
 	if (!guest_.loaded) return;
 	if (guest_.paused) core_set_paused(false); // anchor a deliberate pause, no guest ticks
-	core_shutdown();
+	std::string errors;
+	core_shutdown(command_line ? nullptr : &errors);
+	queue_file_errors(errors);
+	command_line_cartridge_ = false;
 	manual_requested_ = false;
 	guest_.loaded = guest_.paused = guest_.manual_paused = guest_.mbc7 = false;
 	guest_.native_cgb = guest_.double_speed = false;
 	guest_.path.clear();
+	guest_.notice.clear();
 	++guest_.generation;
 }
 
-void frontend_session::launch(prepared_cartridge&& cartridge)
+void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line)
 {
 	close();
 	std::string path = host_path_to_utf8(cartridge.path);
 	const auto requested_model = cartridge.model;
 	const auto requested_compat = cartridge.compatibility;
-	if (!cart_commit(std::move(cartridge)))
+	std::string errors;
+	auto* sink = command_line ? nullptr : &errors;
+	if (!cart_commit(std::move(cartridge), sink))
 	{
-		guest_.error = "Could not load ROM: " + path;
+		queue_file_errors(errors);
 		return;
 	}
 	core_prepare_new_session();
-	core_start(startup_link_);
+	core_start(startup_link_, sink);
+	queue_file_errors(errors);
+	command_line_cartridge_ = command_line;
 	// Same cancellation contract as the core's normal quit callback.
 	// Only explicit host disconnect/close changes the answer.
 	link_bgb_set_wait_callback([](void* context) {
@@ -214,12 +243,18 @@ void frontend_session::launch(prepared_cartridge&& cartridge)
 	guest_.native_cgb = hardware_native_cgb(cartridge_header->cgb_flag);
 	guest_.mbc7 = cartridge_header->cartridge_type == 0x22;
 	++guest_.generation;
-	std::fprintf(stderr, "[Hardware] %s%s (%s selection)\n", hardware_model_name(guest_.model),
-		hardware_is_cgb() && !guest_.native_cgb ? " compatibility mode" : "",
-		requested_model == hardware_request::automatic ? "automatic" : "explicit");
+#ifdef DEBUG
+	const bool report_hardware = true;
+#else
+	const bool report_hardware = command_line && (options::get("model") || options::get("compat"));
+#endif
+	if (report_hardware)
+		std::fprintf(stderr, "[Hardware] %s%s (%s selection)\n", hardware_model_name(guest_.model),
+			hardware_is_cgb() && !guest_.native_cgb ? " compatibility mode" : "",
+			requested_model == hardware_request::automatic ? "automatic" : "explicit");
 	if (requested_compat != compatibility_request::automatic)
 	{
-		std::fprintf(stderr, "[Hardware] compatibility override: %s (boot A=%02X)\n",
+		if (report_hardware) std::fprintf(stderr, "[Hardware] compatibility override: %s (boot A=%02X)\n",
 			compatibility_request_name(requested_compat),
 			requested_compat == compatibility_request::dmg ? 0x01 : 0x11);
 		if ((cartridge_header->cgb_flag & 0xC0) == 0xC0)
@@ -230,6 +265,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge)
 void frontend_session::execute(frontend_command command)
 {
 	guest_.error.clear();
+	guest_.notice.clear();
 	switch (command.action)
 	{
 	case frontend_action::load:
@@ -239,8 +275,9 @@ void frontend_session::execute(frontend_command command)
 		if (path.empty()) break;
 		prepared_cartridge cartridge;
 		// If not valid, leave the current game, RTC, saves and link untouched.
-		if (!cart_prepare(path.c_str(), command.model, command.compatibility, cartridge))
-			guest_.error = "Could not open ROM: " + path;
+		std::string errors;
+		if (!cart_prepare(path.c_str(), command.model, command.compatibility, cartridge, &errors))
+			queue_file_errors(errors);
 		else launch(std::move(cartridge));
 		break;
 	}
@@ -264,6 +301,22 @@ void frontend_session::execute(frontend_command command)
 				guest_.error = "Could not advance a frame.";
 		}
 		break;
+	case frontend_action::save_state:
+	case frontend_action::load_state:
+	{
+		guest_.link = link_bgb_get_info();
+		if (!frontend_can_save_state(guest_) || preferences_requested_)
+			guest_.error = "Save states require a loaded ROM and a disconnected link.";
+		else if (command.value.size() != 1 || command.value[0] < '1' || command.value[0] > '9')
+			guest_.error = "Invalid save state slot.";
+		else
+		{
+			const bool load = command.action == frontend_action::load_state;
+			if (core_save_state(unsigned(command.value[0] - '0'), load, command.restore_rtc, guest_.error))
+				guest_.notice = std::string(load ? "Loaded state " : "Saved state ") + command.value;
+		}
+		break;
+	}
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
@@ -289,7 +342,7 @@ void frontend_session::execute(frontend_command command)
 void frontend_session::run(std::optional<prepared_cartridge> initial)
 {
 	link_bgb_set_local_running(false);
-	if (initial && !core_quitting()) launch(std::move(*initial));
+	if (initial && !core_quitting()) launch(std::move(*initial), true);
 	// Startup options also apply to an empty frontend. Do not reopen
 	// that link when the first cartridge is subsequently loaded.
 	if (startup_link_ && !core_quitting())
@@ -344,7 +397,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			publish();
 		}
 	}
-	if (guest_.loaded) close();
+	if (guest_.loaded) close(command_line_cartridge_);
 	else link_bgb_close();
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_pause_callbacks(nullptr, nullptr);

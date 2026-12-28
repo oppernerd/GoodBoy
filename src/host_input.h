@@ -58,6 +58,7 @@ class host_input_state
 
 public:
 	explicit host_input_state(const host_input_maps& maps) : maps_(maps) {}
+	bool pressed(unsigned action) const { return counts_[action - 1] != 0; }
 
 	// New cartridge: the guest joypad is separately initialized as before.
 	void reset(const host_input_maps& maps)

@@ -2,6 +2,7 @@
 #include "gfx.h"
 #include "clock_phase.h"
 #include <stdint.h>
+#include <string>
 
 // Low-level PPU pixel tracing remains a compile-time developer option.
 #define CORE_PPU_PIXEL_TRACE 0
@@ -27,13 +28,15 @@ void core_request_quit();
 bool core_quitting();
 // Worker thread: hardware lifetime and execution.
 void core_prepare_new_session();
-void core_start(bool startup_link = true);
+void core_start(bool startup_link = true, std::string* errors = nullptr);
 void core_set_paused(bool paused);
 // Worker-only preference; the default freezes the RTC during a pause.
 void core_set_rtc_while_paused(bool enabled);
 bool core_iterate();
 // A single normal host-frame boundary while manually paused/offline.
 bool core_advance_frame();
+// Worker only: disconnected ROM, at a completed scheduler slice.
+bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& error);
 void core_handle_event(const SDL_Event& event);
-void core_shutdown();
+void core_shutdown(std::string* errors = nullptr);
 void core_on_frame();

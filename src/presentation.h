@@ -41,6 +41,15 @@ public:
 		return redraw && read_valid_ ? &slots_[read_] : nullptr;
 	}
 
+	// Used only when capturing a save state, never on a frame hot path.
+	void copy_latest(Frame& snapshot)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (pending_valid_) snapshot = slots_[pending_];
+		else if (read_valid_) snapshot = slots_[read_];
+		else snapshot = Frame{};
+	}
+
 private:
 	std::mutex mutex_;
 	Frame slots_[3]{};

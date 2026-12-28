@@ -9,13 +9,14 @@
 #include <thread>
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
-enum class frontend_action { load, close, reset, pause, resume, frame_advance, listen, connect, disconnect, cancel_listen };
+enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen };
 struct frontend_command
 {
 	frontend_action action;
 	std::string value;
 	hardware_request model = hardware_request::automatic;
 	compatibility_request compatibility = compatibility_request::automatic;
+	bool restore_rtc = false;
 };
 struct frontend_status
 {
@@ -23,7 +24,7 @@ struct frontend_status
 	bool manual_paused = false, preferences_open = false;
 	bool native_cgb = false, double_speed = false;
 	hardware_model model = default_dmg_model;
-	std::string path, error;
+	std::string path, error, notice;
 	link_bgb_info link;
 	uint64_t generation = 0;
 };
@@ -36,6 +37,18 @@ inline bool frontend_can_frame_advance(const frontend_status& status)
 		!status.link.reconnecting && !status.link.peer_paused;
 }
 
+inline bool frontend_is_state_action(frontend_action action)
+{
+	return action == frontend_action::save_state || action == frontend_action::load_state;
+}
+
+inline bool frontend_can_save_state(const frontend_status& status)
+{
+	return status.loaded && !status.preferences_open &&
+		status.link.state == link_bgb_state::disconnected && !status.link.listener &&
+		!status.link.reconnecting && !status.link.peer_paused;
+}
+
 class frontend_session
 {
 public:
@@ -43,6 +56,8 @@ public:
 	bool start(std::optional<prepared_cartridge> initial = {});
 	bool submit(frontend_command command);
 	frontend_status status();
+	// Drain acknowledged-by-main-thread file reports, even after stop().
+	std::string take_file_errors();
 	void notify_host_change();
 	void set_preferences_open(bool open);
 	void set_rtc_while_paused(bool enabled);
@@ -51,8 +66,9 @@ private:
 	void run(std::optional<prepared_cartridge> initial);
 	void publish();
 	void execute(frontend_command command);
-	void launch(prepared_cartridge&& cartridge);
-	void close();
+	void launch(prepared_cartridge&& cartridge, bool command_line = false);
+	void close(bool command_line = false);
+	void queue_file_errors(const std::string& errors);
 	void sync_pause();
 	void service_pause_at_edge();
 	bool pause_changed() const;
@@ -61,6 +77,8 @@ private:
 	std::optional<frontend_command> pending_;
 	std::thread worker_;
 	frontend_status snapshot_, guest_;
+	std::string file_errors_;
+	bool command_line_cartridge_ = false;
 	bool startup_link_ = true;
 	std::atomic<bool> cancel_link_wait_{false};
 	std::atomic<bool> manual_requested_{false}, preferences_requested_{false};

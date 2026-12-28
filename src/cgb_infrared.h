@@ -23,6 +23,7 @@ class cgb_infrared_receiver
 	bool illuminated(uint8_t rp) const { return external_light || (rp & 1); }
 
 public:
+	template<class Archive> void state_fields(Archive& ar) { ar(cursor, charge, external_light); }
 	void reset() { *this = {}; }
 
 	void settle(uint64_t now, uint8_t rp)

@@ -1,3 +1,6 @@
+#include "host_file_error.h"
+#include "debug_log.h"
+#include "save_state.h"
 #include "rtc.h"
 #include "rtc_clock.h"
 #include "huc3.h"
@@ -416,17 +419,17 @@ static uint64_t read_le(const uint8_t* in, unsigned bytes)
 	return value;
 }
 
-bool rtc_save()
+bool rtc_save(std::string* errors)
 {
 	if (cart_rom_path().empty()) return false;
-	if (rtc_save_blocked)
-	{
-		fprintf(stderr, "RTC save skipped: existing RTC file was not loaded.\n");
-		return false;
-	}
 	auto rtc_path = cart_rom_path();
 	rtc_path += ".rtc";
-	printf("Saving RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
+	if (rtc_save_blocked)
+	{
+		report_file_error(errors, "RTC save skipped: existing file was not loaded: " + host_path_to_utf8(rtc_path));
+		return false;
+	}
+	dbgprintf("Saving RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
 	rtc_checkpoint();
 	const uint32_t phase = static_cast<uint32_t>(uint64_t(fractional_clocks) * phase_units_per_clock);
 
@@ -454,18 +457,32 @@ bool rtc_save()
 	write_le(data + 23, phase, 4);
 	write_le(data + 27, last_walltime.nanoseconds, 4);
 	std::ofstream file(rtc_path, std::ios::binary | std::ios::trunc);
-	if (!file.write(reinterpret_cast<const char*>(data), rtc_v3_size())) return false;
+	if (!file.is_open())
+	{
+		report_file_error(errors, "Could not open RTC file for writing: " + host_path_to_utf8(rtc_path));
+		return false;
+	}
+	if (!file.write(reinterpret_cast<const char*>(data), rtc_v3_size()))
+	{
+		report_file_error(errors, "Could not write RTC file: " + host_path_to_utf8(rtc_path));
+		return false;
+	}
 	file.close();
-	return !file.fail();
+	if (file.fail())
+	{
+		report_file_error(errors, "Could not flush or close RTC file: " + host_path_to_utf8(rtc_path));
+		return false;
+	}
+	return true;
 }
 
-bool rtc_load()
+bool rtc_load(std::string* errors)
 {
 	if (cart_rom_path().empty()) return false;
 	auto rtc_path = cart_rom_path();
 	rtc_path += ".rtc";
 	uint8_t data[rtc_v3_max_size] = {};
-	printf("Loading RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
+	dbgprintf("Loading RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
 	errno = 0;
 	std::ifstream file(rtc_path, std::ios::binary);
 	const int open_error = errno;
@@ -482,22 +499,22 @@ bool rtc_load()
 			(!ec || ec == std::errc::no_such_file_or_directory))
 		{
 			rtc_save_blocked = false;
-			printf("RTC file does not exist yet; a new file will be created on save.\n");
+			dbgprintf("RTC file does not exist yet; a new file will be created on save.\n");
 		}
 		else
 		{
 			const auto reason = ec ? ec.message() :
 				open_error ? std::error_code(open_error, std::generic_category()).message() :
 				std::string("unable to open existing file");
-			fprintf(stderr, "RTC load failed (%s): %s; existing RTC file will not be overwritten.\n",
-				host_path_to_utf8(rtc_path).c_str(), reason.c_str());
+			report_file_error(errors, "RTC load failed (" + host_path_to_utf8(rtc_path) + "): " + reason +
+				"; existing RTC file will not be overwritten.");
 		}
 		return false;
 	}
 
 	const auto reject = [&](const std::string& reason) {
-		fprintf(stderr, "RTC file rejected (%s): %s; existing RTC file will not be overwritten.\n",
-			host_path_to_utf8(rtc_path).c_str(), reason.c_str());
+		report_file_error(errors, "RTC file rejected (" + host_path_to_utf8(rtc_path) + "): " + reason +
+			"; existing RTC file will not be overwritten.");
 		return false;
 	};
 
@@ -593,4 +610,33 @@ bool rtc_load()
 	rtc_stamp_pending = false;
 	rtc_save_blocked = false;
 	return true;
+}
+
+
+
+void rtc_state(state_archive& ar, bool restore_live)
+{
+	uint8_t saved_live[5];
+	std::memcpy(saved_live, live, sizeof live);
+	auto phase = fractional_clocks;
+	auto calendar = cartridge_calendar;
+	auto seconds = huc3_seconds;
+	ar(saved_live, latched, previous_latch);
+	ar.bounded(phase, clocks_per_second - 1);
+	ar.bounded(calendar.minutes, uint16_t(4095));
+	ar.bounded(calendar.days, uint16_t(4095));
+	ar.bounded(seconds, uint8_t(59));
+	if (ar.loading() && restore_live)
+	{
+		std::memcpy(live, saved_live, sizeof live);
+		fractional_clocks = phase;
+		cartridge_calendar = calendar;
+		huc3_seconds = seconds;
+	}
+}
+
+void rtc_state_reanchor()
+{
+	last_walltime = wall_time_now();
+	rtc_stamp_pending = false;
 }

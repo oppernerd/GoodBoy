@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "cgb_clock.h"
 #include "stdio.h"
 #include "serial.h"
@@ -169,4 +170,14 @@ void serial_on_div_reset(uint16_t previous)
 {
 	// Handle a CPU DIV write immediately, not at the next ordinary T-clock.
 	serial_on_div_change(previous, timer_internal_sysclk);
+}
+
+
+
+void serial_state(state_archive& ar)
+{
+	ar(serial_transfer_active);
+	ar.bounded(serial_bits_remaining, uint8_t(8));
+	ar(serial_clock);
+	if (ar.loading()) serial_cgb_period = cgb_clock.native_mode && (memory[serial_sc] & 2) ? 8 : 256;
 }

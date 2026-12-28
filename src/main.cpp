@@ -1,4 +1,5 @@
 #define SDL_MAIN_USE_CALLBACKS 1
+#include "host_file_error.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <imgui.h>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -34,7 +36,8 @@ namespace
 	frontend_preferences::output_settings output_settings, saved_output;
 	bool redraw_lcd = false;
 	bool auto_hide_bars = false, saved_auto_hide_bars = false;
-	bool rtc_while_paused = false;
+	bool rtc_while_paused = false, rtc_state_restore = false;
+	unsigned state_slot = 1;
 	uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
 	frontend_chrome chrome;
 	frontend_cursor cursor;
@@ -45,7 +48,7 @@ namespace
 	std::vector<std::string> recent_roms;
 	std::string config_path;
 	bool settings_ready = false;
-	std::string ui_error;
+	std::string ui_error, ui_file_errors;
 	std::string shown_worker_error;
 	// SDL_AppEvent can be invoked by a non-main thread that pushes an
 	// event. Only the main thread may touch ImGui or window state.
@@ -124,11 +127,11 @@ namespace
 
 	void send(frontend_action action, std::string value = {})
 	{
-		if (session.submit({action, std::move(value), selected_model, selected_compat}))
+		if (session.submit({action, std::move(value), selected_model, selected_compat, rtc_state_restore}))
 		{
 			latest.busy = true;
 			shown_worker_error.clear();
-			core_frontend_input_release();
+			if (!frontend_is_state_action(action)) core_frontend_input_release();
 		}
 	}
 
@@ -323,7 +326,7 @@ namespace
 
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
-		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed, bool rtc_pause)
+		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed, bool rtc_pause, bool rtc_restore)
 	{
 		if (!frontend_preferences::valid_window(window))
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
@@ -348,6 +351,7 @@ namespace
 		if (output != saved_output) change.output = output;
 		if (hide_bars != saved_auto_hide_bars) change.auto_hide_bars = hide_bars;
 		if (rtc_pause != rtc_while_paused) change.rtc_while_paused = rtc_pause;
+		if (rtc_restore != rtc_state_restore) change.rtc_state_restore = rtc_restore;
 		// Compare with the effective runtime value so an unrelated Save
 		// never writes a one-launch command-line override into the file.
 		if (overspeed != recovery_overspeed) change.recovery_overspeed = overspeed;
@@ -363,6 +367,7 @@ namespace
 		recovery_overspeed = overspeed;
 		core_host_set_recovery_overspeed(recovery_overspeed);
 		rtc_while_paused = rtc_pause;
+		rtc_state_restore = rtc_restore;
 		session.set_rtc_while_paused(rtc_while_paused);
 		if (prepared_input) core_apply_input_settings(*prepared_input);
 		configured_input = input;
@@ -405,6 +410,22 @@ namespace
 				advance_frame();
 			if (!can_step && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 				ImGui::SetTooltip("Pause the ROM and disconnect the link before advancing a frame.");
+			if (ImGui::BeginMenu("Save states", free && latest.loaded))
+			{
+				const bool ready = frontend_can_save_state(latest);
+				if (!ready) ImGui::TextUnformatted("Disconnect the link to use save states.");
+				if (ImGui::MenuItem("Save state", nullptr, false, ready))
+					send(frontend_action::save_state, std::to_string(state_slot));
+				if (ImGui::MenuItem("Load state", nullptr, false, ready))
+					send(frontend_action::load_state, std::to_string(state_slot));
+				ImGui::Separator();
+				for (unsigned slot = 1; slot <= 9; ++slot)
+				{
+					const auto label = "Slot " + std::to_string(slot);
+					if (ImGui::MenuItem(label.c_str(), nullptr, slot == state_slot)) state_slot = slot;
+				}
+				ImGui::EndMenu();
+			}
 			if (ImGui::MenuItem("Reset / power cycle", "F8", false, replace_rom && latest.loaded))
 				send(frontend_action::reset);
 			ImGui::Separator();
@@ -520,7 +541,7 @@ namespace
 			{
 				read_window_size();
 				core_frontend_input_release();
-				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed, rtc_while_paused);
+				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed, rtc_while_paused, rtc_state_restore);
 				latest.preferences_open = false;
 				session.set_preferences_open(true);
 			}
@@ -560,15 +581,17 @@ namespace
 		const bool was_open = settings_ui.active();
 		settings_ui.draw(input_editable(), window_chrome(), apply_settings);
 		if (was_open && !settings_ui.active()) session.set_preferences_open(false);
-		if (!ui_error.empty() && !settings_ui.active()) ImGui::OpenPopup("GoodBoy message");
+		if ((!ui_error.empty() || !ui_file_errors.empty()) && !settings_ui.active()) ImGui::OpenPopup("GoodBoy message");
 		if (ImGui::BeginPopupModal("GoodBoy message", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 		{
 			ImGui::PushTextWrapPos(420);
-			ImGui::TextUnformatted(ui_error.c_str());
+			if (!ui_error.empty()) ImGui::TextUnformatted(ui_error.c_str());
+			if (!ui_file_errors.empty()) ImGui::TextUnformatted(ui_file_errors.c_str());
 			ImGui::PopTextWrapPos();
-			if (ui_error.empty() || ImGui::Button("OK", ImVec2(90,0)))
+			if ((ui_error.empty() && ui_file_errors.empty()) || ImGui::Button("OK", ImVec2(90,0)))
 			{
 				ui_error.clear();
+				ui_file_errors.clear();
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::EndPopup();
@@ -579,7 +602,7 @@ namespace
 	bool keep_chrome_visible()
 	{
 		return !latest.loaded || latest.paused || latest.busy ||
-			dialog_open || settings_ui.active() || request_endpoint || !ui_error.empty() ||
+			dialog_open || settings_ui.active() || request_endpoint || !ui_error.empty() || !ui_file_errors.empty() ||
 			ImGui::IsPopupOpen("BGB link");
 	}
 
@@ -672,6 +695,11 @@ namespace
 				(latest.native_cgb ? " native" : " compat") : "",
 			latest.paused ? "Paused" : latest.busy ? "Working..." : "Running",
 			latest.native_cgb ? (latest.double_speed ? " (2x)" : " (1x)") : "");
+		if (!latest.notice.empty() && latest.loaded && !latest.busy)
+		{
+			const size_t used = std::strlen(state);
+			std::snprintf(state + used, sizeof(state) - used, "  |  %s", latest.notice.c_str());
+		}
 		ImGui::TextUnformatted(state);
 		char network[160];
 		if (latest.link.have_reply_latency)
@@ -746,6 +774,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		auto_hide_bars = settings.auto_hide_bars;
 		recovery_overspeed = settings.recovery_overspeed;
 		rtc_while_paused = settings.rtc_while_paused;
+		rtc_state_restore = settings.rtc_state_restore;
 		recent_roms = settings.recent;
 	}
 	// CLI takes precedence for this launch only; a preference edit can
@@ -814,6 +843,8 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		shown_worker_error = latest.error;
 	}
 	check_dialog();
+	const auto file_errors = session.take_file_errors();
+	if (!file_errors.empty()) append_file_error(ui_file_errors, file_errors);
 	read_window_size();
 	const bool updated = core_frontend_present(new_generation || redraw_lcd);
 	lcd_ready |= updated;
@@ -980,6 +1011,8 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult)
 {
 	set_cursor_hidden(false);
 	session.stop();
+	const auto file_errors = session.take_file_errors();
+	if (!file_errors.empty()) append_file_error(ui_file_errors, file_errors);
 	if (settings_ready)
 	{
 		read_window_size();
@@ -991,8 +1024,17 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult)
 			if (output_settings != saved_output) change.output = output_settings;
 			if (auto_hide_bars != saved_auto_hide_bars) change.auto_hide_bars = auto_hide_bars;
 			std::string error;
-			if (!persist(change, error)) std::fprintf(stderr, "[Config] %s\n", error.c_str());
+			if (!persist(change, error)) append_file_error(ui_file_errors, error);
 		}
+	}
+	// The worker has joined, so final SRAM/RTC errors are now available.
+	// The frame loop is over: show a native modal before destroying SDL.
+	if (!ui_file_errors.empty())
+	{
+		if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GoodBoy", ui_file_errors.c_str(),
+			gfx_render_ctx ? gfx_render_ctx->window : nullptr))
+			std::fprintf(stderr, "%s\n", ui_file_errors.c_str());
+		ui_file_errors.clear();
 	}
 	if (imgui_renderer) ImGui_ImplSDLRenderer3_Shutdown();
 	if (imgui_platform) ImGui_ImplSDL3_Shutdown();

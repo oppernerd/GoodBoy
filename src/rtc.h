@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <chrono>
+#include <string>
 
 void rtc_init();
 // Completed cartridge-domain clocks (4,194,304 Hz), supplied directly
@@ -20,5 +21,5 @@ uint8_t rtc_read(uint8_t reg);
 void rtc_write(uint8_t reg, uint8_t value);
 void rtc_latch(uint8_t value);
 // Persist next to the ROM as <rom filename>.rtc.
-bool rtc_load();
-bool rtc_save();
+bool rtc_load(std::string* errors = nullptr);
+bool rtc_save(std::string* errors = nullptr);

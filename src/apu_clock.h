@@ -35,6 +35,7 @@ namespace apu_clock_detail
 	// not that divider. JERY gates the prescaler through KYKU.
 	struct noise_clock_pipeline
 	{
+		template<class Archive> void state_fields(Archive& ar) { ar(ripple, prescaler, gary, gora, gaty, frequency_enabled, prescaler_clock, lfsr_clock, feedback); }
 		uint16_t ripple = 0;
 		uint8_t prescaler = 0;
 		bool gary = false;

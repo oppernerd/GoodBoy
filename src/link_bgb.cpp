@@ -1,3 +1,4 @@
+#include "debug_log.h"
 #include "options.h"
 #include "link_bgb.h"
 #include "serial.h"
@@ -156,6 +157,10 @@ void print_failure(const socket_failure& f)
 }
 
 int trace_level = 0;
+// Explicit BGB tracing and command-line endpoints retain lifecycle messages.
+#define bgb_info(...) do { if (trace_level || options::get("bgb-listen") || options::get("bgb-connect")) \
+	std::fprintf(stderr, __VA_ARGS__); \
+	else dbgfprintf(stderr, __VA_ARGS__); } while (false)
 clock_type::time_point session_start, last_report;
 struct trace_event
 {
@@ -1234,7 +1239,8 @@ void detach(const char* reason, bool allow_reconnect = true)
 		!connect_address.empty() && connect_port != 0;
 	if (link_bgb_connected)
 	{
-		std::fprintf(stderr, "[BGB link] %s\n", reason);
+		if (std::strcmp(reason, "closed") == 0) bgb_info("[BGB link] %s\n", reason);
+		else std::fprintf(stderr, "[BGB link] %s\n", reason);
 		print_failure(stream.failure);
 		if (stream.used)
 		{
@@ -1260,7 +1266,7 @@ void detach(const char* reason, bool allow_reconnect = true)
 	if (keep_listener)
 	{
 		stream.close_peer();
-		std::fprintf(stderr, "[BGB link] waiting for next client\n");
+		bgb_info("[BGB link] waiting for next client\n");
 	}
 	else stream.close();
 	stream.failure = {};
@@ -1270,7 +1276,7 @@ void detach(const char* reason, bool allow_reconnect = true)
 	if (reconnecting)
 	{
 		retry_at = clock_type::now() + reconnect_interval;
-		std::fprintf(stderr, "[BGB link] reconnect scheduled in 1000 ms\n");
+		bgb_info("[BGB link] reconnect scheduled in 1000 ms\n");
 	}
 	else
 	{
@@ -1568,7 +1574,7 @@ void handle(const packet& p)
 		// This is an intention, not a serial event or a disconnect ACK.
 		// Honor the TCP close when it arrives; never reconnect afterward.
 		peer_wants_disconnect = true;
-		std::fprintf(stderr, "[BGB link] peer requested no reconnect (command 109)\n");
+		bgb_info("[BGB link] peer requested no reconnect (command 109)\n");
 		break;
 	default:
 		// Includes optional joypad / unknown command.
@@ -1742,7 +1748,7 @@ void activate_link()
 	link_bgb_connected = true;
 	delivery.immediate(clock_type::now(), clocks / 2);
 	if (local_running) attach_serial();
-	std::fprintf(stderr, "[BGB link] connected\n");
+	bgb_info("[BGB link] connected\n");
 	// The ROM may have started while a fragmented handshake was in
 	// progress. Finish the original packet before announcing the change.
 	if (handshake_status != local_status_flags()) announce_local_status();
@@ -1838,7 +1844,7 @@ bool start_handshake()
 	}
 	handshake_deadline = clock_type::now() + milliseconds(handshake_timeout_ms);
 	handshake = handshake_phase::send_version;
-	std::fprintf(stderr, "[BGB link] TCP established; handshaking\n");
+	bgb_info("[BGB link] TCP established; handshaking\n");
 	return true;
 }
 
@@ -1905,7 +1911,7 @@ bool start_connect_attempt()
 		connect_failed("could not start endpoint");
 		return false;
 	}
-	std::fprintf(stderr, "[BGB link] %s to %s:%u (connect/handshake %u ms each)\n",
+	bgb_info("[BGB link] %s to %s:%u (connect/handshake %u ms each)\n",
 		reconnecting ? "reconnecting" : "connecting", connect_address.c_str(),
 		unsigned(connect_port), handshake_timeout_ms);
 	if (r == 1) return start_handshake();
@@ -1943,7 +1949,7 @@ bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout)
 		return false;
 	}
 	handshake_timeout_ms = timeout;
-	std::fprintf(stderr, "[BGB link] listening on %s:%u (no accept timeout; handshake %u ms)\n",
+	bgb_info("[BGB link] listening on %s:%u (no accept timeout; handshake %u ms)\n",
 		ip, unsigned(port), handshake_timeout_ms);
 	return true;
 }
@@ -2075,7 +2081,7 @@ void link_bgb_poll()
 			detach("accept failed", false);
 			return;
 		}
-		std::fprintf(stderr, "[BGB link] client accepted\n");
+		bgb_info("[BGB link] client accepted\n");
 		if (!start_handshake()) return;
 	}
 
