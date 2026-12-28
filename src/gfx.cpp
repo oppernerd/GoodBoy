@@ -1,8 +1,10 @@
 #include "host_console.h"
 #include "gfx.h"
+#include "host_window_icon_data.h"
 #include "presentation.h"
 #include "apu.h"
 #include <cstring>
+#include <initializer_list>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -38,6 +40,46 @@ static SDL_PixelFormat gfx_opaque_texture_format(SDL_Renderer* renderer, SDL_Win
 	return first == SDL_PIXELFORMAT_UNKNOWN ? SDL_PIXELFORMAT_RGBA8888 : first;
 }
 
+// Use the original artwork for every SDL window, independently of platform
+// packaging. RGBA32 specifies byte order in memory, even on big-endian hosts.
+static SDL_Surface* gfx_icon_surface(int size)
+{
+	auto* surface = SDL_CreateSurface(size, size, SDL_PIXELFORMAT_RGBA32);
+	if (!surface) return nullptr;
+
+	const int source_size = size == 16 ? 16 : 32;
+	const char* pixels = size == 16 ? host_window_icon_data::pixels16 : host_window_icon_data::pixels32;
+	for (int y = 0; y < size; ++y)
+	{
+		auto* row = static_cast<unsigned char*>(surface->pixels) + y * surface->pitch;
+		for (int x = 0; x < size; ++x)
+		{
+			const char p = pixels[(y * source_size / size) * source_size + x * source_size / size];
+			const unsigned index = p <= '9' ? p - '0' : p - 'A' + 10;
+			std::memcpy(row + x * 4, host_window_icon_data::palette[index], 4);
+		}
+	}
+	return surface;
+}
+
+static void gfx_set_window_icon(SDL_Window* window)
+{
+	auto* icon = gfx_icon_surface(32);
+	if (!icon) return;
+	// Provide crisp alternate images for small captions and high-DPI displays.
+	for (int size : {16, 64, 128})
+	{
+		if (auto* alternative = gfx_icon_surface(size))
+		{
+			SDL_AddSurfaceAlternateImage(icon, alternative);
+			SDL_DestroySurface(alternative);
+		}
+	}
+	// A window icon is cosmetic; failure must not prevent emulation.
+	SDL_SetWindowIcon(window, icon);
+	SDL_DestroySurface(icon);
+}
+
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle)
 {
 	return gfx_init(width, height, windowTitle, width, height, false);
@@ -61,6 +103,8 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 		gfx_destroy(ctx);
 		return NULL;
 	}
+
+	gfx_set_window_icon(ctx->window);
 
 	// Alpha-blended debug textures keep their original RGBA8888 packing.
 	const SDL_PixelFormat format = opaque ?

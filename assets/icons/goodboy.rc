@@ -1,0 +1,5 @@
+#include "host_icon_ids.h"
+
+GOODBOY_ICON_APPLICATION ICON "goodboy.ico"
+GOODBOY_ICON_GB_ROM      ICON "gb-rom.ico"
+GOODBOY_ICON_GBC_ROM     ICON "gbc-rom.ico"

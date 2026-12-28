@@ -86,11 +86,21 @@ target_compile_definitions(GoodBoy PRIVATE $<$<CONFIG:Debug>:DEBUG>)
 set_target_properties(GoodBoy PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(GoodBoy PRIVATE SDL3::SDL3 Threads::Threads goodboy_imgui)
 if(WIN32)
+	# Embed the desktop/application and both ROM association icon groups.
+	# Explicit resource include paths also work in out-of-source builds.
+	enable_language(RC)
+	set(goodboy_icon_dir "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons")
+	target_sources(GoodBoy PRIVATE "${goodboy_icon_dir}/goodboy.rc")
+	target_include_directories(GoodBoy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${goodboy_icon_dir}")
+	set_property(SOURCE "${goodboy_icon_dir}/goodboy.rc" PROPERTY OBJECT_DEPENDS
+		"${goodboy_icon_dir}/goodboy.ico;${goodboy_icon_dir}/gb-rom.ico;${goodboy_icon_dir}/gbc-rom.ico")
+	source_group("Resource Files" FILES "${goodboy_icon_dir}/goodboy.rc")
+
 	# Debug keeps its development console. Other configurations start as
 	# GUI applications (no console flash when launched from Explorer).
 	set_target_properties(GoodBoy PROPERTIES WIN32_EXECUTABLE "$<NOT:$<CONFIG:Debug>>")
 	target_compile_definitions(GoodBoy PRIVATE $<$<NOT:$<CONFIG:Debug>>:GOODBOY_GUI_SUBSYSTEM>)
-	target_link_libraries(GoodBoy PRIVATE ws2_32 user32)
+	target_link_libraries(GoodBoy PRIVATE ws2_32 user32 advapi32 shell32)
 	target_compile_definitions(GoodBoy PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 

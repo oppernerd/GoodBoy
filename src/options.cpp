@@ -21,7 +21,7 @@ namespace
 		const char* description;
 	};
 	constexpr definition definitions[] = {
-		{"rom", "PATH", kind::text, 0, 0, "Open a ROM directly; otherwise show a file picker."},
+		{"rom", "PATH", kind::text, 0, 0, "Open a ROM directly (alternatively supply a positional ROM path)."},
 		{"allow-invalid-header", nullptr, kind::flag, 0, 0, "Allow diagnostic ROMs with invalid headers; save files are still rejected."},
 		{"model", "auto|dmg|dmg-0|dmg-a|dmg-b|dmg-c|cgb|cgb-0|cgb-a|cgb-b|cgb-c|cgb-d|cgb-e", kind::model, 0, 0, "Select physical revision (auto from ROM header; dmg = DMG-B; cgb = CGB-C)."},
 		{"compat", "auto|force|dmg", kind::compatibility, 0, 0, "CGB compatibility override: force retains CGB boot A; dmg sets A=01 (default auto)."},
@@ -94,20 +94,36 @@ bool parse(int argc, const char* const* argv, std::string& error)
 {
 	error.clear();
 	std::unordered_map<std::string, std::string> next;
+	bool positional_only = false;
 	for (int i = 1; i < argc; ++i)
 	{
 		const std::string arg = argv[i];
-		if (arg.empty() || arg[0] != '-')
+		if (!positional_only && arg == "--")
 		{
-			error = "Unexpected argument: " + arg + " (use -rom PATH)";
-			return false;
+			positional_only = true;
+			continue;
+		}
+		if (positional_only || arg.empty() || arg[0] != '-')
+		{
+			if (arg.empty()) { error = "Empty ROM path"; return false; }
+			if (next.count("rom"))
+			{
+				error = "Specify only one ROM path (positional or -rom PATH)";
+				return false;
+			}
+			next.emplace("rom", arg);
+			continue;
 		}
 		const auto name = arg.substr(arg.size() > 1 && arg[1] == '-' ? 2 : 1);
 		const definition* def = nullptr;
 		for (const auto& candidate : definitions)
 			if (name == candidate.name) { def = &candidate; break; }
 		if (!def) { error = "Unknown option: " + arg; return false; }
-		if (next.count(name)) { error = "Duplicate option: " + arg; return false; }
+		if (next.count(name))
+		{
+			error = name == "rom" ? "Specify only one ROM path (positional or -rom PATH)" : "Duplicate option: " + arg;
+			return false;
+		}
 		if (def->type == kind::flag) { next.emplace(name, "1"); continue; }
 		if (i + 1 >= argc || !argv[i+1] || !*argv[i+1])
 		{
@@ -191,9 +207,11 @@ void print_help(bool request_console)
 {
 	if (request_console) host_console::request_output(true, false);
 	if (!host_console::stdout_available()) return;
-	std::puts("Usage: GoodBoy [options]");
+	std::puts("Usage: GoodBoy [options] [ROM]");
 	for (const auto& def : definitions)
 		std::printf("  -%-27s %-8s %s\n", def.name, def.value ? def.value : "", def.description);
 	std::puts("Both single and double hyphen option names are accepted.");
+	std::puts("Supply one ROM path, either as a positional argument or with -rom PATH.");
+	std::puts("Use -- before a positional filename starting with a hyphen.");
 }
 }

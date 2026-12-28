@@ -2,6 +2,7 @@
 
 #include <imgui.h>
 #include "frontend_preferences.h"
+#include "host_file_associations.h"
 #include <cmath>
 #include <cstdio>
 
@@ -17,6 +18,9 @@ class frontend_settings_ui
 	std::optional<binding_capture> capture;
 	bool request = false, opened = false;
 	std::string error;
+#ifdef _WIN32
+	std::string association_message;
+#endif
 	window_settings draft_window;
 	input_settings draft_input;
 	host_hotkeys::settings draft_hotkeys;
@@ -187,6 +191,9 @@ public:
 		set_recovery_draft(recovery_overspeed);
 		capture.reset();
 		error.clear();
+#ifdef _WIN32
+		association_message.clear();
+#endif
 		request = opened = true;
 	}
 
@@ -368,6 +375,24 @@ public:
 					}
 					ImGui::EndTabItem();
 				}
+#ifdef _WIN32
+				if (ImGui::BeginTabItem("File associations"))
+				{
+					ImGui::TextWrapped("Register GoodBoy as a handler for .gb and .gbc files for the current Windows user. No administrator rights are needed.");
+					ImGui::TextWrapped("Choose your default emulator in Windows. These actions take effect immediately, independently of Save or Cancel.");
+					ImGui::BeginDisabled(capture.has_value());
+					if (ImGui::Button("Register GoodBoy"))
+						association_message = host_file_associations::register_roms();
+					if (ImGui::Button("Open Windows default apps"))
+						association_message = host_file_associations::open_default_apps();
+					if (ImGui::Button("Remove GoodBoy registration"))
+						association_message = host_file_associations::unregister_roms();
+					ImGui::EndDisabled();
+					if (!association_message.empty())
+						ImGui::TextWrapped("%s", association_message.c_str());
+					ImGui::EndTabItem();
+				}
+#endif
 				ImGui::EndTabBar();
 			}
 		}

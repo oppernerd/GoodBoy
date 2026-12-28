@@ -71,6 +71,15 @@ namespace
 	struct queued_event { SDL_Event event; std::string text; };
 	std::mutex event_mutex;
 	std::vector<queued_event> deferred_events;
+	// SDL delivers a drop as a group. Keep only the first path and
+	// saturate the count at two so a multi-file drop is never ambiguous.
+	struct rom_drop
+	{
+		bool active = false, blocked = false;
+		unsigned files = 0;
+		std::string path;
+	};
+	rom_drop pending_drop;
 	std::mutex dialog_mutex;
 	enum class selection { pending, selected, cancelled, failed };
 	selection dialog_result = selection::pending;
@@ -150,10 +159,15 @@ namespace
 		if (fast_forward_engaged()) request_fast_forward(false);
 	}
 
+	bool can_replace_rom()
+	{
+		return !dialog_open && !latest.busy && !settings_ui.active() &&
+			(!latest.paused || latest.link.state == link_bgb_state::disconnected);
+	}
+
 	void open_rom()
 	{
-		if (dialog_open || latest.busy || settings_ui.active() ||
-			(latest.paused && latest.link.state != link_bgb_state::disconnected)) return;
+		if (!can_replace_rom()) return;
 		note_cursor_activity();
 		stop_fast_forward();
 		dialog_open = true;
@@ -601,7 +615,7 @@ namespace
 	void menu()
 	{
 		const bool free = !latest.busy && !dialog_open && !settings_ui.active();
-		const bool replace_rom = free && (!latest.paused || link_idle());
+		const bool replace_rom = can_replace_rom();
 		if (!ImGui::BeginMainMenuBar()) return;
 		if (ImGui::BeginMenu("File"))
 		{
@@ -853,6 +867,90 @@ namespace
 			ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
 	}
 
+	bool drop_blocked()
+	{
+		// Drag-and-drop is another Open ROM entry point, not a way to
+		// bypass the native picker, Preferences, or another modal dialog.
+		return latest.busy || dialog_open || settings_ui.active() || request_endpoint ||
+			!ui_error.empty() || !ui_file_errors.empty() ||
+			(ImGui::GetCurrentContext() && chrome_popup_open()) || core_quitting();
+	}
+
+	void open_dropped_rom(std::string path, unsigned files)
+	{
+		if (drop_blocked()) return;
+		if (!can_replace_rom())
+		{
+			ui_error = "Resume or disconnect the link before replacing the ROM.";
+			return;
+		}
+		if (files != 1)
+		{
+			ui_error = "Drop only one ROM file at a time.";
+			return;
+		}
+		if (path.empty())
+		{
+			ui_error = "No ROM path was supplied.";
+			return;
+		}
+		note_cursor_activity();
+		// Do not open or validate on the UI thread. The very same
+		// worker command as File -> Open ROM validates the new cartridge
+		// before closing the current one and handles battery/link state.
+		send(frontend_action::load, std::move(path));
+	}
+
+	bool handle_rom_drop(const SDL_Event& event, SDL_WindowID main_id)
+	{
+		switch (event.type)
+		{
+		case SDL_EVENT_DROP_BEGIN:
+		case SDL_EVENT_DROP_FILE:
+		case SDL_EVENT_DROP_COMPLETE:
+		case SDL_EVENT_DROP_POSITION:
+		case SDL_EVENT_DROP_TEXT:
+			break;
+		default:
+			return false;
+		}
+		// A zero window ID also represents a system file-open request.
+		// Explicit drops on either diagnostic window are ignored.
+		if (!main_id || (event.drop.windowID && event.drop.windowID != main_id)) return true;
+		switch (event.type)
+		{
+		case SDL_EVENT_DROP_BEGIN:
+			pending_drop = {};
+			pending_drop.active = true;
+			break;
+		case SDL_EVENT_DROP_FILE:
+			if (!pending_drop.active)
+			{
+				// Also accept a standalone system file-open event.
+				open_dropped_rom(event.drop.data ? event.drop.data : "", 1);
+				break;
+			}
+			pending_drop.blocked |= drop_blocked();
+			if (!pending_drop.files)
+			{
+				pending_drop.path = event.drop.data ? event.drop.data : "";
+				pending_drop.files = 1;
+			}
+			else pending_drop.files = 2;
+			break;
+		case SDL_EVENT_DROP_COMPLETE:
+		{
+			auto drop = std::move(pending_drop);
+			pending_drop = {};
+			if (drop.active && drop.files && !drop.blocked)
+				open_dropped_rom(std::move(drop.path), drop.files);
+			break;
+		}
+		default: break; // text/position events are not ROM paths
+		}
+		return true;
+	}
+
 	frontend_chrome::visibility chrome_visibility()
 	{
 		const auto* viewport = ImGui::GetMainViewport();
@@ -908,8 +1006,8 @@ namespace
 			ImGui::SetNextWindowSize(ImVec2(240, 82));
 			ImGui::Begin("##empty", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
 				ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
-			ImGui::SetCursorPosX((240-ImGui::CalcTextSize("No ROM loaded").x)*0.5f);
-			ImGui::TextUnformatted("No ROM loaded");
+			ImGui::SetCursorPosX((240-ImGui::CalcTextSize("Drop a ROM here").x)*0.5f);
+			ImGui::TextUnformatted("Drop a ROM here");
 			ImGui::SetCursorPosX(37);
 			ImGui::BeginDisabled(latest.busy || dialog_open);
 			if (ImGui::Button("Open ROM...", ImVec2(166, 30))) open_rom();
@@ -1073,6 +1171,9 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	SDL_SetHintWithPriority(SDL_HINT_MAIN_CALLBACK_RATE, "120", SDL_HINT_OVERRIDE);
 	if (core_init() != 0) return SDL_APP_FAILURE;
 	host_started = true;
+	SDL_SetEventEnabled(SDL_EVENT_DROP_BEGIN, true);
+	SDL_SetEventEnabled(SDL_EVENT_DROP_FILE, true);
+	SDL_SetEventEnabled(SDL_EVENT_DROP_COMPLETE, true);
 	config_path = core_config_file();
 	host_config::document config;
 	if (!config_path.empty() && config.load(config_path) == host_config::load_result::loaded)
@@ -1149,6 +1250,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	for (auto& item : queued)
 	{
 		if (item.event.type == SDL_EVENT_TEXT_INPUT) item.event.text.text = item.text.c_str();
+		if (item.event.type == SDL_EVENT_DROP_FILE) item.event.drop.data = item.text.c_str();
 		SDL_AppEvent(nullptr, &item.event);
 	}
 	const bool new_generation = latest.generation != presented_generation;
@@ -1216,6 +1318,14 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		queued_event copy{*event, {}};
 		if (event->type == SDL_EVENT_TEXT_INPUT && event->text.text)
 			copy.text = event->text.text;
+		else if (event->type == SDL_EVENT_DROP_FILE)
+		{
+			// SDL3 owns drop data. Copy it before the callback returns;
+			// the replayed event points into the queue's owned string.
+			if (event->drop.data) copy.text = event->drop.data;
+			copy.event.drop.data = nullptr;
+			copy.event.drop.source = nullptr;
+		}
 		std::lock_guard<std::mutex> lock(event_mutex);
 		deferred_events.push_back(std::move(copy));
 		return SDL_APP_CONTINUE;
@@ -1224,6 +1334,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	// only stops that viewer, and its keyboard/mouse events must never be
 	// sent to ImGui or the guest. Keep global events (e.g. gamepads) intact.
 	const SDL_WindowID main_id = gfx_render_ctx ? SDL_GetWindowID(gfx_render_ctx->window) : 0;
+	if (handle_rom_drop(*event, main_id)) return SDL_APP_CONTINUE;
 	if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
 	{
 		if (main_id && event->window.windowID == main_id)
