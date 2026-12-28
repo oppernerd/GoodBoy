@@ -1196,8 +1196,18 @@ initialization and before the emulation worker starts.
   between launches. The old `GOODBOY_*` environment variables are no
   longer used for application options.
 
+Windows Release builds launch without creating a console. They reuse a
+terminal or redirected output when started from one. Without a terminal,
+console-bound errors appear in a native Windows error dialog instead.
+Only explicitly requested help or tracing opens a console on demand.
+Debug builds retain the usual development console. Because Windows treats
+Release as a graphical application, interactive shells may return before
+it exits. To wait for a command-line run in Command Prompt, use
+`start "" /b /wait GoodBoy.exe -help`. In PowerShell, use
+`Start-Process .\GoodBoy.exe -ArgumentList "-help" -NoNewWindow -Wait`.
+
 Use `./GoodBoy -help` or `.\GoodBoy.exe -help` to print the built-in
-option list without opening a window. For example, replace the old
+option list without opening the emulator window. For example, replace the old
 `GOODBOY_MAX_RECOVERY_OVERSPEED=25` setting with the option
 `-max-recovery-overspeed 25`. Likewise, replace the old link environment
 settings with `-bgb-listen` or `-bgb-connect` followed by the endpoint.

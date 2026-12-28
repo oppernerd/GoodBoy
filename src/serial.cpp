@@ -1,3 +1,4 @@
+#include "host_console.h"
 #include "save_state.h"
 #include "cgb_clock.h"
 #include "stdio.h"
@@ -99,7 +100,7 @@ void serial_on_sc_write(uint8_t value)
 
 	// Preserve the existing debug convention: print the initially written
 	// byte only for an internally clocked transfer, not for each bit.
-	if (serial_transfer_active && (value & 0x01) && serial_console_output)
+	if (serial_transfer_active && (value & 0x01) && serial_console_output && host_console::stdout_available())
 		printf("%c", (char)memory[serial_sb]);
 
 	if (serial_control)

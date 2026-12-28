@@ -1,3 +1,4 @@
+#include "host_console.h"
 #include "debug_log.h"
 #include <iostream>
 #include <cstdarg>
@@ -11,7 +12,7 @@ void debug_log(const char* fmt, ...)
 {
 	va_list args;
 
-	if (log_to_console)
+	if (log_to_console && host_console::stderr_available())
 	{
 		va_start(args, fmt);
 		vfprintf(stderr, fmt, args);
@@ -25,7 +26,7 @@ void debug_log(const char* fmt, ...)
 			logfile = std::fopen("logfile.txt", "w");
 			if (!logfile)
 			{
-				printf("Failed to open logfile.txt for writing!\n");
+				errorprintf("Failed to open logfile.txt for writing!\n");
 				log_to_file = false;
 				return;
 			}

@@ -1,3 +1,4 @@
+#include "host_console.h"
 #include "gfx.h"
 #include "presentation.h"
 #include "apu.h"
@@ -49,13 +50,14 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 
 	if (!ctx)
 	{
+		errorprintf("GFX Unable to allocate renderer context.\n");
 		return NULL;
 	}
 
 	//SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
 	if (!SDL_CreateWindowAndRenderer(windowTitle, width, height, 0, &ctx->window, &ctx->renderer))
 	{
-		printf("GFX Unable to initialize Window or Renderer\n");
+		errorprintf("GFX Unable to initialize Window or Renderer: %s\n", SDL_GetError());
 		gfx_destroy(ctx);
 		return NULL;
 	}
@@ -68,14 +70,14 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 		ctx->texture = SDL_CreateTexture(ctx->renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_STREAMING, texture_width, texture_height);
 	if (!ctx->texture)
 	{
-		printf("GFX Unable to initialize Texture\n");
+		errorprintf("GFX Unable to initialize Texture: %s\n", SDL_GetError());
 		gfx_destroy(ctx);
 		return NULL;
 	}
 	SDL_SetTextureScaleMode(ctx->texture, SDL_SCALEMODE_NEAREST);
 	// Fully opaque framebuffers opt out of alpha blending.
 	if (opaque && !SDL_SetTextureBlendMode(ctx->texture, SDL_BLENDMODE_NONE))
-		printf("GFX Unable to disable texture blending: %s\n", SDL_GetError());
+		errorprintf("GFX Unable to disable texture blending: %s\n", SDL_GetError());
 	//SDL_SetRenderVSync(ctx->renderer, 1);
 
 	return ctx;

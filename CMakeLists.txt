@@ -86,7 +86,11 @@ target_compile_definitions(GoodBoy PRIVATE $<$<CONFIG:Debug>:DEBUG>)
 set_target_properties(GoodBoy PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(GoodBoy PRIVATE SDL3::SDL3 Threads::Threads goodboy_imgui)
 if(WIN32)
-	target_link_libraries(GoodBoy PRIVATE ws2_32)
+	# Debug keeps its development console. Other configurations start as
+	# GUI applications (no console flash when launched from Explorer).
+	set_target_properties(GoodBoy PROPERTIES WIN32_EXECUTABLE "$<NOT:$<CONFIG:Debug>>")
+	target_compile_definitions(GoodBoy PRIVATE $<$<NOT:$<CONFIG:Debug>>:GOODBOY_GUI_SUBSYSTEM>)
+	target_link_libraries(GoodBoy PRIVATE ws2_32 user32)
 	target_compile_definitions(GoodBoy PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 

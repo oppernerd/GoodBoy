@@ -1,3 +1,4 @@
+#include "host_console.h"
 #include "host_file_error.h"
 #include "debug_log.h"
 #include "frontend_session.h"
@@ -24,7 +25,7 @@ bool frontend_session::start(std::optional<prepared_cartridge> initial)
 	}
 	catch (const std::system_error& error)
 	{
-		std::fprintf(stderr, "Could not start emulation worker: %s\n", error.what());
+		errorprintf("Could not start emulation worker: %s\n", error.what());
 		return false;
 	}
 }
@@ -327,7 +328,10 @@ void frontend_session::execute(frontend_command command)
 		else if (!(command.action == frontend_action::listen
 			? link_bgb_listen(endpoint.address.c_str(), endpoint.port)
 			: link_bgb_connect(endpoint.address.c_str(), endpoint.port)))
-			guest_.error = "Could not start link. See console for details.";
+		{
+			if (host_console::stderr_available())
+				guest_.error = "Could not start link. See console for details.";
+		}
 		break;
 	}
 	case frontend_action::disconnect:
@@ -349,7 +353,10 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 	{
 		startup_link_ = false;
 		if (!link_bgb_open_from_options())
-			guest_.error = "Could not start link. See console for details.";
+		{
+			if (host_console::stderr_available())
+				guest_.error = "Could not start link. See console for details.";
+		}
 	}
 	sync_pause();
 	publish();

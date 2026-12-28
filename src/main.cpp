@@ -1,4 +1,5 @@
 #define SDL_MAIN_USE_CALLBACKS 1
+#include "host_console.h"
 #include "host_file_error.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "emulator_core.h"
+#include "timing_debug.h"
 #include "frontend_session.h"
 #include "frontend_chrome.h"
 #include "frontend_settings_ui.h"
@@ -490,14 +492,18 @@ namespace
 			if (ImGui::MenuItem("PPU diagnostics", nullptr, core_ppu_debug_visible()))
 			{
 				if (!core_set_ppu_debug_visible(!core_ppu_debug_visible()))
-					ui_error = "Could not open PPU diagnostics.";
+				{
+					if (host_console::stderr_available()) ui_error = "Could not open PPU diagnostics.";
+				}
 				else
 					session.notify_host_change();
 			}
 			if (ImGui::MenuItem("APU diagnostics", nullptr, core_apu_debug_visible()))
 			{
 				if (!core_set_apu_debug_visible(!core_apu_debug_visible()))
-					ui_error = "Could not open APU diagnostics.";
+				{
+					if (host_console::stderr_available()) ui_error = "Could not open APU diagnostics.";
+				}
 				else
 					session.notify_host_change();
 			}
@@ -740,11 +746,12 @@ namespace
 
 SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 {
+	host_console::initialize();
 	std::string error;
 	if (!options::parse(argc, argv, error))
 	{
-		std::fprintf(stderr, "%s\n", error.c_str());
-		options::print_help();
+		errorprintf("%s\n", error.c_str());
+		options::print_help(false);
 		return SDL_APP_FAILURE;
 	}
 	if (options::help_requested())
@@ -752,6 +759,11 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		options::print_help();
 		return SDL_APP_SUCCESS;
 	}
+	// Trace configurations explicitly request console output, but an
+	// ordinary ROM launch or serial byte must never allocate a console.
+#if CORE_PPU_PIXEL_TRACE || CORE_TIMING_DEBUG || (defined(CORE_AUDIO_QUEUE_LOG) && CORE_AUDIO_QUEUE_LOG)
+	host_console::request_output(true, false);
+#endif
 	if (const char* model = options::get("model")) parse_hardware_request(model, selected_model);
 	if (const char* compat = options::get("compat")) parse_compatibility_request(compat, selected_compat);
 	std::optional<prepared_cartridge> initial;
@@ -795,10 +807,10 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	const auto restored_window = window_settings;
 	window_settings.fullscreen = false;
 	if (!resize_window(restored_window))
-		std::fprintf(stderr, "[Config] Could not restore window size or mode: %s\n", SDL_GetError());
+		errorprintf("[Config] Could not restore window size or mode: %s\n", SDL_GetError());
 	if (!init_imgui())
 	{
-		std::fprintf(stderr, "Could not initialize Dear ImGui: %s\n", SDL_GetError());
+		errorprintf("Could not initialize Dear ImGui: %s\n", SDL_GetError());
 		return SDL_APP_FAILURE;
 	}
 	if (!session.start(std::move(initial))) return SDL_APP_FAILURE;
@@ -809,6 +821,18 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 SDL_AppResult SDLCALL SDL_AppIterate(void*)
 {
 	if (core_quitting()) return SDL_APP_SUCCESS;
+	// Worker failures that have no terminal are native Windows dialogs.
+	// Do not block the worker with a message box or allocate a console.
+	const auto console_errors = host_console::take_errors();
+	if (!console_errors.empty())
+	{
+		set_cursor_hidden(false);
+		if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GoodBoy", console_errors.c_str(),
+			gfx_render_ctx ? gfx_render_ctx->window : nullptr))
+			host_console::show_error_dialog(console_errors.c_str());
+		cursor_activity = true;
+		if (core_quitting()) return SDL_APP_SUCCESS;
+	}
 	latest = session.status();
 	std::vector<queued_event> queued;
 	{
@@ -1007,7 +1031,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	return SDL_APP_CONTINUE;
 }
 
-void SDLCALL SDL_AppQuit(void*, SDL_AppResult)
+void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 {
 	set_cursor_hidden(false);
 	session.stop();
@@ -1027,17 +1051,20 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult)
 			if (!persist(change, error)) append_file_error(ui_file_errors, error);
 		}
 	}
+	const auto console_errors = host_console::take_errors();
+	if (!console_errors.empty()) append_file_error(ui_file_errors, console_errors);
 	// The worker has joined, so final SRAM/RTC errors are now available.
 	// The frame loop is over: show a native modal before destroying SDL.
 	if (!ui_file_errors.empty())
 	{
 		if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GoodBoy", ui_file_errors.c_str(),
 			gfx_render_ctx ? gfx_render_ctx->window : nullptr))
-			std::fprintf(stderr, "%s\n", ui_file_errors.c_str());
+			host_console::show_error_dialog(ui_file_errors.c_str());
 		ui_file_errors.clear();
 	}
 	if (imgui_renderer) ImGui_ImplSDLRenderer3_Shutdown();
 	if (imgui_platform) ImGui_ImplSDL3_Shutdown();
 	if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
 	if (host_started) core_release_host();
+	host_console::finish(result == SDL_APP_FAILURE, options::help_requested());
 }

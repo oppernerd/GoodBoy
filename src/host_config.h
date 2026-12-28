@@ -1,5 +1,6 @@
 #pragma once
 
+#include "host_console.h"
 #include <SDL3/SDL.h>
 #include <cstdio>
 #include <sstream>
@@ -63,14 +64,14 @@ namespace host_config
 			return load_result::missing;
 		if (info.type != SDL_PATHTYPE_FILE)
 		{
-			std::fprintf(stderr, "[Config] %s is not a regular file.\n", path.c_str());
+			errorprintf("[Config] %s is not a regular file.\n", path.c_str());
 			return load_result::error;
 		}
 		size_t size = 0;
 		void* file = SDL_LoadFile(path.c_str(), &size);
 		if (!file)
 		{
-			std::fprintf(stderr, "[Config] Cannot read %s: %s\n", path.c_str(), SDL_GetError());
+			errorprintf("[Config] Cannot read %s: %s\n", path.c_str(), SDL_GetError());
 			return load_result::error;
 		}
 		text.assign(static_cast<const char*>(file), size);
@@ -93,7 +94,7 @@ namespace host_config
 			if (entry.empty() || entry[0] == '#' || entry[0] == ';') continue;
 			if (entry.find('\0') != std::string::npos)
 			{
-				std::fprintf(stderr, "[Config] %s:%u: unexpected NUL byte.\n", path.c_str(), number);
+				errorprintf("[Config] %s:%u: unexpected NUL byte.\n", path.c_str(), number);
 				lines.clear();
 				return load_result::error;
 			}
@@ -137,14 +138,14 @@ namespace host_config
 						entry.text.find(']', 1) != entry.text.size() - 1 ||
 						entry.text.find('[', 1) != std::string::npos)
 					{
-						std::fprintf(stderr, "[Config] %s:%u: malformed section header.\n",
+						errorprintf("[Config] %s:%u: malformed section header.\n",
 							path.c_str(), entry.number);
 						return load_result::error;
 					}
 					const auto name = section_name(trim(entry.text.substr(1, entry.text.size() - 2)));
 					if (name.empty())
 					{
-						std::fprintf(stderr, "[Config] %s:%u: empty section name.\n",
+						errorprintf("[Config] %s:%u: empty section name.\n",
 							path.c_str(), entry.number);
 						return load_result::error;
 					}
@@ -154,7 +155,7 @@ namespace host_config
 					current->push_back(std::move(entry));
 				else
 				{
-					std::fprintf(stderr, "[Config] %s:%u: expected a section header.\n",
+					errorprintf("[Config] %s:%u: expected a section header.\n",
 						path.c_str(), entry.number);
 					return load_result::error;
 				}

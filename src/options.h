@@ -10,7 +10,7 @@ namespace options
 	bool parse(int argc, const char* const* argv, std::string& error);
 	const char* get(const char* name);
 	bool help_requested();
-	void print_help();
+	void print_help(bool request_console = true);
 
 	struct endpoint
 	{

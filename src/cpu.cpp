@@ -1,3 +1,4 @@
+#include "host_console.h"
 #include "save_state.h"
 #include "cart.h"
 #include "cgb_boot.h"
@@ -320,6 +321,7 @@ void cpu_write_mcycle(const uint16_t addr, const uint8_t value)
 
 void cpu_start_debug()
 {
+	host_console::request_output(false, true);
 	cpu_instruction_counter = 0;
 	cpu_debug_instructions = true;
 }
@@ -833,6 +835,8 @@ bool cpu_execute()
 		const gb_cpu_instruction& instruction = instructions[cpu_current_op_code];
 		const uint8_t pchi = ((cpu_registers.pc - 1) & 0xFF00) >> 8;
 		const uint8_t pclo = ((cpu_registers.pc - 1) & 0xFF);
+		if (!host_console::stderr_available())
+			errorprintf("Unknown instruction %.2X at: %.2X%.2X (%s), count %i\n", cpu_current_op_code, pchi, pclo, instruction.disassembly, cpu_instruction_counter);
 		debug_log("Unknown instruction %.2X at: %.2X%.2X (%s), count %i\n", cpu_current_op_code, pchi, pclo, instruction.disassembly, cpu_instruction_counter);
 		cpu_crashed = true;
 		return false;

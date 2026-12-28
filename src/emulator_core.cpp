@@ -1,3 +1,4 @@
+#include "host_console.h"
 #include "debug_log.h"
 #include "save_state.h"
 #include <fstream>
@@ -196,7 +197,7 @@ static std::string core_binding_directory()
 	directory += "goodboy";
 	if (!SDL_CreateDirectory(directory.c_str()))
 	{
-		std::fprintf(stderr, "[Input] Cannot create configuration directory %s: %s; using default bindings.\n",
+		errorprintf("[Input] Cannot create configuration directory %s: %s; using default bindings.\n",
 			directory.c_str(), SDL_GetError());
 		return {};
 	}
@@ -215,19 +216,19 @@ static void core_load_gamepad_mapping_file(const std::string& path, bool optiona
 	if (!SDL_GetPathInfo(path.c_str(), &info))
 	{
 		if (!optional)
-			std::fprintf(stderr, "[Input] Cannot find SDL mapping database %s: %s\n",
+			errorprintf("[Input] Cannot find SDL mapping database %s: %s\n",
 				path.c_str(), SDL_GetError());
 		return;
 	}
 	if (info.type != SDL_PATHTYPE_FILE)
 	{
-		std::fprintf(stderr, "[Input] %s is not a regular file; keeping SDL gamepad mappings.\n", path.c_str());
+		errorprintf("[Input] %s is not a regular file; keeping SDL gamepad mappings.\n", path.c_str());
 		return;
 	}
 	SDL_IOStream* file = SDL_IOFromFile(path.c_str(), "rb");
 	if (!file)
 	{
-		std::fprintf(stderr, "[Input] Cannot open %s: %s\n", path.c_str(), SDL_GetError());
+		errorprintf("[Input] Cannot open %s: %s\n", path.c_str(), SDL_GetError());
 		return;
 	}
 	// A UTF-8 BOM would otherwise become part of the first GUID on some
@@ -239,7 +240,7 @@ static void core_load_gamepad_mapping_file(const std::string& path, bool optiona
 	if (SDL_GetIOStatus(file) == SDL_IO_STATUS_ERROR ||
 		(!bom && SDL_SeekIO(file, 0, SDL_IO_SEEK_SET) < 0))
 	{
-		std::fprintf(stderr, "[Input] Cannot read %s: %s\n", path.c_str(), SDL_GetError());
+		errorprintf("[Input] Cannot read %s: %s\n", path.c_str(), SDL_GetError());
 		SDL_CloseIO(file);
 		return;
 	}
@@ -247,7 +248,7 @@ static void core_load_gamepad_mapping_file(const std::string& path, bool optiona
 	// connected joystick generates the existing GAMEPAD_ADDED event.
 	const int added = SDL_AddGamepadMappingsFromIO(file, true);
 	if (added < 0)
-		std::fprintf(stderr, "[Input] Cannot load SDL gamepad mappings from %s: %s\n",
+		errorprintf("[Input] Cannot load SDL gamepad mappings from %s: %s\n",
 			path.c_str(), SDL_GetError());
 	else
 		dbgprintf("[Input] Loaded %s (%d new SDL gamepad mapping%s).\n",
@@ -277,7 +278,7 @@ static void core_load_config_mappings(const std::string& directory,
 		{
 			if (!host_config::assignment(entry.text, key, value) || value.empty())
 			{
-				std::fprintf(stderr, "[Input] %s:%u: expected File = path or an SDL mapping.\n",
+				errorprintf("[Input] %s:%u: expected File = path or an SDL mapping.\n",
 					path.c_str(), entry.number);
 				continue;
 			}
@@ -290,7 +291,7 @@ static void core_load_config_mappings(const std::string& directory,
 			}
 			if (SDL_strcasecmp(key.c_str(), "Mapping"))
 			{
-				std::fprintf(stderr, "[Input] %s:%u: unknown gamecontrollerdb setting.\n",
+				errorprintf("[Input] %s:%u: unknown gamecontrollerdb setting.\n",
 					path.c_str(), entry.number);
 				continue;
 			}
@@ -302,7 +303,7 @@ static void core_load_config_mappings(const std::string& directory,
 		// Leave validation of GUIDs, controls and platform selectors to SDL.
 		if (value.find(',') == std::string::npos)
 		{
-			std::fprintf(stderr, "[Input] %s:%u: expected an SDL mapping record.\n",
+			errorprintf("[Input] %s:%u: expected an SDL mapping record.\n",
 				path.c_str(), entry.number);
 			continue;
 		}
@@ -313,13 +314,13 @@ static void core_load_config_mappings(const std::string& directory,
 	SDL_IOStream* file = SDL_IOFromConstMem(mappings.data(), mappings.size());
 	if (!file)
 	{
-		std::fprintf(stderr, "[Input] Cannot open inline SDL mappings from %s: %s\n",
+		errorprintf("[Input] Cannot open inline SDL mappings from %s: %s\n",
 			path.c_str(), SDL_GetError());
 		return;
 	}
 	const int added = SDL_AddGamepadMappingsFromIO(file, true);
 	if (added < 0)
-		std::fprintf(stderr, "[Input] Cannot load inline SDL mappings from %s: %s\n",
+		errorprintf("[Input] Cannot load inline SDL mappings from %s: %s\n",
 			path.c_str(), SDL_GetError());
 	else
 		dbgprintf("[Input] Loaded %s [gamecontrollerdb] (%d new SDL gamepad mapping%s).\n",
@@ -342,7 +343,7 @@ static bool core_apply_bindings(const std::string& path, const char* kind,
 	unsigned motion_seen = 0;
 	auto invalid = [&](const char* reason) {
 		if (validation_error) *validation_error = std::string(kind) + ": " + reason;
-		else std::fprintf(stderr, "[Input] %s:%u: %s; using default %s.\n",
+		else errorprintf("[Input] %s:%u: %s; using default %s.\n",
 			path.c_str(), line_number, reason, kind);
 		return false;
 	};
@@ -740,7 +741,10 @@ void core_sleep_until(host_frame_pacer::clock::time_point targetTime);
 int core_init()
 {
 	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
+	{
+		errorprintf("Could not initialize SDL: %s\n", SDL_GetError());
 		return -1;
+	}
 
 	const std::string binding_dir = core_binding_directory();
 	core_config_path = binding_dir.empty() ? std::string{} : binding_dir + host_config::filename;
@@ -766,7 +770,7 @@ int core_init()
 	// A malformed unified file is not an invitation to load stale settings.
 	core_gamepads_available = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
 	if (!core_gamepads_available)
-		std::fprintf(stderr, "[Input] Gamepad initialization failed; keyboard remains available.\n");
+		errorprintf("[Input] Gamepad initialization failed; keyboard remains available.\n");
 	else if (status == host_config::load_result::loaded)
 	{
 		if (const auto* mappings = config.find("gamecontrollerdb"))
@@ -1703,7 +1707,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 		// Viewer allocation is a presentation concern after the guest commit.
 		// A capture failure must not report that the state itself was rejected.
 		try { ppu_state_refresh_debug(); apu_state_refresh_debug(); }
-		catch (const std::exception& e) { std::fprintf(stderr, "Could not refresh state diagnostics: %s\n", e.what()); }
+		catch (const std::exception& e) { errorprintf("Could not refresh state diagnostics: %s\n", e.what()); }
 		return true;
 	}
 	catch (const std::exception& e)

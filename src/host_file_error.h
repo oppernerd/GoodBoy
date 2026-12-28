@@ -1,4 +1,5 @@
 #pragma once
+#include "host_console.h"
 #include <cstdio>
 #include <string>
 
@@ -13,5 +14,5 @@ inline void append_file_error(std::string& errors, const std::string& message)
 inline void report_file_error(std::string* errors, const std::string& message)
 {
 	if (errors) append_file_error(*errors, message);
-	else std::fprintf(stderr, "%s\n", message.c_str());
+	else errorprintf("%s\n", message.c_str());
 }

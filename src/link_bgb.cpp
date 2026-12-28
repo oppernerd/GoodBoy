@@ -1,3 +1,4 @@
+#include "host_console.h"
 #include "debug_log.h"
 #include "options.h"
 #include "link_bgb.h"
@@ -93,7 +94,7 @@ void configure_wire_timestamp_offset()
 	const auto value = read_option("bgb-wire-offset-512");
 	wire_timestamp_offset = value == "1" ? wire_offset_512 : 0;
 	if (!value.empty() && value != "0" && value != "1")
-		std::fprintf(stderr, "[BGB link] invalid bgb-wire-offset-512 (use 0 or 1); using 0\n");
+		errorprintf("[BGB link] invalid bgb-wire-offset-512 (use 0 or 1); using 0\n");
 }
 
 unsigned read_ms_option(const char* name, unsigned fallback, unsigned minimum, unsigned maximum)
@@ -108,7 +109,7 @@ unsigned read_ms_option(const char* name, unsigned fallback, unsigned minimum, u
 		if (!*end && parsed >= minimum && parsed <= maximum)
 			return static_cast<unsigned>(parsed);
 	}
-	std::fprintf(stderr, "[BGB link] invalid %s (allowed %u..%u ms); using default\n",
+	errorprintf("[BGB link] invalid %s (allowed %u..%u ms); using default\n",
 		name, minimum, maximum);
 	return fallback;
 }
@@ -136,10 +137,10 @@ struct socket_failure
 	int code = 0;
 };
 
-void print_failure(const socket_failure& f)
+void print_failure(const socket_failure& f, bool report_error = true)
 {
 	if (!f.operation) return;
-	std::fprintf(stderr, "[BGB link] transport: %s: %s", f.operation, f.detail);
+	std::string text = std::string("[BGB link] transport: ") + f.operation + ": " + f.detail;
 	if (f.code)
 	{
 #ifdef _WIN32
@@ -148,12 +149,13 @@ void print_failure(const socket_failure& f)
 			nullptr, static_cast<DWORD>(f.code), 0, message, static_cast<DWORD>(sizeof(message)), nullptr);
 		while (n && (message[n - 1] == '\r' || message[n - 1] == '\n'))
 			message[--n] = 0;
-		std::fprintf(stderr, " (Winsock %d: %s)", f.code, n ? message : "unknown error");
+		text += " (Winsock " + std::to_string(f.code) + ": " + (n ? message : "unknown error") + ")";
 #else
-		std::fprintf(stderr, " (errno %d: %s)", f.code, std::strerror(f.code));
+		text += " (errno " + std::to_string(f.code) + ": " + std::strerror(f.code) + ")";
 #endif
 	}
-	std::fputc('\n', stderr);
+	if (report_error) errorprintf("%s\n", text.c_str());
+	else if (host_console::stderr_available()) std::fprintf(stderr, "%s\n", text.c_str());
 }
 
 int trace_level = 0;
@@ -249,6 +251,7 @@ void begin_diagnostics()
 {
 	auto value = read_option("bgb-trace");
 	trace_level = value == "3" ? 3 : value == "2" ? 2 : value == "1" ? 1 : 0;
+	if (trace_level) host_console::request_output(false, true);
 	diag = diagnostics{};
 	session_start = last_report = clock_type::now();
 	configure_latency();
@@ -1239,9 +1242,12 @@ void detach(const char* reason, bool allow_reconnect = true)
 		!connect_address.empty() && connect_port != 0;
 	if (link_bgb_connected)
 	{
-		if (std::strcmp(reason, "closed") == 0) bgb_info("[BGB link] %s\n", reason);
-		else std::fprintf(stderr, "[BGB link] %s\n", reason);
-		print_failure(stream.failure);
+		const bool clean_eof = std::strcmp(reason, "connection lost") == 0 &&
+			stream.failure.detail && std::strcmp(stream.failure.detail, "peer closed cleanly (TCP EOF)") == 0;
+		const bool normal_close = std::strcmp(reason, "closed") == 0 || clean_eof;
+		if (normal_close) bgb_info("[BGB link] %s\n", reason);
+		else errorprintf("[BGB link] %s\n", reason);
+		print_failure(stream.failure, !normal_close);
 		if (stream.used)
 		{
 			std::fprintf(stderr, "[BGB link] incomplete receive: %zu/8 bytes:", stream.used);
@@ -1686,7 +1692,7 @@ bool service_reply(unsigned wait_ms)
 	}
 	if (link_bgb_connected && master_waiting && !serial_paused() && clock_type::now() >= master_deadline)
 	{
-		std::fprintf(stderr, "[BGB link] reply deadline exceeded (%u ms at serial wait boundary)\n", reply_timeout_ms);
+		errorprintf("[BGB link] reply deadline exceeded (%u ms at serial wait boundary)\n", reply_timeout_ms);
 		detach("byte reply timed out");
 	}
 	return link_bgb_connected && master_waiting;
@@ -1757,7 +1763,7 @@ void activate_link()
 void handshake_failed(const char* reason, bool retry = true)
 {
 	if (!retry) reconnecting = false;
-	std::fprintf(stderr, "[BGB link] handshake failed: %s\n", reason);
+	errorprintf("[BGB link] handshake failed: %s\n", reason);
 	print_failure(stream.failure);
 	if (stream.used)
 		std::fprintf(stderr, "[BGB link] incomplete receive: %zu/8 bytes\n", stream.used);
@@ -1850,7 +1856,7 @@ bool start_handshake()
 
 void connect_failed(const char* reason)
 {
-	std::fprintf(stderr, "[BGB link] connect failed: %s\n", reason);
+	errorprintf("[BGB link] connect failed: %s\n", reason);
 	print_failure(stream.failure);
 	dump_history();
 	detach("connect failed", reconnecting);
@@ -1897,7 +1903,7 @@ void notify_disconnect()
 		}
 		if (ready(stream.socket, true, deadline, stream.failure) != 1) break;
 	}
-	std::fprintf(stderr, "[BGB link] could not finish sending WANTDISCONNECT\n");
+	errorprintf("[BGB link] could not finish sending WANTDISCONNECT\n");
 }
 
 // Shared by the initial connect and subsequent reconnect attempts.
@@ -1943,7 +1949,7 @@ bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout)
 	begin_diagnostics();
 	if (!ip || !port || !timeout || !stream.start_listener(ip, port))
 	{
-		std::fprintf(stderr, "[BGB link] could not open listener\n");
+		errorprintf("[BGB link] could not open listener\n");
 		print_failure(stream.failure);
 		detach("listen failed", false);
 		return false;
@@ -2076,7 +2082,7 @@ void link_bgb_poll()
 		if (r == 0) return;
 		if (r < 0)
 		{
-			std::fprintf(stderr, "[BGB link] listener failed\n");
+			errorprintf("[BGB link] listener failed\n");
 			print_failure(stream.failure);
 			detach("accept failed", false);
 			return;
@@ -2132,11 +2138,15 @@ bool link_bgb_open_from_options()
 	if (!client && !server) return true;
 	if (client && server)
 	{
-		std::fprintf(stderr, "[BGB link] configure only -bgb-connect or -bgb-listen\n");
+		errorprintf("[BGB link] configure only -bgb-connect or -bgb-listen\n");
 		return false;
 	}
 	options::endpoint ep;
-	if (!options::parse_endpoint(server ? server : client, ep)) return false;
+	if (!options::parse_endpoint(server ? server : client, ep))
+	{
+		errorprintf("[BGB link] invalid endpoint.\n");
+		return false;
+	}
 	return server ? link_bgb_listen(ep.address.c_str(), ep.port)
 				  : link_bgb_connect(ep.address.c_str(), ep.port);
 }

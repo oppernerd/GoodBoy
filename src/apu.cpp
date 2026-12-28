@@ -1,3 +1,4 @@
+#include "host_console.h"
 #include "save_state.h"
 #include "cgb_clock.h"
 #include "timing_debug.h"
@@ -286,6 +287,7 @@ static host_pcm_recovery audio_pcm_recovery;
 static float audio_splice_buffer[APU_OUT_SAMPLES_PER_FRAME * 2];
 static constexpr unsigned audio_splice_frames = APU_SAMPLE_RATE / 500;
 static bool audio_playback_started = false;
+static bool audio_resume_error_reported = false; // Host-only: one dialog per failed playback epoch.
 // Only the worker changes these host-delivery flags. Native mixing,
 // filters and the diagnostic capture run regardless of either flag.
 static bool audio_frame_stepping = false;
@@ -342,6 +344,7 @@ static void apu_reset_queue_control()
 	audio_stretch.reset();
 	audio_pcm_recovery = {};
 	audio_playback_started = false;
+	audio_resume_error_reported = false;
 }
 
 
@@ -474,7 +477,7 @@ void apu_init()
 	apu_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, apu_playback_callback, NULL);
 	if (!apu_stream)
 	{
-		std::fprintf(stderr, "APU failed to create SDL audio stream: %s\n", SDL_GetError());
+		errorprintf("APU failed to create SDL audio stream: %s\n", SDL_GetError());
 		return;
 	}
 }
@@ -1640,8 +1643,15 @@ void apu_on_frame_end()
 		if (prime)
 		{
 			if (SDL_ResumeAudioStreamDevice(apu_stream))
+			{
 				audio_playback_started = true;
-			else printf("APU PLAYBACK RESUME FAILED: %s\n", SDL_GetError());
+				audio_resume_error_reported = false;
+			}
+			else if (!audio_resume_error_reported || host_console::stderr_available())
+			{
+				audio_resume_error_reported = true;
+				errorprintf("APU PLAYBACK RESUME FAILED: %s\n", SDL_GetError());
+			}
 		}
 
 #if CORE_TIMING_DEBUG

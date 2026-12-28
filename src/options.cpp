@@ -1,3 +1,4 @@
+#include "host_console.h"
 #include "options.h"
 #include "hardware_model.h"
 
@@ -185,8 +186,10 @@ const char* get(const char* name)
 
 bool help_requested() { return get("help") != nullptr; }
 
-void print_help()
+void print_help(bool request_console)
 {
+	if (request_console) host_console::request_output(true, false);
+	if (!host_console::stdout_available()) return;
 	std::puts("Usage: GoodBoy [options]");
 	for (const auto& def : definitions)
 		std::printf("  -%-27s %-8s %s\n", def.name, def.value ? def.value : "", def.description);
