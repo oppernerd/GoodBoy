@@ -29,6 +29,7 @@
 #include "apu.h"
 #include "host_path.h"
 #include "host_screenshot.h"
+#include "frontend_toasts.h"
 
 namespace
 {
@@ -63,8 +64,8 @@ namespace
 	std::string ui_error, ui_file_errors;
 	std::string shown_worker_error;
 	std::future<host_screenshot::result> screenshot_write;
-	std::string screenshot_notice, screenshot_filename;
-	uint64_t screenshot_notice_until = 0;
+	frontend_toasts toasts;
+	frontend_toast_observer toast_observer;
 	// SDL_AppEvent can be invoked by a non-main thread that pushes an
 	// event. Only the main thread may touch ImGui or window state.
 	struct queued_event { SDL_Event event; std::string text; };
@@ -192,7 +193,11 @@ namespace
 		// Selection is host-only, including while linked. It does not
 		// send a worker command or change the current pause state.
 		if (latest.loaded && !latest.busy && !dialog_open && !settings_ui.active() &&
-			slot >= 1 && slot <= host_hotkeys::slot_count) state_slot = slot;
+			slot >= 1 && slot <= host_hotkeys::slot_count && slot != state_slot)
+		{
+			state_slot = slot;
+			toasts.post(SDL_GetTicks(), toast_kind::slot, "Save state slot " + std::to_string(slot));
+		}
 	}
 
 	void request_state(bool load)
@@ -264,9 +269,8 @@ namespace
 			if (!result.error.empty()) append_file_error(ui_file_errors, result.error);
 			else
 			{
-				screenshot_notice = result.path;
-				screenshot_filename = host_path_to_utf8(host_path_from_utf8(result.path).filename());
-				screenshot_notice_until = SDL_GetTicks() + 5000;
+				toasts.post(SDL_GetTicks(), toast_kind::screenshot, "Screenshot saved:",
+					host_path_to_utf8(host_path_from_utf8(result.path).filename()), result.path);
 			}
 		}
 		catch (const std::exception& error)
@@ -394,11 +398,19 @@ namespace
 		auto next = window_settings;
 		next.fullscreen = !next.fullscreen;
 		if (!resize_window(next)) ui_error = "Could not change fullscreen mode.";
+		else toasts.post(SDL_GetTicks(), toast_kind::display, window_settings.fullscreen ? "Fullscreen" : "Windowed mode");
 	}
 
 	void apply_output(const frontend_preferences::output_settings& next)
 	{
 		if (next.palette != output_settings.palette) redraw_lcd = true;
+		if (settings_ready)
+		{
+			if (next.muted != output_settings.muted)
+				toasts.post(SDL_GetTicks(), toast_kind::audio, next.muted ? "Audio muted" : "Audio unmuted");
+			else if (next.volume != output_settings.volume)
+				toasts.post(SDL_GetTicks(), toast_kind::audio, "Volume " + std::to_string(next.volume) + "%");
+		}
 		ppu_host_set_dmg_palette(next.palette);
 		apu_host_set_volume(next.volume, next.muted);
 		output_settings = next;
@@ -940,18 +952,18 @@ namespace
 		// Shorten latency first (the full reading stays in its tooltip).
 		const char* network_text = fits(state, network) ? network : compact_network;
 
-		const bool screenshot_saved = !screenshot_notice.empty() && SDL_GetTicks() < screenshot_notice_until;
-		const char* notice = screenshot_saved ? "Screenshot saved" :
-			(!latest.notice.empty() && latest.loaded && !latest.busy ? latest.notice.c_str() : nullptr);
+		const auto* active_notice = toasts.status_notice();
+		const char* notice = active_notice ?
+			(active_notice->kind == toast_kind::screenshot ? "Screenshot saved" : active_notice->title.c_str()) : nullptr;
 		char with_notice[256];
 		if (notice) std::snprintf(with_notice, sizeof(with_notice), "%s  |  %s", state, notice);
 		const bool show_notice = notice && fits(with_notice, network_text);
 		const char* left = show_notice ? with_notice : state;
 		ImGui::TextUnformatted(left);
-		if (ImGui::IsItemHovered())
+		if (active_notice && ImGui::IsItemHovered())
 		{
-			if (screenshot_saved) ImGui::SetTooltip("%s", screenshot_notice.c_str());
-			else if (notice && !show_notice) ImGui::SetTooltip("%s", notice);
+			if (!active_notice->tooltip.empty()) ImGui::SetTooltip("%s", active_notice->tooltip.c_str());
+			else if (!show_notice) ImGui::SetTooltip("%s", notice);
 		}
 		if (fits(left, network_text))
 		{
@@ -969,23 +981,37 @@ namespace
 		ImGui::PopStyleVar();
 	}
 
-	// A non-interactive notification also works when the status bar is
-	// hidden. It never grabs keyboard focus or changes the LCD rectangle.
-	void draw_screenshot_notice()
+	// One passive overlay for all notifications, independent of automatic
+	// menu/status hiding, focus, guest pacing and the screenshot pixels.
+	void draw_toasts()
 	{
-		if (screenshot_filename.empty() || SDL_GetTicks() >= screenshot_notice_until) return;
+		if (toasts.items().empty()) return;
 		const auto* viewport = ImGui::GetMainViewport();
-		const float width = (std::min)(460.f, viewport->Size.x - 24.f);
+		float desired_width = 180.f;
+		for (const auto& t : toasts.items())
+		{
+			desired_width = (std::max)(desired_width, ImGui::CalcTextSize(t.title.c_str()).x + 24.f);
+			if (!t.detail.empty())
+				desired_width = (std::max)(desired_width, ImGui::CalcTextSize(t.detail.c_str()).x + 24.f);
+		}
+		const float width = (std::min)({460.f, desired_width, viewport->Size.x - 24.f});
 		if (width <= 0.f) return;
 		ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x - 12.f,
 			viewport->Pos.y + ImGui::GetFrameHeight() + 8.f), ImGuiCond_Always, ImVec2(1.f, 0.f));
 		ImGui::SetNextWindowSize(ImVec2(width, 0.f), ImGuiCond_Always);
-		if (ImGui::Begin("##screenshot-notice", nullptr, ImGuiWindowFlags_NoDecoration |
+		if (ImGui::Begin("##toasts", nullptr, ImGuiWindowFlags_NoDecoration |
 			ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
-			ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_AlwaysAutoResize))
+			ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus |
+			ImGuiWindowFlags_NoNav | ImGuiWindowFlags_AlwaysAutoResize))
 		{
-			ImGui::TextUnformatted("Screenshot saved:");
-			ImGui::TextWrapped("%s", screenshot_filename.c_str());
+			bool first = true;
+			for (const auto& t : toasts.items())
+			{
+				if (!first) ImGui::Separator();
+				first = false;
+				ImGui::TextWrapped("%s", t.title.c_str());
+				if (!t.detail.empty()) ImGui::TextWrapped("%s", t.detail.c_str());
+			}
 		}
 		ImGui::End();
 	}
@@ -1107,6 +1133,8 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		if (core_quitting()) return SDL_APP_SUCCESS;
 	}
 	latest = session.status();
+	toasts.expire(SDL_GetTicks());
+	toast_observer.update(latest, toasts, SDL_GetTicks());
 	finish_screenshot();
 	std::vector<queued_event> queued;
 	{
@@ -1155,7 +1183,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	if (visible.menu) menu();
 	// A menu action can open a modal during this very frame.
 	draw_lcd_and_status(visible.status || !auto_hide_bars || keep_chrome_visible());
-	draw_screenshot_notice();
+	draw_toasts();
 	dialogs();
 	update_cursor_visibility();
 	ImGui::Render();

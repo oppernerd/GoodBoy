@@ -329,7 +329,15 @@ void frontend_session::execute(frontend_command command)
 		std::string errors;
 		if (!cart_prepare(path.c_str(), command.model, command.compatibility, cartridge, &errors))
 			queue_file_errors(errors);
-		else launch(std::move(cartridge));
+		else
+		{
+			launch(std::move(cartridge));
+			if (command.action == frontend_action::reset && guest_.loaded)
+			{
+				guest_.notice = "Reset";
+				++guest_.notice_serial;
+			}
+		}
 		break;
 	}
 	case frontend_action::close:
@@ -348,8 +356,12 @@ void frontend_session::execute(frontend_command command)
 		{
 			ppu_debug_sync_request(true);
 			apu_debug_sync_request(true);
-			if (!core_advance_frame() && !core_quitting())
-				guest_.error = "Could not advance a frame.";
+			if (core_advance_frame())
+			{
+				guest_.notice = "Frame advanced";
+				++guest_.notice_serial;
+			}
+			else if (!core_quitting()) guest_.error = "Could not advance a frame.";
 		}
 		break;
 	case frontend_action::save_state:
@@ -364,7 +376,10 @@ void frontend_session::execute(frontend_command command)
 		{
 			const bool load = command.action == frontend_action::load_state;
 			if (core_save_state(unsigned(command.value[0] - '0'), load, command.restore_rtc, guest_.error))
+			{
 				guest_.notice = std::string(load ? "Loaded state " : "Saved state ") + command.value;
+				++guest_.notice_serial;
+			}
 		}
 		break;
 	}

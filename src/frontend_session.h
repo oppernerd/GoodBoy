@@ -29,6 +29,9 @@ struct frontend_status
 	std::string path, error, notice;
 	link_bgb_info link;
 	uint64_t generation = 0;
+	// Increment on each successful command, including repeated saves
+	// to the same slot. The notice itself survives snapshot publication.
+	uint64_t notice_serial = 0;
 };
 
 // Shared UI/worker eligibility; callers separately gate pending commands.
