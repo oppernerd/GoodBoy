@@ -176,6 +176,10 @@ template<bool Cgb> static void apu_tick_period_latches();
 
 static std::atomic<bool> apu_debug_requested{false};
 static bool apu_debug_active = false;
+// SDL thread publishes the requested monitor mask; the worker owns
+// the acknowledged mixer mask. Bits 0-3 are SQ1, SQ2, wave and noise.
+static std::atomic<uint8_t> apu_debug_mutes_requested{0};
+static uint8_t apu_debug_mutes = 0;
 static bool apu_debug_partial = false;
 static void apu_render_debug(bool completed_pcm);
 static uint8_t sq1_sample_buffer[APU_SAMPLES_PER_FRAME];
@@ -619,12 +623,6 @@ void apu_reset()
 	mixer_cache.connected = true;
 	hpf_capacitorL = hpf_capacitorR = boot_dc;
 }
-
-static bool debug_mute_sq1 = false;
-static bool debug_mute_sq2 = false;
-static bool debug_mute_wave = false;
-static bool debug_mute_noise = false;
-
 
 // The static DAC transfer function depends only on the digital value.
 // Evaluate the same float expression at compile time. Cover the entire
@@ -1110,27 +1108,29 @@ static GOODBOY_NOINLINE void apu_recompute_mixer(const uint64_t key)
 	const float wave_sample = apu_dac_sample(apu_dacs[2], wave_sample_latest, wave_powered);
 	const float noise_sample = apu_dac_sample(apu_dacs[3], noise_sample_latest, noise_powered);
 
+	// Muting affects only the monitor mix. Always evaluate all four DACs
+	// above and retain the actual hardware connection and digital pins.
 	if (mixer_connected)
 	{
-		if (!debug_mute_sq1)
+		if (!(apu_debug_mutes & 1))
 		{
 			if (APU_ENABLE_SQ1_LEFT) left += sq1_sample;
 			if (APU_ENABLE_SQ1_RIGHT) right += sq1_sample;
 		}
 
-		if (!debug_mute_sq2)
+		if (!(apu_debug_mutes & 2))
 		{
 			if (APU_ENABLE_SQ2_LEFT) left += sq2_sample;
 			if (APU_ENABLE_SQ2_RIGHT) right += sq2_sample;
 		}
 
-		if (!debug_mute_wave)
+		if (!(apu_debug_mutes & 4))
 		{
 			if (APU_ENABLE_WAVE_LEFT) left += wave_sample;
 			if (APU_ENABLE_WAVE_RIGHT) right += wave_sample;
 		}
 
-		if (!debug_mute_noise)
+		if (!(apu_debug_mutes & 8))
 		{
 			if (APU_ENABLE_NOISE_LEFT) left += noise_sample;
 			if (APU_ENABLE_NOISE_RIGHT) right += noise_sample;
@@ -1161,10 +1161,7 @@ static inline void apu_update_mixer()
 		(uint64_t(sq2_sample_latest) << 8) |
 		(uint64_t(wave_sample_latest) << 16) |
 		(uint64_t(noise_sample_latest) << 24) |
-		(uint64_t(debug_mute_sq1) << 32) |
-		(uint64_t(debug_mute_sq2) << 33) |
-		(uint64_t(debug_mute_wave) << 34) |
-		(uint64_t(debug_mute_noise) << 35);
+		(uint64_t(apu_debug_mutes) << 32);
 
 	// A repeated code with unchanged mixer control needs no new DAC or
 	// routing evaluation, provided every unpowered DAC has settled.
@@ -3359,9 +3356,20 @@ void apu_debug_request(bool enabled)
 	apu_debug_requested.store(enabled, std::memory_order_relaxed);
 }
 
+void apu_debug_set_channel_mutes(uint8_t mask)
+{
+	apu_debug_mutes_requested.store(mask & 0x0f, std::memory_order_relaxed);
+}
+
+uint8_t apu_debug_channel_mutes()
+{
+	return apu_debug_mutes_requested.load(std::memory_order_relaxed);
+}
+
 bool apu_debug_request_pending()
 {
-	return apu_debug_requested.load(std::memory_order_relaxed) != apu_debug_active;
+	return apu_debug_requested.load(std::memory_order_relaxed) != apu_debug_active ||
+		apu_debug_channel_mutes() != apu_debug_mutes;
 }
 
 void apu_debug_clear_presentation()
@@ -3377,12 +3385,18 @@ void apu_debug_clear_presentation()
 void apu_debug_sync_request(bool loaded)
 {
 	const bool next = apu_debug_requested.load(std::memory_order_relaxed);
-	if (next == apu_debug_active) return;
+	const uint8_t mutes = apu_debug_channel_mutes();
+	const bool visibility_changed = next != apu_debug_active;
+	if (!visibility_changed && mutes == apu_debug_mutes) return;
 	if (loaded)
 	{
+		// Finish any elapsed quiet samples with the previous mixer mask.
+		// The next raw sample sees the new mask in its mixer cache key.
 		apu_cgb_flush_quiet();
 		apu_raw_quiet_samples = 0;
 	}
+	apu_debug_mutes = mutes;
+	if (!visibility_changed) return;
 	apu_debug_active = next;
 	raw_buffer_index = 0;
 	apu_debug_pcm_start = 0;

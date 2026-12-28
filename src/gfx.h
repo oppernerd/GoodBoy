@@ -20,7 +20,9 @@ void gfx_update(gfx_context* context);
 void gfx_destroy(gfx_context* context);
 
 struct debug_presentation_frame;
-void gfx_present_apu_debug_frame(gfx_context* context, const debug_presentation_frame* frame);
+void gfx_present_apu_debug_frame(gfx_context* context, const debug_presentation_frame* frame, uint8_t muted);
+// Return the channel index for a monitor button, or -1.
+int gfx_apu_debug_channel_at(gfx_context* context, float window_x, float window_y);
 
 struct ppu_debug_presentation_frame;
 void gfx_present_ppu_debug_frame(gfx_context* context, const ppu_debug_presentation_frame* frame, unsigned bank);

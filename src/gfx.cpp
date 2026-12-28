@@ -1,5 +1,6 @@
 #include "gfx.h"
 #include "presentation.h"
+#include "apu.h"
 #include <cstring>
 #include <stdlib.h>
 #include <stdio.h>
@@ -169,6 +170,50 @@ static void gfx_draw_ppu_bank_buttons(gfx_context* ctx, unsigned selected)
 	}
 }
 
+// A separate footer leaves each digital waveform and PCM plot unchanged.
+// Use identical render-space rectangles for drawing and hit testing.
+static constexpr SDL_FRect gfx_apu_mute_buttons[4] = {
+	{8, APU_DEBUG_HEIGHT - 24, 118, 20},
+	{134, APU_DEBUG_HEIGHT - 24, 118, 20},
+	{260, APU_DEBUG_HEIGHT - 24, 118, 20},
+	{386, APU_DEBUG_HEIGHT - 24, 118, 20}
+};
+
+int gfx_apu_debug_channel_at(gfx_context* ctx, float window_x, float window_y)
+{
+	float x, y;
+	if (!ctx || !SDL_RenderCoordinatesFromWindow(ctx->renderer, window_x, window_y, &x, &y))
+		return -1;
+	for (int channel = 0; channel < 4; ++channel)
+	{
+		const auto& rect = gfx_apu_mute_buttons[channel];
+		if (x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h)
+			return channel;
+	}
+	return -1;
+}
+
+static void gfx_draw_apu_mute_buttons(gfx_context* ctx, uint8_t muted)
+{
+	constexpr const char* names[] = {"SQ1", "SQ2", "Wave", "Noise"};
+	SDL_SetRenderDrawColor(ctx->renderer, 220, 220, 220, 255);
+	SDL_RenderDebugTextFormat(ctx->renderer, 8, APU_DEBUG_HEIGHT - 38, "Monitor mix (click to toggle)");
+	for (unsigned channel = 0; channel < 4; ++channel)
+	{
+		const auto& rect = gfx_apu_mute_buttons[channel];
+		const bool is_muted = muted & (1u << channel);
+		const SDL_Color bg = is_muted ? SDL_Color{132, 52, 52, 255} :
+			SDL_Color{54, 54, 60, 255};
+		SDL_SetRenderDrawColor(ctx->renderer, bg.r, bg.g, bg.b, bg.a);
+		SDL_RenderFillRect(ctx->renderer, &rect);
+		SDL_SetRenderDrawColor(ctx->renderer, 255, 255, 255, 255);
+		const char* state = is_muted ? "muted" : "audible";
+		const float text_width = 8.f * (strlen(names[channel]) + 2 + strlen(state));
+		SDL_RenderDebugTextFormat(ctx->renderer, rect.x + (rect.w - text_width) / 2, rect.y + 6,
+			"%s: %s", names[channel], state);
+	}
+}
+
 static bool gfx_upload_debug_pixels(SDL_PixelFormat format, const uint8_t* src,
 	unsigned width, unsigned height, uint8_t* dst, int pitch)
 {
@@ -184,7 +229,7 @@ static bool gfx_upload_debug_pixels(SDL_PixelFormat format, const uint8_t* src,
 }
 
 static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentation_frame* frame,
-	const ppu_debug_presentation_frame* ppu, unsigned bank, const char* waiting)
+	const ppu_debug_presentation_frame* ppu, unsigned bank, const char* waiting, int apu_mutes = -1)
 {
 	if (!ctx) return;
 	if (!frame || !frame->width || !frame->height)
@@ -192,6 +237,7 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 		gfx_clear(ctx, {16, 16, 16, 255});
 		SDL_SetRenderDrawColor(ctx->renderer, 255, 255, 255, 255);
 		SDL_RenderDebugTextFormat(ctx->renderer, 8, 8, "%s", waiting);
+		if (apu_mutes >= 0) gfx_draw_apu_mute_buttons(ctx, uint8_t(apu_mutes));
 		gfx_update(ctx);
 		return;
 	}
@@ -240,12 +286,13 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 		SDL_RenderDebugTextFormat(ctx->renderer, label.x, label.y, "%s", label.text);
 	}
 	if (has_bank1) gfx_draw_ppu_bank_buttons(ctx, bank == 1 ? 1 : 0);
+	if (apu_mutes >= 0) gfx_draw_apu_mute_buttons(ctx, uint8_t(apu_mutes));
 	SDL_RenderPresent(ctx->renderer);
 }
 
-void gfx_present_apu_debug_frame(gfx_context* ctx, const debug_presentation_frame* frame)
+void gfx_present_apu_debug_frame(gfx_context* ctx, const debug_presentation_frame* frame, uint8_t muted)
 {
-	gfx_present_debug_frame_impl(ctx, frame, nullptr, 0, "Waiting for APU capture");
+	gfx_present_debug_frame_impl(ctx, frame, nullptr, 0, "Waiting for APU capture", muted);
 }
 
 void gfx_present_ppu_debug_frame(gfx_context* ctx, const ppu_debug_presentation_frame* frame, unsigned bank)

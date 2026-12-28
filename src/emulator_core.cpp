@@ -43,6 +43,7 @@ static gfx_context* gfx_ppu_debug_ctx = nullptr;
 static unsigned core_ppu_debug_bank = 0;
 static bool core_ppu_debug_has_bank1 = false;
 static bool core_ppu_debug_redraw = false;
+static bool core_apu_debug_redraw = false;
 gfx_context* gfx_render_ctx = nullptr;
 extern uint8_t cpu_halt_count;
 
@@ -862,8 +863,12 @@ bool core_quitting()
 static void core_present_apu_debug(bool redraw)
 {
 	if (!gfx_apu_debug_ctx) return;
-	if (const auto* frame = apu_debug_presentation().consume(redraw))
-		gfx_present_apu_debug_frame(gfx_apu_debug_ctx, frame);
+	// Buttons must update even when the worker is paused or has no ROM.
+	redraw = redraw || core_apu_debug_redraw;
+	core_apu_debug_redraw = false;
+	const auto* frame = apu_debug_presentation().consume(redraw);
+	if (frame || redraw)
+		gfx_present_apu_debug_frame(gfx_apu_debug_ctx, frame, apu_debug_channel_mutes());
 }
 
 static void core_present_ppu_debug(bool redraw)
@@ -945,29 +950,43 @@ bool core_set_apu_debug_visible(bool visible)
 		gfx_apu_debug_ctx = gfx_init(APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT,
 			"GoodBoy - APU diagnostics", APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT, true);
 		if (!gfx_apu_debug_ctx) return false;
-		gfx_present_apu_debug_frame(gfx_apu_debug_ctx, nullptr);
+		gfx_present_apu_debug_frame(gfx_apu_debug_ctx, nullptr, apu_debug_channel_mutes());
+		core_apu_debug_redraw = true;
 	}
 	else
 	{
 		gfx_destroy(gfx_apu_debug_ctx);
 		gfx_apu_debug_ctx = nullptr;
+		core_apu_debug_redraw = false;
+		// Do not leave an inaudible channel hidden behind a closed viewer.
+		apu_debug_set_channel_mutes(0);
 	}
 	apu_debug_request(visible);
 	return true;
 }
 
-void core_handle_debug_window_event(const SDL_Event& event)
+bool core_handle_debug_window_event(const SDL_Event& event)
 {
+	if (event.type != SDL_EVENT_MOUSE_BUTTON_DOWN || event.button.button != SDL_BUTTON_LEFT)
+		return false;
+	if (gfx_apu_debug_ctx && event.button.windowID == SDL_GetWindowID(gfx_apu_debug_ctx->window))
+	{
+		const int channel = gfx_apu_debug_channel_at(gfx_apu_debug_ctx, event.button.x, event.button.y);
+		if (channel < 0) return false;
+		apu_debug_set_channel_mutes(apu_debug_channel_mutes() ^ (1u << channel));
+		core_apu_debug_redraw = true;
+		return true; // Wake the worker, including when paused or empty.
+	}
 	if (!gfx_ppu_debug_ctx || !core_ppu_debug_has_bank1 ||
-		event.type != SDL_EVENT_MOUSE_BUTTON_DOWN || event.button.button != SDL_BUTTON_LEFT ||
 		event.button.windowID != SDL_GetWindowID(gfx_ppu_debug_ctx->window))
-		return;
+		return false;
 	const int bank = gfx_ppu_debug_bank_at(gfx_ppu_debug_ctx, event.button.x, event.button.y);
 	if (bank >= 0 && unsigned(bank) != core_ppu_debug_bank)
 	{
 		core_ppu_debug_bank = unsigned(bank);
 		core_ppu_debug_redraw = true;
 	}
+	return false; // Bank selection is exclusively a presentation operation.
 }
 
 bool core_close_debug_window(SDL_WindowID id)

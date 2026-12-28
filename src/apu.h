@@ -115,8 +115,12 @@ void apu_on_frame_end();
 // Runtime APU diagnostics. Only the worker acknowledges requests and
 // captures guest state; the SDL thread consumes immutable snapshots.
 inline constexpr unsigned APU_DEBUG_WIDTH = 512;
-inline constexpr unsigned APU_DEBUG_HEIGHT = 552;
+inline constexpr unsigned APU_DEBUG_HEIGHT = 592;
 void apu_debug_request(bool enabled);
+// Host monitor only; SQ1/SQ2/wave/noise are bits 0/1/2/3.
+// The worker applies requests at its next scheduler boundary.
+void apu_debug_set_channel_mutes(uint8_t mask);
+uint8_t apu_debug_channel_mutes();
 bool apu_debug_request_pending();
 void apu_debug_sync_request(bool loaded);
 void apu_debug_clear_presentation();
