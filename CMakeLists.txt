@@ -89,15 +89,53 @@ if(WIN32)
 	target_compile_definitions(GoodBoy PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
-# Copy the actual shared-library runtime (installed or fetched) to the
-# executable's output directory, including multi-configuration builds.
+# Stage runtime dependencies and their licenses beside the executable,
+# including each Visual Studio configuration's actual output directory.
 if(WIN32)
+	if(goodboy_sdl_fetched)
+		set(goodboy_sdl_license "${sdl3_SOURCE_DIR}/LICENSE.txt")
+	else()
+		# Use the license supplied by the selected SDL3 installation.
+		# Support the official SDK, CMake-installed SDL and vcpkg layouts.
+		set(GOODBOY_SDL3_LICENSE_FILE "" CACHE FILEPATH
+			"License file for a nonstandard installed SDL3 package")
+		set(goodboy_sdl_license "${GOODBOY_SDL3_LICENSE_FILE}")
+		if(NOT goodboy_sdl_license AND SDL3_DIR)
+			foreach(candidate IN ITEMS
+				"${SDL3_DIR}/copyright"
+				"${SDL3_DIR}/LICENSE.txt"
+				"${SDL3_DIR}/../LICENSE.txt"
+				"${SDL3_DIR}/../licenses/SDL3/LICENSE.txt"
+				"${SDL3_DIR}/../../licenses/SDL3/LICENSE.txt"
+				"${SDL3_DIR}/../../../share/licenses/SDL3/LICENSE.txt")
+				if(EXISTS "${candidate}" AND NOT IS_DIRECTORY "${candidate}")
+					set(goodboy_sdl_license "${candidate}")
+					break()
+				endif()
+			endforeach()
+		endif()
+	endif()
+	if(NOT EXISTS "${goodboy_sdl_license}" OR IS_DIRECTORY "${goodboy_sdl_license}")
+		message(FATAL_ERROR "SDL3 license not found. Set GOODBOY_SDL3_LICENSE_FILE "
+			"to the license from your installed SDL3 package, or set "
+			"CMAKE_DISABLE_FIND_PACKAGE_SDL3=ON to use the pinned SDL3 release.")
+	endif()
+
 	get_target_property(SDL3_TYPE SDL3::SDL3 TYPE)
 	if(SDL3_TYPE STREQUAL "SHARED_LIBRARY")
 		add_custom_command(TARGET GoodBoy POST_BUILD
 			COMMAND ${CMAKE_COMMAND} -E copy_if_different
-				"$<TARGET_FILE:SDL3::SDL3>" "$<TARGET_FILE_DIR:GoodBoy>")
+				"$<TARGET_FILE:SDL3::SDL3>" "$<TARGET_FILE_DIR:GoodBoy>"
+			VERBATIM)
 	endif()
+	# Include the original license texts even when SDL3 is linked statically.
+	# Distinct names prevent two dependency LICENSE.txt files from colliding.
+	add_custom_command(TARGET GoodBoy POST_BUILD
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different
+			"${goodboy_sdl_license}" "$<TARGET_FILE_DIR:GoodBoy>/SDL3-LICENSE.txt"
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different
+			"${imgui_SOURCE_DIR}/LICENSE.txt" "$<TARGET_FILE_DIR:GoodBoy>/Dear-ImGui-LICENSE.txt"
+		VERBATIM)
 endif()
 
 # Install the Linux executable and, if necessary, its privately built SDL3

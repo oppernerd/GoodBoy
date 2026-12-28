@@ -305,7 +305,12 @@ To build for 32-bit Windows,
 use a separate build directory and replace `-A x64` with `-A Win32`.
 CMake copies the linked SDL3 DLL beside GoodBoy when linking against
 a shared SDL3 target; no separate runtime download is needed for this
-build.
+build. It also copies `SDL3-LICENSE.txt` and `Dear-ImGui-LICENSE.txt`
+into the same configuration's output directory, including static builds.
+Keep these files with distributed binaries. For a nonstandard SDL3
+installation whose license cannot be found, set
+`-DGOODBOY_SDL3_LICENSE_FILE=/path/to/SDL3/LICENSE.txt` to the license
+from that installation.
 
 #### Linux
 
