@@ -7,6 +7,7 @@
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -44,6 +45,13 @@ namespace
 	bool auto_hide_bars = false, saved_auto_hide_bars = false;
 	bool rtc_while_paused = false, rtc_state_restore = false;
 	unsigned state_slot = 1;
+	// Only Ctrl+number is a frontend binding. Remember consumed physical
+	// presses through their key-up, even if Ctrl is released first.
+	constexpr std::array<SDL_Scancode, 9> state_slot_keys = {
+		SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4, SDL_SCANCODE_5,
+		SDL_SCANCODE_6, SDL_SCANCODE_7, SDL_SCANCODE_8, SDL_SCANCODE_9
+	};
+	std::array<bool, state_slot_keys.size()> state_slot_key_down{};
 	uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
 	frontend_chrome chrome;
 	frontend_cursor cursor;
@@ -157,6 +165,40 @@ namespace
 		if (!latest.busy && !dialog_open && !settings_ui.active() &&
 			frontend_can_frame_advance(latest))
 			send(frontend_action::frame_advance);
+	}
+
+	void select_state_slot(unsigned slot)
+	{
+		// Selection is host-only, including while linked. It does not
+		// send a worker command or change the current pause state.
+		if (latest.loaded && !latest.busy && !dialog_open && !settings_ui.active() &&
+			slot >= 1 && slot <= state_slot_keys.size()) state_slot = slot;
+	}
+
+	bool handle_state_slot_shortcut(const SDL_Event& event, bool shortcuts)
+	{
+		if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP) return false;
+		const auto key = std::find(state_slot_keys.begin(), state_slot_keys.end(), event.key.scancode);
+		if (key == state_slot_keys.end()) return false;
+		const auto index = size_t(key - state_slot_keys.begin());
+		auto& captured = state_slot_key_down[index];
+		if (event.type == SDL_EVENT_KEY_UP)
+		{
+			const bool consumed = captured;
+			captured = false;
+			return consumed;
+		}
+		if (captured && event.key.repeat) return true;
+		// A fresh key-down also recovers a missed key-up on focus changes.
+		if (!event.key.repeat) captured = false;
+		if (!shortcuts || !(event.key.mod & SDL_KMOD_CTRL) ||
+			(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_ALT | SDL_KMOD_GUI))) return false;
+		if (!event.key.repeat)
+		{
+			captured = true;
+			select_state_slot(unsigned(index + 1));
+		}
+		return true;
 	}
 
 	void request_state(bool load)
@@ -507,10 +549,13 @@ namespace
 				if (ImGui::MenuItem("Save state", "F2", false, ready)) request_state(false);
 				if (ImGui::MenuItem("Load state", "F3", false, ready)) request_state(true);
 				ImGui::Separator();
-				for (unsigned slot = 1; slot <= 9; ++slot)
+				for (unsigned slot = 1; slot <= state_slot_keys.size(); ++slot)
 				{
-					const auto label = "Slot " + std::to_string(slot);
-					if (ImGui::MenuItem(label.c_str(), nullptr, slot == state_slot)) state_slot = slot;
+					const auto digit = std::to_string(slot);
+					const auto label = "Slot " + digit;
+					const auto shortcut = "Ctrl+" + digit;
+					if (ImGui::MenuItem(label.c_str(), shortcut.c_str(), slot == state_slot))
+						select_state_slot(slot);
 				}
 				ImGui::EndMenu();
 			}
@@ -779,31 +824,51 @@ namespace
 			ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus);
 		char state[128];
 		if (!latest.loaded) std::snprintf(state, sizeof(state), "No cartridge");
-		else std::snprintf(state, sizeof(state), "%s%s  |  %s%s",
+		else std::snprintf(state, sizeof(state), "%s%s | %s%s | Slot %u",
 			hardware_model_name(latest.model), hardware_is_cgb(latest.model) ?
 				(latest.native_cgb ? " native" : " compat") : "",
 			latest.paused ? "Paused" : latest.busy ? "Working..." : "Running",
-			latest.native_cgb ? (latest.double_speed ? " (2x)" : " (1x)") : "");
-		const bool screenshot_saved = !screenshot_notice.empty() && SDL_GetTicks() < screenshot_notice_until;
-		if (screenshot_saved || (!latest.notice.empty() && latest.loaded && !latest.busy))
-		{
-			const size_t used = std::strlen(state);
-			std::snprintf(state + used, sizeof(state) - used, "  |  %s",
-				screenshot_saved ? "Screenshot saved" : latest.notice.c_str());
-		}
-		ImGui::TextUnformatted(state);
-		if (screenshot_saved && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", screenshot_notice.c_str());
-		char network[160];
+			latest.native_cgb ? (latest.double_speed ? " (2x)" : " (1x)") : "", state_slot);
+
+		char network[160], compact_network[64];
+		std::snprintf(compact_network, sizeof(compact_network), "Link: %s", link_label());
 		if (latest.link.have_reply_latency)
-			std::snprintf(network, sizeof(network), "Link: %s  |  Reply %.1f ms", link_label(), latest.link.reply_latency_ms);
-		else std::snprintf(network, sizeof(network), latest.link.state == link_bgb_state::connected ? "Link: %s  |  Reply --" : "Link: %s", link_label());
-		const float right = ImGui::GetWindowWidth() - ImGui::CalcTextSize(network).x - 9;
-		if (right > ImGui::GetCursorStartPos().x + ImGui::CalcTextSize(state).x + 14)
+			std::snprintf(network, sizeof(network), "%s  |  Reply %.1f ms", compact_network, latest.link.reply_latency_ms);
+		else std::snprintf(network, sizeof(network), latest.link.state == link_bgb_state::connected ? "%s  |  Reply --" : "%s", compact_network);
+		const auto network_x = [](const char* text) {
+			return ImGui::GetWindowWidth() - ImGui::CalcTextSize(text).x - 9;
+		};
+		const auto fits = [&](const char* left, const char* right) {
+			return network_x(right) > ImGui::GetCursorStartPos().x + ImGui::CalcTextSize(left).x + 14;
+		};
+		// Keep the selected slot and link state visible on smaller windows.
+		// Shorten latency first (the full reading stays in its tooltip).
+		const char* network_text = fits(state, network) ? network : compact_network;
+
+		const bool screenshot_saved = !screenshot_notice.empty() && SDL_GetTicks() < screenshot_notice_until;
+		const char* notice = screenshot_saved ? "Screenshot saved" :
+			(!latest.notice.empty() && latest.loaded && !latest.busy ? latest.notice.c_str() : nullptr);
+		char with_notice[256];
+		if (notice) std::snprintf(with_notice, sizeof(with_notice), "%s  |  %s", state, notice);
+		const bool show_notice = notice && fits(with_notice, network_text);
+		const char* left = show_notice ? with_notice : state;
+		ImGui::TextUnformatted(left);
+		if (ImGui::IsItemHovered())
 		{
-			ImGui::SameLine(right);
-			ImGui::TextUnformatted(network);
-			if (latest.link.have_reply_latency && ImGui::IsItemHovered())
-				ImGui::SetTooltip("Last serial master request to reply; includes peer processing and transport.");
+			if (screenshot_saved) ImGui::SetTooltip("%s", screenshot_notice.c_str());
+			else if (notice && !show_notice) ImGui::SetTooltip("%s", notice);
+		}
+		if (fits(left, network_text))
+		{
+			ImGui::SameLine(network_x(network_text));
+			ImGui::TextUnformatted(network_text);
+			if (ImGui::IsItemHovered())
+			{
+				if (network_text == compact_network)
+					ImGui::SetTooltip("%s", network);
+				else if (latest.link.have_reply_latency)
+					ImGui::SetTooltip("Last serial master request to reply; includes peer processing and transport.");
+			}
 		}
 		ImGui::End();
 		ImGui::PopStyleVar();
@@ -1082,10 +1147,14 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		return SDL_APP_CONTINUE;
 	if (imgui_platform) ImGui_ImplSDL3_ProcessEvent(event);
 	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST)
+	{
+		state_slot_key_down.fill(false);
 		core_frontend_input_release();
+	}
 
 	const bool shortcuts = !dialog_open && !settings_ui.active() &&
 		!(ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput);
+	if (handle_state_slot_shortcut(*event, shortcuts)) return SDL_APP_CONTINUE;
 	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F11 && shortcuts)
 	{
 		// Never toggle repeatedly or forward an auto-repeat to the guest.
