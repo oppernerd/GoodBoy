@@ -1,4 +1,5 @@
 #include "host_console.h"
+#include "debug_log.h"
 #include "gfx.h"
 #include "host_window_icon_data.h"
 #include "presentation.h"
@@ -86,7 +87,7 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 }
 
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle,
-	unsigned int texture_width, unsigned int texture_height, bool opaque)
+	unsigned int texture_width, unsigned int texture_height, bool opaque, bool fixed_size)
 {
 	gfx_context* ctx = (gfx_context*)calloc(1, sizeof(gfx_context));
 
@@ -102,6 +103,19 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 		errorprintf("GFX Unable to initialize Window or Renderer: %s\n", SDL_GetError());
 		gfx_destroy(ctx);
 		return NULL;
+	}
+
+	if (fixed_size)
+	{
+		// Some Linux window managers allow resizing even without
+		// SDL_WINDOW_RESIZABLE. Advertise the same minimum and maximum
+		// client size as well as a non-resizable window.
+		if (!SDL_SetWindowResizable(ctx->window, false))
+			dbgprintf("GFX Could not disable window resizing: %s\n", SDL_GetError());
+		if (!SDL_SetWindowMinimumSize(ctx->window, width, height))
+			dbgprintf("GFX Could not set fixed minimum window size: %s\n", SDL_GetError());
+		if (!SDL_SetWindowMaximumSize(ctx->window, width, height))
+			dbgprintf("GFX Could not set fixed maximum window size: %s\n", SDL_GetError());
 	}
 
 	gfx_set_window_icon(ctx->window);

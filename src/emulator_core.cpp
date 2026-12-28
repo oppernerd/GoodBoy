@@ -908,7 +908,7 @@ bool core_set_ppu_debug_visible(bool visible)
 	if (visible)
 	{
 		gfx_ppu_debug_ctx = gfx_init(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT,
-			"GoodBoy - PPU diagnostics", VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, true);
+			"GoodBoy - PPU diagnostics", VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, true, true);
 		if (!gfx_ppu_debug_ctx) return false;
 		gfx_present_ppu_debug_frame(gfx_ppu_debug_ctx, nullptr, 0);
 		core_ppu_debug_redraw = true;
@@ -936,7 +936,7 @@ bool core_set_apu_debug_visible(bool visible)
 	if (visible)
 	{
 		gfx_apu_debug_ctx = gfx_init(APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT,
-			"GoodBoy - APU diagnostics", APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT, true);
+			"GoodBoy - APU diagnostics", APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT, true, true);
 		if (!gfx_apu_debug_ctx) return false;
 		gfx_present_apu_debug_frame(gfx_apu_debug_ctx, nullptr, apu_debug_channel_mutes());
 		core_apu_debug_redraw = true;

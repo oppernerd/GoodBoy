@@ -12,7 +12,7 @@ struct gfx_context
 
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle);
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle,
-	unsigned int texture_width, unsigned int texture_height, bool opaque);
+	unsigned int texture_width, unsigned int texture_height, bool opaque, bool fixed_size = false);
 bool gfx_covers_output(const gfx_context* context, int width, int height);
 void gfx_clear(gfx_context* context, SDL_Color color);
 void gfx_putpixel(gfx_context* context, unsigned int x, unsigned int y, SDL_Color color);
