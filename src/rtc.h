@@ -14,6 +14,8 @@ void rtc_checkpoint();
 // timestamp to now. Call only at an idle-pause boundary, never while
 // supplying emulated clocks or servicing guest HuC3 commands.
 void rtc_catch_up_paused();
+// Optional real-time feeder during intentional fast-forward only.
+void rtc_set_fast_forward_realtime(bool enabled);
 // Settle host time already represented by T-clocks during frame pacing.
 // Returns false for a halted RTC (there is no running clock to timestamp).
 bool rtc_pacing_complete(std::chrono::steady_clock::time_point deadline);

@@ -155,6 +155,8 @@ namespace frontend_preferences
 		bool rtc_while_paused = false;
 		bool rtc_state_restore = false;
 		uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
+		int fast_forward_speed = host_fast_forward_pacer::default_speed;
+		bool fast_forward_toggle = false, fast_forward_rtc = true;
 		std::vector<std::string> recent;
 	};
 
@@ -180,6 +182,10 @@ namespace frontend_preferences
 				else if (key == "autohidebars") result.auto_hide_bars = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "rtcstaterestore") result.rtc_state_restore = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "rtcwhilepaused") result.rtc_while_paused = integer(value, 0, 1).value_or(0) != 0;
+				else if (key == "fastforwardspeed") result.fast_forward_speed = integer(value,
+					host_fast_forward_pacer::min_speed, host_fast_forward_pacer::max_speed).value_or(host_fast_forward_pacer::default_speed);
+				else if (key == "fastforwardtoggle") result.fast_forward_toggle = integer(value, 0, 1).value_or(0) != 0;
+				else if (key == "fastforwardrtc") result.fast_forward_rtc = integer(value, 0, 1).value_or(1) != 0;
 				else if (key == "maxrecoveryoverspeed")
 					result.recovery_overspeed = host_frame_pacer::parse_recovery_overspeed(value).
 						value_or(host_frame_pacer::default_recovery_overspeed);
@@ -364,6 +370,8 @@ namespace frontend_preferences
 		std::optional<bool> rtc_while_paused;
 		std::optional<bool> rtc_state_restore;
 		std::optional<uint64_t> recovery_overspeed;
+		std::optional<int> fast_forward_speed;
+		std::optional<bool> fast_forward_toggle, fast_forward_rtc;
 		std::optional<std::string> recent_rom;
 		bool clear_recent = false;
 		std::optional<std::vector<std::string>> keyboard, joypad;
@@ -497,6 +505,24 @@ namespace frontend_preferences
 				saved.recovery_overspeed = change.recovery_overspeed.value_or(saved.recovery_overspeed);
 				replace(text, "options", {"maxrecoveryoverspeed"},
 					{"MaxRecoveryOverspeed = " + std::to_string(saved.recovery_overspeed)});
+			}
+			if (change.fast_forward_speed.has_value() || status == host_config::load_result::missing)
+			{
+				const int speed = change.fast_forward_speed.value_or(saved.fast_forward_speed);
+				if (speed < host_fast_forward_pacer::min_speed || speed > host_fast_forward_pacer::max_speed)
+				{ error = "Invalid fast-forward speed."; return false; }
+				saved.fast_forward_speed = speed;
+				replace(text, "options", {"fastforwardspeed"}, {"FastForwardSpeed = " + std::to_string(speed)});
+			}
+			if (change.fast_forward_toggle.has_value() || status == host_config::load_result::missing)
+			{
+				saved.fast_forward_toggle = change.fast_forward_toggle.value_or(saved.fast_forward_toggle);
+				replace(text, "options", {"fastforwardtoggle"}, {"FastForwardToggle = " + std::to_string(saved.fast_forward_toggle)});
+			}
+			if (change.fast_forward_rtc.has_value() || status == host_config::load_result::missing)
+			{
+				saved.fast_forward_rtc = change.fast_forward_rtc.value_or(saved.fast_forward_rtc);
+				replace(text, "options", {"fastforwardrtc"}, {"FastForwardRTC = " + std::to_string(saved.fast_forward_rtc)});
 			}
 			if (change.clear_recent || change.recent_rom)
 			{

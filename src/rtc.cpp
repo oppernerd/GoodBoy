@@ -44,6 +44,11 @@ struct rtc_wall_time
 // Emulated RTC wall-time anchor, paired with the current divider phase.
 static rtc_wall_time last_walltime{};
 static bool rtc_stamp_pending = false;
+// Only the optional real-time fast-forward policy uses this host feeder.
+// The calendar and fractional divider remain the existing RTC state.
+static bool rtc_fast_forward_realtime = false;
+static rtc_clock::time_point rtc_realtime_anchor{};
+static uint64_t rtc_realtime_remainder = 0;
 // Never replace an existing RTC file that could not be loaded.
 static bool rtc_save_blocked = false;
 
@@ -182,7 +187,7 @@ static void rtc_advance_huc3_calendar(uint64_t elapsed)
 	advance_counter(cartridge_calendar.days, days, 4096);
 }
 
-static void rtc_advance_huc3_minutes(uint64_t elapsed, uint64_t first_tick, bool powered)
+static void rtc_advance_huc3_minutes(uint64_t elapsed, uint64_t first_tick, bool powered, bool realtime = false)
 {
 	// Split only at relevant alarms, not at every elapsed minute.
 	while (elapsed)
@@ -194,24 +199,25 @@ static void rtc_advance_huc3_minutes(uint64_t elapsed, uint64_t first_tick, bool
 			break;
 		}
 		rtc_advance_huc3_calendar(alarm.minutes_until);
-		const uint64_t at = powered ? first_tick + (alarm.minutes_until - 1) * uint64_t(clocks_per_second) * 2 * 60 : 0;
+		const uint64_t at = powered ? (realtime ? first_tick :
+			first_tick + (alarm.minutes_until - 1) * uint64_t(clocks_per_second) * 2 * 60) : 0;
 		huc3_trigger_alarm(alarm.address, at, powered, cartridge_calendar);
 		elapsed -= alarm.minutes_until;
-		if (powered) first_tick = at + uint64_t(clocks_per_second) * 2 * 60;
+		if (powered && !realtime) first_tick = at + uint64_t(clocks_per_second) * 2 * 60;
 	}
 }
 
 // Convert the original RTC's elapsed seconds into HuC3 minute carries.
 // No independent divider, oscillator cursor or host-clock progression.
-static void rtc_advance_huc3_seconds(uint64_t elapsed, uint64_t first_tick, bool powered)
+static void rtc_advance_huc3_seconds(uint64_t elapsed, uint64_t first_tick, bool powered, bool realtime = false)
 {
 	if (!elapsed) return;
 	const unsigned left = 60 - huc3_seconds;
 	const uint64_t minutes = advance_counter(huc3_seconds, elapsed, 60);
 	if (minutes)
 		rtc_advance_huc3_minutes(minutes,
-			powered ? first_tick + uint64_t(left - 1) * clocks_per_second * 2 : 0,
-			powered);
+			powered ? (realtime ? first_tick : first_tick + uint64_t(left - 1) * clocks_per_second * 2) : 0,
+			powered, realtime);
 }
 
 static bool rtc_halted()
@@ -251,6 +257,8 @@ void rtc_catch_up_paused()
 void rtc_init()
 {
 	rtc_save_blocked = false;
+	rtc_fast_forward_realtime = false;
+	rtc_realtime_remainder = 0;
 	rtc_is_huc3 = cartridge_loaded && cartridge_header->cartridge_type == 0xFE;
 	cartridge_calendar = {};
 	huc3_seconds = 0;
@@ -262,7 +270,43 @@ void rtc_init()
 	fractional_clocks = 0;
 }
 
-static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at);
+static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at, bool realtime = false);
+
+// Feed elapsed monotonic time through the same divider used by the guest
+// clock and offline catch-up. Carry sub-tick time across samples, including
+// frequent latches, to avoid accumulating rounding drift. HuC3 command
+// deadlines remain in guest clocks; real-time alarms are labeled at the
+// current guest observation, not projected onto an accelerated oscillator.
+static void rtc_sync_realtime_at(uint64_t at, rtc_clock::time_point now = rtc_clock::now())
+{
+	const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - rtc_realtime_anchor);
+	if (elapsed.count() <= 0) return;
+	rtc_realtime_anchor = now;
+	if (rtc_halted()) return;
+	const uint64_t ns = uint64_t(elapsed.count());
+	const uint64_t numerator = (ns % nanoseconds_per_second) * clocks_per_second + rtc_realtime_remainder;
+	uint64_t clocks = (ns / nanoseconds_per_second) * clocks_per_second + numerator / nanoseconds_per_second;
+	rtc_realtime_remainder = numerator % nanoseconds_per_second;
+	while (clocks)
+	{
+		const uint32_t batch = clocks > UINT32_MAX ? UINT32_MAX : uint32_t(clocks);
+		rtc_advance_clocks_at(batch, true, at, true);
+		clocks -= batch;
+	}
+}
+
+void rtc_set_fast_forward_realtime(bool enabled)
+{
+	if (rtc_fast_forward_realtime == enabled) return;
+	rtc_checkpoint(); // settle the old clock source before switching
+	rtc_fast_forward_realtime = enabled;
+	rtc_realtime_anchor = rtc_clock::now();
+	rtc_realtime_remainder = 0;
+	// Neither elapsed accelerated guest time nor elapsed wall time is
+	// owed again after changing the host delivery epoch.
+	last_walltime = wall_time_now();
+	rtc_stamp_pending = false;
+}
 
 // A pending HuC3 command may fall inside an explicit batch of
 // guest cartridge clocks. Split that batch at the command deadline.
@@ -280,22 +324,25 @@ static void rtc_service_huc3(uint32_t clocks)
 			uint32_t(dot - start < clocks ? dot - start : clocks) : 0;
 		start += before;
 		clocks -= before;
-		rtc_advance_clocks_at(before, true, start * 2);
+		if (rtc_fast_forward_realtime) rtc_sync_realtime_at(service);
+		else rtc_advance_clocks_at(before, true, start * 2);
 		rtc_calendar write{};
 		if (huc3_service_command(service, cartridge_calendar, write))
 		{
 			cartridge_calendar = write;
 			fractional_clocks = 0;
 			huc3_seconds = 0;
+			rtc_realtime_remainder = 0;
 			rtc_stamp_pending = true;
 		}
 	}
-	rtc_advance_clocks_at(clocks, true, end * 2);
+	if (!rtc_fast_forward_realtime) rtc_advance_clocks_at(clocks, true, end * 2);
 }
 
 // Commit the timestamp at a CPU/host boundary, before any unclocked wait.
 void rtc_checkpoint()
 {
+	if (rtc_fast_forward_realtime) rtc_sync_realtime_at(rtc_is_huc3 ? cartridge_clock_master_ticks() : 0);
 	if (rtc_stamp_pending)
 	{
 		last_walltime = wall_time_now();
@@ -303,7 +350,7 @@ void rtc_checkpoint()
 	}
 }
 
-static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at)
+static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at, bool realtime)
 {
 	if (!clocks || rtc_halted())
 		return;
@@ -321,7 +368,7 @@ static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at
 			// comes only from the explicitly supplied clocks above.
 			const uint64_t back = 2 * (uint64_t(fractional_clocks) +
 				(elapsed - 1) * clocks_per_second);
-			rtc_advance_huc3_seconds(elapsed, at >= back ? at - back : 0, true);
+			rtc_advance_huc3_seconds(elapsed, realtime ? at : (at >= back ? at - back : 0), true, realtime);
 		}
 	}
 	else
@@ -338,7 +385,8 @@ void rtc_advance_clocks(uint32_t clocks, bool defer_stamp)
 		if (!defer_stamp) rtc_checkpoint();
 		return;
 	}
-	rtc_advance_clocks_at(clocks, defer_stamp, 0);
+	if (!rtc_fast_forward_realtime) rtc_advance_clocks_at(clocks, defer_stamp, 0);
+	else if (!defer_stamp) rtc_checkpoint();
 }
 
 // Standalone callers can still advance clocks and then save without a core.
@@ -367,6 +415,7 @@ uint8_t rtc_read(uint8_t reg)
 void rtc_write(uint8_t reg, uint8_t value)
 { 
 	if (reg < 0x08 || reg > 0x0C) return;
+	if (rtc_fast_forward_realtime) rtc_checkpoint();
 	constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
 	live[reg - 0x08] = value & masks[reg - 0x08];
 
@@ -374,6 +423,7 @@ void rtc_write(uint8_t reg, uint8_t value)
 	if (reg == 0x08)
 	{
 		fractional_clocks = 0;
+		rtc_realtime_remainder = 0;
 	}
 	// A register write can reset the divider or change the halt state.
 	rtc_stamp_pending = true;
@@ -384,6 +434,7 @@ void rtc_latch(uint8_t value)
 {
 	if (previous_latch == 0 && value == 1)
 	{
+		if (rtc_fast_forward_realtime) rtc_checkpoint();
 		std::memcpy(latched, live, sizeof(live));
 	}
 	previous_latch = value;

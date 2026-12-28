@@ -8,6 +8,7 @@
 #include "cgb_clock.h"
 #include "options.h"
 #include "host_path.h"
+#include "host_pacing.h"
 #include <chrono>
 #include <cstdio>
 #include <utility>
@@ -34,12 +35,16 @@ bool frontend_session::submit(frontend_command command)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if (snapshot_.busy || pending_ || core_quitting()) return false;
+	if (frontend_is_link_start(command.action) &&
+		(fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1)) return false;
 	if (command.action == frontend_action::pause || command.action == frontend_action::resume)
 	{
 		if (!snapshot_.loaded || preferences_requested_) return false;
 		const bool requested = command.action == frontend_action::pause;
 		if (manual_requested_ == requested) return false;
 		manual_requested_ = requested;
+		fast_forward_requested_ = 1;
+		snapshot_.fast_forward_requested = false;
 		snapshot_.busy = true;
 		changed_.notify_one();
 		return true;
@@ -57,6 +62,8 @@ bool frontend_session::submit(frontend_command command)
 	// peer gate or exact-edge byte wait. No other command interrupts it.
 	if (command.action == frontend_action::disconnect || command.action == frontend_action::close)
 		cancel_link_wait_.store(true, std::memory_order_relaxed);
+	fast_forward_requested_ = 1;
+	snapshot_.fast_forward_requested = false;
 	pending_ = std::move(command);
 	snapshot_.busy = true;
 	changed_.notify_one();
@@ -88,6 +95,11 @@ void frontend_session::set_preferences_open(bool open)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	preferences_requested_ = open;
+	if (open)
+	{
+		fast_forward_requested_ = 1;
+		snapshot_.fast_forward_requested = false;
+	}
 	changed_.notify_one();
 }
 
@@ -96,6 +108,40 @@ void frontend_session::set_rtc_while_paused(bool enabled)
 	std::lock_guard<std::mutex> lock(mutex_);
 	rtc_pause_requested_ = enabled;
 	changed_.notify_one();
+}
+
+bool frontend_session::set_fast_forward(unsigned speed, bool rtc_follows_speed)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (speed != 1 && (speed < unsigned(host_fast_forward_pacer::min_speed) ||
+		speed > unsigned(host_fast_forward_pacer::max_speed) || snapshot_.busy || pending_ ||
+		!frontend_can_fast_forward(snapshot_) || manual_requested_ || preferences_requested_ || core_quitting()))
+		return false;
+	fast_forward_requested_ = speed;
+	fast_forward_rtc_requested_ = rtc_follows_speed;
+	snapshot_.fast_forward_requested = speed > 1;
+	changed_.notify_one();
+	return true;
+}
+
+void frontend_session::sync_fast_forward()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	guest_.link = link_bgb_get_info();
+	if (!frontend_can_fast_forward(guest_) || manual_requested_ || preferences_requested_ || pending_)
+		fast_forward_requested_ = 1;
+	if (guest_.loaded)
+	{
+		if (!core_set_fast_forward(fast_forward_requested_, fast_forward_rtc_requested_))
+		{
+			fast_forward_requested_ = 1;
+			core_set_fast_forward(1, true);
+		}
+		guest_.fast_forward_speed = fast_forward_requested_;
+	}
+	else guest_.fast_forward_speed = 1;
+	snapshot_.fast_forward_speed = guest_.fast_forward_speed;
+	snapshot_.fast_forward_requested = fast_forward_requested_ > 1;
 }
 
 bool frontend_session::pause_changed() const
@@ -107,6 +153,7 @@ bool frontend_session::pause_changed() const
 
 void frontend_session::sync_pause()
 {
+	sync_fast_forward();
 	const bool rtc_policy = rtc_pause_requested_;
 	if (rtc_policy != rtc_pause_applied_)
 	{
@@ -188,12 +235,15 @@ void frontend_session::publish()
 	std::lock_guard<std::mutex> lock(mutex_);
 	// A command can arrive while a completed frame is being published.
 	guest_.busy = pending_.has_value() || pause_changed();
+	guest_.fast_forward_requested = fast_forward_requested_ > 1;
 	snapshot_ = guest_;
 }
 
 void frontend_session::close(bool command_line)
 {
 	if (!guest_.loaded) return;
+	core_set_fast_forward(1, true);
+	guest_.fast_forward_speed = 1;
 	if (guest_.paused) core_set_paused(false); // anchor a deliberate pause, no guest ticks
 	std::string errors;
 	core_shutdown(command_line ? nullptr : &errors);
@@ -321,7 +371,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
-		if (guest_.paused) break;
+		if (guest_.paused || guest_.fast_forward_speed > 1) break;
 		options::endpoint endpoint;
 		if (!options::parse_endpoint(command.value.c_str(), endpoint))
 			guest_.error = "Enter a numeric IPv4 address and port (e.g. 127.0.0.1:8765).";
@@ -379,6 +429,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		}
 		if (command)
 		{
+			sync_fast_forward(); // stop before state/lifetime/transport commands
 			execute(std::move(*command));
 		}
 		sync_pause();

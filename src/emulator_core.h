@@ -30,6 +30,8 @@ bool core_quitting();
 void core_prepare_new_session();
 void core_start(bool startup_link = true, std::string* errors = nullptr);
 void core_set_paused(bool paused);
+// Intentional offline host speed (1 = normal). Worker only.
+bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed);
 // Worker-only preference; the default freezes the RTC during a pause.
 void core_set_rtc_while_paused(bool enabled);
 bool core_iterate();

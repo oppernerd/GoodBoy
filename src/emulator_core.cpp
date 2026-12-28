@@ -704,6 +704,9 @@ static bool core_frame_stepping = false;
 static bool core_guest_paused = false;
 static bool core_rtc_while_paused = false;
 static host_frame_pacer core_frame_pacer;
+static host_fast_forward_pacer core_fast_forward_pacer;
+static unsigned core_fast_forward_speed = 1;
+static bool core_fast_forward_rtc = true;
 static host_recovery_setting core_recovery_setting;
 
 void core_host_set_recovery_overspeed(uint64_t percent)
@@ -1136,6 +1139,8 @@ void core_start(bool startup_link, std::string* errors)
 	core_state_input_resync = false;
 	core_frame_stepping = false;
 	core_guest_paused = false;
+	core_fast_forward_speed = 1;
+	core_fast_forward_rtc = true;
 	// Host-only configuration survives cartridge and link epoch resets.
 	core_recovery_setting.apply(core_frame_pacer);
 	if (options::get("max-recovery-overspeed"))
@@ -1205,12 +1210,44 @@ void core_set_rtc_while_paused(bool enabled)
 		rtc_pacing_complete(host_frame_pacer::clock::now());
 }
 
+// Worker only. Switch at a completed scheduler slice, preserving every
+// guest clock and invalidating neither PPU nor APU quiet certificates.
+bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed)
+{
+	if (speed != 1 && (speed < unsigned(host_fast_forward_pacer::min_speed) ||
+		speed > unsigned(host_fast_forward_pacer::max_speed) || core_guest_paused ||
+		link_bgb_get_state() != link_bgb_state::disconnected || core_quitting()))
+		return false;
+	if (speed == core_fast_forward_speed && (speed == 1 || rtc_follows_speed == core_fast_forward_rtc))
+		return true;
+	if (core_cartridge_has_rtc)
+	{
+		rtc_set_fast_forward_realtime(speed > 1 && !rtc_follows_speed);
+		rtc_checkpoint();
+	}
+	const auto now = host_frame_pacer::clock::now();
+	const auto anchor = now - core_rtc_frame_phase();
+	if (core_cartridge_has_rtc)
+	{
+		rtc_pacing_complete(now);
+		core_rtc_frame_anchor = core_rtc_execution_anchor = anchor;
+	}
+	apu_host_set_fast_forward(speed > 1);
+	apu_host_finish_catchup();
+	core_fast_forward_speed = speed;
+	core_fast_forward_rtc = rtc_follows_speed;
+	if (speed == 1) core_frame_pacer.reset(anchor);
+	else core_fast_forward_pacer.reset(now - core_rtc_frame_phase() / speed, speed);
+	return true;
+}
+
 // Pause stops guest clocks and sound. Resume starts a fresh delivery
 // epoch; no intentional-pause or frame-step debt enters the pacer.
 void core_set_paused(bool paused)
 {
 	if (paused)
 	{
+		core_set_fast_forward(1, true);
 		core_guest_paused = true;
 		if (core_cartridge_has_rtc)
 		{
@@ -1293,6 +1330,7 @@ bool core_advance_frame()
 
 void core_shutdown(std::string* errors)
 {
+	core_set_fast_forward(1, true);
 	core_catch_up_paused_rtc();
 	// Finish the same RTC/serial boundary work formerly done by core_run.
 	// A partially executed frame may be ahead of its wall-clock delivery.
@@ -1353,6 +1391,28 @@ void core_on_frame()
 	// Stepping runs all normal guest frame work above. It deliberately
 	// does not enter the real-time/audio recovery or BGB delivery gates.
 	if (core_frame_stepping) return;
+	if (core_fast_forward_speed > 1)
+	{
+		// No listener, reconnect, handshake or peer can coexist with
+		// fast-forward. Defensive fallback for non-frontend callers.
+		if (link_bgb_get_state() == link_bgb_state::disconnected)
+		{
+			const auto now = host_frame_pacer::clock::now();
+			const auto target = core_fast_forward_pacer.target(now);
+			if (target > now) core_sleep_until(target);
+			if (core_cartridge_has_rtc)
+			{
+				// All guest ticks (or real elapsed time in the optional
+				// policy) are now accounted for. No future disk timestamp.
+				rtc_checkpoint();
+				const auto release = host_frame_pacer::clock::now();
+				rtc_pacing_complete(release);
+				core_rtc_frame_anchor = core_rtc_execution_anchor = release - core_rtc_frame_phase();
+			}
+			return;
+		}
+		core_set_fast_forward(1, true);
+	}
 	const bool linked_before_poll = link_bgb_connected;
 	if (!core_quit_requested.load(std::memory_order_relaxed))
 		link_bgb_poll_listener();
@@ -1583,6 +1643,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 		return false;
 	}
 	if (slot < 1 || slot > state_storage::slot_count) { error = "Invalid save state slot."; return false; }
+	core_set_fast_forward(1, true);
 	// core_iterate returns after a normal host-frame boundary (including
 	// the final instruction's usual overshoot), or early for a link hold.
 	// Only the former and the initial frame-zero boundary may be saved.

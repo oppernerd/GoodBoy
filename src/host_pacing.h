@@ -142,6 +142,37 @@ private:
 };
 
 
+// Intentional fast-forward is a separate host delivery epoch. Do not
+// bank catch-up debt or change the normal pacer's recovery cap.
+class host_fast_forward_pacer
+{
+public:
+	using time_point = host_frame_pacer::time_point;
+	static constexpr int default_speed = 2, min_speed = 2, max_speed = 16;
+
+	void reset(time_point now, unsigned speed)
+	{
+		deadline_ = now;
+		remainder_ = 0;
+		denominator_ = host_frame_pacer::clocks_per_second * speed;
+	}
+
+	time_point target(time_point now)
+	{
+		const uint64_t numerator = host_frame_pacer::frame_numerator + remainder_;
+		deadline_ += std::chrono::nanoseconds(numerator / denominator_);
+		remainder_ = numerator % denominator_;
+		// A host stall is not a request for an accelerated burst.
+		if (deadline_ < now) deadline_ = now;
+		return deadline_;
+	}
+
+private:
+	time_point deadline_{};
+	uint64_t remainder_ = 0;
+	uint64_t denominator_ = host_frame_pacer::clocks_per_second * default_speed;
+};
+
 // One host preference crosses the UI/worker boundary. The UI never
 // touches delivery state; the worker samples it at completed frames
 // (and at cartridge start). Updating the cap does not reset the epoch.

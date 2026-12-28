@@ -23,6 +23,8 @@ class frontend_settings_ui
 	bool draft_auto_hide_bars = false;
 	bool draft_rtc_while_paused = false;
 	bool draft_rtc_state_restore = false;
+	int draft_fast_forward_speed = host_fast_forward_pacer::default_speed;
+	bool draft_fast_forward_toggle = false, draft_fast_forward_rtc = true;
 	// Enough for every uint64_t decimal, including pasted larger values.
 	char draft_recovery_overspeed[64]{};
 
@@ -116,7 +118,8 @@ class frontend_settings_ui
 public:
 	bool active() const { return opened || request; }
 
-	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused, bool rtc_state_restore)
+	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused, bool rtc_state_restore,
+		int fast_forward_speed = host_fast_forward_pacer::default_speed, bool fast_forward_toggle = false, bool fast_forward_rtc = true)
 	{
 		draft_window = window;
 		draft_input = input;
@@ -124,6 +127,9 @@ public:
 		draft_auto_hide_bars = auto_hide_bars;
 		draft_rtc_while_paused = rtc_while_paused;
 		draft_rtc_state_restore = rtc_state_restore;
+		draft_fast_forward_speed = fast_forward_speed;
+		draft_fast_forward_toggle = fast_forward_toggle;
+		draft_fast_forward_rtc = fast_forward_rtc;
 		set_recovery_draft(recovery_overspeed);
 		capture.reset();
 		error.clear();
@@ -260,6 +266,12 @@ public:
 						"Leave disabled to freeze the RTC for deterministic debugging.");
 					ImGui::Checkbox("Rewind RTC with save states", &draft_rtc_state_restore);
 					ImGui::TextWrapped("Leave disabled to retain the live battery clock and its divider phase on load.");
+					ImGui::Separator();
+					ImGui::SliderInt("Fast-forward speed", &draft_fast_forward_speed,
+						host_fast_forward_pacer::min_speed, host_fast_forward_pacer::max_speed, "%dx", ImGuiSliderFlags_NoInput);
+					ImGui::Checkbox("Toggle fast-forward with Tab", &draft_fast_forward_toggle);
+					ImGui::Checkbox("RTC follows fast-forward speed", &draft_fast_forward_rtc);
+					ImGui::TextWrapped("Leave enabled to advance the RTC with the guest. Disable to keep normal real-time RTC progression. Fast-forward mutes audio and requires a disconnected link.");
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Keyboard"))
@@ -292,7 +304,8 @@ public:
 			if (!percent)
 				error = "Maximum recovery overspeed must be a nonnegative whole number.";
 			else
-				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore);
+				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore,
+					draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc);
 			if (error.empty())
 			{
 				opened = false;

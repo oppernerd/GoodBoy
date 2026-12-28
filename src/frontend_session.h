@@ -23,6 +23,8 @@ struct frontend_status
 	bool loaded = false, paused = false, busy = false, mbc7 = false;
 	bool manual_paused = false, preferences_open = false;
 	bool native_cgb = false, double_speed = false;
+	unsigned fast_forward_speed = 1;
+	bool fast_forward_requested = false;
 	hardware_model model = default_dmg_model;
 	std::string path, error, notice;
 	link_bgb_info link;
@@ -35,6 +37,18 @@ inline bool frontend_can_frame_advance(const frontend_status& status)
 	return status.loaded && status.paused && status.manual_paused && !status.preferences_open &&
 		status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
+}
+
+inline bool frontend_can_fast_forward(const frontend_status& status)
+{
+	return status.loaded && !status.paused && !status.preferences_open &&
+		status.link.state == link_bgb_state::disconnected && !status.link.listener &&
+		!status.link.reconnecting && !status.link.peer_paused;
+}
+
+inline bool frontend_is_link_start(frontend_action action)
+{
+	return action == frontend_action::listen || action == frontend_action::connect;
 }
 
 inline bool frontend_is_state_action(frontend_action action)
@@ -61,6 +75,7 @@ public:
 	void notify_host_change();
 	void set_preferences_open(bool open);
 	void set_rtc_while_paused(bool enabled);
+	bool set_fast_forward(unsigned speed, bool rtc_follows_speed);
 	void stop();
 private:
 	void run(std::optional<prepared_cartridge> initial);
@@ -70,6 +85,7 @@ private:
 	void close(bool command_line = false);
 	void queue_file_errors(const std::string& errors);
 	void sync_pause();
+	void sync_fast_forward();
 	void service_pause_at_edge();
 	bool pause_changed() const;
 	std::mutex mutex_;
@@ -84,4 +100,7 @@ private:
 	std::atomic<bool> manual_requested_{false}, preferences_requested_{false};
 	std::atomic<bool> rtc_pause_requested_{false};
 	bool rtc_pause_applied_ = false;
+	// Protected by mutex_; guest_.fast_forward_speed is worker-owned.
+	unsigned fast_forward_requested_ = 1;
+	bool fast_forward_rtc_requested_ = true;
 };

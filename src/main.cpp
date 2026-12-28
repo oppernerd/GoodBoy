@@ -44,6 +44,9 @@ namespace
 	bool redraw_lcd = false;
 	bool auto_hide_bars = false, saved_auto_hide_bars = false;
 	bool rtc_while_paused = false, rtc_state_restore = false;
+	int fast_forward_speed = host_fast_forward_pacer::default_speed;
+	bool fast_forward_toggle = false, fast_forward_rtc = true;
+	bool fast_forward_key_down = false;
 	unsigned state_slot = 1;
 	// Only Ctrl+number is a frontend binding. Remember consumed physical
 	// presses through their key-up, even if Ctrl is released first.
@@ -131,11 +134,52 @@ namespace
 		set_cursor_hidden(false);
 	}
 
+	bool fast_forward_engaged()
+	{
+		return latest.fast_forward_requested || latest.fast_forward_speed > 1;
+	}
+
+	bool request_fast_forward(bool enable)
+	{
+		if (enable && (latest.busy || dialog_open || settings_ui.active() || request_endpoint ||
+			!frontend_can_fast_forward(latest))) return false;
+		if (!session.set_fast_forward(enable ? unsigned(fast_forward_speed) : 1, fast_forward_rtc))
+			return false;
+		latest.fast_forward_requested = enable;
+		return true;
+	}
+
+	void stop_fast_forward()
+	{
+		if (fast_forward_engaged()) request_fast_forward(false);
+	}
+
+	bool handle_fast_forward_shortcut(const SDL_Event& event, bool shortcuts)
+	{
+		if ((event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP) ||
+			event.key.scancode != SDL_SCANCODE_TAB) return false;
+		if (event.type == SDL_EVENT_KEY_UP)
+		{
+			const bool consumed = fast_forward_key_down;
+			fast_forward_key_down = false;
+			if (consumed && !fast_forward_toggle) stop_fast_forward();
+			return consumed;
+		}
+		if (event.key.repeat) return fast_forward_key_down;
+		fast_forward_key_down = false;
+		if (!shortcuts || (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_SHIFT | SDL_KMOD_ALT | SDL_KMOD_GUI)) ||
+			(ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureKeyboard)) return false;
+		if (!frontend_can_fast_forward(latest) || latest.busy) return false;
+		fast_forward_key_down = request_fast_forward(fast_forward_toggle ? !latest.fast_forward_requested : true);
+		return fast_forward_key_down;
+	}
+
 	void open_rom()
 	{
 		if (dialog_open || latest.busy || settings_ui.active() ||
 			(latest.paused && latest.link.state != link_bgb_state::disconnected)) return;
 		note_cursor_activity();
+		stop_fast_forward();
 		dialog_open = true;
 		core_frontend_input_release();
 		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window,
@@ -147,6 +191,7 @@ namespace
 		if (session.submit({action, std::move(value), selected_model, selected_compat, rtc_state_restore}))
 		{
 			latest.busy = true;
+			latest.fast_forward_requested = false;
 			shown_worker_error.clear();
 			if (!frontend_is_state_action(action)) core_frontend_input_release();
 		}
@@ -457,7 +502,8 @@ namespace
 
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
-		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed, bool rtc_pause, bool rtc_restore)
+		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed, bool rtc_pause, bool rtc_restore,
+		int ff_speed, bool ff_toggle, bool ff_rtc)
 	{
 		if (!frontend_preferences::valid_window(window))
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
@@ -483,6 +529,9 @@ namespace
 		if (hide_bars != saved_auto_hide_bars) change.auto_hide_bars = hide_bars;
 		if (rtc_pause != rtc_while_paused) change.rtc_while_paused = rtc_pause;
 		if (rtc_restore != rtc_state_restore) change.rtc_state_restore = rtc_restore;
+		if (ff_speed != fast_forward_speed) change.fast_forward_speed = ff_speed;
+		if (ff_toggle != fast_forward_toggle) change.fast_forward_toggle = ff_toggle;
+		if (ff_rtc != fast_forward_rtc) change.fast_forward_rtc = ff_rtc;
 		// Compare with the effective runtime value so an unrelated Save
 		// never writes a one-launch command-line override into the file.
 		if (overspeed != recovery_overspeed) change.recovery_overspeed = overspeed;
@@ -499,6 +548,9 @@ namespace
 		core_host_set_recovery_overspeed(recovery_overspeed);
 		rtc_while_paused = rtc_pause;
 		rtc_state_restore = rtc_restore;
+		fast_forward_speed = ff_speed;
+		fast_forward_toggle = ff_toggle;
+		fast_forward_rtc = ff_rtc;
 		session.set_rtc_while_paused(rtc_while_paused);
 		if (prepared_input) core_apply_input_settings(*prepared_input);
 		configured_input = input;
@@ -537,6 +589,12 @@ namespace
 		{
 			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", "F5", false,
 				free && latest.loaded)) toggle_pause();
+			const bool can_fast = free && frontend_can_fast_forward(latest);
+			if (ImGui::MenuItem("Fast-forward", fast_forward_toggle ? "Tab" : "Hold Tab",
+				fast_forward_engaged(), can_fast))
+				request_fast_forward(!latest.fast_forward_requested);
+			if (!can_fast && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+				ImGui::SetTooltip("Fast-forward requires a running ROM and a fully disconnected link.");
 			const bool can_step = free && frontend_can_frame_advance(latest);
 			if (ImGui::MenuItem("Frame advance", "F6", false, can_step))
 				advance_frame();
@@ -595,7 +653,8 @@ namespace
 		}
 		if (ImGui::BeginMenu("Link"))
 		{
-			const bool ready = free && !latest.paused;
+			const bool ready = free && !latest.paused && !fast_forward_engaged();
+			if (fast_forward_engaged()) ImGui::TextUnformatted("Stop fast-forward to use the link.");
 			if (ImGui::MenuItem("Listen...", nullptr, false, ready && link_idle()))
 			{
 				endpoint_action = frontend_action::listen;
@@ -678,7 +737,9 @@ namespace
 			{
 				read_window_size();
 				core_frontend_input_release();
-				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed, rtc_while_paused, rtc_state_restore);
+				stop_fast_forward();
+				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed,
+					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc);
 				latest.preferences_open = false;
 				session.set_preferences_open(true);
 			}
@@ -824,6 +885,11 @@ namespace
 			ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus);
 		char state[128];
 		if (!latest.loaded) std::snprintf(state, sizeof(state), "No cartridge");
+		else if (latest.fast_forward_speed > 1)
+			std::snprintf(state, sizeof(state), "%s%s | Fast-forward %ux%s | Slot %u",
+				hardware_model_name(latest.model), hardware_is_cgb(latest.model) ?
+					(latest.native_cgb ? " native" : " compat") : "", latest.fast_forward_speed,
+				latest.native_cgb ? (latest.double_speed ? " (CPU 2x)" : " (CPU 1x)") : "", state_slot);
 		else std::snprintf(state, sizeof(state), "%s%s | %s%s | Slot %u",
 			hardware_model_name(latest.model), hardware_is_cgb(latest.model) ?
 				(latest.native_cgb ? " native" : " compat") : "",
@@ -959,6 +1025,9 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		recovery_overspeed = settings.recovery_overspeed;
 		rtc_while_paused = settings.rtc_while_paused;
 		rtc_state_restore = settings.rtc_state_restore;
+		fast_forward_speed = settings.fast_forward_speed;
+		fast_forward_toggle = settings.fast_forward_toggle;
+		fast_forward_rtc = settings.fast_forward_rtc;
 		recent_roms = settings.recent;
 	}
 	// CLI takes precedence for this launch only; a preference edit can
@@ -1149,11 +1218,14 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST)
 	{
 		state_slot_key_down.fill(false);
+		fast_forward_key_down = false;
+		stop_fast_forward();
 		core_frontend_input_release();
 	}
 
 	const bool shortcuts = !dialog_open && !settings_ui.active() &&
 		!(ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput);
+	if (handle_fast_forward_shortcut(*event, shortcuts)) return SDL_APP_CONTINUE;
 	if (handle_state_slot_shortcut(*event, shortcuts)) return SDL_APP_CONTINUE;
 	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F11 && shortcuts)
 	{

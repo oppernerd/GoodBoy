@@ -109,6 +109,7 @@ void apu_host_finish_catchup();
 void apu_host_set_paused(bool paused);
 // Suppress host playback of stepped frames, never native PCM/capture.
 void apu_host_set_frame_step(bool stepping);
+void apu_host_set_fast_forward(bool enabled);
 void apu_host_set_volume(int volume, bool muted);
 // Host playback only; guest APU clocks and generated PCM are unchanged.
 
