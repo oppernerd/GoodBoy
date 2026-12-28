@@ -851,8 +851,9 @@ bool core_quitting()
 static void core_present_apu_debug(bool redraw)
 {
 	if (!gfx_apu_debug_ctx) return;
+	const bool correcting_size = gfx_enforce_fixed_size(gfx_apu_debug_ctx);
 	// Buttons must update even when the worker is paused or has no ROM.
-	redraw = redraw || core_apu_debug_redraw;
+	redraw = redraw || core_apu_debug_redraw || correcting_size;
 	core_apu_debug_redraw = false;
 	const auto* frame = apu_debug_presentation().consume(redraw);
 	if (frame || redraw)
@@ -862,7 +863,9 @@ static void core_present_apu_debug(bool redraw)
 static void core_present_ppu_debug(bool redraw)
 {
 	if (!gfx_ppu_debug_ctx) return;
-	const auto* frame = ppu_debug_presentation().consume(redraw || core_ppu_debug_redraw);
+	const bool correcting_size = gfx_enforce_fixed_size(gfx_ppu_debug_ctx);
+	redraw = redraw || core_ppu_debug_redraw || correcting_size;
+	const auto* frame = ppu_debug_presentation().consume(redraw);
 	core_ppu_debug_redraw = false;
 	if (!frame) return;
 	core_ppu_debug_has_bank1 = frame->has_bank1();

@@ -97,8 +97,11 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 		return NULL;
 	}
 
-	//SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
-	if (!SDL_CreateWindowAndRenderer(windowTitle, width, height, 0, &ctx->window, &ctx->renderer))
+	// Set the fixed-size hints before the window is mapped. Start the
+	// hidden diagnostic window as resizable so disabling resizing also
+	// invokes the backend (rather than being an SDL no-op).
+	const SDL_WindowFlags flags = fixed_size ? SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE : 0;
+	if (!SDL_CreateWindowAndRenderer(windowTitle, width, height, flags, &ctx->window, &ctx->renderer))
 	{
 		errorprintf("GFX Unable to initialize Window or Renderer: %s\n", SDL_GetError());
 		gfx_destroy(ctx);
@@ -107,15 +110,16 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 
 	if (fixed_size)
 	{
-		// Some Linux window managers allow resizing even without
-		// SDL_WINDOW_RESIZABLE. Advertise the same minimum and maximum
-		// client size as well as a non-resizable window.
-		if (!SDL_SetWindowResizable(ctx->window, false))
-			dbgprintf("GFX Could not disable window resizing: %s\n", SDL_GetError());
+		ctx->fixed_width = int(width);
+		ctx->fixed_height = int(height);
+		// Advertise both minimum and maximum size while still hidden
+		// and resizable, then explicitly remove the resizable flag.
 		if (!SDL_SetWindowMinimumSize(ctx->window, width, height))
 			dbgprintf("GFX Could not set fixed minimum window size: %s\n", SDL_GetError());
 		if (!SDL_SetWindowMaximumSize(ctx->window, width, height))
 			dbgprintf("GFX Could not set fixed maximum window size: %s\n", SDL_GetError());
+		if (!SDL_SetWindowResizable(ctx->window, false))
+			dbgprintf("GFX Could not disable window resizing: %s\n", SDL_GetError());
 	}
 
 	gfx_set_window_icon(ctx->window);
@@ -138,7 +142,64 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 		errorprintf("GFX Unable to disable texture blending: %s\n", SDL_GetError());
 	//SDL_SetRenderVSync(ctx->renderer, 1);
 
+	if (fixed_size && !SDL_ShowWindow(ctx->window))
+	{
+		errorprintf("GFX Unable to show diagnostic window: %s\n", SDL_GetError());
+		gfx_destroy(ctx);
+		return nullptr;
+	}
 	return ctx;
+}
+
+// X11/Wayland window managers can ignore fixed-size hints (especially
+// horizontal/vertical maximize). Check the actual client geometry on the
+// host presentation thread, including while paused. Never busy-wait on a
+// compositor or keep issuing requests for an unchanged rejected geometry.
+bool gfx_enforce_fixed_size(gfx_context* ctx)
+{
+	if (!ctx || !ctx->fixed_width || !ctx->fixed_height) return false;
+
+	const auto flags = SDL_GetWindowFlags(ctx->window);
+	if (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) return false;
+	const auto state = flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN);
+	int width, height;
+	if (!SDL_GetWindowSize(ctx->window, &width, &height)) return false;
+
+	if (!state && width == ctx->fixed_width && height == ctx->fixed_height)
+	{
+		ctx->size_correction_attempts = 0;
+		ctx->next_size_correction = 0;
+		return false;
+	}
+
+	const auto now = SDL_GetTicks();
+	if (now < ctx->next_size_correction) return false;
+	if (width != ctx->last_wrong_width || height != ctx->last_wrong_height ||
+		state != ctx->last_wrong_state)
+	{
+		ctx->last_wrong_width = width;
+		ctx->last_wrong_height = height;
+		ctx->last_wrong_state = state;
+		ctx->size_correction_attempts = 0;
+	}
+	if (ctx->size_correction_attempts >= 3) return false;
+	++ctx->size_correction_attempts;
+	ctx->next_size_correction = now + 250;
+
+	// SDL_SetWindowSize cannot change a fullscreen/maximized window.
+	// Leave that state first and let a later iteration handle its
+	// asynchronously restored geometry. A horizontal-only maximize may
+	// not be represented by SDL_WINDOW_MAXIMIZED, so also try restoring
+	// the normal window before requesting an off-size correction.
+	if (state & SDL_WINDOW_FULLSCREEN)
+		SDL_SetWindowFullscreen(ctx->window, false);
+	else
+	{
+		SDL_RestoreWindow(ctx->window);
+		if (!(SDL_GetWindowFlags(ctx->window) & SDL_WINDOW_MAXIMIZED))
+			SDL_SetWindowSize(ctx->window, ctx->fixed_width, ctx->fixed_height);
+	}
+	return true;
 }
 
 // The backbuffer is undefined after presentation. Skip initialization
