@@ -12,7 +12,9 @@ namespace host_screenshot
 		std::string path, error;
 	};
 
-	// Write native RGB888 (top-to-bottom) as a lossless PNG beside rom_path.
-	// Use a new numbered filename, never truncate an existing path.
-	result save(const std::string& rom_path, const std::vector<uint8_t>& rgb);
+	// Scale native RGB888 (top-to-bottom) with nearest-neighbor sampling
+	// and write a lossless PNG at the supplied physical LCD dimensions.
+	// Use a new numbered filename beside rom_path; never overwrite a file.
+	result save(const std::string& rom_path, const std::vector<uint8_t>& rgb,
+		uint32_t width, uint32_t height);
 }

@@ -57,7 +57,7 @@ namespace
 	std::string ui_error, ui_file_errors;
 	std::string shown_worker_error;
 	std::future<host_screenshot::result> screenshot_write;
-	std::string screenshot_notice;
+	std::string screenshot_notice, screenshot_filename;
 	uint64_t screenshot_notice_until = 0;
 	// SDL_AppEvent can be invoked by a non-main thread that pushes an
 	// event. Only the main thread may touch ImGui or window state.
@@ -159,6 +159,18 @@ namespace
 			send(frontend_action::frame_advance);
 	}
 
+	// Use one fit calculation for the rendered LCD and screenshot
+	// dimensions. Auto-hidden bars overlay it, even when revealed.
+	host_display::lcd_rect lcd_render_rect()
+	{
+		const auto* viewport = ImGui::GetMainViewport();
+		const auto dpi = ImGui::GetIO().DisplayFramebufferScale;
+		const bool overlay = frontend_chrome::overlay(auto_hide_bars, latest.loaded);
+		const float menu = ImGui::GetFrameHeight();
+		return host_display::fit_lcd(viewport->Size.x, viewport->Size.y,
+			overlay ? 0.f : menu, overlay ? 0.f : menu + 4.f, dpi.x, dpi.y);
+	}
+
 	bool can_screenshot()
 	{
 		return latest.loaded && lcd_ready && latest.generation == presented_generation &&
@@ -170,6 +182,13 @@ namespace
 		if (!can_screenshot()) return;
 		try
 		{
+			const auto dpi = ImGui::GetIO().DisplayFramebufferScale;
+			const auto size = host_display::lcd_pixel_extent(lcd_render_rect(), dpi.x, dpi.y);
+			if (!size.width || !size.height)
+			{
+				append_file_error(ui_file_errors, "No drawable LCD area is available for a screenshot.");
+				return;
+			}
 			std::vector<uint8_t> rgb;
 			if (!ppu_capture_presented_rgb(rgb))
 			{
@@ -179,7 +198,8 @@ namespace
 			// The separate writer owns the copy and path. Do not send a
 			// guest command, pause, or hold the presentation mutex for I/O.
 			screenshot_write = std::async(std::launch::async,
-				[path = latest.path, rgb = std::move(rgb)] { return host_screenshot::save(path, rgb); });
+				[path = latest.path, rgb = std::move(rgb), size]
+				{ return host_screenshot::save(path, rgb, size.width, size.height); });
 		}
 		catch (const std::exception& error)
 		{
@@ -198,7 +218,8 @@ namespace
 			else
 			{
 				screenshot_notice = result.path;
-				screenshot_notice_until = SDL_GetTicks() + 3000;
+				screenshot_filename = host_path_to_utf8(host_path_from_utf8(result.path).filename());
+				screenshot_notice_until = SDL_GetTicks() + 5000;
 			}
 		}
 		catch (const std::exception& error)
@@ -717,10 +738,7 @@ namespace
 		const float top = viewport->Pos.y + ImGui::GetFrameHeight();
 		const float bottom = viewport->Pos.y + viewport->Size.y - bar;
 		const float avail_h = (std::max)(0.0f, bottom-top);
-		const auto dpi = ImGui::GetIO().DisplayFramebufferScale;
-		const bool overlay = frontend_chrome::overlay(auto_hide_bars, latest.loaded);
-		const auto rect = host_display::fit_lcd(viewport->Size.x, viewport->Size.y,
-			overlay ? 0.f : ImGui::GetFrameHeight(), overlay ? 0.f : bar, dpi.x, dpi.y);
+		const auto rect = lcd_render_rect();
 		const ImVec2 pos(viewport->Pos.x + rect.x, viewport->Pos.y + rect.y);
 		if (latest.loaded && lcd_ready && rect.width > 0 && rect.height > 0)
 			ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)(intptr_t)gfx_render_ctx->texture,
@@ -780,6 +798,27 @@ namespace
 		}
 		ImGui::End();
 		ImGui::PopStyleVar();
+	}
+
+	// A non-interactive notification also works when the status bar is
+	// hidden. It never grabs keyboard focus or changes the LCD rectangle.
+	void draw_screenshot_notice()
+	{
+		if (screenshot_filename.empty() || SDL_GetTicks() >= screenshot_notice_until) return;
+		const auto* viewport = ImGui::GetMainViewport();
+		const float width = (std::min)(460.f, viewport->Size.x - 24.f);
+		if (width <= 0.f) return;
+		ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x - 12.f,
+			viewport->Pos.y + ImGui::GetFrameHeight() + 8.f), ImGuiCond_Always, ImVec2(1.f, 0.f));
+		ImGui::SetNextWindowSize(ImVec2(width, 0.f), ImGuiCond_Always);
+		if (ImGui::Begin("##screenshot-notice", nullptr, ImGuiWindowFlags_NoDecoration |
+			ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
+			ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_AlwaysAutoResize))
+		{
+			ImGui::TextUnformatted("Screenshot saved:");
+			ImGui::TextWrapped("%s", screenshot_filename.c_str());
+		}
+		ImGui::End();
 	}
 
 	bool init_imgui()
@@ -941,6 +980,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	if (visible.menu) menu();
 	// A menu action can open a modal during this very frame.
 	draw_lcd_and_status(visible.status || !auto_hide_bars || keep_chrome_visible());
+	draw_screenshot_notice();
 	dialogs();
 	update_cursor_visibility();
 	ImGui::Render();

@@ -53,6 +53,20 @@ namespace host_display
 
 	struct lcd_rect { float x = 0, y = 0, width = 0, height = 0; };
 
+	struct pixel_extent { uint32_t width = 0, height = 0; };
+
+	// A raster image needs whole pixel dimensions even when the SDL
+	// destination rectangle has fractional edges. Use physical pixels,
+	// not the logical window preset or the entire framebuffer.
+	inline pixel_extent lcd_pixel_extent(const lcd_rect& rect, float dpi_x, float dpi_y)
+	{
+		if (!(dpi_x > 0 && dpi_y > 0)) return {};
+		const double width = std::round(double(rect.width) * dpi_x);
+		const double height = std::round(double(rect.height) * dpi_y);
+		if (!(width >= 1 && height >= 1 && width <= 0x7FFFFFFF && height <= 0x7FFFFFFF)) return {};
+		return {uint32_t(width), uint32_t(height)};
+	}
+
 	// Fit the native LCD within the content area in physical framebuffer
 	// pixels, then convert back to ImGui coordinates. Both enlargement
 	// and reduction use the full aspect-preserving area; the texture's

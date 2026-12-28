@@ -2,10 +2,12 @@
 #include "host_path.h"
 #include "ppu.h"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <system_error>
 #include <utility>
 
@@ -22,73 +24,125 @@ namespace
 	}
 
 	// PNG CRC-32: the chunk type and payload, not the length field.
-	uint32_t crc32(const uint8_t* data, size_t size)
+	constexpr auto crc_table()
 	{
-		uint32_t crc = 0xFFFFFFFFu;
-		for (size_t i = 0; i < size; ++i)
+		std::array<uint32_t, 256> table{};
+		for (unsigned i = 0; i < table.size(); ++i)
 		{
-			crc ^= data[i];
+			uint32_t crc = i;
 			for (unsigned bit = 0; bit < 8; ++bit)
 				crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320u : 0u);
+			table[i] = crc;
 		}
-		return ~crc;
+		return table;
 	}
 
-	void chunk(bytes& out, const char* type, const bytes& data)
+	uint32_t crc_update(uint32_t crc, const uint8_t* data, size_t size)
 	{
-		append_be32(out, uint32_t(data.size()));
-		const auto start = out.size();
-		out.insert(out.end(), type, type + 4);
-		out.insert(out.end(), data.begin(), data.end());
-		append_be32(out, crc32(out.data() + start, out.size() - start));
+		static constexpr auto table = crc_table();
+		for (size_t i = 0; i < size; ++i)
+			crc = (crc >> 8) ^ table[(crc ^ data[i]) & 255];
+		return crc;
 	}
 
-	// A native LCD is only ~69 KiB. Use standard zlib stored DEFLATE
-	// blocks rather than introduce a PNG library/build dependency.
-	bytes encode_png(const bytes& rgb)
+	bool write_bytes(std::FILE* file, const uint8_t* data, size_t size)
 	{
-		constexpr size_t row_bytes = LCD_PIXELS_WIDTH * 3;
-		bytes raw;
-		raw.reserve((row_bytes + 1) * LCD_PIXELS_HEIGHT);
-		for (size_t y = 0; y < LCD_PIXELS_HEIGHT; ++y)
-		{
-			raw.push_back(0); // PNG filter None
-			const auto row = rgb.begin() + y * row_bytes;
-			raw.insert(raw.end(), row, row + row_bytes);
-		}
+		return !size || std::fwrite(data, 1, size, file) == size;
+	}
 
-		// zlib header, <=65535-byte stored blocks, then Adler-32.
-		bytes zlib{0x78, 0x01};
-		for (size_t start = 0; start < raw.size();)
-		{
-			const auto count = uint16_t((std::min)(raw.size() - start, size_t(65535)));
-			zlib.push_back(start + count == raw.size() ? 1 : 0);
-			const auto complement = uint16_t(~count);
-			for (auto value : {count, complement})
-			{
-				zlib.push_back(uint8_t(value));
-				zlib.push_back(uint8_t(value >> 8));
-			}
-			zlib.insert(zlib.end(), raw.begin() + start, raw.begin() + start + count);
-			start += count;
-		}
-		uint32_t a = 1, b = 0;
-		for (uint8_t value : raw)
-		{
-			a = (a + value) % 65521u;
-			b = (b + a) % 65521u;
-		}
-		append_be32(zlib, (b << 16) | a);
+	bool chunk(std::FILE* file, const char* type, const bytes& data)
+	{
+		const uint32_t size = uint32_t(data.size());
+		const uint8_t length[] = {uint8_t(size >> 24), uint8_t(size >> 16),
+			uint8_t(size >> 8), uint8_t(size)};
+		const auto* name = reinterpret_cast<const uint8_t*>(type);
+		const uint32_t crc = ~crc_update(crc_update(0xFFFFFFFFu, name, 4), data.data(), data.size());
+		const uint8_t checksum[] = {uint8_t(crc >> 24), uint8_t(crc >> 16),
+			uint8_t(crc >> 8), uint8_t(crc)};
+		return write_bytes(file, length, sizeof(length)) && write_bytes(file, name, 4) &&
+			write_bytes(file, data.data(), data.size()) && write_bytes(file, checksum, sizeof(checksum));
+	}
 
-		bytes png{137, 80, 78, 71, 13, 10, 26, 10};
+	// Nearest-neighbor sampling at output pixel centers, including
+	// fractional enlargement and reduction. 64-bit intermediates also
+	// keep the calculation correct on 32-bit Windows.
+	uint32_t source_pixel(uint32_t position, uint32_t output_size, uint32_t native_size)
+	{
+		return uint32_t(((uint64_t(position) * 2 + 1) * native_size) / (uint64_t(output_size) * 2));
+	}
+
+	// Stream a lossless PNG using stored DEFLATE blocks. Even a high-DPI
+	// fullscreen capture needs only one scaled scanline and two small
+	// block buffers, not three full-size RGB images in memory.
+	bool write_png(std::FILE* file, const bytes& rgb, uint32_t width, uint32_t height)
+	{
+		const uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
 		bytes header;
-		append_be32(header, LCD_PIXELS_WIDTH);
-		append_be32(header, LCD_PIXELS_HEIGHT);
+		append_be32(header, width);
+		append_be32(header, height);
 		header.insert(header.end(), {8, 2, 0, 0, 0}); // RGB888, non-interlaced
-		chunk(png, "IHDR", header);
-		chunk(png, "IDAT", zlib);
-		chunk(png, "IEND", {});
-		return png;
+		if (!write_bytes(file, signature, sizeof(signature)) || !chunk(file, "IHDR", header)) return false;
+
+		constexpr size_t max_block = 65535;
+		bytes row(size_t(width) * 3 + 1), block, idat;
+		block.reserve(max_block);
+		idat.reserve(max_block + 11);
+		uint64_t remaining = uint64_t(row.size()) * height;
+		uint32_t a = 1, b = 0;
+		uint32_t prior_y = LCD_PIXELS_HEIGHT; // no row generated yet
+		bool first = true;
+
+		for (uint32_t y = 0; y < height; ++y)
+		{
+			const auto sy = source_pixel(y, height, LCD_PIXELS_HEIGHT);
+			if (sy != prior_y)
+			{
+				row[0] = 0; // PNG filter None
+				auto* dst = row.data() + 1;
+				for (uint32_t x = 0; x < width; ++x)
+				{
+					const auto sx = source_pixel(x, width, LCD_PIXELS_WIDTH);
+					const auto* src = rgb.data() + (sy * LCD_PIXELS_WIDTH + sx) * 3;
+					*dst++ = src[0];
+					*dst++ = src[1];
+					*dst++ = src[2];
+				}
+				prior_y = sy;
+			}
+			for (size_t offset = 0; offset < row.size();)
+			{
+				const auto count = (std::min)(max_block - block.size(), row.size() - offset);
+				block.insert(block.end(), row.begin() + offset, row.begin() + offset + count);
+				offset += count;
+				remaining -= count;
+				if (block.size() != max_block && remaining) continue;
+
+				// One continuous zlib stream, split across IDAT chunks.
+				idat.clear();
+				if (first)
+				{
+					idat.insert(idat.end(), {0x78, 0x01});
+					first = false;
+				}
+				idat.push_back(remaining ? 0 : 1);
+				const auto len = uint16_t(block.size());
+				for (auto value : {len, uint16_t(~len)})
+				{
+					idat.push_back(uint8_t(value));
+					idat.push_back(uint8_t(value >> 8));
+				}
+				idat.insert(idat.end(), block.begin(), block.end());
+				for (uint8_t value : block)
+				{
+					a = (a + value) % 65521u;
+					b = (b + a) % 65521u;
+				}
+				if (!remaining) append_be32(idat, (b << 16) | a);
+				if (!chunk(file, "IDAT", idat)) return false;
+				block.clear();
+			}
+		}
+		return chunk(file, "IEND", {});
 	}
 
 	// C11 exclusive creation protects other screenshots (including those
@@ -103,13 +157,16 @@ namespace
 	}
 }
 
-result save(const std::string& rom_path, const std::vector<uint8_t>& rgb)
+result save(const std::string& rom_path, const std::vector<uint8_t>& rgb,
+	uint32_t width, uint32_t height)
 {
 	if (rom_path.empty() || rgb.size() != LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 3)
 		return {{}, "No LCD frame is available for a screenshot."};
+	if (!width || !height || width > 0x7FFFFFFF || height > 0x7FFFFFFF ||
+		uint64_t(width) * 3 + 1 > (std::numeric_limits<size_t>::max)())
+		return {{}, "Invalid screenshot dimensions."};
 
 	const auto rom = host_path_from_utf8(rom_path);
-	const auto png = encode_png(rgb);
 	// Retain the complete ROM filename, like RTC and save-state sidecars.
 	for (unsigned index = 1; index <= 99999; ++index)
 	{
@@ -128,7 +185,15 @@ result save(const std::string& rom_path, const std::vector<uint8_t>& rgb)
 				" (" + std::error_code(code, std::generic_category()).message() + ")"};
 		}
 
-		const bool written = std::fwrite(png.data(), 1, png.size(), file) == png.size();
+		bool written = false;
+		try { written = write_png(file, rgb, width, height); }
+		catch (...)
+		{
+			std::fclose(file);
+			std::error_code ignored;
+			std::filesystem::remove(path, ignored);
+			throw;
+		}
 		const bool closed = std::fclose(file) == 0;
 		if (!written || !closed)
 		{
