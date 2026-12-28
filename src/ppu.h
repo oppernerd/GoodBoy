@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <vector>
 
 const uint32_t LCD_PIXELS_WIDTH = 160;
 const uint32_t LCD_PIXELS_HEIGHT = 144;
@@ -137,3 +138,5 @@ namespace host_display { enum class palette_id; }
 void ppu_host_set_dmg_palette(host_display::palette_id palette);
 void ppu_present_frame(bool redraw);
 bool ppu_upload_frame(bool redraw);
+// SDL thread: copy the last uploaded LCD in display-order RGB888 bytes.
+bool ppu_capture_presented_rgb(std::vector<uint8_t>& rgb);

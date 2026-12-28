@@ -11,6 +11,12 @@
 namespace host_display
 {
 	struct rgb { uint8_t r, g, b; };
+	// Shared by the texture upload and native-resolution screenshot.
+	inline constexpr rgb rgb555(uint16_t color)
+	{
+		auto expand = [](uint8_t v) { return uint8_t((v << 3) | (v >> 2)); };
+		return {expand(color & 31), expand((color >> 5) & 31), expand((color >> 10) & 31)};
+	}
 	enum class palette_id { original, classic_green, grayscale, amber, ice };
 	struct dmg_palette
 	{

@@ -11,6 +11,9 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <future>
+#include <chrono>
+#include <exception>
 #include <optional>
 #include <string>
 #include <vector>
@@ -24,6 +27,7 @@
 #include "ppu.h"
 #include "apu.h"
 #include "host_path.h"
+#include "host_screenshot.h"
 
 namespace
 {
@@ -52,6 +56,9 @@ namespace
 	bool settings_ready = false;
 	std::string ui_error, ui_file_errors;
 	std::string shown_worker_error;
+	std::future<host_screenshot::result> screenshot_write;
+	std::string screenshot_notice;
+	uint64_t screenshot_notice_until = 0;
 	// SDL_AppEvent can be invoked by a non-main thread that pushes an
 	// event. Only the main thread may touch ImGui or window state.
 	struct queued_event { SDL_Event event; std::string text; };
@@ -150,6 +157,54 @@ namespace
 		if (!latest.busy && !dialog_open && !settings_ui.active() &&
 			frontend_can_frame_advance(latest))
 			send(frontend_action::frame_advance);
+	}
+
+	bool can_screenshot()
+	{
+		return latest.loaded && lcd_ready && latest.generation == presented_generation &&
+			!latest.busy && !dialog_open && !settings_ui.active() && !screenshot_write.valid();
+	}
+
+	void save_screenshot()
+	{
+		if (!can_screenshot()) return;
+		try
+		{
+			std::vector<uint8_t> rgb;
+			if (!ppu_capture_presented_rgb(rgb))
+			{
+				append_file_error(ui_file_errors, "No LCD frame is available for a screenshot.");
+				return;
+			}
+			// The separate writer owns the copy and path. Do not send a
+			// guest command, pause, or hold the presentation mutex for I/O.
+			screenshot_write = std::async(std::launch::async,
+				[path = latest.path, rgb = std::move(rgb)] { return host_screenshot::save(path, rgb); });
+		}
+		catch (const std::exception& error)
+		{
+			append_file_error(ui_file_errors, std::string("Could not capture screenshot: ") + error.what());
+		}
+	}
+
+	void finish_screenshot(bool wait = false)
+	{
+		if (!screenshot_write.valid() || (!wait &&
+			screenshot_write.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) return;
+		try
+		{
+			const auto result = screenshot_write.get();
+			if (!result.error.empty()) append_file_error(ui_file_errors, result.error);
+			else
+			{
+				screenshot_notice = result.path;
+				screenshot_notice_until = SDL_GetTicks() + 3000;
+			}
+		}
+		catch (const std::exception& error)
+		{
+			append_file_error(ui_file_errors, std::string("Could not save screenshot: ") + error.what());
+		}
 	}
 
 	void check_dialog()
@@ -398,6 +453,7 @@ namespace
 				}
 				ImGui::EndMenu();
 			}
+			if (ImGui::MenuItem("Save screenshot", "F12", false, can_screenshot())) save_screenshot();
 			if (ImGui::MenuItem("Close ROM", nullptr, false, free && latest.loaded)) send(frontend_action::close);
 			ImGui::Separator();
 			if (ImGui::MenuItem("Exit")) core_request_quit();
@@ -701,12 +757,15 @@ namespace
 				(latest.native_cgb ? " native" : " compat") : "",
 			latest.paused ? "Paused" : latest.busy ? "Working..." : "Running",
 			latest.native_cgb ? (latest.double_speed ? " (2x)" : " (1x)") : "");
-		if (!latest.notice.empty() && latest.loaded && !latest.busy)
+		const bool screenshot_saved = !screenshot_notice.empty() && SDL_GetTicks() < screenshot_notice_until;
+		if (screenshot_saved || (!latest.notice.empty() && latest.loaded && !latest.busy))
 		{
 			const size_t used = std::strlen(state);
-			std::snprintf(state + used, sizeof(state) - used, "  |  %s", latest.notice.c_str());
+			std::snprintf(state + used, sizeof(state) - used, "  |  %s",
+				screenshot_saved ? "Screenshot saved" : latest.notice.c_str());
 		}
 		ImGui::TextUnformatted(state);
+		if (screenshot_saved && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", screenshot_notice.c_str());
 		char network[160];
 		if (latest.link.have_reply_latency)
 			std::snprintf(network, sizeof(network), "Link: %s  |  Reply %.1f ms", link_label(), latest.link.reply_latency_ms);
@@ -834,6 +893,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		if (core_quitting()) return SDL_APP_SUCCESS;
 	}
 	latest = session.status();
+	finish_screenshot();
 	std::vector<queued_event> queued;
 	{
 		std::lock_guard<std::mutex> lock(event_mutex);
@@ -983,6 +1043,11 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		if (!event->key.repeat) toggle_fullscreen();
 		return SDL_APP_CONTINUE;
 	}
+	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F12 && shortcuts)
+	{
+		if (!event->key.repeat) save_screenshot();
+		return SDL_APP_CONTINUE;
+	}
 	// F6 steps a paused guest only. Ignore key repeat and leave any F6
 	// gameplay binding alone while running.
 	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F6 &&
@@ -1035,6 +1100,7 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 {
 	set_cursor_hidden(false);
 	session.stop();
+	finish_screenshot(true); // complete a pending host write before exit
 	const auto file_errors = session.take_file_errors();
 	if (!file_errors.empty()) append_file_error(ui_file_errors, file_errors);
 	if (settings_ready)

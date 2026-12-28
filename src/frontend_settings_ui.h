@@ -146,8 +146,8 @@ public:
 			if (!capture->pad)
 			{
 				if (event.key.scancode == SDL_SCANCODE_F5 || event.key.scancode == SDL_SCANCODE_F8 ||
-					event.key.scancode == SDL_SCANCODE_F11)
-					error = "F5, F8 and F11 are reserved for frontend shortcuts.";
+					event.key.scancode == SDL_SCANCODE_F11 || event.key.scancode == SDL_SCANCODE_F12)
+					error = "F5, F8, F11 and F12 are reserved for frontend shortcuts.";
 				else receive_binding(core_keyboard_name(event.key.scancode));
 				return true;
 			}

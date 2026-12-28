@@ -664,6 +664,11 @@ static constexpr int16_t ppu_ly_compare_invalid = -1;
 static int16_t ppu_ly_compare_input = 0;
 // Host thread only; no palette selection is visible to the emulated PPU.
 static host_display::palette_id host_dmg_palette = host_display::palette_id::original;
+// The presentation consumer owns this slot until its next consume. A
+// screenshot reads only a successfully uploaded frame, never a pending
+// frame or the worker's mutable LCD buffer. These are host-only values.
+static const lcd_presentation_frame* host_uploaded_lcd = nullptr;
+static host_display::palette_id host_uploaded_palette = host_display::palette_id::original;
 
 void ppu_host_set_dmg_palette(host_display::palette_id palette)
 {
@@ -3611,7 +3616,10 @@ void render_frame()
 bool ppu_upload_frame(bool redraw)
 {
 	const auto* frame = lcd_presentation().consume(redraw);
-	if (!frame || !gfx_render_ctx) return false;
+	if (!frame) return false;
+	// consume may have released the previous reader slot to the producer.
+	host_uploaded_lcd = nullptr;
+	if (!gfx_render_ctx) return false;
 	SDL_Texture* texture = gfx_render_ctx->texture;
 	void* pixels = nullptr;
 	int pitch = 0;
@@ -3647,12 +3655,10 @@ bool ppu_upload_frame(bool redraw)
 		else if (frame->cgb_color)
 		{
 			// RGB555 -> full-range RGB888; LCD color correction is host policy.
-			auto expand = [](uint8_t v) { return uint8_t((v << 3) | (v >> 2)); };
 			for (unsigned x = 0; x < LCD_PIXELS_WIDTH; ++x)
 			{
-				const uint16_t c = *color_src++;
-				row[x] = SDL_MapRGBA(format, nullptr, expand(c & 31),
-					expand((c >> 5) & 31), expand((c >> 10) & 31), 255);
+				const auto c = host_display::rgb555(*color_src++);
+				row[x] = SDL_MapRGBA(format, nullptr, c.r, c.g, c.b, 255);
 			}
 		}
 		else
@@ -3663,7 +3669,30 @@ bool ppu_upload_frame(bool redraw)
 	}
 
 	SDL_UnlockTexture(texture);
+	host_uploaded_lcd = frame;
+	host_uploaded_palette = selected.id;
 
+	return true;
+}
+
+bool ppu_capture_presented_rgb(std::vector<uint8_t>& rgb)
+{
+	// Main thread only: the worker cannot change the mailbox's reader slot.
+	// Copy only on demand so the ordinary upload has no extra pixel pass.
+	if (!host_uploaded_lcd) return false;
+	const auto& frame = *host_uploaded_lcd;
+	const auto& selected = host_display::palette(host_uploaded_palette);
+	const auto blank = frame.cgb_color ? host_display::rgb{255,255,255} : selected.blank;
+	rgb.resize(LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 3);
+	auto* dst = rgb.data();
+	for (size_t i = 0; i < frame.pixels.size(); ++i)
+	{
+		const auto c = frame.blank ? blank : frame.cgb_color ?
+			host_display::rgb555(frame.colors[i]) : selected.shades[frame.pixels[i]];
+		*dst++ = c.r;
+		*dst++ = c.g;
+		*dst++ = c.b;
+	}
 	return true;
 }
 
