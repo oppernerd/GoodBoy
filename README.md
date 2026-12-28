@@ -3,7 +3,8 @@
 GoodBoy is a Game Boy and Game Boy Color emulator with an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
-and connect a link cable over the network — no command-line options
+use save states, fast-forward and runtime diagnostics, and connect a link
+cable over the network — no command-line options
 are required for ordinary gameplay.
 
 GoodBoy is written in C++20 and maintained by oppernerd, building on
@@ -11,9 +12,11 @@ GoodBoy is written in C++20 and maintained by oppernerd, building on
 Its clock-phase-based core aims to reproduce hardware behavior, not
 just match another emulator.
 
-[Getting started](#getting-started) · [Controls](#controls) ·
-[Link play](#linking-two-emulators) · [Building from source](#building-with-cmake) ·
-[Accuracy and testing](#accuracy-and-testing) · [Command-line options](#command-line-options)
+[Getting started](#getting-started) · [Using GoodBoy](#using-goodboy) ·
+[Controls](#controls) · [Link play](#linking-two-emulators) ·
+[Configuration](#configuration) · [Building from source](#building-with-cmake) ·
+[Accuracy and testing](#accuracy-and-testing) · [Architecture](ARCHITECTURE.md) ·
+[Command-line options](#command-line-options)
 
 ## Getting started
 
@@ -22,7 +25,9 @@ just match another emulator.
 1. Launch the GoodBoy application without arguments. If you have not
    built it yet, see [Building with CMake](#building-with-cmake).
 2. Select **File → Open ROM...** (Ctrl+O), or the opening screen's
-   **Open ROM...** button, to choose a Game Boy cartridge.
+   **Open ROM...** button, to choose a Game Boy cartridge. You can also
+   drag a single ROM onto the main window or open it with GoodBoy from
+   your file manager.
 3. Play with your keyboard or a connected gamepad.
 4. Close the ROM or exit normally to save battery-backed cartridge data.
 
@@ -37,16 +42,21 @@ the animated boot sequence.
 
 | Menu | Controls |
 | --- | --- |
-| File | Open ROM (Ctrl+O), recently opened ROMs (current application session), close ROM, exit |
-| Emulation | Pause/resume (F5), Reset / power cycle (F8), Hardware for next load/reset, Compatibility for next load/reset |
-| Link | Listen, connect, disconnect, cancel listen and cancel reconnect |
-| View | Resize the window for 2×–6× LCD presentation; the window can also be resized manually |
+| File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
+| Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
+| Link | Listen, connect, disconnect, cancel listen and cancel reconnect; may establish the link before loading a ROM |
+| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, independent PPU/APU diagnostics |
+| Audio | Volume and mute |
+| Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
+| Help | About GoodBoy, version and credits |
 
-The LCD remains native 160 × 144 with nearest-neighbor sampling and
-integer scaling whenever the available space permits. The status bar reports
-the active physical hardware revision, native CGB or compatibility mode,
-CPU speed in native CGB, pause/run state and link state. When the local
-emulator initiates a serial transfer, it also reports the most recent
+The LCD remains native 160 × 144, with nearest-neighbor sampling and
+aspect-preserving scaling to the available drawable area. Window presets
+set the initial size rather than limiting the LCD to integer multiples.
+Unused space is black; the cursor automatically hides after inactivity.
+The status bar reports hardware, CPU speed, run/link state and the
+selected save-state slot. A locally initiated serial transfer also reports
+the most recent
 request-to-reply latency, including remote processing and socket delivery.
 This is **not a pure network RTT**; BGB has no standalone echo/ping packet,
 and a passive-only endpoint has no such round-trip measurement.
@@ -54,18 +64,11 @@ and a passive-only endpoint has no such round-trip measurement.
 Changing the model or compatibility menu selection is not a live hardware
 mutation: it applies on the next ROM load or reset. Reset uses GoodBoy's
 normal save/close/load/start lifecycle, ends any active link and restores
-the selected post-boot state. Command-line link settings open on the first
-loaded cartridge; subsequent link sessions can be opened from the menu.
+the selected post-boot state. Command-line or menu link settings may
+establish a connection before loading a ROM; the first load retains
+that link. Replacing an existing game or resetting it ends its session.
 The native file picker can be cancelled without closing the current game.
 An invalid replacement path is rejected before the existing game is stopped.
-
-Pause is deliberately restricted to an offline session (including no
-pending listen/connect/reconnect). This avoids inventing a linked pause
-protocol or suspending an in-flight serial byte. Pausing stops guest clocks
-and local audio playback; resuming establishes a new host delivery epoch,
-without counting the deliberate pause as catch-up debt. Disconnect or
-cancel the link first if you need to pause. Neither input bindings nor
-persistent configuration formats change.
 
 #### Choosing the hardware model
 
@@ -112,7 +115,9 @@ this header check, but not the save-file protections.
 
 When applicable, GoodBoy stores battery-backed RAM or MBC7 EEPROM in a `.sav` file and
 MBC3/MBC30 or HuC3 clock state in a `.rtc` file alongside the ROM.
-The full ROM filename is retained (e.g. `game.gb.rtc` or `game.gbc.rtc`).
+The SRAM/EEPROM filename replaces the ROM extension (e.g. `game.sav`);
+RTC filenames retain the full ROM filename (e.g. `game.gb.rtc` or
+`game.gbc.rtc`).
 All RTCs read and write this filename exclusively and use the shared
 GBR v3 format. The original 31-byte clock record holds live/latched
 state and the original timestamp/fractional fields. HuC3 additionally
@@ -121,6 +126,184 @@ registers or transient MCU state are saved. The cartridge `.sav` file
 remains a raw SRAM or EEPROM dump, with no RTC data appended.
 Use separate ROM directories for simultaneous emulator instances
 if cartridges save persistent data, to avoid competing writes.
+
+## Using GoodBoy
+
+### Display and audio
+
+Choose **View → Fullscreen** (F11) to enter or leave fullscreen, or a
+2×–6× window preset to set the window size. Resize the window freely:
+the game always fits the available drawable area without stretching
+its 160:144 aspect ratio. Black borders absorb leftover space; noninteger
+scales are supported. **View → Auto-hide menu and status bars** lets
+the image use the full area while playing. Move the pointer near the
+top or bottom edge to reveal the corresponding bar; the image does not
+resize on reveal. The cursor also hides after inactivity independently
+of this setting.
+
+Choose **View → DMG palette** for Original, Classic green, Grayscale,
+Warm amber or Cool blue on physical DMG models. Native CGB and CGB compatibility
+colors are not changed by this preference. Use the **Audio** menu to
+adjust volume or mute the entire output. Window and output preferences
+persist; exact windowed dimensions can also be set in Preferences.
+
+### Preferences and live input configuration
+
+Open **Settings → Preferences...**. If a game is loaded, GoodBoy first
+requests a pause (including notifying a connected BGB-compatible peer).
+The settings are locked until the worker acknowledges that pause.
+Choose a tab, make changes and press **Save** to apply and persist them;
+**Cancel** discards the draft. Closing the dialog removes only its own
+pause reason: a manually paused game or a peer's pause stays paused.
+
+| Tab | What to configure |
+| --- | --- |
+| Display | Window size preset, custom windowed width/height, fullscreen, auto-hide bars, DMG palette and **Show toast notifications** |
+| Audio | Volume (0–100%) and mute |
+| Emulation | Catch-up overspeed, RTC pause/restore policy, fast-forward speed, hold/toggle mode and fast-forward RTC policy |
+| Keyboard | Game Boy keyboard bindings |
+| Gamepad | Game Boy controller bindings, rumble strength and MBC7 motion axes |
+| Hotkeys | Separate keyboard chords and gamepad controls for emulator actions |
+| File associations (Windows) | Register or remove GoodBoy as a handler of Game Boy ROMs, or open Windows default apps |
+
+For input or hotkey changes, choose **Set** to replace an action's
+bindings or **Add** to keep existing bindings and capture another.
+Press the desired key/chord, controller button or move an axis;
+Esc cancels capture. Remove unwanted aliases with **Remove**. Hotkeys
+have their own keyboard and gamepad tabs and can be entirely unbound.
+Keyboard shortcuts match their modifiers exactly and take priority over
+game keys when available. Choose unused gamepad controls for emulator
+hotkeys; a control assigned to a Game Boy button cannot also be a
+gamepad hotkey. Save applies the new bindings without restarting.
+**Default keyboard bindings**, **Default gamepad bindings**, **Default
+keyboard hotkeys** and **Clear gamepad hotkeys** restore the corresponding
+defaults. For manual file editing and legacy migration, see
+[Configuration](#configuration).
+
+### Pause, frame advance and fast-forward
+
+- **Emulation → Pause / Resume** (F5) pauses or resumes gameplay.
+  An established link synchronizes the local pause reason with the
+  peer; a peer can also pause GoodBoy. Resume on the side that
+  requested the pause if the other emulator is still waiting.
+- **Emulation → Frame advance** (F6) runs one completed frame while
+  manually paused, then remains paused. Disconnect the link and
+  cancel pending listen/reconnect operations first. The APU proceeds
+  normally in guest time but the step is not played through speakers.
+- **Emulation → Fast-forward** (hold Tab by default) accelerates
+  ordinary offline gameplay while muting audio. Set **Fast-forward
+  speed** (2×–16×) under Preferences → Emulation, or enable
+  **Toggle fast-forward instead of holding** to press the shortcut
+  once to start and again to stop. The menu can also toggle it.
+  A running ROM and fully disconnected link are required.
+  Pause, focus loss and session/transport changes stop acceleration.
+
+**Maximum host catch-up overspeed** is different from intentional
+fast-forward. It permits temporary recovery after a late host frame:
+15 (default) means up to 115% of nominal speed, and 0 disables overspeed.
+The quick slider covers 0–100; enter a larger nonnegative whole number
+in **Overspeed (%)** if desired. Audio and link synchronization limits
+still apply.
+
+### Battery RTC and save-state behavior
+
+Under **Settings → Preferences... → Emulation**, select how the
+cartridge's battery clock behaves:
+
+| Setting | Default | When to change it |
+| --- | --- | --- |
+| Keep RTC running while paused | Off | Enable to keep a clock-based game synchronized through idle pauses, using offline-style catch-up. Leave off for deterministic stepping. |
+| RTC follows fast-forward speed | On | Disable if you want the RTC to advance at normal real-time speed while the game runs faster. |
+| Rewind RTC with save states | Off | Enable if loading a snapshot should restore the saved live calendar and divider instead of keeping the current battery clock. |
+
+With the default pause policy, idle time does not advance the RTC,
+but executed frames do. When paused catch-up is enabled, elapsed idle
+time is settled at resume and other clock synchronization boundaries.
+Normal battery-backed RTC load/save and offline progression remain in
+use whichever settings are chosen.
+
+### Save and load states
+
+1. Ensure the ROM is running or paused and the link is completely
+   disconnected (including any pending listener or reconnect).
+2. Choose **Emulation → Save states → Slot 1–9**, or Ctrl+1–9.
+   The current slot is shown in the status bar; **Next slot** and
+   **Previous slot** can also be assigned hotkeys.
+3. Press **F2** (**Save state**) to save the selected slot. Saving
+   replaces that slot, not the other eight. Capture occurs at a
+   completed emulation-frame boundary.
+4. Press **F3** (**Load state**) to restore it. Use the same ROM bytes,
+   hardware model and compatibility selection as when saving. An
+   empty or incompatible slot reports an error.
+
+All nine slots share one archive beside the ROM, e.g.
+`game.gb.state` for `game.gb`. Copy that archive to back up all
+slots. It is separate from the game's `.sav` and `.rtc` files and
+does not replace in-game saving. A loaded state restores cartridge
+RAM/EEPROM in memory, which may be saved to the battery file later
+during normal shutdown. Back up important battery saves separately.
+The live RTC is preserved by default (the saved guest latch is restored);
+use the RTC rewind preference if you explicitly want historical time.
+Save-state format compatibility across future releases is not guaranteed.
+
+### Screenshots and notifications
+
+Use **File → Save screenshot** (F12) to capture the displayed game
+area, including its current palette and scaled drawable dimensions.
+The PNG contains just the LCD, without interface bars, black borders
+or diagnostic windows. Capture works during play or pause once a
+frame is available, and does not advance the guest or pause the link.
+
+The image is written alongside the ROM, e.g.
+`game.gbc.screenshot-0001.png`. GoodBoy finds an unused numbered
+filename, never overwriting an existing screenshot. A toast displays
+the saved filename; errors are reported separately. Pause/resume,
+state slot changes and successful state operations also display
+notifications. To disable transient notices, uncheck **Show toast
+notifications** in Preferences → Display. This does not suppress errors.
+
+### PPU and APU diagnostics
+
+Open **View → PPU diagnostics** and/or **View → APU diagnostics** to
+inspect rendering and sound in separate windows. Both can be visible
+at the same time and can be closed independently.
+
+- **PPU:** the BG map includes a yellow viewport outline; the VRAM
+  atlas shows tiles and representative game palettes on CGB hardware.
+  Select **0** or **1** next to **VRAM bank** to inspect either CGB bank.
+  The FIFO view highlights winning OBJ pixels and window sources, using
+  the game's colors for native CGB BG. Three full-width graphs show
+  the PPU mode per dot, STAT IRQ line/edges and scroll-register history.
+- **APU:** inspect the two square channels, wave and noise, channel
+  register status, raw waveforms and filtered stereo PCM. Click a
+  channel's audible/muted button to isolate other channels. This is
+  a monitor mute, not a guest channel-disable command; click again
+  to restore its contribution. Closing APU diagnostics clears all
+  channel monitor mutes.
+
+Capture is enabled at runtime. Detailed instrumentation temporarily
+disables affected quiet optimizations while its viewer is visible;
+closing it lets those paths resume. For architecture and debugging
+details see [runtime diagnostic instrumentation](ARCHITECTURE.md#runtime-diagnostic-instrumentation).
+
+### Opening ROMs from the desktop
+
+Besides the File menu's **Open ROM...** and persistent **Recent ROMs**
+(up to eight, with **Clear recent ROMs**), drag a single cartridge
+file onto the main window. Multiple-file drops are rejected, and an
+invalid ROM does not replace the current game. From a terminal,
+`GoodBoy "path/to/game.gbc"` is equivalent to the traditional
+`-rom` option. Other command-line options remain available.
+
+On Windows, open **Settings → Preferences... → File associations**,
+click **Register GoodBoy**, then **Open Windows default apps** and
+choose GoodBoy for `.gb` and `.gbc`. Registration is per-user and does
+not require administrator rights; Windows controls the default handler.
+**Remove GoodBoy registration** removes the application's registration.
+These actions take effect immediately, independently of Save or Cancel.
+Once associated, double-click a ROM in Explorer. The application and
+associated ROM file types have separate icons. The executable's version
+metadata and **Help → About GoodBoy...** identify the installed release.
 
 ### Controls
 
@@ -132,11 +315,30 @@ if cartridges save persistent data, to avoid competing writes.
 | Start | Enter | Start |
 | Select | Space | Back |
 
-Keyboard and gamepad inputs can be combined.
+Keyboard and gamepad inputs can be combined. Configure game controls and
+emulator shortcuts independently in **Settings → Preferences**. Keyboard
+shortcuts can use modifiers; gamepad shortcuts can use unused buttons or
+signed axis directions.
+
+| Emulator action | Default shortcut |
+| --- | --- |
+| Open ROM | Ctrl+O |
+| Pause / resume | F5 |
+| Frame advance | F6 |
+| Reset | F8 |
+| Fullscreen | F11 |
+| Screenshot | F12 |
+| Save / load state | F2 / F3 |
+| Select slot 1–9 | Ctrl+1–9 |
+| Fast-forward | Tab |
+
+Next/previous slot and mute can also be assigned a shortcut; gamepad
+hotkeys are unbound by default. See [Preferences and live input
+configuration](#preferences-and-live-input-configuration) for rebinding.
 
 ## Linking two emulators
 
-Use the **Link** menu after loading a ROM in each emulator. GoodBoy's
+Use the **Link** menu before or after loading a ROM in each emulator. GoodBoy's
 BGB-compatible networked link works between two instances on the same
 computer, across a local network, or with BGB.
 
@@ -171,19 +373,24 @@ link on trusted networks and to trusted peers.
 Either emulator may be the listener. Start its listener first, then use
 the other application's connect option with the same address and port.
 Wait for the connected status before starting in-game multiplayer.
-See [Link setup and diagnostics](#link-setup-and-diagnostics) for optional
+Either side can request pause/resume; if one side still requests a pause,
+the other must wait. GoodBoy also supports establishing the connection
+before loading a cartridge. Frame advance, save states and fast-forward
+require complete disconnection. See [Link setup and diagnostics](#link-setup-and-diagnostics) for optional
 command-line setup and advanced controls.
 
 ## Features
 
 | Subsystem | Support |
 | --- | --- |
-| Desktop frontend | ROM open/close/recent, offline pause/resume, power-cycle reset, hardware/compatibility choices, BGB link controls, resizable integer-scaled LCD and live hardware/link status |
-| Input | Keyboard, SDL3 gamepads, optional custom controller database, configurable bindings, accelerometer and configurable analog-stick tilt for MBC7 |
+| Desktop frontend | Native ROM picker, drag-and-drop, persistent recent ROMs, fullscreen, aspect-preserving scaling, DMG palettes, auto-hide chrome/cursor, notifications, About and Windows ROM file associations |
+| Playback controls | Linked pause/resume, offline frame advance, muted 2×–16× fast-forward, screenshot capture, nine save-state slots and configurable RTC pause/restore/fast-forward policy |
+| Diagnostics | Independently toggled PPU and APU windows, CGB VRAM bank selection, game palettes and highlighted FIFO sources, per-channel audio mute |
+| Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol |
 | Hardware | DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
 | Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC7, HuC1 and HuC3 |
-| Persistence | Battery-backed cartridge RAM, serial EEPROM and versioned persistent RTC state (MBC3/MBC30 and HuC3) |
+| Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30 and HuC3), ROM-specific nine-slot save-state archive with hardware-model validation |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | PPU | 160 × 144 LCD, background/window/sprites, pixel FIFO, variable mode lengths, STAT/LY/LYC phases; CGB 15-bit RGB, 8 BG + 8 OBJ palettes, automatic boot-ROM compatibility colorization, tile attributes, priority, flips and VRAM banking |
 | APU | Two pulse channels, wave and noise, frame sequencer, sweep, envelopes, wave RAM, stereo mixing and filtering; CGB PCM12/PCM34, speed-domain timing and revision-dependent channel behavior |
@@ -262,34 +469,26 @@ using a previously obtained copy of the exact release, CMake accepts
 Install Visual Studio 2022 (or its Build Tools) with the **Desktop
 development with C++** workload, Windows SDK and CMake tools.
 
-Open the repository folder in Visual Studio (rather than a generated
-solution) to use the included `CMakePresets.json`. Select **Windows x64**
-or **Windows x86 (Win32)** in the configure-preset dropdown, then choose
-the matching Release or Debug build preset. Both presets manage their
-own architecture-specific cache under `out/build/`; there is no need to
-create or switch build directories manually. If the presets are not
-shown, enable CMake
-presets in **Tools → Options → CMake → General** and reopen the folder.
-
-The same presets can be used from PowerShell in the repository root:
-
-```powershell
-cmake --preset windows-x64
-cmake --build --preset windows-x64-release --parallel
-.\out\build\windows-x64\Release\GoodBoy.exe
-
-cmake --preset windows-x86
-cmake --build --preset windows-x86-release --parallel
-.\out\build\windows-x86\Release\GoodBoy.exe
-```
-
-The existing manual CMake commands also remain supported:
+Generate a Visual Studio solution with CMake from PowerShell in the
+repository root. Choose the architecture when configuring:
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release --parallel
 .\build\Release\GoodBoy.exe
 ```
+
+For a 32-bit Windows executable, use `-A Win32` in a clean build directory
+(or reconfigure after removing the previous architecture's CMake cache).
+Open the generated solution in Visual Studio to develop and select Release
+or Debug. Both x86 and x64 are supported.
+
+The Windows executable includes application icon and version metadata.
+The build packages `SDL3-LICENSE.txt` and `Dear-ImGui-LICENSE.txt` beside the
+executable. Use **Settings → Preferences → File associations** to register
+GoodBoy as a current-user handler for `.gb` and `.gbc`, then choose the default
+application in Windows. Registration is optional and needs no administrator
+privileges.
 
 Visual Studio is a multi-configuration generator: choose Release at build
 time using `--config Release`. Do not pass `-DCMAKE_BUILD_TYPE=Release`
@@ -472,9 +671,9 @@ these Linux verification runs.
 
 ### Configuration file
 
-GoodBoy uses a single INI-style configuration file for keyboard bindings,
-gamepad bindings, rumble, motion axes and custom SDL gamepad mappings.
-The older split configuration files are obsolete.
+GoodBoy uses one INI-style configuration for preferences, recent ROMs,
+keyboard/gamepad bindings, emulator hotkeys, rumble, motion axes and custom
+SDL gamepad mappings. Settings saved in the GUI persist across launches.
 
 Create the file in the following location:
 
@@ -486,16 +685,17 @@ Create the file in the following location:
 
 GoodBoy creates the Linux configuration directory automatically on startup.
 An absolute `XDG_CONFIG_HOME` is respected; relative values are ignored.
-The portable layout on other platforms is unchanged. The configuration is
-read once before emulation starts; restart GoodBoy after making changes.
+The portable layout on other platforms is unchanged. Changes saved through
+Preferences apply immediately where safe; restart after direct file edits.
 Copy [goodboy.conf.example](goodboy.conf.example) to the appropriate
 location and filename, or create the file yourself. If no configuration is
 available, GoodBoy starts with its built-in defaults.
 
 #### Format
 
-Use the section names `[keyboard]`, `[joypad]` and optionally
-`[gamecontrollerdb]`. Section names and action names are case-insensitive.
+Use the section names `[keyboard]`, `[joypad]`, `[gamecontrollerdb]`,
+`[options]`, `[hotkeys.keyboard]` and `[hotkeys.gamepad]`. Section and
+action names are case-insensitive.
 Blank lines and full-line comments beginning with `#` or `;` are ignored.
 Values are not stripped at an inline comment marker, so put comments on
 their own lines. UTF-8 BOM, LF and CRLF files are supported.
@@ -532,8 +732,14 @@ also be selected with `MotionX` and `MotionY`; see
 Invalid or conflicting bindings fall back to defaults for their own
 section; other valid sections are still usable. An invalid section header
 or structurally invalid file is rejected. Missing sections use built-in
-defaults. Other section names are reserved for future configuration
-features and are currently ignored; command-line options are unchanged.
+defaults. Unknown entries are preserved when Preferences writes the configuration.
+See [goodboy.conf.example](goodboy.conf.example) for supported options and
+hotkey syntax. Preferences writes display, audio, RTC and host timing
+choices in `[options]`, and the two hotkey sections are independent from
+`[keyboard]` and `[joypad]`. For emulator shortcuts, `None` disables an action,
+and repeat entries add aliases (e.g. `Pause = F5` and `Pause = Ctrl+P`).
+The GUI also maintains up to eight `RecentROM` paths. Prefer the
+Preferences UI when changing options so they take effect without restarting.
 
 #### Migrating obsolete configuration files
 
@@ -548,7 +754,9 @@ configuration. Migrate existing settings as follows:
 | `gamecontrollerdb.txt` | `[gamecontrollerdb]` — paste the SDL mapping records, or keep the database and reference it with `File = gamecontrollerdb.txt`. |
 
 For backward compatibility, the old files are still read if the unified
-configuration file does not exist. Once `goodboy.ini` or `goodboy.conf`
+configuration file does not exist. When Preferences first creates it,
+existing bindings are migrated and an existing controller database is
+referenced rather than discarded. Once `goodboy.ini` or `goodboy.conf`
 exists, **only the unified configuration is used**, including when
 individual sections are omitted or invalid. Omitted sections use built-in
 defaults rather than inheriting settings from the obsolete files.
@@ -606,9 +814,10 @@ defective.
 
 ### Test suite results
 
-**27 December 2026 — current supplied v7 release-candidate selections.**
+**27 December 2026 — supplied v7 hardware-reference baseline.**
 Raw nonmatching outcomes are retained, and alternative model selections
-are reported separately.
+are reported separately. See the 1.1.0 release regression below for
+freshly reproduced results and comparison coverage.
 
 | Supplied v7 selection | Matching / exercised | Notes |
 | --- | ---: | --- |
@@ -640,6 +849,27 @@ selection rather than a count of passing hardware oracles.
 See [TESTING.md](TESTING.md#current-release-test-matrix) for the current
 test matrix and [the historical integrated regression](TESTING.md#latest-integrated-regression)
 for its detailed coverage.
+
+#### 1.1.0 release regression (28 December 2026)
+
+| Test scope | Matching / exercised |
+| --- | ---: |
+| Paired ROM/model configurations vs. 1.0.0 | **27,875/27,875** |
+| Gambatte numeric / images / audio | **19,703/19,789** / **1,253/1,321** / **788/875** |
+| SameSuite APU, v7 raw / suffix-eligible | **314/420** / **310/386** |
+| AGE register / image references | **95/95** / **24/24** |
+| Mealybug / DMG acid2 / CGB acid2 | **71/71** / **10/10** / **6/6** |
+| GBMicrotest, scored DMG-B and DMG-C | **481/483** each |
+| Save-state replay / fast-forward / quiet-path regressions | **132/132** / **176/176** / **176/176** |
+| BGB-compatible protocol and live Windows BGB interoperability | **PASS** |
+
+No new discrepancies were observed in the paired endpoints or re-scored
+hardware-reference selections. Known mismatches remain recorded rather
+than converted to passes. Some historical reference scores were checked
+for endpoint stability rather than newly scored to completion. The
+headless run used SDL3/ImGui stubs; the maintainer verified GoodBoy with
+BGB on Windows. The detailed coverage and limitations are in
+[TESTING.md](TESTING.md#current-release-test-matrix).
 
 #### Cartridge and controller validation
 
@@ -1013,7 +1243,11 @@ is not specific to multiplayer; it also responds to an overloaded host.
 
 The SDL frontend keeps emulation work separate from the main-thread
 presentation loop. Host waits, presentation and audio delivery do not
-advance guest clocks on their own.
+advance guest CPU, PPU or APU clocks on their own. Frame advance and
+fast-forward use the normal scheduler; their audio and pacing policies
+are separate from guest hardware. The RTC has explicit elapsed-time
+options rather than a separate calendar. See [ARCHITECTURE.md](ARCHITECTURE.md)
+for those policies and the save-state restore and diagnostic boundaries.
 
 ### Serial links
 
@@ -1194,7 +1428,8 @@ initialization and before the emulation worker starts.
 
 - Both single and double hyphens are accepted (e.g. `-rom` and `--rom`).
 - Supply values as separate arguments: `-rom "My games/game.gb"`, not
-  `--rom=game.gb`. There is no positional ROM argument.
+  `--rom=game.gb`. A single positional ROM path is also accepted, e.g.
+  `GoodBoy.exe "My games/game.gb"`; do not combine it with `-rom`.
 - Options may appear in any order. Unknown, duplicate, missing or invalid
   options are reported at startup and cause the program to exit.
 - Omitting an option selects its default; no settings need to be cleared
@@ -1220,7 +1455,7 @@ No environment configuration is needed for normal use.
 
 | Switch | Default | Description |
 | --- | --- | --- |
-| `-rom PATH` | Desktop frontend | Open a ROM directly, quoting paths with spaces. |
+| `-rom PATH` or positional `PATH` | Desktop frontend | Open one ROM directly, quoting paths with spaces. |
 | `-allow-invalid-header` | Diagnostic | Permit intentionally malformed cartridge headers (not save files). |
 | `-model MODEL` | `auto` | Physical hardware: `auto`, `dmg` (alias of `dmg-b`), `dmg-0`, `dmg-a`, `dmg-b`, `dmg-c`, `cgb` (alias of `cgb-c`), `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d`, `cgb-e`. |
 | `-compat MODE` | `auto` | CGB mode selection: `auto`, `force` (A=11h), `dmg` (A=01h). |
@@ -1349,6 +1584,8 @@ running.
 | `-max-recovery-overspeed PERCENT` | `15` | Maximum recovery overspeed, in whole percentage points above nominal speed. Accepts nonnegative decimal integers. Applies both offline and during multiplayer. |
 
 The value is an **addition to 100%**, not the total emulation speed.
+If supplied, the command-line option overrides the saved preference
+for the current launch.
 
 | Value | Maximum recovery speed |
 | ---: | ---: |
@@ -1461,16 +1698,20 @@ there updates the generated project; keep standalone test programs outside
 | [src/cgb_infrared.h](src/cgb_infrared.h) | CGB RP optical envelope and lazy timing |
 | [src/serial.cpp](src/serial.cpp), [src/link_bgb.cpp](src/link_bgb.cpp) | Guest serial hardware and BGB-compatible network transport |
 | [src/host_pacing.h](src/host_pacing.h), [src/host_audio_pacing.h](src/host_audio_pacing.h), [src/host_audio_stretch.h](src/host_audio_stretch.h) | Host frame pacing and adaptive audio |
-| [src/emulator_core.cpp](src/emulator_core.cpp), [src/main.cpp](src/main.cpp) | Core integration, input, worker and SDL application lifecycle |
+| [src/emulator_core.cpp](src/emulator_core.cpp), [src/frontend_session.cpp](src/frontend_session.cpp), [src/main.cpp](src/main.cpp) | Core integration, input, worker and SDL application lifecycle |
+| [src/save_state.h](src/save_state.h), [src/state_storage.cpp](src/state_storage.cpp) | Versioned guest state serialization and nine-slot archive |
+| [src/frontend_preferences.h](src/frontend_preferences.h), [src/frontend_settings_ui.h](src/frontend_settings_ui.h), [src/host_hotkeys.h](src/host_hotkeys.h) | Persistent GUI options, live bindings and hotkeys |
+| [src/host_display.h](src/host_display.h), [src/gfx.cpp](src/gfx.cpp), [src/host_screenshot.cpp](src/host_screenshot.cpp) | Scaled LCD, runtime diagnostics and independent PNG output |
 | [src/options.cpp](src/options.cpp), [src/options.h](src/options.h) | Command-line parsing, validation and shared startup configuration |
 | [CMakeLists.txt](CMakeLists.txt) | Cross-platform build and automatic SDL3/ImGui dependency resolution |
 
-The optional PPU and APU debug windows and the PPU pixel trace are
-compile-time settings in [src/emulator_core.h](src/emulator_core.h):
-`CORE_RENDER_PPU_DEBUG`, `CORE_RENDER_APU_DEBUG` and `CORE_PPU_PIXEL_TRACE`.
-They are disabled by default; enable the relevant switch and rebuild for
-investigation. Keep debugging displays and traces disabled when measuring
-normal gameplay performance.
+The PPU and APU diagnostics are independent runtime windows in **View**.
+The PPU viewer includes CGB VRAM bank selection and game palettes; the APU
+viewer includes individual channel mute controls. Their affected quiet
+paths are suspended only while diagnostics need the detailed data.
+The optional `CORE_PPU_PIXEL_TRACE` remains a compile-time setting in
+[src/emulator_core.h](src/emulator_core.h). Keep diagnostics and pixel
+tracing disabled when measuring normal gameplay performance.
 
 ## Project
 

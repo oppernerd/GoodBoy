@@ -74,6 +74,9 @@ once, even when several devices observe the same edge.
 | Timer, interrupt arbitration and serial | [timer.cpp](src/timer.cpp), [interrupts.cpp](src/interrupts.cpp), [serial.cpp](src/serial.cpp) |
 | Video and audio hardware | [ppu.cpp](src/ppu.cpp), [apu.cpp](src/apu.cpp), [apu_clock.h](src/apu_clock.h) |
 | Cartridge, mapper and persistent RTC | [cart.cpp](src/cart.cpp), mapper files under [src](src/), [rtc.cpp](src/rtc.cpp) |
+| Save-state schema and archive | [`save_state.h`](src/save_state.h), [`state_storage.cpp`](src/state_storage.cpp), subsystem state functions, [`emulator_core.cpp`](src/emulator_core.cpp) |
+| Host configuration, input and shortcuts | [`frontend_preferences.h`](src/frontend_preferences.h), [`frontend_settings_ui.h`](src/frontend_settings_ui.h), [`host_config.h`](src/host_config.h), [`host_hotkeys.h`](src/host_hotkeys.h) |
+| Host display, diagnostic presentation and screenshots | [`host_display.h`](src/host_display.h), [`frontend_chrome.h`](src/frontend_chrome.h), [`gfx.cpp`](src/gfx.cpp), [`host_screenshot.cpp`](src/host_screenshot.cpp) |
 | Host timing, audio delivery and networking | [host_pacing.h](src/host_pacing.h), [host_audio_pacing.h](src/host_audio_pacing.h), [host_audio_stretch.h](src/host_audio_stretch.h), [link_bgb.cpp](src/link_bgb.cpp) |
 
 ### Desktop frontend and session boundaries
@@ -85,14 +88,15 @@ state, and draws the latest LCD texture from the existing presentation
 mailbox. The framebuffer packing is shared with the legacy presentation
 entry point; emulated PPU fetch, FIFO and shifter work is unchanged.
 
-Menu commands cross a host-only command mailbox to the emulation worker.
-The worker executes commands between complete frames or bounded serial
-service slices. When no ROM is running, or during an offline pause, it
-sleeps on a condition variable rather than ticking the guest. The
-frontend does not read mutable CPU, cartridge, RTC or socket structures.
-SDL events pushed from other threads are copied for delivery on the UI
-thread. Keyboard input consumed by the GUI does not become a game key
-press, and key releases remain available to prevent stuck controls.
+Menu commands cross a host-only command mailbox to the emulation worker
+([`frontend_session.cpp`](src/frontend_session.cpp)). The worker owns guest
+hardware and the link transport. It executes lifecycle commands between
+scheduler slices; independent pause, diagnostic and fast-forward requests
+are synchronized at safe boundaries. The main thread receives a status
+snapshot and presentation mailboxes, not mutable CPU, cartridge, RTC or
+socket structures. SDL events received on other threads are copied for
+delivery on the UI thread. Keyboard input consumed by the GUI does not
+become a game key press; releases remain available to prevent stuck controls.
 
 A ROM replacement first reads and validates the new ROM into a staging
 buffer. Only then does the worker run the existing shutdown path, ending
@@ -101,25 +105,68 @@ normal initialization state. New cartridge sessions reset the mapper
 bank/enable latches and backing RAM before loading existing battery data.
 The LCD mailbox publishes a new blank frame rather than displaying a
 frame from the previous cartridge. Reset is the same power-cycle path;
-model/compatibility choices are applied at load/reset rather than changing
-hardware domains in flight.
+model/compatibility choices apply at load/reset rather than changing
+hardware domains in flight. A link established with no cartridge loaded
+is retained on the first load, including when configured on the command
+line. Replacing an already-loaded cartridge ends its old session.
 
-Offline pause stops both guest clock advancement and the host audio
-consumer. Resume uses the existing frame pacer reset at the current guest
-frame coordinate and stamps the already-counted RTC time at the new host
-epoch through `rtc_pacing_complete()`. No paused interval is added to
-the RTC divider or treated as clock debt. The ordinary running-frame
-pacer, RTC serialization/progression, APU stretching and recovery
-algorithms are unchanged. Link pause is not implemented; actively linked
-or connecting games have to disconnect before deliberate pause.
+The effective pause is the union of manual pause, the Preferences dialog
+and the peer's pause state. Only locally originated reasons are advertised
+to the peer; a received pause is not echoed back as a local request.
+Closing Preferences releases only its own reason. An empty or paused
+session sleeps on a condition variable when disconnected and continues
+host-only protocol polling when networking is active. Neither path
+advances emulated hardware. If a link callback is waiting at a precise
+serial edge, the worker can service pause and transport events while
+keeping that callback stack alive; operations unsafe at that edge are
+rejected rather than unwinding and fabricating a completed transfer.
+Explicit disconnect/close and quit can cancel the host wait. See
+[host execution policies](#pausing-frame-advance-and-fast-forward) and
+[serial networking](#serial-networking).
 
-The network controls call the existing BGB functions on the worker,
-including their negotiated reconnect behavior. Cancelling a listener
-closes only its accepting socket, not an accepted peer. Explicit close
-or disconnect can cancel an existing host-only peer wait through the
-same cancellation callback used for quitting. The displayed serial
-reply latency is observational host timing at the matching SYNC1 and
-reply, not a phase-correction input or an RTT-based pacing controller.
+#### Configuration and input ownership
+
+The unified INI configuration is parsed by [`host_config.h`](src/host_config.h)
+and [`frontend_preferences.h`](src/frontend_preferences.h). It contains
+host preferences, recent ROMs, cartridge inputs, emulator shortcuts and
+SDL controller database records or file references. If the unified file
+does not exist, the legacy keyboard/gamepad files and controller database
+are used as migration input. Creation preserves the effective legacy
+bindings and imports the existing database by reference. Once the unified
+file exists, omitted sections use built-in defaults, not a second implicit
+legacy override.
+
+Preferences operates on a draft and requests its own pause. Editing is
+gated on acknowledgement of that pause; Save validates the proposed
+bindings and settings before applying them, while Cancel discards the
+draft. Input maps can be replaced without restarting; live pressed
+controls are handled at the input boundary rather than modifying guest
+joypad registers on the UI thread. Emulator hotkeys are distinct from
+Game Boy inputs. Keyboard chords match modifiers exactly; gamepad
+hotkeys cannot claim the same controls assigned to Game Boy actions.
+Windows file-association registration is an immediate per-user host
+operation, independent of the draft's Save/Cancel operation.
+
+#### Display, screenshot and notification boundaries
+
+The guest always produces a 160 × 144 image with native DMG or RGB555
+color information. The host chooses the DMG display palette (not a CGB
+palette override), packs pixels and fits the LCD into the drawable
+area with a single aspect-preserving calculation. Window-scale presets
+choose window dimensions, not integer-only rendering. Visible fixed
+bars reserve space; auto-hidden bars overlay the LCD without resizing
+it when revealed. Cursor and bar timers use host/UI time, even while
+guest time is stopped.
+
+Screenshot capture uses the same LCD fit and an RGB copy of the
+published framebuffer, including its display palette. A separate host
+writer generates the nearest-neighbor-scaled PNG beside the ROM,
+exclusively creating a numbered filename so existing screenshots are
+not overwritten. It neither requests a guest frame nor holds the
+presentation lock during file I/O. It excludes bars, black borders,
+toasts and other windows. Success and errors return to the frontend;
+transient notifications are host-only. A pending screenshot write is
+joined at exit.
 
 ## 2. Clock phases: time is not the same as an observation
 
@@ -865,6 +912,41 @@ The objective is to optimize representative games while retaining
 the full timing behavior at the boundaries that tests deliberately
 stress.
 
+### Runtime diagnostic instrumentation
+
+PPU and APU diagnostic windows are independent and may be open together.
+The UI owns each SDL window and renderer; the worker produces diagnostic
+snapshots through the presentation mailboxes. Visibility requests are
+synchronized at scheduler boundaries, including while paused. Opening
+a viewer invalidates the relevant quiet-path certificates or materializes
+already-accounted work and enables detailed capture. It does not add
+guest clocks. Only the paths that would skip required diagnostic samples
+or transitions are suspended. Closing the viewer removes the capture
+requirement, allowing normal quiet-path admission to re-establish itself
+from the actual hardware state. No compile-time PPU/APU rendering switch
+is needed; `CORE_PPU_PIXEL_TRACE` is a separate compile-time pixel trace.
+
+The PPU capture records the BG map, VRAM tile atlas, FIFO final-source
+view, internal PPU mode, STAT IRQ transitions and scroll-register history
+per dot. Native CGB map colors use the game's tile attributes and palette
+RAM; the raw VRAM atlas selects representative palettes for referenced
+tiles (a tile can be used with several palettes) and can display bank 0
+or 1. Window pixels retain a blue source indication and final OBJ pixels
+have a contrasting highlight so the winning sprite remains distinguishable
+from BG even in a full-color frame. These colors are diagnostic
+presentation only, not modifications to the game framebuffer.
+
+The APU capture records raw channel waveforms and status alongside
+filtered native-rate stereo PCM. Channel monitor mutes are independent
+of capture visibility: they alter the host-facing analog mix, not guest
+channel enable, counters, envelope timing or CGB PCM registers. Before
+changing the mask, the worker flushes already elapsed quiet work using
+the previous mix and revokes raw-sample credit. The mask participates
+in subsequent mixer-cache decisions. Closing the window clears the monitor
+mute mask and removes the waveform capture requirement, so a hidden
+viewer cannot leave channels inaudible. The worker settles the old mix
+before applying the reset; normal quiet-path admission then resumes.
+
 ## 6. PPU: the fetcher, shifter and pixel latches
 
 The PPU is a pipeline rather than a whole-scanline renderer.
@@ -1554,12 +1636,14 @@ timestamps order command/alarm
 events within an already-accounted interval. The MCU neither
 accumulates RTC clocks nor holds a duplicate live calendar.
 
-Runtime host-clock sampling records an anchor for persistence only.
-No wall-clock difference drives guest calendar advancement while
-running. Offline elapsed time is applied once when a versioned RTC
-file is loaded. A backward wall adjustment cannot rewind the RTC.
-Only RTC code encodes/decodes RTC save fields; the mapper provides
-its actual RTC register data, not a wall clock or a second calendar.
+During ordinary running, host-clock sampling records a persistence
+anchor, not additional guest calendar advancement. Offline elapsed time
+is applied once when a versioned RTC file is loaded. Optional idle-pause
+catch-up and real-time RTC during fast-forward reuse the same clock
+arithmetic (see [RTC policies](#rtc-pause-and-fast-forward-policies)).
+A backward wall adjustment cannot rewind the RTC. Only RTC code
+encodes/decodes RTC save fields; the mapper provides its actual RTC
+register data, not a wall clock or a second calendar.
 
 The original clock record preserves two distinct fractional quantities:
 
@@ -1596,6 +1680,97 @@ timestamp handling does not change the file layout or units and does not
 require a version bump. Future changes to the serialized format must
 increment the version and preserve compatible readers.
 
+### Save states: boundary, schema and restore
+
+Save states are a second persistence mechanism, distinct from battery
+SRAM/EEPROM and the GBR RTC file. The worker's `core_save_state()` in
+[`emulator_core.cpp`](src/emulator_core.cpp) is the owner of the operation;
+the UI sends a slot number and a load/save request. Both operations
+require a loaded cartridge and a fully disconnected link (including
+no listener, reconnect or live peer pause); they stop fast-forward.
+Capture requires a completed scheduler frame boundary, including the
+usual final instruction overshoot, or the initial frame-zero boundary.
+An early return from a serial hold is not a completed frame. Loading
+does not require executing extra guest clocks merely to align time.
+No snapshot is taken from within an instruction or a serial callback.
+
+#### Hardware payload and archive
+
+[`save_state.h`](src/save_state.h) serializes explicit, bounded fields
+in little-endian order rather than copying C++ structures. Each device
+owns its own field sequence. The payload includes:
+
+- CPU, interrupt, timer and DMA state; CGB clock domains, speed-switch
+  stage, half-dot phase and frame position.
+- Memory contents, mapper banking/registers, SRAM/EEPROM, applicable
+  MBC7, HuC3 and cartridge infrared state; joypad and serial hardware.
+- PPU timing, fetcher, FIFO, pixel/output latches and LCD images.
+- APU hardware, native sample phase and high-pass filter capacitor
+  state, so restoring does not arbitrarily discharge the filter.
+- Applicable RTC live and latched registers, divider phase, calendar
+  and RTC-related hardware state.
+
+Before capture, any elapsed lazy hardware work that belongs to the
+serialized state is materialized without ticking an oscillator again.
+Derived mappings, lookup tables, cache entries, quiet interval
+certificates, host playback buffers, diagnostic histories, physical
+input bindings, host pacer deadlines, socket state and window resources
+are not portable guest state and are not serialized.
+
+[`state_storage.cpp`](src/state_storage.cpp) stores nine slots in one
+file, appending `.state` to the complete ROM filename. Archive format
+`GBSA` version 1 and guest payload schema version 1 are independent.
+The archive identifies the exact ROM bytes by size and a 64-bit FNV-1a
+hash. These checks detect accidental mismatch/damage, not authenticate
+untrusted data.
+
+| Archive field | Size |
+| --- | ---: |
+| Magic, archive version, ROM byte count and hash | 20 bytes |
+| Nine ordered slot entries, each with schema version, model, compatibility request, payload length and checksum | 162 bytes |
+| Directory checksum | 8 bytes |
+| Nonempty payloads, concatenated in slot order | At most 1 MiB per slot |
+
+The archive directory and selected slot are validated before loading;
+a corrupt unrelated payload need not prevent reading a healthy slot.
+When updating a slot, the other occupied slots must be readable so
+they are not silently discarded. A sibling `.state.tmp` directory is
+acquired as a write guard before reading the previous archive, then
+the complete replacement is written and renamed into place. A failed
+write does not deliberately delete the old archive. A crash can leave
+the guard directory behind; do not remove it while another writer is
+active. This is not a guarantee of disk durability through power loss.
+
+#### Restore and invalidate
+
+1. Validate the ROM identity, archive and payload versions, the exact
+   physical model and requested compatibility mode, then validate the
+   entire field stream and size without assigning guest state.
+2. Settle an opted-in idle-pause RTC catch-up first. Apply the saved
+   hardware fields; each subsystem rebuilds/rebinds its derived state
+   and invalidates obsolete quiet-path information. The original model
+   and guest frame phase remain the restored ones.
+3. Discard old host PCM and re-establish delivery and pacer anchors at
+   the restored coordinate, retain the current pause policy, republish
+   the LCD and refresh active diagnostics. Live input and rumble are
+   resynchronized, not replayed from the historical host devices.
+
+By default, the live battery clock and its divider/calendar phase stay
+current; the saved guest latch and associated hardware state are
+restored. An explicit preference instead restores the saved live RTC
+as well. In both cases the RTC persistence anchor is re-established
+for the current host instant, not imported from the save-state date.
+The hardware latch can legitimately differ from the current live time
+until guest software latches again.
+
+A state includes the cartridge's in-memory battery RAM/EEPROM. Loading
+does not directly write the battery files, but later normal cartridge
+persistence can save the restored RAM. Save-state archives are not a
+substitute for independent battery-save backups. The format is versioned
+rather than promising compatibility with future hardware-state schemas.
+Optimize or redesign caches without changing the state format; if the
+serialized hardware fields change, update the payload schema deliberately.
+
 ## 9. The host boundary: frame pacing, audio and serial networking
 
 The emulation worker advances the guest frame counter by the
@@ -1616,10 +1791,69 @@ next frame may be released. Host lateness creates recoverable time
 debt, not a reason to reset the guest timeline. Multiple guest
 frames can be executed in recovery, subject to the actual delivery
 cadence, audio budget and permitted overspeed. The default cap is
-115% of nominal speed; `-max-recovery-overspeed` specifies the
-percentage points above 100. No burst credit accumulates during
+115% of nominal speed; Preferences and `-max-recovery-overspeed`
+specify the percentage points above 100. Zero disallows overspeed. No burst credit accumulates during
 a stall. Link connect/disconnect establishes a new host epoch
 so an unrelated session's debt is not carried forward.
+
+### Pausing, frame advance and fast-forward
+
+These are host execution policies layered on the same core scheduler,
+not alternate emulation implementations.
+
+| Policy | Guest execution | Host audio delivery | Link |
+| --- | --- | --- | --- |
+| Running | Ordinary frames, subject to normal pacing/recovery | Adaptive PCM | Allowed |
+| Paused | None until a pause reason clears or a permitted step occurs | Suspended | Protocol serviced; local pause signaled |
+| Frame advance | One ordinary completed frame per accepted request, remaining paused | Suppressed for the step | Fully disconnected only |
+| Fast-forward | Ordinary frames with shorter host deadlines (2–16×) | Muted | Fully disconnected only |
+
+Manual pause, Preferences and peer pause are independent reasons.
+No pause interval is converted into CPU, PPU or APU clock debt.
+Frame advance requires manual pause with no link or pending listener/
+reconnect. The normal frame loop accounts for all guest devices and
+the usual instruction overshoot. Audio synthesis and filtering continue
+as guest hardware, while host delivery is suppressed. Pacer anchors
+are reset on the return to idle pause, rather than accumulating a
+catch-up burst.
+
+Intentional fast-forward uses its own `host_fast_forward_pacer` in
+[`host_pacing.h`](src/host_pacing.h), separate from ordinary recovery.
+The nominal guest frame is still 70,224 dots; only host release
+deadlines change. Hold/toggle input is a host request, and the worker
+verifies the session can run before accepting it. Pause, session or
+link transitions, state operations and focus loss stop it. No listener,
+connection or reconnect is permitted while it is active. On exit,
+host delivery is reset/reanchored rather than feeding old fast-forward
+audio or time debt into normal recovery. Quiet-path admission and clock
+accounting remain the same for ordinary frames and accelerated frames.
+
+### RTC pause and fast-forward policies
+
+The RTC is the single battery-backed peripheral with explicit policy
+choices for elapsed time beyond normal guest clocks. These choices do
+not drive the CPU, PPU, APU, serial or other cartridge devices.
+
+| Policy | Default | Behavior |
+| --- | --- | --- |
+| Keep RTC running while paused | Off | If enabled, apply idle-paused elapsed time via the existing offline catch-up arithmetic. Otherwise freeze between executed frames. |
+| RTC follows fast-forward speed | On | If enabled, advance by the guest dots executed. Otherwise advance the same RTC divider by normal elapsed monotonic time. |
+| Rewind RTC with save states | Off | If enabled, restore live calendar and divider; otherwise retain current live state and restore the guest latch/hardware. |
+
+Pause catch-up is settled at synchronization boundaries (for example
+before frame advance, state capture/restore, policy change, resume or
+shutdown), not by running the guest in the background. The frame
+advanced while paused contributes ordinary guest time; idle catch-up
+does not count the same interval again.
+
+The real-time fast-forward option uses a monotonic elapsed-time anchor
+and retains the fractional remainder when converting elapsed host time
+to RTC ticks. It replaces, rather than adds to, accelerated guest-clock
+contributions. Checkpoints, policy transitions and RTC register
+observations settle the relevant pending time; halt semantics remain
+in the shared clock code. HuC3 MCU service deadlines retain their
+guest-clock ordering. These optional policies reuse the existing
+divider and rollover machinery, not a second calendar implementation.
 
 ### RTC shutdown checkpoint and frame pacing
 
@@ -1627,7 +1861,9 @@ The RTC is an example of why **executed guest clocks and host delivery
 time must remain separate, but the persistence record must pair them
 correctly**. All cartridge clocks have already been passed into
 `rtc_advance_clocks(clocks, true)` before the core reaches a frame
-boundary. Host pacing is not part of RTC advancement.
+boundary under ordinary guest-clock progression. Host pacing is not
+part of that RTC advancement; the optional paused/fast-forward policies
+above explicitly select different elapsed-time contributions.
 
 At a completed frame, `rtc_checkpoint()` commits a pending wall
 timestamp before host waits. If the pacer schedules a sleep,
@@ -1671,8 +1907,8 @@ even though the divider itself is accurate.
 
 #### Timestamp anchors, not a second RTC clock
 
-The RTC-specific host bookkeeping is kept in the core solely for
-persistence:
+For normal guest-clock advancement, the RTC-specific frame bookkeeping
+is kept in the core for persistence:
 
 - `core_rtc_frame_anchor` is a host steady-clock coordinate for the
   guest frame boundary. It uses the actual scheduled delivery target
@@ -1749,6 +1985,16 @@ reacquire a usable reference around serial events. A network
 packet supplies link information; the guest serial controller
 retains its own transfer boundaries.
 
+BGB status packets carry both running and paused state. The transport
+tracks the union of local and remote pause, freezes the reply-time
+coordinate while paused and shifts any outstanding master-reply and
+deferred-passive host deadlines by the held duration on resume.
+The corresponding guest edge deadlines and bit counters are unchanged.
+This avoids treating a user opening Preferences or a BGB menu as a
+serial timeout. Host polling continues so that a later resume or
+disconnect can be processed. Closing a listener does not close an
+already accepted peer.
+
 Peer lead limits extra catch-up at the default two-frame allowance.
 A separate six-frame threshold can stall frame delivery, and
 bounded turnaround allows deferred serial work required for a
@@ -1778,18 +2024,24 @@ particular:
   persistent format should mutate that state. Derived caches can
   be optimized without moving their source of truth.
 - Do not use host timing to change guest hardware clocks. The
-  intentional offline RTC progression is a separate persistence
-  operation, not a runtime clock.
+  RTC is the explicit exception for user-selected battery-clock
+  policies: use the common offline/divider arithmetic, never add
+  extra CPU/PPU/APU/serial clocks or duplicate RTC contributions.
+- Keep save states at completed frame boundaries. Serialize actual
+  hardware fields, not host resources or derived quiet certificates.
+  Rebuild derived state on load; change the payload schema version
+  only when its serialized representation changes.
 - Measure performance on representative game workloads and compare
   candidate guest results with the same model, clock budget and
   instrumentation. Debug rendering and tracing can disable some
   optimized paths.
 - Keep hardware-reference accuracy distinct from differential
-  stability. The 27 December 2026 integrated replay retained all
-  27,383 recorded endpoints; that is evidence of no new differential
-  regressions across the selected matrix, not a claim of hardware
-  perfection. See [TESTING.md](TESTING.md#latest-integrated-regression)
-  for raw reference results and focused tests.
+  stability. The 28 December 2026 release regression matched all
+  27,875 paired core endpoint configurations against 1.0.0, alongside
+  focused state replay, speed, RTC, instrumentation and link checks.
+  This is evidence of no new differential regressions across the
+  selected matrix, not a claim of hardware perfection. See [TESTING.md](TESTING.md#current-release-test-matrix)
+  for the release matrix, reference results and focused tests.
 
 The phase model, local quiet intervals and specialized fast paths
 are complementary. A detailed boundary makes it possible to prove
