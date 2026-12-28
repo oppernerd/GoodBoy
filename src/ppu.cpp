@@ -15,6 +15,7 @@
 #include <stdarg.h>
 #include <bit>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include "host_codegen.h"
 
@@ -700,6 +701,9 @@ struct ppu_debug_pixel
 {
 	uint8_t shade;
 	ppu_debug_source source;
+	// The actual final CGB palette sample, independent of later palette
+	// writes and the LCD framebuffer's clearing at publication.
+	uint16_t rgb555;
 };
 
 // Track the source of each BG FIFO slot, independently of emulation.
@@ -1137,8 +1141,9 @@ static inline void ppu_resolve_cgb_pixel(const ppu_output_latch_data& pixel)
 	frame_pixels[screen] = uint8_t(use_obj ? obj : bg);
 	if (ppu_debug_active) [[unlikely]]
 	{
-		ppu_debug_frame[screen].shade = frame_pixels[screen];
-		ppu_debug_frame[screen].source = use_obj ? ppu_debug_source::obj : ppu_debug_palette_source;
+		ppu_debug_frame[screen] = {frame_pixels[screen],
+			use_obj ? ppu_debug_source::obj : ppu_debug_palette_source,
+			cgb_frame_pixels[screen]};
 	}
 }
 
@@ -1204,9 +1209,10 @@ static inline void ppu_resolve_palette_pixel(const ppu_output_latch_data& pixel)
 	{
 		const bool use_sprite = bank >= 2;
 		const bool bg_enable = bank == 1 && (!hardware_is_cgb() || (pixel.signals & 0x40));
-		ppu_debug_frame[screen_index].shade = shade;
-		ppu_debug_frame[screen_index].source = use_sprite ? ppu_debug_source::obj :
-			(bg_enable ? ppu_debug_palette_source : ppu_debug_source::blank);
+		ppu_debug_frame[screen_index] = {shade,
+			use_sprite ? ppu_debug_source::obj :
+				(bg_enable ? ppu_debug_palette_source : ppu_debug_source::blank),
+			cgb ? cgb_frame_pixels[screen_index] : uint16_t(0)};
 	}
 #if CORE_PPU_PIXEL_TRACE
 	const uint16_t addr = bank ? uint16_t(0xFF46 + bank) : 0;
@@ -5324,26 +5330,122 @@ static void ppu_debug_put_pixel(
 	memcpy(dst, &packed, sizeof(packed));
 }
 
-// Read-only decoding: no writes to the PPU's working pixel buffer.
-static uint8_t ppu_debug_tile_pixel(uint16_t address, uint8_t row, uint8_t column)
+// Match the LCD's full-range RGB555 expansion. All diagnostic reads are
+// worker-owned snapshots, not guest VRAM/DMA bus accesses.
+static SDL_Color ppu_debug_rgb555(uint16_t color)
 {
-	const uint8_t* data = memory + address + row * 2;
+	const auto expand = [](uint8_t v) { return uint8_t((v << 3) | (v >> 2)); };
+	return {expand(color & 31), expand((color >> 5) & 31), expand((color >> 10) & 31), 255};
+}
+
+static uint16_t ppu_debug_tile_address(uint8_t tile)
+{
+	return LCDC_TILE_DATA_SELECT ? 0x8000 + tile * 16 :
+		0x9000 + static_cast<int8_t>(tile) * 16;
+}
+
+static uint8_t ppu_debug_tile_pixel(uint16_t address, uint8_t row, uint8_t column, bool bank1 = false)
+{
+	const uint8_t* data = bank1 ? cgb_vram_bank1 + (address - 0x8000) + row * 2 :
+		memory + address + row * 2;
 	const uint8_t bit = 7 - column;
 	return ((data[0] >> bit) & 1) | (((data[1] >> bit) & 1) << 1);
 }
 
+// In native mode the palette number comes from the BG/OBJ attributes.
+// Compatibility mode uses BGP/OBP0/OBP1 to select shades from the locked
+// firmware palettes, not native tile attributes.
+static std::array<SDL_Color, 4> ppu_debug_tile_colors(uint8_t palette, bool obj = false)
+{
+	if (!hardware_is_cgb())
+		return {ppu_gb_colors_grey[0], ppu_gb_colors_grey[1],
+			ppu_gb_colors_grey[2], ppu_gb_colors_grey[3]};
+	std::array<SDL_Color, 4> colors;
+	if (cgb_clock.native_mode)
+	{
+		const auto& ram = obj ? cgb_obj_palette : cgb_bg_palette;
+		for (unsigned color = 0; color < 4; ++color)
+			colors[color] = ppu_debug_rgb555(ram.color(palette * 4 + color));
+	}
+	else
+	{
+		const unsigned bank = obj ? 2 + (palette & 1) : 1;
+		const uint8_t reg = memory[0xFF46 + bank];
+		for (unsigned color = 0; color < 4; ++color)
+			colors[color] = ppu_debug_rgb555(cgb_compat_colors[bank * 4 + ((reg >> (color * 2)) & 3)]);
+	}
+	return colors;
+}
+
+struct ppu_debug_tile_palette
+{
+	uint8_t palette = 0;
+	bool obj = false;
+	bool referenced = false;
+};
+
+static std::array<ppu_debug_tile_palette, 384> ppu_debug_vram_palettes()
+{
+	// A VRAM tile has no palette of its own. Use the first reference in the
+	// active BG map, then the enabled window map, then visible OAM entries
+	// for tiles not already mapped. Unreferenced tiles use BG palette 0.
+	// This atlas intentionally shows raw bank 0 tiles; map snapshots can
+	// display either bank with their actual per-cell palette and flips.
+	std::array<ppu_debug_tile_palette, 384> palettes{};
+	const auto assign = [&](unsigned tile, uint8_t palette, bool obj)
+	{
+		auto& entry = palettes[tile];
+		if (!entry.referenced) entry = {palette, obj, true};
+	};
+	const auto scan_map = [&](uint16_t map)
+	{
+		for (unsigned i = 0; i < 1024; ++i)
+		{
+			const uint8_t attr = cgb_clock.native_mode ? cgb_vram_bank1[map - 0x8000 + i] : 0;
+			if (attr & 8) continue; // This reference selects bank 1.
+			const unsigned tile = (ppu_debug_tile_address(memory[map + i]) - 0x8000) / 16;
+			assign(tile, attr & 7, false);
+		}
+	};
+	const uint16_t bg_map = LCDC_BG_TILE_MAP_SELECT ? 0x9C00 : 0x9800;
+	scan_map(bg_map);
+	const uint16_t window_map = LCDC_WINDOW_TILE_MAP_SELECT ? 0x9C00 : 0x9800;
+	if (LCDC_WINDOW_ENABLE && window_map != bg_map) scan_map(window_map);
+	if (LCDC_SPRITE_ENABLE)
+	{
+		const unsigned height = LCDC_SPRITE_SIZE ? 16 : 8;
+		for (unsigned i = 0; i < 40; ++i)
+		{
+			const uint8_t* oam = memory + OBJECT_ATTRIBUTE_ADDRESS + i * 4;
+			if (!oam[1] || oam[1] >= 168 || unsigned(oam[0]) + height <= 16 || oam[0] >= 160)
+				continue;
+			const uint8_t attr = oam[3];
+			if (cgb_clock.native_mode && (attr & 8)) continue;
+			const uint8_t palette = cgb_clock.native_mode ? attr & 7 : (attr >> 4) & 1;
+			const unsigned tile = height == 16 ? oam[2] & 0xFE : oam[2];
+			assign(tile, palette, true);
+			if (height == 16) assign(tile + 1, palette, true);
+		}
+	}
+	return palettes;
+}
+
 static void render_debug_vram(void* pixels, int pitch)
 {
-	// 384 tiles, 32 per row: 256 x 96 in the upper-right panel.
+	// 384 raw bank-0 tiles, 32 per row: 256 x 96 in the upper-right panel.
+	const auto palettes = hardware_is_cgb() ? ppu_debug_vram_palettes() :
+		std::array<ppu_debug_tile_palette, 384>{};
 	for (uint16_t tile = 0; tile < 384; ++tile)
 	{
+		const auto& palette = palettes[tile];
+		const auto colors = ppu_debug_tile_colors(palette.palette, palette.obj);
 		for (uint8_t y = 0; y < 8; ++y)
 		{
 			for (uint8_t x = 0; x < 8; ++x)
 			{
-				const uint8_t shade = ppu_debug_tile_pixel(0x8000 + tile * 16, y, x);
+				const uint8_t color = ppu_debug_tile_pixel(0x8000 + tile * 16, y, x);
 				ppu_debug_put_pixel(pixels, pitch, 256 + (tile % 32) * 8 + x,
-					(tile / 32) * 8 + y, ppu_gb_colors_grey[shade]);
+					(tile / 32) * 8 + y, colors[color]);
 			}
 		}
 	}
@@ -5353,21 +5455,22 @@ static void render_debug_background(void* pixels, int pitch)
 {
 	// This is explicitly a snapshot of the current BG map and VRAM.
 	const uint16_t map = LCDC_BG_TILE_MAP_SELECT ? 0x9C00 : 0x9800;
-	const bool unsigned_tiles = LCDC_TILE_DATA_SELECT;
 	for (uint8_t ty = 0; ty < 32; ++ty)
 	{
 		for (uint8_t tx = 0; tx < 32; ++tx)
 		{
-			const uint8_t tile = memory[map + ty * 32 + tx];
-			const uint16_t address = unsigned_tiles ? 0x8000 + tile * 16 :
-				0x9000 + static_cast<int8_t>(tile) * 16;
+			const unsigned entry = map + ty * 32 + tx;
+			const uint16_t address = ppu_debug_tile_address(memory[entry]);
+			const uint8_t attr = cgb_clock.native_mode ? cgb_vram_bank1[entry - 0x8000] : 0;
+			const auto colors = ppu_debug_tile_colors(attr & 7);
 			for (uint8_t y = 0; y < 8; ++y)
 			{
 				for (uint8_t x = 0; x < 8; ++x)
 				{
-					const uint8_t shade = ppu_debug_tile_pixel(address, y, x);
+					const uint8_t color = ppu_debug_tile_pixel(address,
+						attr & 0x40 ? 7 - y : y, attr & 0x20 ? 7 - x : x, attr & 8);
 					ppu_debug_put_pixel(pixels, pitch, tx * 8 + x, ty * 8 + y,
-						ppu_gb_colors_grey[shade]);
+						colors[color]);
 				}
 			}
 		}
@@ -5394,14 +5497,21 @@ static void render_debug_viewport(void* pixels, int pitch)
 	}
 }
 
+// Nearest-neighbor expansion across the complete diagnostic texture.
+static constexpr unsigned ppu_debug_graph_dot(unsigned x)
+{
+	static_assert(VRAM_DEBUG_WIDTH >= 456, "The graph must preserve every raster dot");
+	return x * 456 / VRAM_DEBUG_WIDTH;
+}
+
 static void render_debug_scroll(void* pixels, int pitch)
 {
 	for (uint16_t y = 0; y < 154; ++y)
 	{
-		for (uint16_t x = 0; x < 456; ++x)
+		for (unsigned x = 0; x < VRAM_DEBUG_WIDTH; ++x)
 		{
 			const ppu_debug_scroll_sample& sample =
-				ppu_debug_scroll[y][x];
+				ppu_debug_scroll[y][ppu_debug_graph_dot(x)];
 
 			SDL_Color color = { 16, 16, 16, 255 }; // Unobserved
 
@@ -5482,35 +5592,74 @@ static void render_debug_scroll_recent(
 	frame.text(0, (float)y, "%s", text);
 }
 
-static void render_debug_output(void* pixels, int pitch)
+static SDL_Color ppu_debug_output_color(const ppu_debug_pixel& pixel, bool cgb)
 {
-	const SDL_Color blank_palette[4] = {
+	static const SDL_Color blank_palette[4] = {
 		{ 225, 180, 90, 255 }, { 165, 125, 55, 255 },
 		{ 100, 75, 35, 255 }, { 50, 35, 15, 255 }
 	};
-	for (uint16_t y = 0; y < LCD_PIXELS_HEIGHT; ++y)
+	switch (pixel.source)
 	{
-		for (uint16_t x = 0; x < LCD_PIXELS_WIDTH; ++x)
+	case ppu_debug_source::bg:
+		return cgb ? ppu_debug_rgb555(pixel.rgb555) : ppu_gb_colors_grey[pixel.shade & 3];
+	case ppu_debug_source::window:
+		return ppu_gb_colors_blue[pixel.shade & 3];
+	case ppu_debug_source::obj:
+		return cgb ? ppu_debug_rgb555(pixel.rgb555) : ppu_gb_colors_red[pixel.shade & 3];
+	case ppu_debug_source::blank:
+		return blank_palette[pixel.shade & 3];
+	default:
+		return {16, 16, 16, 255};
+	}
+}
+
+static SDL_Color ppu_debug_obj_outline(unsigned x, unsigned y, SDL_Color original)
+{
+	// Outline the actual visible OBJ source, not its OAM bounding box.
+	// Never overwrite a BG/window pixel; interiors retain their exact
+	// game colors. Choose the red edge's brightness against its neighbors.
+	unsigned brightness = 0, count = 0;
+	const auto neighbor = [&](int nx, int ny)
+	{
+		SDL_Color color = {16, 16, 16, 255};
+		if (nx >= 0 && nx < int(LCD_PIXELS_WIDTH) && ny >= 0 && ny < int(LCD_PIXELS_HEIGHT))
 		{
-			const ppu_debug_pixel& pixel = ppu_debug_frame[y * LCD_PIXELS_WIDTH + x];
-			const SDL_Color* palette = nullptr;
-			switch (pixel.source)
-			{
-			case ppu_debug_source::bg: palette = ppu_gb_colors_grey; break;
-			case ppu_debug_source::window: palette = ppu_gb_colors_blue; break;
-			case ppu_debug_source::obj: palette = ppu_gb_colors_red; break;
-			case ppu_debug_source::blank: palette = blank_palette; break;
-			default: break; // No pixel emitted.
-			}
-			if (palette)
-				ppu_debug_put_pixel(pixels, pitch, 256 + x, 112 + y, palette[pixel.shade & 3]);
+			const auto& pixel = ppu_debug_frame[ny * LCD_PIXELS_WIDTH + nx];
+			if (pixel.source == ppu_debug_source::obj) return;
+			color = ppu_debug_output_color(pixel, true);
+		}
+		brightness += 3 * unsigned(color.r) + 6 * unsigned(color.g) + color.b;
+		++count;
+	};
+	neighbor(int(x) - 1, y);
+	neighbor(int(x) + 1, y);
+	neighbor(x, int(y) - 1);
+	neighbor(x, int(y) + 1);
+	if (!count) return original;
+	return brightness >= 1280 * count ? SDL_Color{120, 0, 0, 255} :
+		SDL_Color{255, 96, 96, 255};
+}
+
+static void render_debug_output(void* pixels, int pitch)
+{
+	const bool cgb = hardware_is_cgb();
+	for (unsigned y = 0; y < LCD_PIXELS_HEIGHT; ++y)
+	{
+		for (unsigned x = 0; x < LCD_PIXELS_WIDTH; ++x)
+		{
+			const auto& pixel = ppu_debug_frame[y * LCD_PIXELS_WIDTH + x];
+			if (pixel.source == ppu_debug_source::unseen) continue;
+			SDL_Color color = ppu_debug_output_color(pixel, cgb);
+			if (cgb && pixel.source == ppu_debug_source::obj)
+				color = ppu_debug_obj_outline(x, y, color);
+			ppu_debug_put_pixel(pixels, pitch, 256 + x, 112 + y, color);
 		}
 	}
 }
 
 static void render_debug_timing(void* pixels, int pitch)
 {
-	// Each coloured pixel is one observed dot in one physical scanline.
+	// Each column represents an observed dot in one physical scanline.
 	static const SDL_Color colors[5] = {
 		{ 16, 16, 16, 255 },    // Not observed
 		{ 128, 128, 128, 255 }, // Mode 0: HBlank
@@ -5521,15 +5670,16 @@ static void render_debug_timing(void* pixels, int pitch)
 
 	for (uint16_t y = 0; y < 154; ++y)
 	{
-		for (uint16_t x = 0; x < 456; ++x)
+		for (unsigned x = 0; x < VRAM_DEBUG_WIDTH; ++x)
 		{
+			const unsigned dot = ppu_debug_graph_dot(x);
 			ppu_debug_put_pixel(
 				pixels, pitch, x, 272 + y,
-				colors[ppu_debug_modes[y][x]]
+				colors[ppu_debug_modes[y][dot]]
 			);
 
 			// The second graph has identical dot/physical-line coordinates.
-			const uint8_t stat = ppu_debug_stat[y][x];
+			const uint8_t stat = ppu_debug_stat[y][dot];
 
 			SDL_Color stat_color = { 16, 16, 16, 255 }; // Unobserved
 
@@ -5575,10 +5725,10 @@ void render_debug()
 	frame.set_color(255, 255, 255, 255);
 
 	frame.text(
-		0, 258, "BG map snapshot (yellow: scroll)");
+		0, 258, "BG map (yellow: viewport)");
 
 	frame.text(
-		256, 258, "VRAM tiles snapshot (top right)");
+		256, 258, hardware_is_cgb() ? "VRAM bank 0 (mapped palettes)" : "VRAM tiles snapshot");
 
 	frame.text(
 		256, 98,
@@ -5588,7 +5738,7 @@ void render_debug()
 
 	frame.text(
 		0, 430,
-		"Internal PPU mode per dot (456 x 154)");
+		"Internal PPU mode (456 x 154, scaled)");
 
 	frame.text(
 		0, 616,
@@ -5619,13 +5769,13 @@ void render_debug()
 
 	// Pixel source legend.
 	frame.set_color(200, 200, 200, 255);
-	frame.text(424, 120, "BG");
+	frame.text(424, 120, hardware_is_cgb() ? "BG (game)" : "BG");
 
 	frame.set_color(90, 140, 255, 255);
 	frame.text(424, 134, "Window");
 
 	frame.set_color(255, 90, 90, 255);
-	frame.text(424, 148, "OBJ");
+	frame.text(424, 148, hardware_is_cgb() ? "OBJ edge" : "OBJ");
 
 	frame.set_color(225, 180, 90, 255);
 	frame.text(424, 162, "Blank");
