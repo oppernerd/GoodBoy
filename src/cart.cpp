@@ -4,6 +4,7 @@
 #include "cart.h"
 #include "cgb_clock.h"
 #include "host_path.h"
+#include "options.h"
 #include "cart_type.h"
 #include "memory_bus.h"
 #include "mbc2.h"
@@ -107,6 +108,11 @@ void cart_load_sram(std::string* errors)
 
 	auto sav_path = current_rom;
 	sav_path.replace_extension(".sav");
+	if (host_paths_alias(current_rom, sav_path))
+	{
+		report_file_error(errors, "SRAM path points to the ROM file: " + host_path_to_utf8(sav_path));
+		return;
+	}
 
 	dbgprintf("Loading persistent SRAM: %s\n", host_path_to_utf8(sav_path).c_str());
 
@@ -164,6 +170,11 @@ void cart_save_sram(std::string* errors)
 
 	auto sav_path = current_rom;
 	sav_path.replace_extension(".sav");
+	if (host_paths_alias(current_rom, sav_path))
+	{
+		report_file_error(errors, "SRAM path points to the ROM file: " + host_path_to_utf8(sav_path));
+		return;
+	}
 	dbgprintf("Saving persistent SRAM: %s.\n", host_path_to_utf8(sav_path).c_str());
 
 	std::ofstream file(sav_path, std::ios::binary);
@@ -276,6 +287,61 @@ void cart_print_info()
 // LOAD ROM
 // --------------------------------------------------
 
+// Save files must never be treated as cartridges, even if they happen to
+// contain a valid-looking header. Match suffixes case-insensitively and
+// account for Windows' trailing-dot/space filename aliases.
+static bool cartridge_save_filename(const std::filesystem::path& path)
+{
+	auto name = host_path_to_utf8(path.filename());
+	for (char& c : name)
+		if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+	while (!name.empty() && (name.back() == '.' || name.back() == ' '))
+		name.pop_back();
+	for (const char* suffix : {".sav", ".srm", ".sram", ".eep", ".eeprom", ".rtc", ".state", ".gbst"})
+		if (name.ends_with(suffix)) return true;
+	// GoodBoy numbered save-state files, e.g. game.gb.state1.
+	const auto state = name.rfind(".state");
+	if (state != std::string::npos && state + 6 < name.size())
+	{
+		for (size_t i = state + 6; i < name.size(); ++i)
+			if (name[i] < '0' || name[i] > '9') return false;
+		return true;
+	}
+	return false;
+}
+
+static bool cartridge_sidecar_alias(const std::filesystem::path& candidate,
+	const std::filesystem::path& rom)
+{
+	if (rom.empty()) return false;
+	auto save = rom;
+	save.replace_extension(".sav");
+	auto rtc = rom;
+	rtc += ".rtc";
+	return host_paths_alias(candidate, save) || host_paths_alias(candidate, rtc);
+}
+
+static bool cartridge_header_plausible(const std::vector<uint8_t>& bytes)
+{
+	// Hash the first 24 bytes of the standard boot logo field (0104-011B).
+	// CGB boot ROMs only check this half. This is format recognition, not
+	// boot-ROM validation; retain support for inaccurate dumps/test headers.
+	uint32_t logo_hash = 2166136261u;
+	for (size_t i = 0x104; i < 0x11C; ++i)
+		logo_hash = (logo_hash ^ bytes[i]) * 16777619u;
+	if (logo_hash == 0x14bddd1bu) return true;
+
+	// Homebrew may use a custom logo. Its header must otherwise look like
+	// a cartridge. Never require the declared ROM size to match the file.
+	uint8_t checksum = 0;
+	for (size_t i = 0x134; i <= 0x14C; ++i)
+		checksum = uint8_t(checksum - bytes[i] - 1);
+	return checksum == bytes[0x14D] &&
+		cart_type_data[bytes[0x147]].type != CART_TYPE::UNUSED &&
+		rom_banks_from_size_code(bytes[0x148]) != 0 &&
+		bytes[0x149] <= 5;
+}
+
 bool cart_prepare(const char* filename, hardware_request request, compatibility_request compatibility, prepared_cartridge& result, std::string* errors)
 {
 	if (!valid_hardware_request(request, compatibility))
@@ -303,6 +369,27 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 	std::error_code ec;
 	rom_path = std::filesystem::absolute(rom_path, ec);
 	if (ec) { report_file_error(errors, std::string("Invalid ROM path: ") + filename + " (" + ec.message() + ")"); return false; }
+	// Check the selected name and its resolved target, but keep the original
+	// path for the normal save-file naming convention.
+	const auto resolved = std::filesystem::canonical(rom_path, ec);
+	if (cartridge_save_filename(rom_path) || (!ec && cartridge_save_filename(resolved)))
+	{
+		report_file_error(errors, std::string("This is a save file, not a Game Boy ROM: ") + filename +
+			". Select the game's ROM instead.");
+		return false;
+	}
+	if (!std::filesystem::is_regular_file(rom_path, ec))
+	{
+		report_file_error(errors, std::string("Could not open ROM: ") + filename +
+			" (not a regular file or inaccessible)");
+		return false;
+	}
+	if (cartridge_sidecar_alias(rom_path, rom_path) ||
+		cartridge_sidecar_alias(rom_path, current_rom))
+	{
+		report_file_error(errors, std::string("ROM path aliases a battery save or RTC file: ") + filename);
+		return false;
+	}
 	std::ifstream file(
 		rom_path,
 		std::ios::binary | std::ios::ate);
@@ -345,6 +432,16 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 	if (!file || static_cast<size_t>(file.gcount()) != size)
 	{
 		report_file_error(errors, std::string("Could not read complete ROM: ") + filename);
+		return false;
+	}
+	if (std::memcmp(next.bytes.data(), "GBST", 4) == 0)
+	{
+		report_file_error(errors, std::string("This is a GoodBoy save state, not a Game Boy ROM: ") + filename);
+		return false;
+	}
+	if (!cartridge_header_plausible(next.bytes) && !options::get("allow-invalid-header"))
+	{
+		report_file_error(errors, std::string("Invalid Game Boy cartridge header: ") + filename);
 		return false;
 	}
 	next.path = std::move(rom_path);

@@ -424,6 +424,11 @@ bool rtc_save(std::string* errors)
 	if (cart_rom_path().empty()) return false;
 	auto rtc_path = cart_rom_path();
 	rtc_path += ".rtc";
+	if (host_paths_alias(cart_rom_path(), rtc_path))
+	{
+		report_file_error(errors, "RTC path points to the ROM file: " + host_path_to_utf8(rtc_path));
+		return false;
+	}
 	if (rtc_save_blocked)
 	{
 		report_file_error(errors, "RTC save skipped: existing file was not loaded: " + host_path_to_utf8(rtc_path));
@@ -481,6 +486,12 @@ bool rtc_load(std::string* errors)
 	if (cart_rom_path().empty()) return false;
 	auto rtc_path = cart_rom_path();
 	rtc_path += ".rtc";
+	if (host_paths_alias(cart_rom_path(), rtc_path))
+	{
+		rtc_save_blocked = true;
+		report_file_error(errors, "RTC path points to the ROM file: " + host_path_to_utf8(rtc_path));
+		return false;
+	}
 	uint8_t data[rtc_v3_max_size] = {};
 	dbgprintf("Loading RTC state: %s\n", host_path_to_utf8(rtc_path).c_str());
 	errno = 0;

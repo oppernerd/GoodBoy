@@ -22,6 +22,7 @@ namespace
 	};
 	constexpr definition definitions[] = {
 		{"rom", "PATH", kind::text, 0, 0, "Open a ROM directly; otherwise show a file picker."},
+		{"allow-invalid-header", nullptr, kind::flag, 0, 0, "Allow diagnostic ROMs with invalid headers; save files are still rejected."},
 		{"model", "auto|dmg|dmg-0|dmg-a|dmg-b|dmg-c|cgb|cgb-0|cgb-a|cgb-b|cgb-c|cgb-d|cgb-e", kind::model, 0, 0, "Select physical revision (auto from ROM header; dmg = DMG-B; cgb = CGB-C)."},
 		{"compat", "auto|force|dmg", kind::compatibility, 0, 0, "CGB compatibility override: force retains CGB boot A; dmg sets A=01 (default auto)."},
 		{"motion", "auto|sensor|stick|off", kind::motion, 0, 0, "MBC7 tilt input (default auto: prefer accelerometer, otherwise stick)."},

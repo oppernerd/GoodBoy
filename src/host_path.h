@@ -16,3 +16,12 @@ inline std::string host_path_to_utf8(const std::filesystem::path& path)
 	const auto text = path.u8string();
 	return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 }
+
+// Detect existing filesystem aliases, including hard links and symlinks,
+// before opening a persistent-data file that might truncate the ROM itself.
+inline bool host_paths_alias(const std::filesystem::path& a, const std::filesystem::path& b)
+{
+	if (a == b) return true;
+	std::error_code ec;
+	return std::filesystem::equivalent(a, b, ec) && !ec;
+}

@@ -104,6 +104,11 @@ the boot identity even if the native hardware features are disabled;
 **Force DMG identity** is useful when that happens.
 
 Use ROMs you are entitled to use. Games are not included with the emulator.
+Open the actual cartridge ROM, not its battery save, RTC file or save state.
+GoodBoy checks for a recognizable cartridge header without requiring a
+perfect boot header or an exact declared ROM size. For deliberately malformed
+diagnostic ROMs, the command-line option `-allow-invalid-header` bypasses
+this header check, but not the save-file protections.
 
 When applicable, GoodBoy stores battery-backed RAM or MBC7 EEPROM in a `.sav` file and
 MBC3/MBC30 or HuC3 clock state in a `.rtc` file alongside the ROM.
@@ -1216,6 +1221,7 @@ No environment configuration is needed for normal use.
 | Switch | Default | Description |
 | --- | --- | --- |
 | `-rom PATH` | Desktop frontend | Open a ROM directly, quoting paths with spaces. |
+| `-allow-invalid-header` | Diagnostic | Permit intentionally malformed cartridge headers (not save files). |
 | `-model MODEL` | `auto` | Physical hardware: `auto`, `dmg` (alias of `dmg-b`), `dmg-0`, `dmg-a`, `dmg-b`, `dmg-c`, `cgb` (alias of `cgb-c`), `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d`, `cgb-e`. |
 | `-compat MODE` | `auto` | CGB mode selection: `auto`, `force` (A=11h), `dmg` (A=01h). |
 | `-motion MODE` | `auto` | MBC7 input: `auto`, `sensor`, `stick`, `off`. See [motion controls](#mbc7-motion-controls). |
