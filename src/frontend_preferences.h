@@ -3,6 +3,7 @@
 #include "host_config.h"
 #include "host_display.h"
 #include "host_input.h"
+#include "host_hotkeys.h"
 #include "host_motion.h"
 #include "host_pacing.h"
 #include "host_path.h"
@@ -374,7 +375,7 @@ namespace frontend_preferences
 		std::optional<bool> fast_forward_toggle, fast_forward_rtc;
 		std::optional<std::string> recent_rom;
 		bool clear_recent = false;
-		std::optional<std::vector<std::string>> keyboard, joypad;
+		std::optional<std::vector<std::string>> keyboard, joypad, hotkey_keyboard, hotkey_gamepad;
 	};
 
 	// An exclusive directory serializes the small read/modify/replace
@@ -534,6 +535,8 @@ namespace frontend_preferences
 			}
 			if (change.keyboard) replace(text, "keyboard", {}, *change.keyboard, true);
 			if (change.joypad) replace(text, "joypad", {}, *change.joypad, true);
+			if (change.hotkey_keyboard) replace(text, host_hotkeys::section(false), host_hotkeys::keys(), *change.hotkey_keyboard);
+			if (change.hotkey_gamepad) replace(text, host_hotkeys::section(true), host_hotkeys::keys(), *change.hotkey_gamepad);
 			if (doc.parse(config_path, text) != host_config::load_result::loaded)
 			{
 				error = "Cannot generate a valid configuration.";

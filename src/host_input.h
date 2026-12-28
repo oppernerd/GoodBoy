@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <string>
 
 // Host-only physical controls. The worker exclusively owns the pressed
 // state and the active map; SDL/UI events cross the existing input queue.
@@ -13,6 +14,34 @@ inline constexpr unsigned core_pad_control_count = core_pad_button_count + 2 * S
 inline constexpr unsigned core_pad_axis_control(unsigned axis, bool positive)
 {
 	return core_pad_button_count + axis * 2 + positive;
+}
+
+inline int core_resolve_key(const std::string& name)
+{
+	const auto key = SDL_GetScancodeFromName(name.c_str());
+	return key > SDL_SCANCODE_UNKNOWN && key < SDL_SCANCODE_COUNT ? key : -1;
+}
+
+inline int core_resolve_pad(const std::string& name)
+{
+	if (name.empty()) return -1;
+	if (name.back() == '+' || name.back() == '-')
+	{
+		const auto axis = SDL_GetGamepadAxisFromString(name.substr(0, name.size() - 1).c_str());
+		if (axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT) return -1;
+		// Triggers have a nonnegative range.
+		if (name.back() == '-' &&
+			(axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
+			return -1;
+		return core_pad_axis_control(axis, name.back() == '+');
+	}
+	// SDL mapping names a/b/x/y refer to positions, regardless of labels.
+	if (!SDL_strcasecmp(name.c_str(), "south")) return SDL_GAMEPAD_BUTTON_SOUTH;
+	if (!SDL_strcasecmp(name.c_str(), "east")) return SDL_GAMEPAD_BUTTON_EAST;
+	if (!SDL_strcasecmp(name.c_str(), "west")) return SDL_GAMEPAD_BUTTON_WEST;
+	if (!SDL_strcasecmp(name.c_str(), "north")) return SDL_GAMEPAD_BUTTON_NORTH;
+	const auto button = SDL_GetGamepadButtonFromString(name.c_str());
+	return button >= 0 && button < SDL_GAMEPAD_BUTTON_COUNT ? button : -1;
 }
 
 struct host_input_maps

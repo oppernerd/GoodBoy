@@ -13,12 +13,13 @@ class frontend_settings_ui
 	using window_settings = frontend_preferences::window_settings;
 	using output_settings = frontend_preferences::output_settings;
 
-	struct binding_capture { bool pad, alias; size_t action; };
+	struct binding_capture { bool pad, alias; size_t action; bool hotkey = false; };
 	std::optional<binding_capture> capture;
 	bool request = false, opened = false;
 	std::string error;
 	window_settings draft_window;
 	input_settings draft_input;
+	host_hotkeys::settings draft_hotkeys;
 	output_settings draft_output;
 	bool draft_auto_hide_bars = false;
 	bool draft_rtc_while_paused = false;
@@ -37,8 +38,9 @@ class frontend_settings_ui
 	void receive_binding(std::string name)
 	{
 		if (name.empty()) return;
-		auto& bindings = capture->pad ? draft_input.gamepad : draft_input.keyboard;
-		auto& row = bindings[capture->action];
+		auto& row = capture->hotkey ?
+			(capture->pad ? draft_hotkeys.gamepad : draft_hotkeys.keyboard)[capture->action] :
+			(capture->pad ? draft_input.gamepad : draft_input.keyboard)[capture->action];
 		if (!capture->alias) row.clear();
 		if (std::find(row.begin(), row.end(), name) == row.end()) row.push_back(std::move(name));
 		capture.reset();
@@ -103,6 +105,54 @@ class frontend_settings_ui
 		}
 	}
 
+	void hotkey_bindings(bool pad)
+	{
+		auto& bindings = pad ? draft_hotkeys.gamepad : draft_hotkeys.keyboard;
+		ImGui::TextWrapped(pad ? "Use gamepad buttons or axis directions not assigned to a Game Boy button." :
+			"Press a key with optional Ctrl, Shift, Alt or GUI modifiers. Hotkeys take priority over Game Boy keys when available.");
+		ImGui::BeginDisabled(capture.has_value());
+		if (ImGui::BeginTable(pad ? "##hotkey-pad" : "##hotkey-keyboard", 3,
+			ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+		{
+			ImGui::TableSetupColumn("Command", ImGuiTableColumnFlags_WidthFixed, 150);
+			ImGui::TableSetupColumn("Bindings", ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableSetupColumn("Edit", ImGuiTableColumnFlags_WidthFixed, 94);
+			ImGui::TableHeadersRow();
+			for (size_t i = 1; i < bindings.size(); ++i)
+			{
+				ImGui::PushID(static_cast<int>(i));
+				ImGui::TableNextRow();
+				ImGui::TableSetColumnIndex(0);
+				ImGui::TextUnformatted(host_hotkeys::actions[i].label);
+				ImGui::TableSetColumnIndex(1);
+				auto& row = bindings[i];
+				if (row.empty()) ImGui::TextUnformatted("None");
+				for (size_t j = 0; j < row.size();)
+				{
+					ImGui::PushID(static_cast<int>(j));
+					ImGui::TextUnformatted(row[j].c_str());
+					ImGui::SameLine();
+					const bool remove = ImGui::SmallButton("Remove");
+					ImGui::PopID();
+					if (remove) row.erase(row.begin() + j);
+					else ++j;
+				}
+				ImGui::TableSetColumnIndex(2);
+				if (ImGui::SmallButton("Set")) capture = binding_capture{pad, false, i, true};
+				ImGui::SameLine();
+				if (ImGui::SmallButton("Add")) capture = binding_capture{pad, true, i, true};
+				ImGui::PopID();
+			}
+			ImGui::EndTable();
+		}
+		if (ImGui::Button(pad ? "Clear gamepad hotkeys" : "Default keyboard hotkeys"))
+		{
+			bindings = pad ? host_hotkeys::rows{} : host_hotkeys::defaults().keyboard;
+			error.clear();
+		}
+		ImGui::EndDisabled();
+	}
+
 	void axis_combo(const char* label, std::string& value)
 	{
 		static constexpr const char* names[] = {"", "leftx+", "leftx-", "lefty+", "lefty-",
@@ -119,10 +169,12 @@ public:
 	bool active() const { return opened || request; }
 
 	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused, bool rtc_state_restore,
-		int fast_forward_speed = host_fast_forward_pacer::default_speed, bool fast_forward_toggle = false, bool fast_forward_rtc = true)
+		int fast_forward_speed = host_fast_forward_pacer::default_speed, bool fast_forward_toggle = false, bool fast_forward_rtc = true,
+		const host_hotkeys::settings& hotkeys = host_hotkeys::defaults())
 	{
 		draft_window = window;
 		draft_input = input;
+		draft_hotkeys = hotkeys;
 		draft_output = output;
 		draft_auto_hide_bars = auto_hide_bars;
 		draft_rtc_while_paused = rtc_while_paused;
@@ -148,14 +200,16 @@ public:
 		if (event.type == SDL_EVENT_KEY_DOWN)
 		{
 			if (event.key.repeat) return true;
-			if (event.key.scancode == SDL_SCANCODE_ESCAPE) { capture.reset(); return true; }
+			if (event.key.scancode == SDL_SCANCODE_ESCAPE &&
+				(!capture->hotkey || capture->pad || !host_hotkeys::modifiers(event.key.mod)))
+			{
+				capture.reset();
+				return true;
+			}
 			if (!capture->pad)
 			{
-				if (event.key.scancode == SDL_SCANCODE_F2 || event.key.scancode == SDL_SCANCODE_F3 ||
-					event.key.scancode == SDL_SCANCODE_F5 || event.key.scancode == SDL_SCANCODE_F8 ||
-					event.key.scancode == SDL_SCANCODE_F11 || event.key.scancode == SDL_SCANCODE_F12)
-					error = "F2, F3, F5, F8, F11 and F12 are reserved for frontend shortcuts.";
-				else receive_binding(core_keyboard_name(event.key.scancode));
+				receive_binding(capture->hotkey ? host_hotkeys::keyboard_name(event.key.scancode, event.key.mod) :
+					core_keyboard_name(event.key.scancode));
 				return true;
 			}
 		}
@@ -209,7 +263,7 @@ public:
 		{
 			ImGui::TextWrapped("Press a %s for %s (Esc cancels).",
 				capture->pad ? "gamepad button or move an axis" : "key",
-				frontend_preferences::actions[capture->action]);
+				capture->hotkey ? host_hotkeys::actions[capture->action].label : frontend_preferences::actions[capture->action]);
 			if (ImGui::Button("Cancel capture")) capture.reset();
 		}
 		if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
@@ -269,7 +323,7 @@ public:
 					ImGui::Separator();
 					ImGui::SliderInt("Fast-forward speed", &draft_fast_forward_speed,
 						host_fast_forward_pacer::min_speed, host_fast_forward_pacer::max_speed, "%dx", ImGuiSliderFlags_NoInput);
-					ImGui::Checkbox("Toggle fast-forward with Tab", &draft_fast_forward_toggle);
+					ImGui::Checkbox("Toggle fast-forward instead of holding", &draft_fast_forward_toggle);
 					ImGui::Checkbox("RTC follows fast-forward speed", &draft_fast_forward_rtc);
 					ImGui::TextWrapped("Leave enabled to advance the RTC with the guest. Disable to keep normal real-time RTC progression. Fast-forward mutes audio and requires a disconnected link.");
 					ImGui::EndTabItem();
@@ -293,6 +347,24 @@ public:
 					ImGui::EndDisabled();
 					ImGui::EndTabItem();
 				}
+				if (ImGui::BeginTabItem("Hotkeys"))
+				{
+					if (ImGui::BeginTabBar("##hotkey-device"))
+					{
+						if (ImGui::BeginTabItem("Keyboard"))
+						{
+							hotkey_bindings(false);
+							ImGui::EndTabItem();
+						}
+						if (ImGui::BeginTabItem("Gamepad"))
+						{
+							hotkey_bindings(true);
+							ImGui::EndTabItem();
+						}
+						ImGui::EndTabBar();
+					}
+					ImGui::EndTabItem();
+				}
 				ImGui::EndTabBar();
 			}
 		}
@@ -305,7 +377,7 @@ public:
 				error = "Maximum recovery overspeed must be a nonnegative whole number.";
 			else
 				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore,
-					draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc);
+					draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys);
 			if (error.empty())
 			{
 				opened = false;

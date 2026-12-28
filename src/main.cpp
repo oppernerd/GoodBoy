@@ -46,15 +46,10 @@ namespace
 	bool rtc_while_paused = false, rtc_state_restore = false;
 	int fast_forward_speed = host_fast_forward_pacer::default_speed;
 	bool fast_forward_toggle = false, fast_forward_rtc = true;
-	bool fast_forward_key_down = false;
+	using hotkey = host_hotkeys::action;
+	host_hotkeys::settings configured_hotkeys = host_hotkeys::defaults();
+	host_hotkeys::router hotkey_router;
 	unsigned state_slot = 1;
-	// Only Ctrl+number is a frontend binding. Remember consumed physical
-	// presses through their key-up, even if Ctrl is released first.
-	constexpr std::array<SDL_Scancode, 9> state_slot_keys = {
-		SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4, SDL_SCANCODE_5,
-		SDL_SCANCODE_6, SDL_SCANCODE_7, SDL_SCANCODE_8, SDL_SCANCODE_9
-	};
-	std::array<bool, state_slot_keys.size()> state_slot_key_down{};
 	uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
 	frontend_chrome chrome;
 	frontend_cursor cursor;
@@ -154,26 +149,6 @@ namespace
 		if (fast_forward_engaged()) request_fast_forward(false);
 	}
 
-	bool handle_fast_forward_shortcut(const SDL_Event& event, bool shortcuts)
-	{
-		if ((event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP) ||
-			event.key.scancode != SDL_SCANCODE_TAB) return false;
-		if (event.type == SDL_EVENT_KEY_UP)
-		{
-			const bool consumed = fast_forward_key_down;
-			fast_forward_key_down = false;
-			if (consumed && !fast_forward_toggle) stop_fast_forward();
-			return consumed;
-		}
-		if (event.key.repeat) return fast_forward_key_down;
-		fast_forward_key_down = false;
-		if (!shortcuts || (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_SHIFT | SDL_KMOD_ALT | SDL_KMOD_GUI)) ||
-			(ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureKeyboard)) return false;
-		if (!frontend_can_fast_forward(latest) || latest.busy) return false;
-		fast_forward_key_down = request_fast_forward(fast_forward_toggle ? !latest.fast_forward_requested : true);
-		return fast_forward_key_down;
-	}
-
 	void open_rom()
 	{
 		if (dialog_open || latest.busy || settings_ui.active() ||
@@ -217,33 +192,7 @@ namespace
 		// Selection is host-only, including while linked. It does not
 		// send a worker command or change the current pause state.
 		if (latest.loaded && !latest.busy && !dialog_open && !settings_ui.active() &&
-			slot >= 1 && slot <= state_slot_keys.size()) state_slot = slot;
-	}
-
-	bool handle_state_slot_shortcut(const SDL_Event& event, bool shortcuts)
-	{
-		if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP) return false;
-		const auto key = std::find(state_slot_keys.begin(), state_slot_keys.end(), event.key.scancode);
-		if (key == state_slot_keys.end()) return false;
-		const auto index = size_t(key - state_slot_keys.begin());
-		auto& captured = state_slot_key_down[index];
-		if (event.type == SDL_EVENT_KEY_UP)
-		{
-			const bool consumed = captured;
-			captured = false;
-			return consumed;
-		}
-		if (captured && event.key.repeat) return true;
-		// A fresh key-down also recovers a missed key-up on focus changes.
-		if (!event.key.repeat) captured = false;
-		if (!shortcuts || !(event.key.mod & SDL_KMOD_CTRL) ||
-			(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_ALT | SDL_KMOD_GUI))) return false;
-		if (!event.key.repeat)
-		{
-			captured = true;
-			select_state_slot(unsigned(index + 1));
-		}
-		return true;
+			slot >= 1 && slot <= host_hotkeys::slot_count) state_slot = slot;
 	}
 
 	void request_state(bool load)
@@ -503,7 +452,7 @@ namespace
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
 		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed, bool rtc_pause, bool rtc_restore,
-		int ff_speed, bool ff_toggle, bool ff_rtc)
+		int ff_speed, bool ff_toggle, bool ff_rtc, const host_hotkeys::settings& hotkeys)
 	{
 		if (!frontend_preferences::valid_window(window))
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
@@ -521,6 +470,18 @@ namespace
 			if (!core_prepare_input_settings(input, *prepared_input, error)) return error;
 			if (keyboard_changed) change.keyboard = frontend_preferences::input_lines(input, false);
 			if (pad_changed) change.joypad = frontend_preferences::input_lines(input, true);
+		}
+		const bool hotkey_keyboard_changed = hotkeys.keyboard != configured_hotkeys.keyboard;
+		const bool hotkey_pad_changed = hotkeys.gamepad != configured_hotkeys.gamepad;
+		std::optional<host_hotkeys::compiled> prepared_hotkeys;
+		if (hotkey_keyboard_changed || hotkey_pad_changed || pad_changed)
+		{
+			if (!input_editable()) return "Wait for emulation to pause before changing hotkeys.";
+			prepared_hotkeys.emplace();
+			if (!host_hotkeys::compile_keyboard(hotkeys.keyboard, *prepared_hotkeys, error) ||
+				!host_hotkeys::compile_pad(hotkeys.gamepad, input.gamepad, *prepared_hotkeys, error)) return error;
+			if (hotkey_keyboard_changed) change.hotkey_keyboard = host_hotkeys::lines(hotkeys.keyboard);
+			if (hotkey_pad_changed) change.hotkey_gamepad = host_hotkeys::lines(hotkeys.gamepad);
 		}
 		// An explicit Save creates the unified file even with the default
 		// display settings; legacy bindings are migrated before writing.
@@ -554,7 +515,73 @@ namespace
 		session.set_rtc_while_paused(rtc_while_paused);
 		if (prepared_input) core_apply_input_settings(*prepared_input);
 		configured_input = input;
+		if (prepared_hotkeys)
+		{
+			stop_fast_forward();
+			hotkey_router.replace(std::move(*prepared_hotkeys));
+			configured_hotkeys = hotkeys;
+		}
 		return {};
+	}
+
+	std::string hotkey_hint(hotkey command)
+	{
+		const auto i = host_hotkeys::index(command);
+		std::string hint;
+		if (!configured_hotkeys.keyboard[i].empty()) hint = configured_hotkeys.keyboard[i].front();
+		if (!configured_hotkeys.gamepad[i].empty())
+		{
+			if (!hint.empty()) hint += " / ";
+			hint += "Pad: " + configured_hotkeys.gamepad[i].front();
+		}
+		if (command == hotkey::fast_forward && !fast_forward_toggle && !hint.empty()) hint = "Hold " + hint;
+		return hint;
+	}
+
+	bool eligible_hotkey(hotkey command)
+	{
+		if (command == hotkey::fast_forward) return !latest.busy && frontend_can_fast_forward(latest);
+		// Retain the former F6/Tab gameplay fall-through when unavailable.
+		if (command == hotkey::frame_advance) return latest.paused;
+		return true;
+	}
+
+	void dispatch_hotkey(hotkey command, bool down)
+	{
+		if (!down)
+		{
+			if (command == hotkey::fast_forward && !fast_forward_toggle) stop_fast_forward();
+			return;
+		}
+		if (command >= hotkey::slot1 && command <= hotkey::slot9)
+		{
+			select_state_slot(unsigned(host_hotkeys::index(command) - host_hotkeys::index(hotkey::slot1) + 1));
+			return;
+		}
+		switch (command)
+		{
+		case hotkey::open_rom: open_rom(); break;
+		case hotkey::pause: toggle_pause(); break;
+		case hotkey::frame_advance: advance_frame(); break;
+		case hotkey::reset:
+			if (latest.loaded && !latest.busy && (!latest.paused || link_idle())) send(frontend_action::reset);
+			break;
+		case hotkey::fullscreen: toggle_fullscreen(); break;
+		case hotkey::screenshot: save_screenshot(); break;
+		case hotkey::save_state: request_state(false); break;
+		case hotkey::load_state: request_state(true); break;
+		case hotkey::fast_forward: request_fast_forward(!fast_forward_toggle || !latest.fast_forward_requested); break;
+		case hotkey::next_slot: select_state_slot(state_slot % host_hotkeys::slot_count + 1); break;
+		case hotkey::previous_slot: select_state_slot((state_slot + host_hotkeys::slot_count - 2) % host_hotkeys::slot_count + 1); break;
+		case hotkey::mute:
+		{
+			auto next = output_settings;
+			next.muted = !next.muted;
+			apply_output(next);
+			break;
+		}
+		default: break;
+		}
 	}
 
 	void menu()
@@ -564,7 +591,7 @@ namespace
 		if (!ImGui::BeginMainMenuBar()) return;
 		if (ImGui::BeginMenu("File"))
 		{
-			if (ImGui::MenuItem("Open ROM...", "Ctrl+O", false, replace_rom)) open_rom();
+			if (ImGui::MenuItem("Open ROM...", hotkey_hint(hotkey::open_rom).c_str(), false, replace_rom)) open_rom();
 			if (ImGui::BeginMenu("Recent ROMs", replace_rom && !recent_roms.empty()))
 			{
 				for (const auto& path : recent_roms)
@@ -579,7 +606,7 @@ namespace
 				}
 				ImGui::EndMenu();
 			}
-			if (ImGui::MenuItem("Save screenshot", "F12", false, can_screenshot())) save_screenshot();
+			if (ImGui::MenuItem("Save screenshot", hotkey_hint(hotkey::screenshot).c_str(), false, can_screenshot())) save_screenshot();
 			if (ImGui::MenuItem("Close ROM", nullptr, false, free && latest.loaded)) send(frontend_action::close);
 			ImGui::Separator();
 			if (ImGui::MenuItem("Exit")) core_request_quit();
@@ -587,16 +614,16 @@ namespace
 		}
 		if (ImGui::BeginMenu("Emulation"))
 		{
-			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", "F5", false,
+			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", hotkey_hint(hotkey::pause).c_str(), false,
 				free && latest.loaded)) toggle_pause();
 			const bool can_fast = free && frontend_can_fast_forward(latest);
-			if (ImGui::MenuItem("Fast-forward", fast_forward_toggle ? "Tab" : "Hold Tab",
+			if (ImGui::MenuItem("Fast-forward", hotkey_hint(hotkey::fast_forward).c_str(),
 				fast_forward_engaged(), can_fast))
 				request_fast_forward(!latest.fast_forward_requested);
 			if (!can_fast && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 				ImGui::SetTooltip("Fast-forward requires a running ROM and a fully disconnected link.");
 			const bool can_step = free && frontend_can_frame_advance(latest);
-			if (ImGui::MenuItem("Frame advance", "F6", false, can_step))
+			if (ImGui::MenuItem("Frame advance", hotkey_hint(hotkey::frame_advance).c_str(), false, can_step))
 				advance_frame();
 			if (!can_step && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 				ImGui::SetTooltip("Pause the ROM and disconnect the link before advancing a frame.");
@@ -604,20 +631,22 @@ namespace
 			{
 				const bool ready = frontend_can_save_state(latest);
 				if (!ready) ImGui::TextUnformatted("Disconnect the link to use save states.");
-				if (ImGui::MenuItem("Save state", "F2", false, ready)) request_state(false);
-				if (ImGui::MenuItem("Load state", "F3", false, ready)) request_state(true);
+				if (ImGui::MenuItem("Save state", hotkey_hint(hotkey::save_state).c_str(), false, ready)) request_state(false);
+				if (ImGui::MenuItem("Load state", hotkey_hint(hotkey::load_state).c_str(), false, ready)) request_state(true);
 				ImGui::Separator();
-				for (unsigned slot = 1; slot <= state_slot_keys.size(); ++slot)
+				for (unsigned slot = 1; slot <= host_hotkeys::slot_count; ++slot)
 				{
 					const auto digit = std::to_string(slot);
 					const auto label = "Slot " + digit;
-					const auto shortcut = "Ctrl+" + digit;
+					const auto shortcut = hotkey_hint(static_cast<hotkey>(host_hotkeys::index(hotkey::slot1) + slot - 1));
 					if (ImGui::MenuItem(label.c_str(), shortcut.c_str(), slot == state_slot))
 						select_state_slot(slot);
 				}
+				if (ImGui::MenuItem("Next slot", hotkey_hint(hotkey::next_slot).c_str())) dispatch_hotkey(hotkey::next_slot, true);
+				if (ImGui::MenuItem("Previous slot", hotkey_hint(hotkey::previous_slot).c_str())) dispatch_hotkey(hotkey::previous_slot, true);
 				ImGui::EndMenu();
 			}
-			if (ImGui::MenuItem("Reset / power cycle", "F8", false, replace_rom && latest.loaded))
+			if (ImGui::MenuItem("Reset / power cycle", hotkey_hint(hotkey::reset).c_str(), false, replace_rom && latest.loaded))
 				send(frontend_action::reset);
 			ImGui::Separator();
 			if (ImGui::BeginMenu("Hardware for next load/reset", free))
@@ -675,7 +704,7 @@ namespace
 		}
 		if (ImGui::BeginMenu("View"))
 		{
-			if (ImGui::MenuItem("Fullscreen", "F11", window_settings.fullscreen, !dialog_open))
+			if (ImGui::MenuItem("Fullscreen", hotkey_hint(hotkey::fullscreen).c_str(), window_settings.fullscreen, !dialog_open))
 				toggle_fullscreen();
 			if (ImGui::MenuItem("Auto-hide menu and status bars", nullptr, auto_hide_bars))
 				auto_hide_bars = !auto_hide_bars;
@@ -727,7 +756,7 @@ namespace
 			auto next = output_settings;
 			ImGui::SetNextItemWidth(150);
 			ImGui::SliderInt("Volume", &next.volume, 0, 100, "%d%%");
-			if (ImGui::MenuItem("Mute", nullptr, next.muted)) next.muted = !next.muted;
+			if (ImGui::MenuItem("Mute", hotkey_hint(hotkey::mute).c_str(), next.muted)) next.muted = !next.muted;
 			if (next != output_settings) apply_output(next);
 			ImGui::EndMenu();
 		}
@@ -739,7 +768,7 @@ namespace
 				core_frontend_input_release();
 				stop_fast_forward();
 				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed,
-					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc);
+					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc, configured_hotkeys);
 				latest.preferences_open = false;
 				session.set_preferences_open(true);
 			}
@@ -1042,6 +1071,9 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	saved_auto_hide_bars = auto_hide_bars;
 	apply_output(output_settings);
 	configured_input = core_get_input_settings();
+	host_hotkeys::compiled startup_hotkeys;
+	ui_error = host_hotkeys::load(config, configured_input.gamepad, configured_hotkeys, startup_hotkeys);
+	hotkey_router.replace(std::move(startup_hotkeys));
 	SDL_SetWindowResizable(gfx_render_ctx->window, true);
 	SDL_SetWindowMinimumSize(gfx_render_ctx->window, frontend_preferences::min_width, frontend_preferences::min_height);
 	// Set the normal window dimensions before restoring fullscreen.
@@ -1212,65 +1244,24 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	default:
 		break;
 	}
+	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST)
+	{
+		stop_fast_forward();
+		hotkey_router.cancel(true);
+		core_frontend_input_release();
+	}
+	const bool has_context = ImGui::GetCurrentContext() != nullptr;
+	const bool shortcuts = !dialog_open && !settings_ui.active() && !request_endpoint &&
+		ui_error.empty() && ui_file_errors.empty() &&
+		!(has_context && (ImGui::GetIO().WantTextInput || chrome_popup_open()));
+	const bool keyboard_shortcuts = shortcuts && !(has_context && ImGui::GetIO().WantCaptureKeyboard);
+	const bool pad_shortcuts = shortcuts && (!gfx_render_ctx || SDL_GetKeyboardFocus() == gfx_render_ctx->window);
+	// Observe releases even during modal capture, focus loss and remaps.
+	const bool consumed = hotkey_router.event(*event, keyboard_shortcuts, pad_shortcuts, eligible_hotkey, dispatch_hotkey);
 	if (settings_ui.active() && settings_ui.event(*event, input_editable()))
 		return SDL_APP_CONTINUE;
 	if (imgui_platform) ImGui_ImplSDL3_ProcessEvent(event);
-	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST)
-	{
-		state_slot_key_down.fill(false);
-		fast_forward_key_down = false;
-		stop_fast_forward();
-		core_frontend_input_release();
-	}
-
-	const bool shortcuts = !dialog_open && !settings_ui.active() &&
-		!(ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput);
-	if (handle_fast_forward_shortcut(*event, shortcuts)) return SDL_APP_CONTINUE;
-	if (handle_state_slot_shortcut(*event, shortcuts)) return SDL_APP_CONTINUE;
-	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F11 && shortcuts)
-	{
-		// Never toggle repeatedly or forward an auto-repeat to the guest.
-		if (!event->key.repeat) toggle_fullscreen();
-		return SDL_APP_CONTINUE;
-	}
-	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F12 && shortcuts)
-	{
-		if (!event->key.repeat) save_screenshot();
-		return SDL_APP_CONTINUE;
-	}
-	if (event->type == SDL_EVENT_KEY_DOWN && shortcuts &&
-		(event->key.scancode == SDL_SCANCODE_F2 || event->key.scancode == SDL_SCANCODE_F3))
-	{
-		// A held shortcut must not queue repeated slot writes or loads.
-		if (!event->key.repeat) request_state(event->key.scancode == SDL_SCANCODE_F3);
-		return SDL_APP_CONTINUE;
-	}
-	// F6 steps a paused guest only. Ignore key repeat and leave any F6
-	// gameplay binding alone while running.
-	if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_F6 &&
-		latest.paused && shortcuts)
-	{
-		if (!event->key.repeat) advance_frame();
-		return SDL_APP_CONTINUE;
-	}
-	if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat && shortcuts)
-	{
-		if (event->key.scancode == SDL_SCANCODE_O && (event->key.mod & SDL_KMOD_CTRL))
-		{
-			open_rom();
-			return SDL_APP_CONTINUE;
-		}
-		if (event->key.scancode == SDL_SCANCODE_F5)
-		{
-			toggle_pause();
-			return SDL_APP_CONTINUE;
-		}
-		if (event->key.scancode == SDL_SCANCODE_F8)
-		{
-			if (latest.loaded && !latest.busy && (!latest.paused || link_idle())) send(frontend_action::reset);
-			return SDL_APP_CONTINUE;
-		}
-	}
+	if (consumed) return SDL_APP_CONTINUE;
 	const bool gameplay = latest.loaded && !latest.paused && !latest.busy && !dialog_open && !settings_ui.active();
 	switch (event->type)
 	{
