@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <vector>
+#include <cstddef>
 
 const uint32_t LCD_PIXELS_WIDTH = 160;
 const uint32_t LCD_PIXELS_HEIGHT = 144;
@@ -139,5 +140,11 @@ namespace host_display { enum class palette_id; }
 void ppu_host_set_dmg_palette(host_display::palette_id palette);
 void ppu_present_frame(bool redraw);
 bool ppu_upload_frame(bool redraw);
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+// Main-thread presentation only. The callback receives display-order RGBA8
+// from the same immutable LCD snapshot as the regular SDL_Texture upload.
+using ppu_host_upload = bool (*)(const uint8_t* rgba, std::size_t bytes);
+void ppu_set_host_upload(ppu_host_upload upload);
+#endif
 // SDL thread: copy the last uploaded LCD in display-order RGB888 bytes.
 bool ppu_capture_presented_rgb(std::vector<uint8_t>& rgb);

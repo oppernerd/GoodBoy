@@ -19,6 +19,11 @@ struct gfx_context
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle);
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle,
 	unsigned int texture_width, unsigned int texture_height, bool opaque, bool fixed_size = false);
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+// A hidden window for a transactional GPU initialization attempt.
+gfx_context* gfx_init_gpu_window(int width, int height, const char* title);
+void gfx_set_window_icon(SDL_Window* window);
+#endif
 // Main thread only: correct a rejected fixed-size hint without blocking.
 bool gfx_enforce_fixed_size(gfx_context* context);
 bool gfx_covers_output(const gfx_context* context, int width, int height);

@@ -24,6 +24,7 @@
 #include "frontend_session.h"
 #include "frontend_chrome.h"
 #include "frontend_settings_ui.h"
+#include "frontend_sdl_gpu.h"
 #include "frontend_about_ui.h"
 #include "frontend_cpu_debug_window.h"
 #include "frontend_memory_debug_window.h"
@@ -42,6 +43,28 @@ namespace
 {
 	frontend_session session;
 	bool host_started = false, imgui_platform = false, imgui_renderer = false;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	frontend_sdl_gpu gpu;
+	bool viewport_update = false;
+	bool gpu_shutdown_started = false;
+	bool gpu_lcd_upload(const uint8_t* pixels, size_t bytes) { return gpu.upload(pixels, bytes); }
+#endif
+	bool detached_preferences()
+	{
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		return gpu.active();
+#else
+		return false;
+#endif
+	}
+	// SDL can invoke SDL_AppIterate recursively during native window moves,
+	// resizing or creation. Never run two ImGui frames at once.
+	struct frame_guard
+	{
+		bool& active;
+		explicit frame_guard(bool& flag) : active(flag) { active = true; }
+		~frame_guard() { active = false; }
+	};
 	hardware_request selected_model = hardware_request::automatic;
 	compatibility_request selected_compat = compatibility_request::automatic;
 	frontend_status latest;
@@ -701,6 +724,10 @@ namespace
 		const bool free = !latest.busy && !dialog_open && !settings_ui.active() && !about_ui.active();
 		const bool replace_rom = can_replace_rom();
 		if (!ImGui::BeginMainMenuBar()) return;
+		// The detached Preferences window replaces a modal. Preserve its
+		// input lock on the main menu, even if it is not the focused window.
+		const bool settings_lock = detached_preferences() && settings_ui.active();
+		ImGui::BeginDisabled(settings_lock);
 		if (ImGui::BeginMenu("File"))
 		{
 			if (ImGui::MenuItem("Open ROM...", hotkey_hint(hotkey::open_rom).c_str(), false, replace_rom)) open_rom();
@@ -949,6 +976,7 @@ namespace
 			}
 			ImGui::EndMenu();
 		}
+		ImGui::EndDisabled();
 		ImGui::EndMainMenuBar();
 	}
 
@@ -993,9 +1021,14 @@ namespace
 			ImGui::EndPopup();
 		}
 		const bool was_open = settings_ui.active();
-		settings_ui.draw(input_editable(), window_chrome(), apply_settings);
+		settings_ui.draw(input_editable(), window_chrome(), apply_settings, detached_preferences());
 		if (was_open && !settings_ui.active()) session.set_preferences_open(false);
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		const std::string renderer_name = gpu.active() ? std::string("SDL_GPU / ") + gpu.driver() : "SDL_Renderer";
+		about_ui.draw(renderer_name.c_str());
+#else
 		about_ui.draw();
+#endif
 		if ((!ui_error.empty() || !ui_file_errors.empty()) && !settings_ui.active() && !about_ui.active())
 			ImGui::OpenPopup("GoodBoy message");
 		if (ImGui::BeginPopupModal("GoodBoy message", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
@@ -1158,19 +1191,28 @@ namespace
 		const auto rect = lcd_render_rect();
 		const ImVec2 pos(viewport->Pos.x + rect.x, viewport->Pos.y + rect.y);
 		if (latest.loaded && lcd_ready && rect.width > 0 && rect.height > 0)
-			ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)(intptr_t)gfx_render_ctx->texture,
-				pos, ImVec2(pos.x+rect.width, pos.y+rect.height));
+		{
+			const ImVec2 end(pos.x+rect.width, pos.y+rect.height);
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+			if (gpu.active()) gpu.draw_lcd(ImGui::GetBackgroundDrawList(), pos, end);
+			else
+#endif
+				ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)(intptr_t)gfx_render_ctx->texture, pos, end);
+		}
 		else if (!latest.loaded)
 		{
 			ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x*0.5f, top+avail_h*0.5f),
 				ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 			ImGui::SetNextWindowSize(ImVec2(240, 82));
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+			if (gpu.active()) ImGui::SetNextWindowViewport(viewport->ID);
+#endif
 			ImGui::Begin("##empty", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
 				ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
 			ImGui::SetCursorPosX((240-ImGui::CalcTextSize("Drop a ROM here").x)*0.5f);
 			ImGui::TextUnformatted("Drop a ROM here");
 			ImGui::SetCursorPosX(37);
-			ImGui::BeginDisabled(latest.busy || dialog_open);
+			ImGui::BeginDisabled(latest.busy || dialog_open || settings_ui.active());
 			if (ImGui::Button("Open ROM...", ImVec2(166, 30))) open_rom();
 			ImGui::EndDisabled();
 			ImGui::End();
@@ -1181,6 +1223,9 @@ namespace
 		// Status bar is a host snapshot, not an unsynchronized guest read.
 		ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x, bottom));
 		ImGui::SetNextWindowSize(ImVec2(viewport->Size.x, bar));
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (gpu.active()) ImGui::SetNextWindowViewport(viewport->ID);
+#endif
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9,4));
 		ImGui::Begin("##status", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
 			ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
@@ -1266,6 +1311,9 @@ namespace
 		ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x - 12.f,
 			viewport->Pos.y + ImGui::GetFrameHeight() + 8.f), ImGuiCond_Always, ImVec2(1.f, 0.f));
 		ImGui::SetNextWindowSize(ImVec2(width, 0.f), ImGuiCond_Always);
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (gpu.active()) ImGui::SetNextWindowViewport(viewport->ID);
+#endif
 		if (ImGui::Begin("##toasts", nullptr, ImGuiWindowFlags_NoDecoration |
 			ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
 			ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus |
@@ -1298,6 +1346,32 @@ namespace
 		style.PopupRounding = 4;
 		style.Colors[ImGuiCol_WindowBg] = ImVec4(.095f,.105f,.12f,1);
 		style.Colors[ImGuiCol_MenuBarBg] = ImVec4(.12f,.135f,.16f,1);
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (!options::get("sdl-renderer"))
+		{
+			// The original window/renderer stay valid until the replacement
+			// and both ImGui backends are initialized. No worker runs yet.
+			int width = LCD_PIXELS_WIDTH * PPU_RENDER_SCALE;
+			int height = LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE;
+			SDL_GetWindowSize(gfx_render_ctx->window, &width, &height);
+			auto* candidate = gfx_init_gpu_window(width, height, "GoodBoy");
+			if (candidate && gpu.init(candidate->window) && SDL_ShowWindow(candidate->window))
+			{
+				auto* original = gfx_render_ctx;
+				gfx_render_ctx = candidate;
+				gfx_destroy(original);
+				ppu_set_host_upload(gpu_lcd_upload);
+				imgui_platform = imgui_renderer = true;
+				return true;
+			}
+			// Take the error before cleanup can replace SDL_GetError().
+			std::string reason = gpu.error().empty() ? SDL_GetError() : gpu.error();
+			gpu.shutdown();
+			gfx_destroy(candidate);
+			if (!ui_error.empty()) ui_error += "\n";
+			ui_error += "Experimental SDL_GPU unavailable; using the existing SDL renderer. " + reason;
+		}
+#endif
 		imgui_platform = ImGui_ImplSDL3_InitForSDLRenderer(gfx_render_ctx->window, gfx_render_ctx->renderer);
 		if (!imgui_platform) return false;
 		imgui_renderer = ImGui_ImplSDLRenderer3_Init(gfx_render_ctx->renderer);
@@ -1379,6 +1453,13 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	host_hotkeys::compiled startup_hotkeys;
 	ui_error = host_hotkeys::load(config, configured_input.gamepad, configured_hotkeys, startup_hotkeys);
 	hotkey_router.replace(std::move(startup_hotkeys));
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (!init_imgui())
+	{
+		errorprintf("Could not initialize Dear ImGui: %s\n", SDL_GetError());
+		return SDL_APP_FAILURE;
+	}
+#endif
 	SDL_SetWindowResizable(gfx_render_ctx->window, true);
 	SDL_SetWindowMinimumSize(gfx_render_ctx->window, frontend_preferences::min_width, frontend_preferences::min_height);
 	// Set the normal window dimensions before restoring fullscreen.
@@ -1386,11 +1467,13 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	window_settings.fullscreen = false;
 	if (!resize_window(restored_window))
 		errorprintf("[Config] Could not restore window size or mode: %s\n", SDL_GetError());
+#ifndef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (!init_imgui())
 	{
 		errorprintf("Could not initialize Dear ImGui: %s\n", SDL_GetError());
 		return SDL_APP_FAILURE;
 	}
+#endif
 	if (!session.start(std::move(initial))) return SDL_APP_FAILURE;
 	settings_ready = true;
 	return SDL_APP_CONTINUE;
@@ -1398,6 +1481,12 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 
 SDL_AppResult SDLCALL SDL_AppIterate(void*)
 {
+	static bool iterating = false;
+	if (iterating) return SDL_APP_CONTINUE;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (viewport_update || gpu_shutdown_started) return SDL_APP_CONTINUE;
+#endif
+	frame_guard iteration(iterating);
 	if (core_quitting()) return SDL_APP_SUCCESS;
 	// Worker failures that have no terminal are native Windows dialogs.
 	// Do not block the worker with a message box or allocate a console.
@@ -1424,6 +1513,9 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	for (auto& item : queued)
 	{
 		if (item.event.type == SDL_EVENT_TEXT_INPUT) item.event.text.text = item.text.c_str();
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (item.event.type == SDL_EVENT_TEXT_EDITING) item.event.edit.text = item.text.c_str();
+#endif
 		if (item.event.type == SDL_EVENT_DROP_FILE) item.event.drop.data = item.text.c_str();
 		SDL_AppEvent(nullptr, &item.event);
 	}
@@ -1457,7 +1549,11 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	lcd_ready |= updated;
 	if (updated) redraw_lcd = false;
 
-	ImGui_ImplSDLRenderer3_NewFrame();
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (gpu.active()) ImGui_ImplSDLGPU3_NewFrame();
+	else
+#endif
+		ImGui_ImplSDLRenderer3_NewFrame();
 	ImGui_ImplSDL3_NewFrame();
 	ImGui::NewFrame();
 	const auto visible = chrome_visibility();
@@ -1468,13 +1564,32 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	dialogs();
 	update_cursor_visibility();
 	ImGui::Render();
-	SDL_Renderer* renderer = gfx_render_ctx->renderer;
 	const ImGuiIO& io = ImGui::GetIO();
-	SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
-	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-	SDL_RenderClear(renderer);
-	ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
-	SDL_RenderPresent(renderer);
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (gpu.active())
+	{
+		if (!gpu.present(ImGui::GetDrawData()))
+		{
+			errorprintf("SDL_GPU presentation failed: %s\nRestart with --sdl-renderer to use the original frontend.", gpu.error().c_str());
+			return SDL_APP_FAILURE;
+		}
+		// SDL may pump events while creating/destroying windows. Defer those
+		// events until the complete platform-window update has returned.
+		frame_guard updating(viewport_update);
+		ImGui::UpdatePlatformWindows();
+		gpu.set_viewport_icons();
+		ImGui::RenderPlatformWindowsDefault();
+	}
+	else
+#endif
+	{
+		SDL_Renderer* renderer = gfx_render_ctx->renderer;
+		SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+		SDL_RenderClear(renderer);
+		ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+		SDL_RenderPresent(renderer);
+	}
 	cpu_debugger.present(latest, debug_controls_allowed());
 	memory_viewer.present(latest, debug_controls_allowed());
 	printer_window.present(latest, printer_write.valid());
@@ -1490,11 +1605,19 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		core_request_quit();
 		return SDL_APP_CONTINUE;
 	}
-	if (!SDL_IsMainThread())
+	if (!SDL_IsMainThread()
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		|| viewport_update
+#endif
+	)
 	{
 		queued_event copy{*event, {}};
 		if (event->type == SDL_EVENT_TEXT_INPUT && event->text.text)
 			copy.text = event->text.text;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		else if (event->type == SDL_EVENT_TEXT_EDITING && event->edit.text)
+			copy.text = event->edit.text;
+#endif
 		else if (event->type == SDL_EVENT_DROP_FILE)
 		{
 			// SDL3 owns drop data. Copy it before the callback returns;
@@ -1516,6 +1639,10 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	{
 		if (main_id && event->window.windowID == main_id)
 			core_request_quit();
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		else if (gpu.owns(event->window.windowID))
+			ImGui_ImplSDL3_ProcessEvent(event); // close only that ImGui window
+#endif
 		else if (cpu_debugger.owns(event->window.windowID))
 			cpu_debugger.set_visible(false, session);
 		else if (memory_viewer.owns(event->window.windowID))
@@ -1546,6 +1673,19 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	}
 	if (event_id && event_id != main_id)
 	{
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (gpu.owns(event_id))
+		{
+			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+				event->type == SDL_EVENT_WINDOW_MOUSE_ENTER || event->type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+				note_cursor_activity();
+			// Capture key bindings here too. Secondary-window input never
+			// reaches the hotkey router or the emulated keyboard/joypad.
+			if (settings_ui.active() && settings_ui.event(*event, input_editable())) return SDL_APP_CONTINUE;
+			ImGui_ImplSDL3_ProcessEvent(event);
+			return SDL_APP_CONTINUE;
+		}
+#endif
 		if (printer_window.owns(event_id))
 		{
 			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
@@ -1605,8 +1745,10 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	const bool pad_shortcuts = shortcuts && (!gfx_render_ctx || SDL_GetKeyboardFocus() == gfx_render_ctx->window);
 	// Observe releases even during modal capture, focus loss and remaps.
 	const bool consumed = hotkey_router.event(*event, keyboard_shortcuts, pad_shortcuts, eligible_hotkey, dispatch_hotkey);
-	if (settings_ui.active() && settings_ui.event(*event, input_editable()))
-		return SDL_APP_CONTINUE;
+	// Gamepad captures remain global, but keyboard captures belong to the
+	// detached window rather than the primary game window.
+	if (settings_ui.active() && (!detached_preferences() || !event_id) &&
+		settings_ui.event(*event, input_editable())) return SDL_APP_CONTINUE;
 	if (imgui_platform) ImGui_ImplSDL3_ProcessEvent(event);
 	if (consumed) return SDL_APP_CONTINUE;
 	const bool gameplay = latest.loaded && !latest.paused && !latest.busy && !dialog_open && !settings_ui.active();
@@ -1633,6 +1775,9 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 
 void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 {
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	gpu_shutdown_started = true;
+#endif
 	set_cursor_hidden(false);
 	cpu_debugger.set_visible(false, session);
 	memory_viewer.set_visible(false, session);
@@ -1667,6 +1812,15 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 			host_console::show_error_dialog(ui_file_errors.c_str());
 		ui_file_errors.clear();
 	}
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (gpu.active())
+	{
+		ppu_set_host_upload(nullptr);
+		frame_guard updating(viewport_update);
+		gpu.shutdown(); // destroy viewport windows before the main SDL window
+		imgui_renderer = imgui_platform = false;
+	}
+#endif
 	if (imgui_renderer) ImGui_ImplSDLRenderer3_Shutdown();
 	if (imgui_platform) ImGui_ImplSDL3_Shutdown();
 	if (ImGui::GetCurrentContext()) ImGui::DestroyContext();

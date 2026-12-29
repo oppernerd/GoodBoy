@@ -3620,6 +3620,11 @@ void render_frame()
 	mailbox.publish();
 }
 
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+static ppu_host_upload alternate_lcd_upload = nullptr;
+void ppu_set_host_upload(ppu_host_upload upload) { alternate_lcd_upload = upload; }
+#endif
+
 // SDL thread: draw a completed snapshot, never read live PPU registers.
 // Host presentation thread only. Blank LCDs use the same texture as
 // active frames so the frontend can compose menus without clearing them.
@@ -3630,6 +3635,29 @@ bool ppu_upload_frame(bool redraw)
 	// consume may have released the previous reader slot to the producer.
 	host_uploaded_lcd = nullptr;
 	if (!gfx_render_ctx) return false;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (alternate_lcd_upload)
+	{
+		// Use the original color conversion and selected DMG palette. Do not
+		// consume another mailbox slot or consult the live PPU state.
+		static std::array<uint8_t, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 4> rgba;
+		const auto& selected = host_display::palette(host_dmg_palette);
+		const auto blank = frame->cgb_color ? host_display::rgb{255,255,255} : selected.blank;
+		for (size_t i = 0; i < frame->pixels.size(); ++i)
+		{
+			const auto c = frame->blank ? blank : frame->cgb_color ?
+				host_display::rgb555(frame->colors[i]) : selected.shades[frame->pixels[i]];
+			rgba[i*4] = c.r;
+			rgba[i*4+1] = c.g;
+			rgba[i*4+2] = c.b;
+			rgba[i*4+3] = 255;
+		}
+		if (!alternate_lcd_upload(rgba.data(), rgba.size())) return false;
+		host_uploaded_lcd = frame;
+		host_uploaded_palette = selected.id;
+		return true;
+	}
+#endif
 	SDL_Texture* texture = gfx_render_ctx->texture;
 	void* pixels = nullptr;
 	int pitch = 0;
@@ -3709,6 +3737,8 @@ bool ppu_capture_presented_rgb(std::vector<uint8_t>& rgb)
 void ppu_present_frame(bool redraw)
 {
 	if (!ppu_upload_frame(redraw)) return;
+	// The GPU frontend presents its own main viewport, not an SDL_Renderer.
+	if (!gfx_render_ctx->renderer) return;
 	SDL_Renderer* renderer = gfx_render_ctx->renderer;
 	SDL_Texture* texture = gfx_render_ctx->texture;
 	if (!gfx_covers_output(gfx_render_ctx,

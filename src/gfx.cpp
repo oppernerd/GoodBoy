@@ -63,7 +63,10 @@ static SDL_Surface* gfx_icon_surface(int size)
 	return surface;
 }
 
-static void gfx_set_window_icon(SDL_Window* window)
+#ifndef GOODBOY_EXPERIMENTAL_SDL_GPU
+static
+#endif
+void gfx_set_window_icon(SDL_Window* window)
 {
 	auto* icon = gfx_icon_surface(32);
 	if (!icon) return;
@@ -80,6 +83,23 @@ static void gfx_set_window_icon(SDL_Window* window)
 	SDL_SetWindowIcon(window, icon);
 	SDL_DestroySurface(icon);
 }
+
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+gfx_context* gfx_init_gpu_window(int width, int height, const char* title)
+{
+	auto* ctx = static_cast<gfx_context*>(calloc(1, sizeof(gfx_context)));
+	if (!ctx) return nullptr;
+	ctx->window = SDL_CreateWindow(title, width, height,
+		SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+	if (!ctx->window)
+	{
+		free(ctx);
+		return nullptr;
+	}
+	gfx_set_window_icon(ctx->window);
+	return ctx;
+}
+#endif
 
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle)
 {
@@ -249,9 +269,9 @@ void gfx_update(gfx_context* ctx)
 void gfx_destroy(gfx_context* ctx)
 {
 	if (!ctx) return;
-	SDL_DestroyTexture(ctx->texture);
-	SDL_DestroyRenderer(ctx->renderer);
-	SDL_DestroyWindow(ctx->window);
+	if (ctx->texture) SDL_DestroyTexture(ctx->texture);
+	if (ctx->renderer) SDL_DestroyRenderer(ctx->renderer);
+	if (ctx->window) SDL_DestroyWindow(ctx->window);
 	free(ctx);
 }
 

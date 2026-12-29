@@ -60,7 +60,7 @@ public:
 		request = opened = true;
 	}
 
-	void draw()
+	void draw(const char* renderer = nullptr)
 	{
 		if (request)
 		{
@@ -85,6 +85,7 @@ public:
 			ImGui::TextUnformatted("GoodBoy");
 			ImGui::TextUnformatted("Version " GOODBOY_VERSION_STRING);
 			ImGui::TextWrapped("Game Boy and Game Boy Color emulator");
+			if (renderer) ImGui::TextWrapped("%s (%u-bit)", renderer, unsigned(sizeof(void*) * 8));
 			ImGui::EndGroup();
 			ImGui::Separator();
 

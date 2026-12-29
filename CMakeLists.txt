@@ -42,17 +42,27 @@ if(NOT TARGET SDL3::SDL3)
 else()
 	message(STATUS "Using installed SDL3 ${SDL3_VERSION}")
 endif()
-# Dear ImGui is a host-only frontend, built with SDL3's existing renderer.
-# The pinned release is fetched automatically, just like SDL3.
+# Keep the release renderer and its exact dependency pin unchanged by default.
+# The experimental build also includes the SDL_GPU renderer and docking API.
+option(GOODBOY_EXPERIMENTAL_SDL_GPU "Prototype SDL_GPU and independent Preferences window" OFF)
 include(FetchContent)
 if(POLICY CMP0135)
 	cmake_policy(SET CMP0135 NEW)
 endif()
-FetchContent_Declare(imgui
-	URL https://codeload.github.com/ocornut/imgui/tar.gz/refs/tags/v1.92.5
-	URL_HASH SHA256=0eb50fe9aeba1a51f96b5843c7f630a32ed2e9362d693c61b87e4fa870cf826d
-	TLS_VERIFY TRUE
-)
+if(GOODBOY_EXPERIMENTAL_SDL_GPU)
+	# Pin the matching tagged docking release, not the moving docking branch.
+	FetchContent_Declare(imgui
+		GIT_REPOSITORY https://github.com/ocornut/imgui.git
+		GIT_TAG 3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c # v1.92.5-docking
+		TLS_VERIFY TRUE
+	)
+else()
+	FetchContent_Declare(imgui
+		URL https://codeload.github.com/ocornut/imgui/tar.gz/refs/tags/v1.92.5
+		URL_HASH SHA256=0eb50fe9aeba1a51f96b5843c7f630a32ed2e9362d693c61b87e4fa870cf826d
+		TLS_VERIFY TRUE
+	)
+endif()
 FetchContent_MakeAvailable(imgui)
 add_library(goodboy_imgui STATIC
 	"${imgui_SOURCE_DIR}/imgui.cpp"
@@ -61,6 +71,9 @@ add_library(goodboy_imgui STATIC
 	"${imgui_SOURCE_DIR}/imgui_widgets.cpp"
 	"${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
 	"${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp")
+if(GOODBOY_EXPERIMENTAL_SDL_GPU)
+	target_sources(goodboy_imgui PRIVATE "${imgui_SOURCE_DIR}/backends/imgui_impl_sdlgpu3.cpp")
+endif()
 target_include_directories(goodboy_imgui PUBLIC
 	"${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
 target_link_libraries(goodboy_imgui PUBLIC SDL3::SDL3)
@@ -94,6 +107,9 @@ target_include_directories(GoodBoy PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 target_compile_features(GoodBoy PRIVATE cxx_std_20)
 target_compile_definitions(GoodBoy PRIVATE $<$<CONFIG:Debug>:DEBUG>)
+if(GOODBOY_EXPERIMENTAL_SDL_GPU)
+	target_compile_definitions(GoodBoy PRIVATE GOODBOY_EXPERIMENTAL_SDL_GPU=1)
+endif()
 set_target_properties(GoodBoy PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(GoodBoy PRIVATE SDL3::SDL3 Threads::Threads goodboy_imgui)
 if(WIN32)

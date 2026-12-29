@@ -246,28 +246,56 @@ public:
 	// apply() returns an error string on failure, so an unsuccessful save
 	// leaves the draft open rather than silently discarding it.
 	template<typename Apply>
-	void draw(bool can_capture, int chrome, Apply apply)
+	void draw(bool can_capture, int chrome, Apply apply, bool detached = false)
 	{
 		if (request)
 		{
-			ImGui::OpenPopup("Settings");
+			if (!detached) ImGui::OpenPopup("Settings");
 			request = false;
 		}
 		if (!opened) return;
 		if (!can_capture) capture.reset();
 		const auto viewport = ImGui::GetMainViewport();
-		ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
-			(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
-		if (!ImGui::BeginPopupModal("Settings", &opened)) return;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (detached)
+		{
+			// This is the only independently hosted ImGui window in the
+			// experiment. Do not merge it into the emulator window or dock it.
+			ImGuiWindowClass window_class;
+			window_class.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
+			window_class.ViewportFlagsOverrideClear = ImGuiViewportFlags_NoDecoration;
+			ImGui::SetNextWindowClass(&window_class);
+			ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * .5f,
+				viewport->Pos.y + viewport->Size.y * .5f), ImGuiCond_Appearing, ImVec2(.5f, .5f));
+			ImGui::SetNextWindowSize(ImVec2(680.f, 610.f), ImGuiCond_Appearing);
+			if (!ImGui::Begin("GoodBoy - Preferences", &opened,
+				ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+				ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar))
+			{
+				ImGui::End();
+				if (!opened) capture.reset();
+				return;
+			}
+		}
+		else
+#endif
+		{
+			ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
+				(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
+			if (!ImGui::BeginPopupModal("Settings", &opened)) return;
+		}
+		const auto end = [detached]() { if (detached) ImGui::End(); else ImGui::EndPopup(); };
+		const auto close = [this, detached]() {
+			opened = false;
+			capture.reset();
+			if (!detached) ImGui::CloseCurrentPopup();
+		};
+		if (!opened) { capture.reset(); end(); return; }
 		if (!can_capture)
 		{
 			ImGui::TextWrapped("Waiting for emulation to pause...");
-			if (ImGui::Button("Cancel"))
-			{
-				opened = false;
-				ImGui::CloseCurrentPopup();
-			}
-			ImGui::EndPopup();
+			if (ImGui::Button("Cancel")) close();
+			end();
 			return;
 		}
 		ImGui::TextWrapped("Changes apply on Save. Emulation stays paused until Preferences closes.");
@@ -415,20 +443,11 @@ public:
 			else
 				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore,
 					draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys, draft_toast_notifications, draft_rewind_seconds);
-			if (error.empty())
-			{
-				opened = false;
-				ImGui::CloseCurrentPopup();
-			}
+			if (error.empty()) close();
 		}
 		ImGui::EndDisabled();
 		ImGui::SameLine();
-		if (ImGui::Button("Cancel", ImVec2(90, 0)))
-		{
-			opened = false;
-			capture.reset();
-			ImGui::CloseCurrentPopup();
-		}
-		ImGui::EndPopup();
+		if (ImGui::Button("Cancel", ImVec2(90, 0))) close();
+		end();
 	}
 };
