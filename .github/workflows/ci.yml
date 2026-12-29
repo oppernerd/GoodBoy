@@ -1,18 +1,49 @@
 name: Build and regression tests
 
+# This workflow and its fixtures live exclusively on release-infrastructure.
+# Ordinary pushes skip every job. Only a head commit titled "Release X.Y.Z"
+# builds the existing master tag and attaches the successfully tested packages.
 on:
   push:
-  pull_request:
-  workflow_dispatch:
+    branches:
+      - release-infrastructure
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Select clean source revision
+    if: startsWith(github.event.head_commit.message, 'Release ')
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: infrastructure
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/master
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release automation
+        run: python3 -m unittest discover -s infrastructure/.github/scripts -p 'test_*.py'
+      - name: Resolve tagged source commit
+        id: source
+        run: python3 infrastructure/.github/scripts/select_source.py source
+
   windows:
     name: Windows ${{ matrix.arch }}
+    needs: prepare
     runs-on: windows-2022
     timeout-minutes: 45
+    env:
+      GOODBOY_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -24,14 +55,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          path: infrastructure
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          path: source
           persist-credentials: false
       - name: Configure pinned dependencies
         run: >
-          cmake -S . -B build -G "Visual Studio 17 2022"
+          cmake -S source -B build -G "Visual Studio 17 2022"
           -A ${{ matrix.platform }}
+          "-DCMAKE_PROJECT_GoodBoy_INCLUDE=${{ github.workspace }}/infrastructure/tests/regression.cmake"
           -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON
           -DSDL_SHARED=ON -DSDL_STATIC=OFF
-          -DGOODBOY_BUILD_TESTS=ON
       - name: Build Release
         run: cmake --build build --config Release --parallel
       - name: Run ROM regression tests
@@ -46,7 +84,7 @@ jobs:
             build/Testing/Temporary/LastTest.log
       - name: Validate architecture and package
         shell: pwsh
-        run: ./.github/scripts/package-windows.ps1 -Build build -Architecture ${{ matrix.arch }} -Destination dist
+        run: ./infrastructure/.github/scripts/package-windows.ps1 -Source source -Build build -Architecture ${{ matrix.arch }} -Destination dist
       - name: Upload Windows build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -56,11 +94,21 @@ jobs:
 
   linux:
     name: Linux amd64 (Ubuntu 24.04)
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      GOODBOY_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          path: infrastructure
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          path: source
           persist-credentials: false
       - name: Install build dependencies
         run: |
@@ -73,11 +121,11 @@ jobs:
             libwayland-dev wayland-protocols libdecor-0-dev libusb-1.0-0-dev
       - name: Configure pinned dependencies
         run: >
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          "-DCMAKE_PROJECT_GoodBoy_INCLUDE=${{ github.workspace }}/infrastructure/tests/regression.cmake"
           -DCMAKE_INSTALL_PREFIX=/usr
           -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON
           -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_INSTALL=OFF
-          -DGOODBOY_BUILD_TESTS=ON
       - name: Build Release
         run: cmake --build build --parallel 3
       - name: Run ROM regression tests
@@ -91,10 +139,46 @@ jobs:
             build/regression-results.json
             build/Testing/Temporary/LastTest.log
       - name: Package Linux desktop installation
-        run: bash .github/scripts/package-linux.sh build dist
+        run: bash infrastructure/.github/scripts/package-linux.sh source build dist
       - name: Upload Linux package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: GoodBoy-linux-amd64-ubuntu-24.04
           path: dist/*
           if-no-files-found: error
+
+  release:
+    name: Attach tested release packages
+    needs: [prepare, windows, linux]
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: goodboy-release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: infrastructure
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          path: source
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: GoodBoy-*
+          path: artifacts
+          merge-multiple: false
+      - name: Attach packages to existing release or prepare a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: >
+          python3 infrastructure/.github/scripts/attach_release.py artifacts
+          --source source --tag "$RELEASE_TAG" --commit "$SOURCE_COMMIT"

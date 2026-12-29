@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # Package the existing CMake desktop install, not the build tree. No sudo.
 set -euo pipefail
-if [[ $# != 2 ]]; then
-    echo "Usage: $0 BUILD_DIRECTORY DESTINATION" >&2
+if [[ $# != 3 ]]; then
+    echo "Usage: $0 SOURCE_DIRECTORY BUILD_DIRECTORY DESTINATION" >&2
     exit 2
 fi
-root="$(cd "$(dirname "$0")/../.." && pwd)"
-build="$(realpath "$1")"
-mkdir -p "$2"
-destination="$(realpath "$2")"
+root="$(realpath "$1")"
+build="$(realpath "$2")"
+mkdir -p "$3"
+destination="$(realpath "$3")"
 version="$(sed -nE 's/^project\(GoodBoy VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "$root/CMakeLists.txt")"
 test -n "$version"
-if [[ "${GITHUB_REF_TYPE:-}" == tag && "${GITHUB_REF_NAME:-}" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+if [[ -n "${GOODBOY_RELEASE_TAG:-}" ]]; then
+    if [[ ! "$GOODBOY_RELEASE_TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+        echo "Invalid release tag" >&2
+        exit 1
+    fi
     if [[ "${BASH_REMATCH[1]}" != "$version" ]]; then
         echo "Release tag does not match CMake version $version" >&2
         exit 1

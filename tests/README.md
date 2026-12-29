@@ -8,22 +8,89 @@ read the user's settings, battery files or boot ROMs or open a link peer.
 The regular GoodBoy executable and its guest optimization paths are
 unchanged. This is not a GUI, live audio, RTC persistence or BGB test.
 
-## Run locally
+## Release workflow
 
-Requires Python 3 as well as the usual GoodBoy dependencies:
+Keep this branch permanently separate from `master`. Never merge it into
+`master`, and do not merge or cherry-pick its infrastructure files into
+the production source. There is no need to synchronize the two trees:
+the workflow checks out the existing source tag at its resolved commit in
+a separate directory, and uses the scripts and fixtures from this branch.
+
+First bump the CMake version on `master`, push that commit, and tag and
+push the intended clean source revision. For example, on Windows or Linux:
 
 ```sh
-cmake -S . -B build -DGOODBOY_BUILD_TESTS=ON
+git switch master
+git push origin master
+git tag -a 1.2.0 -m "GoodBoy 1.2.0"
+git push origin 1.2.0
+git switch release-infrastructure
+git pull --ff-only origin release-infrastructure
+git commit --allow-empty -m "Release 1.2.0"
+git push origin release-infrastructure
+git switch master
+```
+
+If the tag already exists remotely, do not recreate or move it. Replace
+`1.2.0` with the actual version (an existing `v1.2.0` tag also works).
+Only a push with the head commit subject `Release X.Y.Z` (or
+`Release vX.Y.Z`) can start the native build jobs. Ordinary pushes to
+this branch show skipped jobs; pushes to clean `master` and its tags
+have no workflow at all.
+
+The first job verifies the tag identifies an ancestor of the current
+`master` head, that its source contains neither the infrastructure
+directories nor a mismatched CMake version, and pins its commit SHA for
+every subsequent checkout. The three jobs build Windows x86 (Win32),
+Windows x64 and Linux amd64 (Ubuntu 24.04), execute the same 1,992
+ROM/model cases and package the exact selected source. No CMake, source
+or test fixtures are copied back to `master`.
+
+All three jobs must succeed before release attachment. This job verifies
+the three packages and their SHA-256 files, rechecks the tag against the
+built commit, and attaches the six files to the corresponding GitHub
+release. If the release does not exist, it creates a **draft** for manual
+review and publication. Existing release notes and assets are preserved;
+conflicting asset names are an error rather than silently overwritten.
+An interrupted upload can be retried using the same workflow run's
+artifacts. A fresh rebuild is not guaranteed to be byte-identical.
+
+The full hardware-reference audit and native interoperability verification
+remain separate pre-release checks; see [TESTING.md on master](https://github.com/oppernerd/GoodBoy/blob/master/TESTING.md).
+Use the Actions page to review the individual regression reports.
+Since GitHub resolves workflows from the event's source ref, a tag on
+clean `master` cannot trigger a workflow that exists only on this branch.
+The explicit empty release-request commit provides the isolated trigger.
+
+## Run locally
+
+Requires CMake 3.19+, Python 3 and the usual GoodBoy dependencies.
+From a checkout of this infrastructure branch, use a separate worktree
+or checkout of the production source. For example (POSIX shell):
+
+```sh
+git worktree add --detach ../GoodBoy-source master
+cmake -S ../GoodBoy-source -B build -DCMAKE_PROJECT_GoodBoy_INCLUDE="$PWD/tests/regression.cmake"
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+The CMake hook belongs to the infrastructure branch; it adds the test
+target after the normal GoodBoy targets are declared, without editing
+the source checkout. Normal builds of `master` do not need Python and
+do not build the test executable. The version of the source tree left
+over on the infrastructure branch is not used by the workflow.
 
 The test writes `build/regression-results.json`, with individual ROM/model
 verdicts. For a direct run, use `python3 tests/run_regression.py
 build/GoodBoyRegression` (on Visual Studio, use
 `build/Release/GoodBoyRegression.exe`). Use `--jobs N` to change the number
 of concurrent fresh processes and `--output FILE` to choose a report path.
-Normal builds do not need Python and do not build the test executable.
+Release helper tests can be run without GitHub credentials:
+
+```sh
+python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+```
 
 ## Pinned fixtures
 
@@ -70,6 +137,6 @@ acceptance. Fixture updates should preserve the original licenses, record
 the upstream source/compiled revision and toolchain, and review the
 hardware-model selections and verdict changes individually.
 
-See [TESTING.md](../TESTING.md) for the full hardware-reference matrix and
+See [TESTING.md on master](https://github.com/oppernerd/GoodBoy/blob/master/TESTING.md) for the full hardware-reference matrix and
 pre-release audit requirements. These distributed fixtures alone do not
 establish hardware accuracy.

@@ -1,18 +1,21 @@
 param(
+    [Parameter(Mandatory = $true)][string]$Source,
     [Parameter(Mandatory = $true)][string]$Build,
     [Parameter(Mandatory = $true)][ValidateSet("x86", "x64")][string]$Architecture,
     [Parameter(Mandatory = $true)][string]$Destination
 )
 $ErrorActionPreference = 'Stop'
-$root = Resolve-Path (Join-Path $PSScriptRoot '../..')
+$root = Resolve-Path $Source
 $versionText = Get-Content (Join-Path $root 'CMakeLists.txt') -Raw
 $versionMatch = [regex]::Match($versionText, 'project\(GoodBoy VERSION ([0-9]+\.[0-9]+\.[0-9]+)')
 if (-not $versionMatch.Success) {
     throw 'Cannot determine GoodBoy version'
 }
 $version = $versionMatch.Groups[1].Value
-if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -match '^v?([0-9]+\.[0-9]+\.[0-9]+)$') {
-    if ($Matches[1] -ne $version) { throw "Release tag does not match CMake version $version" }
+if ($env:GOODBOY_RELEASE_TAG) {
+    $tagMatch = [regex]::Match($env:GOODBOY_RELEASE_TAG, '^v?([0-9]+\.[0-9]+\.[0-9]+)$')
+    if (-not $tagMatch.Success) { throw 'Invalid release tag' }
+    if ($tagMatch.Groups[1].Value -ne $version) { throw "Release tag does not match CMake version $version" }
 }
 $expectedMachine = if ($Architecture -eq 'x86') { 0x014c } else { 0x8664 }
 $releaseDir = Join-Path $Build 'Release'
