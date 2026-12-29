@@ -1,4 +1,6 @@
 """Offline release-job tests: no credentials, network or actual releases."""
+import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -6,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import attach_release as job
+from select_source import BRANCH_REF
 
 
 class FakeGitHub:
@@ -67,6 +70,69 @@ class ReleaseJobTests(unittest.TestCase):
 
     def attach(self):
         job.attach(self.api, "1.2.0", "1.2.0", "commit", self.files)
+
+    def call_main(self, subject, *, verify_only=False, tag="1.2.0", commit="commit"):
+        source = self.root / "source"
+        source.mkdir(exist_ok=True)
+        (source / "CMakeLists.txt").write_text("project(GoodBoy VERSION 1.2.0 LANGUAGES CXX)\n")
+        event = self.root / "event.json"
+        event.write_text(json.dumps({"ref": BRANCH_REF, "deleted": False,
+                                     "head_commit": {"message": subject}}))
+        argv = ["attach_release.py", str(self.artifacts), "--source", str(source),
+                "--commit", commit, "--tag", tag]
+        if verify_only:
+            argv.append("--verify-only")
+        env = {"GITHUB_EVENT_PATH": str(event), "GITHUB_REF": BRANCH_REF,
+               "GITHUB_EVENT_NAME": "push", "GITHUB_REPOSITORY": "owner/repo"}
+        with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), \
+                patch.object(job, "git", return_value="commit"), \
+                patch.object(job, "clean_source"):
+            job.main()
+
+    def test_verify_only_validates_without_creating_api_client(self):
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach:
+            self.call_main("Verify release 1.2.0", verify_only=True)
+            github.assert_not_called()
+            attach.assert_not_called()
+
+    def test_verify_only_rejects_corrupted_artifact_without_api(self):
+        next(iter(self.files.values()))[0].write_bytes(b"corrupted")
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach:
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                self.call_main("Verify release 1.2.0", verify_only=True)
+            github.assert_not_called()
+            attach.assert_not_called()
+
+    def test_verify_request_cannot_publish_even_without_verify_flag(self):
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach:
+            with self.assertRaisesRegex(ValueError, "matching explicit"):
+                self.call_main("Verify release 1.2.0")
+            github.assert_not_called()
+            attach.assert_not_called()
+
+    def test_verify_only_requires_a_matching_verify_request(self):
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach:
+            for subject, tag in (("Release 1.2.0", "1.2.0"),
+                                 ("Fix CI", "1.2.0"),
+                                 ("Verify release 1.2.0", "1.3.0")):
+                with self.assertRaisesRegex(ValueError, "matching explicit"):
+                    self.call_main(subject, verify_only=True, tag=tag)
+            github.assert_not_called()
+            attach.assert_not_called()
+
+    def test_verify_only_rejects_wrong_build_commit(self):
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach:
+            with self.assertRaisesRegex(ValueError, "not the selected build commit"):
+                self.call_main("Verify release 1.2.0", verify_only=True, commit="other")
+            github.assert_not_called()
+            attach.assert_not_called()
+
+    def test_release_request_still_calls_attachment(self):
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach:
+            self.call_main("Release 1.2.0")
+            github.assert_called_once_with("owner/repo")
+            attach.assert_called_once_with(github.return_value, "1.2.0", "1.2.0",
+                                           "commit", self.files)
 
     def test_create_draft_and_retry(self):
         self.attach()

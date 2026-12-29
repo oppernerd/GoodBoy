@@ -79,27 +79,63 @@ class SourceSelectionTests(unittest.TestCase):
             selector.select(self.source, "")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.master)
 
-    def test_event_and_output_full_path(self):
+    def check_request_output(self, subject, mode):
         event = self.root / "event.json"
         event.write_text(json.dumps({"ref": selector.BRANCH_REF, "deleted": False,
-                                     "head_commit": {"message": "Release v1.2.0\n\nOptional body"}}))
+                                     "head_commit": {"message": subject + "\n\nOptional body"}}))
         output = self.root / "output"
         with patch.dict(os.environ, GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(output),
                         GITHUB_EVENT_NAME="push", GITHUB_REF=selector.BRANCH_REF,
                         GITHUB_SHA="infrastructure-commit"):
             with patch("sys.argv", ["select_source.py", str(self.source)]):
                 selector.main()
-        self.assertEqual(output.read_text(), f"commit={self.tagged}\ntag=v1.2.0\n")
+        self.assertEqual(output.read_text(), f"commit={self.tagged}\ntag=v1.2.0\nmode={mode}\n")
+        self.assertEqual(self.git("rev-parse", "master"), self.master)
+
+    def test_event_and_output_full_path(self):
+        self.check_request_output("Release v1.2.0", "release")
+
+    def test_verification_selects_same_tag_in_read_only_mode(self):
+        self.check_request_output("Verify release v1.2.0", "verify")
 
 
 class RequestTests(unittest.TestCase):
-    def request(self, text, ref=selector.BRANCH_REF, event_name="push", deleted=False):
+    def request(self, text, ref=selector.BRANCH_REF, event_name="push", deleted=False,
+                verification=False):
         event = {"ref": ref, "deleted": deleted, "head_commit": {"message": text}}
-        return selector.requested_tag(event, ref, event_name)
+        return selector.requested_tag(event, ref, event_name, verification=verification)
 
     def test_release_subjects(self):
         self.assertEqual(self.request("Release 1.2.0"), "1.2.0")
         self.assertEqual(self.request("Release v1.2.0\nMore detail"), "v1.2.0")
+
+    def test_verification_subjects_are_not_release_requests(self):
+        for message, tag in (("Verify release 1.2.0", "1.2.0"),
+                             ("Verify release v1.2.0\nMore detail", "v1.2.0")):
+            self.assertEqual(self.request(message, verification=True), tag)
+            self.assertEqual(self.request(message), "")
+        self.assertEqual(self.request("Release 1.2.0", verification=True), "")
+
+    def test_ordinary_pushes_do_not_enable_verification(self):
+        for message in ("Fix CI", "Update workflow\n\nVerify release 1.2.0",
+                        "verification changes", "verify release 1.2.0", ""):
+            with self.subTest(message=message):
+                self.assertEqual(self.request(message, verification=True), "")
+
+    def test_invalid_verification_requests(self):
+        for message in ("Verify release ", "Verify release 1.2.0-rc1",
+                        "Verify release 1.2.0 extra", "Verify release refs/tags/1.2.0"):
+            with self.assertRaisesRegex(ValueError, "must be exactly"):
+                self.request(message, verification=True)
+
+    def test_verification_rejects_non_branch_events(self):
+        for ref, event in (("refs/heads/master", "push"),
+                           ("refs/tags/1.2.0", "push"),
+                           (selector.BRANCH_REF, "workflow_dispatch")):
+            with self.assertRaises(ValueError):
+                self.request("Verify release 1.2.0", ref, event, verification=True)
+        with self.assertRaises(ValueError):
+            self.request("Verify release 1.2.0", deleted=True, verification=True)
 
     def test_ordinary_pushes(self):
         for message in ("Fix CI", "Update workflow\n\nRelease 1.2.0", "Bump version",

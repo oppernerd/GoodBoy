@@ -25,7 +25,7 @@ def release_version(tag, cmake):
     return version
 
 
-def requested_tag(event, ref, event_name):
+def requested_tag(event, ref, event_name, *, verification=False):
     if ref != BRANCH_REF or event_name != "push":
         raise ValueError("This workflow only accepts release-infrastructure pushes")
     if event.get("ref") != BRANCH_REF or event.get("deleted"):
@@ -36,11 +36,12 @@ def requested_tag(event, ref, event_name):
     # Only the subject of the last commit is a request. Ordinary pushes
     # never create or modify any release, even if a version tag exists.
     subject = head["message"].splitlines()[0] if head["message"] else ""
-    if not subject.startswith("Release "):
+    prefix = "Verify release " if verification else "Release "
+    if not subject.startswith(prefix):
         return ""
-    tag = subject.removeprefix("Release ")
+    tag = subject.removeprefix(prefix)
     if not VERSION_TAG.fullmatch(tag):
-        raise ValueError("Release request must be exactly 'Release X.Y.Z' or 'Release vX.Y.Z'")
+        raise ValueError(f"Request must be exactly '{prefix}X.Y.Z' or '{prefix}vX.Y.Z'")
     return tag
 
 
@@ -78,13 +79,18 @@ def main():
     parser.add_argument("source", type=Path)
     args = parser.parse_args()
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    tag = requested_tag(event, os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"])
+    ref, event_name = os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"]
+    tag = requested_tag(event, ref, event_name)
+    mode = "release"
     if not tag:
-        raise ValueError("No explicit release request")
+        tag = requested_tag(event, ref, event_name, verification=True)
+        mode = "verify"
+    if not tag:
+        raise ValueError("No explicit release or verification request")
     commit = select(args.source, tag)
-    print(f"Source: {commit} ({tag}); infrastructure: {os.environ['GITHUB_SHA']}")
+    print(f"Source: {commit} ({tag}); mode: {mode}; infrastructure: {os.environ['GITHUB_SHA']}")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        print(f"commit={commit}\ntag={tag}", file=output)
+        print(f"commit={commit}\ntag={tag}\nmode={mode}", file=output)
 
 
 if __name__ == "__main__":

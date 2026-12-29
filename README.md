@@ -18,6 +18,12 @@ source, assets, configuration and user documentation live on
    1,992-case ROM regression suite before the packages are attached to a draft
    or existing release. Review and publish the draft manually.
 
+To exercise the full workflow against an existing tag without changing its
+release, push an empty commit titled `Verify release X.Y.Z`. This builds,
+tests and packages all three platforms, then validates the assembled
+artifacts and their checksums with read-only permissions. Release attachment
+is skipped; the packages remain available only as workflow artifacts.
+
 Ordinary pushes do not build or publish a release. Do not merge this branch
 into master or synchronize production-source changes into this branch.
 

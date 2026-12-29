@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Attach verified packages from this workflow run to its version tag."""
+"""Verify packages, or attach them to a version tag on an explicit release request."""
 import argparse
 import hashlib
 import json
@@ -192,17 +192,25 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--tag", required=True)
+    parser.add_argument("--verify-only", action="store_true",
+                        help="Check locally downloaded artifacts without accessing GitHub Releases")
     args = parser.parse_args()
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    tag = requested_tag(event, os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"])
+    tag = requested_tag(event, os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"],
+                        verification=args.verify_only)
     if not tag or tag != args.tag:
-        raise ValueError("Release attachment requires the matching explicit branch-push request")
+        raise ValueError("Package operation requires the matching explicit branch-push request")
     version = release_version(tag, args.source / "CMakeLists.txt")
     commit = git(args.source, "rev-parse", "HEAD")
     if commit != args.commit:
         raise ValueError("Release source is not the selected build commit")
     clean_source(args.source, commit)
     files = verified_files(args.artifacts, version)
+    if args.verify_only:
+        for name, (_, digest) in files.items():
+            print(f"{digest}  {name}")
+        print(f"Verified {len(files)} build packages for {tag} ({commit}); release untouched.")
+        return
     attach(GitHub(os.environ["GITHUB_REPOSITORY"]), tag, version, commit, files)
 
 

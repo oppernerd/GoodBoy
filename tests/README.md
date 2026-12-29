@@ -33,10 +33,12 @@ git switch master
 
 If the tag already exists remotely, do not recreate or move it. Replace
 `1.2.0` with the actual version (an existing `v1.2.0` tag also works).
-Only a push with the head commit subject `Release X.Y.Z` (or
-`Release vX.Y.Z`) can start the native build jobs. Ordinary pushes to
-this branch show skipped jobs; pushes to clean `master` and its tags
-have no workflow at all.
+A push with the head commit subject `Release X.Y.Z` (or
+`Release vX.Y.Z`) starts the native build jobs and enables attachment.
+`Verify release X.Y.Z` (or `Verify release vX.Y.Z`) also starts the native
+build jobs, but enables only read-only verification of the assembled
+artifacts. Ordinary pushes to this branch show skipped jobs; pushes to
+clean `master` and its tags have no workflow at all.
 
 The first job verifies the tag identifies an ancestor of the current
 `master` head, that its source contains neither the infrastructure
@@ -58,6 +60,26 @@ Existing release notes and assets are preserved;
 conflicting asset names are an error rather than silently overwritten.
 An interrupted upload can be retried using the same workflow run's
 artifacts. A fresh rebuild is not guaranteed to be byte-identical.
+
+### Verify an existing release without publishing
+
+Use an existing tag (for example 1.3.0) without creating or moving it:
+
+```sh
+git switch release-infrastructure
+git pull --ff-only origin release-infrastructure
+git commit --allow-empty -m "Verify release 1.3.0"
+git push origin release-infrastructure
+git switch master
+```
+
+All three native builds, the ROM regression gate and packaging run normally.
+The final read-only job downloads the three packages, verifies their names
+and SHA-256 files, and checks the selected source commit and version. The
+release attachment job is skipped; no draft, notes, tags or published assets
+are created, changed or compared with the new builds. Download the packages
+from the Actions run, not the Releases page. A verification request is
+rejected by the publishing path even if called directly.
 
 The full hardware-reference audit and native interoperability verification
 remain separate pre-release checks; see [TESTING.md on master](https://github.com/oppernerd/GoodBoy/blob/master/TESTING.md).
