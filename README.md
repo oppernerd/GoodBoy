@@ -563,6 +563,10 @@ protocol. Other emulators require a compatible transport adapter.
 The virtual propagation delay and optical envelope are nominal;
 network latency can slow emulation during active IR exchanges.
 
+See the companion [LINK-IR.md](LINK-IR.md) for the detailed infrared
+network protocol, timestamp synchronization and interoperability
+requirements.
+
 ## Features
 
 | Subsystem | Support |
