@@ -2,6 +2,7 @@
 #include "cart.h"
 #include "link_bgb.h"
 #include "cpu_debugger.h"
+#include "memory_debugger.h"
 #include <condition_variable>
 #include <atomic>
 #include <mutex>
@@ -11,7 +12,7 @@
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
-	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear };
+	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write };
 struct frontend_command
 {
 	frontend_action action;
@@ -20,6 +21,8 @@ struct frontend_command
 	compatibility_request compatibility = compatibility_request::automatic;
 	bool restore_rtc = false;
 	uint16_t address = 0;
+	uint8_t memory_value = 0;
+	uint64_t memory_revision = 0;
 };
 struct frontend_status
 {
@@ -34,6 +37,7 @@ struct frontend_status
 	std::string path, error, notice;
 	link_bgb_info link;
 	cpu_debug_snapshot cpu_debug;
+	memory_debug_snapshot memory_debug;
 	uint64_t generation = 0;
 	// Increment on each successful command, including repeated saves
 	// to the same slot. The notice itself survives snapshot publication.
@@ -80,6 +84,14 @@ inline bool frontend_can_cpu_step(const frontend_status& status)
 	return frontend_can_cpu_debug(status) && status.paused && status.manual_paused;
 }
 
+inline bool frontend_can_debug_memory(const frontend_status& status)
+{
+	return status.loaded && status.paused && status.manual_paused && !status.preferences_open &&
+		status.memory_debug.visible && status.memory_debug.available &&
+		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
+		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
+}
+
 inline bool frontend_can_rewind(const frontend_status& status)
 {
 	return status.loaded && !status.preferences_open && status.rewind_available &&
@@ -115,6 +127,8 @@ public:
 	void notify_host_change();
 	void set_preferences_open(bool open);
 	void set_cpu_debugger_visible(bool visible);
+	void set_memory_viewer_visible(bool visible);
+	bool set_memory_viewer_address(uint16_t address, uint16_t bank = memory_debug_mapped_bank);
 	bool set_cpu_disassembly_address(std::optional<uint16_t> address);
 	void set_rtc_while_paused(bool enabled);
 	bool set_fast_forward(unsigned speed, bool rtc_follows_speed);
@@ -149,6 +163,8 @@ private:
 	bool rtc_pause_applied_ = false;
 	bool cpu_debugger_requested_ = false; // mutex protected
 	std::optional<uint16_t> cpu_disassembly_requested_; // mutex protected
+	bool memory_viewer_requested_ = false; // mutex protected
+	uint16_t memory_page_requested_ = 0, memory_bank_requested_ = memory_debug_mapped_bank; // mutex protected
 	cpu_debug_breakpoints cpu_breakpoints_; // worker only
 	// Protected by mutex_; guest_.fast_forward_speed is worker-owned.
 	unsigned fast_forward_requested_ = 1;

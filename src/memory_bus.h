@@ -4,6 +4,7 @@
 #include "dma.h"
 #include "clock_phase.h"
 #include "host_codegen.h"
+#include "memory_debugger.h"
 
 #define CLEAR_BIT(number, bit)		number &= ~(1UL << bit)
 #define CHECK_BIT(number, bit)		((number >> bit) & 1U)
@@ -57,6 +58,11 @@ void memory_bus_refresh_cartridge_mapping();
 // arbitration, device reads, register side effects or clock dispatch.
 // Returns false for unmapped and dynamic/device-only locations.
 bool memory_bus_debug_peek(uint16_t addr, uint8_t& value);
+// Worker-only direct RAM edits, never a clocked bus write.
+memory_debug_banks memory_bus_debug_banks(uint16_t addr);
+bool memory_bus_debug_peek_bank(uint16_t addr, uint16_t bank, uint8_t& value);
+bool memory_bus_debug_writable(uint16_t addr, uint16_t bank = memory_debug_mapped_bank);
+memory_debug_write_result memory_bus_debug_write(uint16_t addr, uint8_t value, uint16_t bank = memory_debug_mapped_bank);
 
 uint8_t memory_bus_read(const uint16_t addr,
 	const bool dma_access = false);

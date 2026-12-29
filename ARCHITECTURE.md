@@ -1879,6 +1879,37 @@ connection, reconnect or peer pause is active. The worker also
 rechecks transport eligibility; an exact-edge serial callback cannot
 publish a CPU-boundary snapshot or execute a debugger command.
 
+### Paused memory viewer
+
+The separate native SDL memory viewer publishes no hardware pointers.
+The worker copies a single 256-byte CPU-address-space page through
+`memory_bus_debug_peek_bank()`, with per-byte access permissions, actual
+bank bounds, mapped bank and PC. Publication requires an offline,
+manually paused instruction boundary. Opening, closing, changing banks
+and navigating the viewer are host requests, not CPU dispatches. Go to
+PC uses the copied instruction-boundary PC and restores mapped mode.
+A physical bank coordinate is bounded by the cartridge's actual ROM/RAM
+storage or the physical CGB VRAM/WRAM banks. It does not write MBC,
+VBK or SVBK registers. An edit carries the published page revision;
+both submission and execution check that it still refers to a writable
+byte in the current paused page and bank, with no active transport,
+modal pause, rewind or fast-forward.
+
+`memory_bus_debug_write()` modifies the decoded or explicitly selected
+backing RAM cell directly, including MBC2 nibble masking, legacy SRAM
+mirrors, WRAM echo and physical CGB OAM aliases. Explicit SRAM selection
+bypasses CPU RAM enable and device mapping only for the backing SRAM,
+never the peripheral. ROM, interrupt enable, live I/O, MBC7 EEPROM and
+device register windows are protected.
+No CPU bus write, clock dispatch, device callback or RTC policy change
+is introduced. Already sampled CPU/PPU hardware latches are retained.
+VRAM/OAM changes revoke the PPU's derived quiet certificates and refresh
+visible diagnostics without executing raster dots. Unchanged/rejected
+edits do not invalidate anything; actual edits clear the rewind ring.
+The existing state format and battery-backed SRAM save path handle the
+modified bytes without new serialized fields. The viewer performs no
+memory inspection or per-instruction work when closed.
+
 ### RTC pause and fast-forward policies
 
 The RTC is the single battery-backed peripheral with explicit policy

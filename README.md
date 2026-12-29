@@ -45,7 +45,7 @@ the animated boot sequence.
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
 | Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
 | Link | Listen, connect, disconnect, cancel listen and cancel reconnect; may establish the link before loading a ROM |
-| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, CPU debugger, independent PPU/APU diagnostics |
+| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, CPU debugger, memory viewer, independent PPU/APU diagnostics |
 | Audio | Volume and mute |
 | Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
 | Help | About GoodBoy, version and credits |
@@ -325,6 +325,38 @@ instruction step clears rewind history; disk save states still require
 a completed frame (use frame advance if necessary). Instruction steps
 respect the existing paused RTC policy. CPU debugging is suspended
 during any link session, fast-forward or rewind.
+
+### Memory viewer
+
+Open **View → Memory viewer** for a separate hex/ASCII window. Pause
+emulation manually (or hit a CPU breakpoint) to inspect the currently
+mapped CPU address space. Enter a hexadecimal address and click **Go**
+(or press Enter); **Prev**, **Next** and the mouse wheel browse 256-byte
+pages. **Go to PC** jumps to the current CPU program counter, selects
+its byte and restores the mapped CPU view; the PC is shown in green.
+Click a hex or ASCII cell to select it, enter a hex byte in
+**Value**, then click **Apply** or press Enter.
+
+For banked regions, enter a hexadecimal bank number and click **Select**
+(or press Enter), or use **−** / **+** to browse the available banks.
+This selects physical ROM, SRAM, VRAM or WRAM for inspection without
+changing the CPU's mapped bank, which is displayed separately. **Mapped**
+returns to the CPU's current mapping. Physical selection is retained
+while browsing the same address region; changing regions returns to
+mapped mode. The switchable CGB WRAM banks are viewed at $D000–$DFFF
+(or $F000–$FDFF); $C000–$CFFF is bank zero.
+
+White bytes are editable backing RAM (VRAM, cartridge RAM, WRAM/echo,
+OAM and HRAM); gray bytes are read-only or unavailable. Mapped mode
+respects cartridge RAM enable and device selection. Explicit SRAM
+bank mode accesses the actual RAM even if it is disabled or a device
+is mapped in its place. ROM, IE, live I/O and
+cartridge-device registers cannot be edited; unavailable bytes appear
+as `??`. Edits do not emulate CPU bus transactions or alter already
+latched pixels or instructions. Changed bytes clear rewind history;
+edits to battery-backed SRAM are included in normal cartridge saves.
+The viewer is suspended during link sessions, fast-forward, rewind and
+modal dialogs. Closing it does not resume emulation.
 
 ### PPU and APU diagnostics
 

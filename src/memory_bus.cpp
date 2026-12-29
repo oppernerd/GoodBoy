@@ -484,6 +484,126 @@ bool memory_bus_debug_peek(uint16_t addr, uint8_t& value)
 	return true;
 }
 
+memory_debug_banks memory_bus_debug_banks(uint16_t addr)
+{
+	switch (memory_debug_region_at(addr))
+	{
+	case memory_debug_region::rom_lower:
+	case memory_debug_region::rom_upper:
+	{
+		const auto* window = rom_windows[addr >> 14];
+		const auto count = cart_get_rom_bank_count();
+		const auto mapped = window ? uint16_t((window - cartridge_data) / 0x4000) : memory_debug_mapped_bank;
+		return {0, count, mapped < count ? mapped : memory_debug_mapped_bank};
+	}
+	case memory_debug_region::vram:
+		return {0, uint16_t(hardware_is_cgb() ? 2 : 1), uint16_t(cpu_vram_window == cgb_vram_bank1)};
+	case memory_debug_region::sram:
+	{
+		const auto type = cart_type_data[cartridge_header->cartridge_type].type;
+		// MBC7 EEPROM and unimplemented device types are not byte-addressed SRAM.
+		if (type != CART_TYPE::NO_MBC && type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
+			type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3)
+			return {};
+		if (!cartridge_ram_size || cartridge_ram_size > ERAM_SIZE) return {};
+		const uint16_t count = uint16_t((cartridge_ram_size + 0x1FFF) / 0x2000);
+		const uint16_t mapped = eram_window.base && eram_window.limit && !eram_window.device_register ?
+			uint16_t((eram_window.base - eram) / 0x2000) : memory_debug_mapped_bank;
+		return {0, count, mapped};
+	}
+	case memory_debug_region::wram_fixed: return {0, 1, 0};
+	case memory_debug_region::wram_banked:
+		return {1, uint16_t(hardware_is_cgb() ? 7 : 1), uint16_t(cgb_svbk <= 1 ? 1 : cgb_svbk)};
+	default: return {};
+	}
+}
+
+static uint8_t* memory_bus_debug_physical_ram(uint16_t addr, uint16_t bank)
+{
+	if (!memory_bus_debug_banks(addr).contains(bank)) return nullptr;
+	switch (memory_debug_region_at(addr))
+	{
+	case memory_debug_region::vram:
+		return (bank ? cgb_vram_bank1 : memory + 0x8000) + (addr & 0x1FFF);
+	case memory_debug_region::sram:
+	{
+		// Explicit bank mode inspects real SRAM even if the CPU has
+		// disabled it or mapped a peripheral instead. No device is read.
+		unsigned offset = unsigned(bank) * 0x2000 + (addr & 0x1FFF);
+		if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC2)
+			offset = addr & mbc2_ram_mask;
+		else if (cartridge_header->ram_size == 0x01)
+			offset = addr & 0x07FF;
+		return offset < cartridge_ram_size ? eram + offset : nullptr;
+	}
+	case memory_debug_region::wram_fixed:
+	case memory_debug_region::wram_banked:
+		return (bank < 2 ? memory + 0xC000 + unsigned(bank) * 0x1000 : cgb_wram_extra[bank - 2]) + (addr & 0xFFF);
+	default: return nullptr;
+	}
+}
+
+static uint8_t* memory_bus_debug_ram_cell(uint16_t addr, uint16_t bank)
+{
+	if (bank != memory_debug_mapped_bank) return memory_bus_debug_physical_ram(addr, bank);
+	if (addr < 0x8000) return nullptr; // ROM and MBC controls
+	if (addr <= 0x9FFF) return cpu_vram_window + (addr & 0x1FFF);
+	if (addr <= 0xBFFF)
+	{
+		const uint16_t offset = addr & eram_window.mask;
+		if (eram_window.device_register || offset >= eram_window.write_limit) return nullptr;
+		return eram_window.base + offset;
+	}
+	if (addr <= 0xFDFF) return wram_windows[(addr >> 12) & 1] + (addr & 0xFFF);
+	if (addr <= 0xFE9F) return memory + addr;
+	if (addr <= 0xFEFF)
+		return hardware_is_cgb() && current_hardware_model != hardware_model::cgb_e ?
+			memory + cgb_aux_oam_address(addr) : nullptr;
+	if (addr >= 0xFF80 && addr < 0xFFFF) return memory + addr;
+	return nullptr; // live I/O and IE
+}
+
+static uint8_t memory_bus_debug_ram_high(uint16_t addr, uint16_t bank)
+{
+	if (addr < 0xA000 || addr >= 0xC000) return 0;
+	return bank == memory_debug_mapped_bank ? eram_window.force_high :
+		cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC2 ? mbc2_force_high : 0;
+}
+
+bool memory_bus_debug_peek_bank(uint16_t addr, uint16_t bank, uint8_t& value)
+{
+	if (bank == memory_debug_mapped_bank) return memory_bus_debug_peek(addr, value);
+	if (addr < 0x8000)
+	{
+		if (!memory_bus_debug_banks(addr).contains(bank)) return false;
+		value = cartridge_data[unsigned(bank) * 0x4000 + (addr & 0x3FFF)];
+		return true;
+	}
+	const auto* cell = memory_bus_debug_physical_ram(addr, bank);
+	if (!cell) return false;
+	value = *cell | memory_bus_debug_ram_high(addr, bank);
+	return true;
+}
+
+bool memory_bus_debug_writable(uint16_t addr, uint16_t bank)
+{
+	return memory_bus_debug_ram_cell(addr, bank) != nullptr;
+}
+
+memory_debug_write_result memory_bus_debug_write(uint16_t addr, uint8_t value, uint16_t bank)
+{
+	auto* cell = memory_bus_debug_ram_cell(addr, bank);
+	if (!cell) return memory_debug_write_result::rejected;
+	value &= ~memory_bus_debug_ram_high(addr, bank);
+	if (*cell == value) return memory_debug_write_result::unchanged;
+	*cell = value;
+	// A paused edit changes storage, not the already fetched pixels,
+	// OAM parser latches, opcode prefetch or any guest bus event.
+	if (addr <= 0x9FFF || (addr >= 0xFE00 && addr <= 0xFEFF))
+		ppu_debug_memory_changed();
+	return memory_debug_write_result::changed;
+}
+
 uint8_t memory_bus_read(
 	const uint16_t addr,
 	const bool dma_access)

@@ -2,6 +2,7 @@
 #include "gfx.h"
 #include "clock_phase.h"
 #include "cpu_debugger.h"
+#include "memory_debugger.h"
 #include <stdint.h>
 #include <string>
 
@@ -41,6 +42,8 @@ bool core_iterate();
 bool core_iterate_debug(cpu_debug_breakpoints& debugger);
 void core_cpu_debug_snapshot(cpu_debug_snapshot& out);
 bool core_cpu_debug_step(bool& retired);
+bool core_memory_debug_snapshot(memory_debug_snapshot& out);
+memory_debug_write_result core_memory_debug_write(uint16_t addr, uint8_t value, uint16_t bank = memory_debug_mapped_bank);
 // A single normal host-frame boundary while manually paused/offline.
 bool core_advance_frame();
 // Worker-only rewind: record after a completed scheduler frame; restore

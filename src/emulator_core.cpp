@@ -1339,6 +1339,35 @@ void core_cpu_debug_snapshot(cpu_debug_snapshot& out)
 	out.disassembly_next = address;
 }
 
+static bool core_can_debug_memory()
+{
+	return cartridge_loaded && core_guest_paused && !core_rewinding &&
+		core_fast_forward_speed == 1 && !core_quitting() && core_rewind_offline();
+}
+
+bool core_memory_debug_snapshot(memory_debug_snapshot& out)
+{
+	if (!core_can_debug_memory()) return false;
+	out.pc = cpu_registers.pc;
+	out.banks = memory_bus_debug_banks(out.base);
+	for (unsigned i = 0; i < out.page_size; ++i)
+	{
+		const auto addr = uint16_t(out.base + i);
+		out.bytes[i] = 0;
+		out.permissions[i] = !memory_bus_debug_peek_bank(addr, out.bank, out.bytes[i]) ? memory_debug_snapshot::unavailable :
+			memory_bus_debug_writable(addr, out.bank) ? memory_debug_snapshot::writable : memory_debug_snapshot::read_only;
+	}
+	return true;
+}
+
+memory_debug_write_result core_memory_debug_write(uint16_t addr, uint8_t value, uint16_t bank)
+{
+	if (!core_can_debug_memory()) return memory_debug_write_result::rejected;
+	const auto result = memory_bus_debug_write(addr, value, bank);
+	if (result == memory_debug_write_result::changed) core_rewind_clear();
+	return result;
+}
+
 static void core_finish_paused_step()
 {
 	core_frame_stepping = false;

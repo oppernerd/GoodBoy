@@ -41,6 +41,14 @@ bool frontend_session::submit(frontend_command command)
 		 rewind_requested_ || fast_forward_requested_ > 1 ||
 		 (command.action == frontend_action::debug_step && !frontend_can_cpu_step(snapshot_))))
 		return false;
+	if (command.action == frontend_action::memory_write &&
+		(!memory_viewer_requested_ || !frontend_can_debug_memory(snapshot_) || !manual_requested_ ||
+		 preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
+		 command.memory_revision != snapshot_.memory_debug.revision ||
+		 (command.address & 0xFF00) != memory_page_requested_ ||
+		 snapshot_.memory_debug.base != memory_page_requested_ || snapshot_.memory_debug.bank != memory_bank_requested_ ||
+		 snapshot_.memory_debug.permissions[command.address & 0xFF] != memory_debug_snapshot::writable))
+		return false;
 	if (frontend_is_link_start(command.action) &&
 		(fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
 		 rewind_requested_ || snapshot_.rewinding)) return false;
@@ -129,6 +137,33 @@ bool frontend_session::set_cpu_disassembly_address(std::optional<uint16_t> addre
 		fast_forward_requested_ > 1 || core_quitting())
 		return false;
 	cpu_disassembly_requested_ = address;
+	changed_.notify_one();
+	return true;
+}
+
+void frontend_session::set_memory_viewer_visible(bool visible)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (memory_viewer_requested_ != visible) memory_bank_requested_ = memory_debug_mapped_bank;
+	memory_viewer_requested_ = visible;
+	changed_.notify_one();
+}
+
+bool frontend_session::set_memory_viewer_address(uint16_t address, uint16_t bank)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (!memory_viewer_requested_ || snapshot_.busy || pending_ ||
+		!frontend_can_debug_memory(snapshot_) || !manual_requested_ || preferences_requested_ ||
+		rewind_requested_ || fast_forward_requested_ > 1 || core_quitting())
+		return false;
+	// A physical selection is valid only within the published region.
+	// Crossing to a different CPU window must start in mapped mode.
+	const auto& view = snapshot_.memory_debug;
+	if (bank != memory_debug_mapped_bank &&
+		(memory_debug_region_at(address) != memory_debug_region_at(view.base) || !view.banks.contains(bank)))
+		return false;
+	memory_page_requested_ = address & 0xFF00;
+	memory_bank_requested_ = bank;
 	changed_.notify_one();
 	return true;
 }
@@ -287,13 +322,15 @@ void frontend_session::service_pause_at_edge()
 			if (guest_.paused && pending_ &&
 				(pending_->action == frontend_action::load || pending_->action == frontend_action::reset ||
 					pending_->action == frontend_action::frame_advance || frontend_is_state_action(pending_->action) ||
-					frontend_is_cpu_debug_action(pending_->action)))
+					frontend_is_cpu_debug_action(pending_->action) || pending_->action == frontend_action::memory_write))
 			{
 				const bool step = pending_->action == frontend_action::frame_advance;
 				const bool state = frontend_is_state_action(pending_->action);
 				const bool debug = frontend_is_cpu_debug_action(pending_->action);
+				const bool memory_edit = pending_->action == frontend_action::memory_write;
 				pending_.reset();
-				guest_.error = debug ? "Disconnect the link before using CPU execution controls." :
+				guest_.error = memory_edit ? "Disconnect the link before editing memory." :
+					debug ? "Disconnect the link before using CPU execution controls." :
 					state ? "Disconnect the link before using save states." :
 					step ? "Disconnect the link before advancing a frame." :
 					"Resume or disconnect the link before replacing the ROM.";
@@ -350,6 +387,17 @@ void frontend_session::publish(bool instruction_boundary)
 	guest_.cpu_debug.disassembly_address = cpu_disassembly_requested_;
 	if (guest_.cpu_debug.available) core_cpu_debug_snapshot(guest_.cpu_debug);
 	cpu_breakpoints_.publish(guest_.cpu_debug);
+	auto& memory_view = guest_.memory_debug;
+	memory_view.visible = memory_viewer_requested_;
+	memory_view.base = memory_page_requested_;
+	memory_view.bank = memory_bank_requested_;
+	memory_view.available = instruction_boundary && memory_view.visible && guest_.loaded &&
+		guest_.paused && guest_.manual_paused && !guest_.preferences_open &&
+		!preferences_requested_ && !guest_.busy && guest_.fast_forward_speed == 1 &&
+		!guest_.fast_forward_requested && !guest_.rewinding && !guest_.rewind_requested &&
+		frontend_link_offline(guest_) && core_memory_debug_snapshot(memory_view);
+	// A new publication invalidates any queued edit of an older page.
+	if (memory_view.available) ++memory_view.revision;
 	snapshot_ = guest_;
 }
 
@@ -360,6 +408,7 @@ void frontend_session::close(bool command_line)
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		cpu_disassembly_requested_.reset();
+		memory_bank_requested_ = memory_debug_mapped_bank;
 	}
 	core_rewind_end();
 	core_rewind_clear();
@@ -519,6 +568,21 @@ void frontend_session::execute(frontend_command command)
 		}
 		break;
 	}
+	case frontend_action::memory_write:
+	{
+		guest_.link = link_bgb_get_info();
+		std::lock_guard<std::mutex> lock(mutex_);
+		const auto& view = guest_.memory_debug;
+		if (!memory_viewer_requested_ || !frontend_can_debug_memory(guest_) ||
+			!manual_requested_ || preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
+			command.memory_revision != view.revision || view.base != memory_page_requested_ ||
+			view.bank != memory_bank_requested_ ||
+			(command.address & 0xFF00) != view.base ||
+			view.permissions[command.address & 0xFF] != memory_debug_snapshot::writable ||
+			core_memory_debug_write(command.address, command.memory_value, view.bank) == memory_debug_write_result::rejected)
+			guest_.error = "Memory edits require a current paused RAM snapshot and no active link.";
+		break;
+	}
 	case frontend_action::debug_pause:
 	case frontend_action::debug_resume:
 	case frontend_action::debug_step:
@@ -628,7 +692,10 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 				auto wake = [&]{ return pending_.has_value() || pause_changed() || rewind_changed() ||
 					core_quitting() || ppu_debug_request_pending() || apu_debug_request_pending() ||
 					guest_.cpu_debug.visible != cpu_debugger_requested_ ||
-					guest_.cpu_debug.disassembly_address != cpu_disassembly_requested_; };
+					guest_.cpu_debug.disassembly_address != cpu_disassembly_requested_ ||
+					guest_.memory_debug.visible != memory_viewer_requested_ ||
+					guest_.memory_debug.base != memory_page_requested_ ||
+					guest_.memory_debug.bank != memory_bank_requested_; };
 				if (guest_.rewinding)
 					changed_.wait_until(lock, rewind_deadline, wake);
 				else if (link_bgb_get_state() != link_bgb_state::disconnected)

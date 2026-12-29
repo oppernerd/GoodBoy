@@ -901,6 +901,16 @@ void ppu_debug_sync_request(bool loaded)
 		ppu_debug_clear_presentation();
 }
 
+// Out-of-band VRAM/OAM edits invalidate only derived certificates.
+// Retain the actual raster and its already sampled data.
+void ppu_debug_memory_changed()
+{
+	ppu_quiet_span.invalidate();
+	ppu_bg_quiet_span.invalidate();
+	ppu_bg_next_probe = 0;
+	if (ppu_debug_active) render_debug();
+}
+
 void ppu_debug_session_started()
 {
 	if (ppu_debug_active)

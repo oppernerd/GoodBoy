@@ -128,6 +128,7 @@ bool ppu_debug_request_pending();
 void ppu_debug_sync_request(bool loaded);
 void ppu_debug_clear_presentation();
 void ppu_debug_session_started();
+void ppu_debug_memory_changed();
 void ppu_debug_capture_scroll_write(uint16_t addr);
 
 
