@@ -1,6 +1,7 @@
 #include "host_screenshot.h"
 #include "host_path.h"
 #include "ppu.h"
+#include "gb_printer.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -74,7 +75,8 @@ namespace
 	// Stream a lossless PNG using stored DEFLATE blocks. Even a high-DPI
 	// fullscreen capture needs only one scaled scanline and two small
 	// block buffers, not three full-size RGB images in memory.
-	bool write_png(std::FILE* file, const bytes& rgb, uint32_t width, uint32_t height)
+	bool write_png(std::FILE* file, const bytes& rgb, uint32_t native_width, uint32_t native_height,
+		uint32_t width, uint32_t height)
 	{
 		const uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
 		bytes header;
@@ -89,20 +91,20 @@ namespace
 		idat.reserve(max_block + 11);
 		uint64_t remaining = uint64_t(row.size()) * height;
 		uint32_t a = 1, b = 0;
-		uint32_t prior_y = LCD_PIXELS_HEIGHT; // no row generated yet
+		uint32_t prior_y = native_height; // no row generated yet
 		bool first = true;
 
 		for (uint32_t y = 0; y < height; ++y)
 		{
-			const auto sy = source_pixel(y, height, LCD_PIXELS_HEIGHT);
+			const auto sy = source_pixel(y, height, native_height);
 			if (sy != prior_y)
 			{
 				row[0] = 0; // PNG filter None
 				auto* dst = row.data() + 1;
 				for (uint32_t x = 0; x < width; ++x)
 				{
-					const auto sx = source_pixel(x, width, LCD_PIXELS_WIDTH);
-					const auto* src = rgb.data() + (sy * LCD_PIXELS_WIDTH + sx) * 3;
+					const auto sx = source_pixel(x, width, native_width);
+					const auto* src = rgb.data() + (size_t(sy) * native_width + sx) * 3;
 					*dst++ = src[0];
 					*dst++ = src[1];
 					*dst++ = src[2];
@@ -157,11 +159,9 @@ namespace
 	}
 }
 
-result save(const std::string& rom_path, const std::vector<uint8_t>& rgb,
-	uint32_t width, uint32_t height)
+static result save_numbered(const std::string& rom_path, const std::vector<uint8_t>& rgb,
+	uint32_t native_width, uint32_t native_height, uint32_t width, uint32_t height, const char* kind)
 {
-	if (rom_path.empty() || rgb.size() != LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 3)
-		return {{}, "No LCD frame is available for a screenshot."};
 	if (!width || !height || width > 0x7FFFFFFF || height > 0x7FFFFFFF ||
 		uint64_t(width) * 3 + 1 > (std::numeric_limits<size_t>::max)())
 		return {{}, "Invalid screenshot dimensions."};
@@ -171,7 +171,7 @@ result save(const std::string& rom_path, const std::vector<uint8_t>& rgb,
 	for (unsigned index = 1; index <= 99999; ++index)
 	{
 		char suffix[32];
-		std::snprintf(suffix, sizeof(suffix), ".screenshot-%04u.png", index);
+		std::snprintf(suffix, sizeof(suffix), ".%s-%04u.png", kind, index);
 		auto path = rom;
 		path += suffix;
 		auto name = host_path_to_utf8(path);
@@ -181,12 +181,12 @@ result save(const std::string& rom_path, const std::vector<uint8_t>& rgb,
 		{
 			const auto code = errno;
 			if (code == EEXIST) continue;
-			return {{}, "Could not create screenshot: " + name +
+			return {{}, std::string("Could not create ") + kind + ": " + name +
 				" (" + std::error_code(code, std::generic_category()).message() + ")"};
 		}
 
 		bool written = false;
-		try { written = write_png(file, rgb, width, height); }
+		try { written = write_png(file, rgb, native_width, native_height, width, height); }
 		catch (...)
 		{
 			std::fclose(file);
@@ -199,10 +199,30 @@ result save(const std::string& rom_path, const std::vector<uint8_t>& rgb,
 		{
 			std::error_code ignored;
 			std::filesystem::remove(path, ignored); // remove our incomplete file
-			return {{}, "Could not write or close screenshot: " + name};
+			return {{}, std::string("Could not write or close ") + kind + ": " + name};
 		}
 		return {std::move(name), {}};
 	}
-	return {{}, "No unused screenshot filename is available beside: " + rom_path};
+	return {{}, std::string("No unused ") + kind + " filename is available beside: " + rom_path};
+}
+result save(const std::string& rom_path, const std::vector<uint8_t>& rgb,
+	uint32_t width, uint32_t height)
+{
+	if (rom_path.empty() || rgb.size() != LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 3)
+		return {{}, "No LCD frame is available for a screenshot."};
+	return save_numbered(rom_path, rgb, LCD_PIXELS_WIDTH, LCD_PIXELS_HEIGHT, width, height, "screenshot");
+}
+
+result save_print(const std::string& rom_path, const std::vector<uint8_t>& grayscale)
+{
+	constexpr auto width = gb_printer_page::width;
+	if (rom_path.empty() || grayscale.empty() || grayscale.size() % width ||
+		grayscale.size() / width > gb_printer::max_page_height)
+		return {{}, "No completed printer paper is available."};
+	std::vector<uint8_t> rgb;
+	rgb.reserve(grayscale.size() * 3);
+	for (uint8_t pixel : grayscale) rgb.insert(rgb.end(), {pixel, pixel, pixel});
+	const auto height = uint32_t(grayscale.size() / width);
+	return save_numbered(rom_path, rgb, width, height, width, height, "print");
 }
 }

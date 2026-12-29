@@ -4,7 +4,7 @@ GoodBoy is a Game Boy and Game Boy Color emulator with an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
 use save states, fast-forward, rewind, the CPU debugger and runtime diagnostics, and connect a link
-cable over the network — no command-line options
+cable over the network or attach a virtual Game Boy Printer — no command-line options
 are required for ordinary gameplay.
 
 GoodBoy is written in C++20 and maintained by oppernerd, building on
@@ -44,7 +44,7 @@ the animated boot sequence.
 | --- | --- |
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
 | Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
-| Link | Listen, connect, disconnect, cancel listen and cancel reconnect; may establish the link before loading a ROM |
+| Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; may attach either before loading a ROM |
 | View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, CPU debugger, memory viewer, independent PPU/APU diagnostics |
 | Audio | Volume and mute |
 | Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
@@ -507,6 +507,31 @@ before loading a cartridge. Frame advance, save states, fast-forward and
 rewind require complete disconnection. See [Link setup and diagnostics](#link-setup-and-diagnostics) for optional
 command-line setup and advanced controls.
 
+### Game Boy Printer
+
+Choose **Link → Connect Game Boy Printer** before using a game's print
+feature. The printer can also be connected before opening a ROM, and
+works in DMG and CGB modes. The preview opens in a separate window;
+closing it does not disconnect the printer. Reopen it with **Link →
+Printer preview**.
+
+- Use the game's print menu to send an image. Completed paper appears
+  automatically, including additional strips of a continuous print.
+- Use **Prev** and **Next** to browse the most recent 32 paper images,
+  and the mouse wheel to scroll long strips.
+- **Save PNG** writes the selected paper at its native 160-pixel width
+  beside the originating ROM (e.g. `game.gb.print-0001.png`), without
+  overwriting existing files. **Clear** discards the preview history;
+  previously exported files are not changed.
+- Disconnect the printer via **Link → Disconnect printer** to use BGB
+  networking, save states, rewind, fast-forward or debugger stepping.
+  Ordinary pause/resume and the configured RTC pause policy still work.
+
+Paper history is kept in memory, even after disconnecting or changing ROMs,
+until cleared or GoodBoy exits. Export anything you want to keep. Thermal
+density and paper movement time are approximations, not a physical printer
+simulation.
+
 ## Features
 
 | Subsystem | Support |
@@ -515,7 +540,7 @@ command-line setup and advanced controls.
 | Playback controls | Linked pause/resume, offline frame advance, muted 2×–16× fast-forward, bounded in-memory 2×–16× rewind, screenshot capture, nine save-state slots and configurable RTC pause/restore/fast-forward policy |
 | Diagnostics | CPU register inspection, address breakpoints and instruction stepping; independently toggled PPU and APU windows, CGB VRAM bank selection, game palettes and highlighted FIFO sources, per-channel audio mute |
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
-| Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol |
+| Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export |
 | Hardware | DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
 | Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC7, HuC1 and HuC3 |
 | Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30 and HuC3), ROM-specific nine-slot save-state archive with hardware-model validation |

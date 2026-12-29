@@ -17,4 +17,8 @@ namespace host_screenshot
 	// Use a new numbered filename beside rom_path; never overwrite a file.
 	result save(const std::string& rom_path, const std::vector<uint8_t>& rgb,
 		uint32_t width, uint32_t height);
+
+	// Export a native 160-pixel-wide printer paper image (no LCD palette
+	// or window scaling), beside its originating ROM.
+	result save_print(const std::string& rom_path, const std::vector<uint8_t>& grayscale);
 }

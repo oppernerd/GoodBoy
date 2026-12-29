@@ -27,6 +27,7 @@
 #include "frontend_about_ui.h"
 #include "frontend_cpu_debug_window.h"
 #include "frontend_memory_debug_window.h"
+#include "frontend_printer_window.h"
 #ifdef GOODBOY_LINUX_APP_ID
 #include "goodboy_version.h"
 #endif
@@ -68,12 +69,13 @@ namespace
 	frontend_about_ui about_ui;
 	frontend_cpu_debug_window cpu_debugger;
 	frontend_memory_debug_window memory_viewer;
+	frontend_printer_window printer_window;
 	std::vector<std::string> recent_roms;
 	std::string config_path;
 	bool settings_ready = false;
 	std::string ui_error, ui_file_errors;
 	std::string shown_worker_error;
-	std::future<host_screenshot::result> screenshot_write;
+	std::future<host_screenshot::result> screenshot_write, printer_write;
 	frontend_toasts toasts;
 	frontend_toast_observer toast_observer;
 	// SDL_AppEvent can be invoked by a non-main thread that pushes an
@@ -250,7 +252,7 @@ namespace
 		if (!latest.loaded || latest.busy || dialog_open || settings_ui.active()) return;
 		if (!frontend_can_save_state(latest))
 		{
-			ui_error = "Disconnect the link to use save states.";
+			ui_error = "Disconnect the link or printer to use save states.";
 			return;
 		}
 		send(load ? frontend_action::load_state : frontend_action::save_state, std::to_string(state_slot));
@@ -324,6 +326,38 @@ namespace
 		}
 	}
 
+	void request_print_export(std::shared_ptr<const gb_printer_page> page)
+	{
+		if (!page || printer_write.valid()) return;
+		try
+		{
+			printer_write = std::async(std::launch::async, [page = std::move(page)] {
+				return host_screenshot::save_print(page->rom_path, page->pixels);
+			});
+		}
+		catch (const std::exception& error)
+		{
+			append_file_error(ui_file_errors, std::string("Could not export printer paper: ") + error.what());
+		}
+	}
+
+	void finish_print_export(bool wait = false)
+	{
+		if (!printer_write.valid() || (!wait &&
+			printer_write.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) return;
+		try
+		{
+			const auto result = printer_write.get();
+			if (!result.error.empty()) append_file_error(ui_file_errors, result.error);
+			else toasts.post(SDL_GetTicks(), toast_kind::screenshot, "Printer image saved:",
+				host_path_to_utf8(host_path_from_utf8(result.path).filename()), result.path);
+		}
+		catch (const std::exception& error)
+		{
+			append_file_error(ui_file_errors, std::string("Could not export printer paper: ") + error.what());
+		}
+	}
+
 	void check_dialog()
 	{
 		selection result;
@@ -343,6 +377,7 @@ namespace
 
 	const char* link_label()
 	{
+		if (latest.printer_connected) return "Printer";
 		switch (latest.link.state)
 		{
 		case link_bgb_state::listening: return "Listening";
@@ -680,6 +715,7 @@ namespace
 		}
 		if (ImGui::BeginMenu("Emulation"))
 		{
+			if (latest.printer_connected) ImGui::TextUnformatted("Disconnect the printer for offline playback tools.");
 			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", hotkey_hint(hotkey::pause).c_str(), false,
 				free && latest.loaded)) toggle_pause();
 			const bool can_fast = free && !rewind_engaged() && frontend_can_fast_forward(latest);
@@ -753,7 +789,9 @@ namespace
 		}
 		if (ImGui::BeginMenu("Link"))
 		{
-			const bool ready = free && !latest.paused && !fast_forward_engaged() && !rewind_engaged();
+			const bool ready = free && !latest.paused && !fast_forward_engaged() && !rewind_engaged() &&
+				!latest.printer_connected;
+			if (latest.printer_connected) ImGui::TextUnformatted("Disconnect the printer to use BGB.");
 			if (fast_forward_engaged()) ImGui::TextUnformatted("Stop fast-forward to use the link.");
 			if (rewind_engaged()) ImGui::TextUnformatted("Stop rewind to use the link.");
 			if (ImGui::MenuItem("Listen...", nullptr, false, ready && link_idle()))
@@ -772,6 +810,17 @@ namespace
 				send(frontend_action::cancel_listen);
 			if (ImGui::MenuItem("Cancel reconnect", nullptr, false, free && latest.link.reconnecting))
 				send(frontend_action::disconnect);
+			ImGui::Separator();
+			if (ImGui::MenuItem("Connect Game Boy Printer", nullptr, false, free &&
+				frontend_link_offline(latest) && !fast_forward_engaged() && !rewind_engaged()))
+			{
+				send(frontend_action::printer_connect);
+				if (!printer_window.set_visible(true)) ui_error = "Could not open printer preview.";
+			}
+			if (ImGui::MenuItem("Disconnect printer", nullptr, false, free && latest.printer_connected))
+				send(frontend_action::printer_disconnect);
+			if (ImGui::MenuItem("Printer preview", nullptr, printer_window.visible()))
+				if (!printer_window.set_visible(!printer_window.visible())) ui_error = "Could not open printer preview.";
 			ImGui::EndMenu();
 		}
 		if (ImGui::BeginMenu("View"))
@@ -1328,6 +1377,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	toasts.expire(SDL_GetTicks());
 	toast_observer.update(latest, toasts, SDL_GetTicks());
 	finish_screenshot();
+	finish_print_export();
 	std::vector<queued_event> queued;
 	{
 		std::lock_guard<std::mutex> lock(event_mutex);
@@ -1389,6 +1439,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	SDL_RenderPresent(renderer);
 	cpu_debugger.present(latest, debug_controls_allowed());
 	memory_viewer.present(latest, debug_controls_allowed());
+	printer_window.present(latest, printer_write.valid());
 	if (io.WantCaptureKeyboard && !keyboard_captured) core_frontend_input_release();
 	keyboard_captured = io.WantCaptureKeyboard;
 	return core_quitting() ? SDL_APP_SUCCESS : SDL_APP_CONTINUE;
@@ -1431,6 +1482,8 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 			cpu_debugger.set_visible(false, session);
 		else if (memory_viewer.owns(event->window.windowID))
 			memory_viewer.set_visible(false, session);
+		else if (printer_window.owns(event->window.windowID))
+			printer_window.set_visible(false);
 		else if (core_close_debug_window(event->window.windowID))
 			session.notify_host_change();
 		return SDL_APP_CONTINUE;
@@ -1455,6 +1508,14 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	}
 	if (event_id && event_id != main_id)
 	{
+		if (printer_window.owns(event_id))
+		{
+			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+				event->type == SDL_EVENT_WINDOW_MOUSE_ENTER || event->type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+				note_cursor_activity();
+			request_print_export(printer_window.event(*event, latest, printer_write.valid(), session));
+			return SDL_APP_CONTINUE;
+		}
 		if (cpu_debugger.owns(event_id) || memory_viewer.owns(event_id))
 		{
 			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
@@ -1537,8 +1598,10 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 	set_cursor_hidden(false);
 	cpu_debugger.set_visible(false, session);
 	memory_viewer.set_visible(false, session);
+	printer_window.set_visible(false);
 	session.stop();
 	finish_screenshot(true); // complete a pending host write before exit
+	finish_print_export(true);
 	const auto file_errors = session.take_file_errors();
 	if (!file_errors.empty()) append_file_error(ui_file_errors, file_errors);
 	if (settings_ready)

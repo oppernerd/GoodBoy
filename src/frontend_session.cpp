@@ -10,6 +10,7 @@
 #include "host_path.h"
 #include "host_pacing.h"
 #include "rewind_history.h"
+#include "serial.h"
 #include <chrono>
 #include <cstdio>
 #include <utility>
@@ -53,8 +54,15 @@ bool frontend_session::submit(frontend_command command)
 		  command.memory_value != memory_watch_read && command.memory_value != memory_watch_write)))
 		return false;
 	if (frontend_is_link_start(command.action) &&
-		(fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
+		(snapshot_.printer_connected || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
 		 rewind_requested_ || snapshot_.rewinding)) return false;
+	if (command.action == frontend_action::printer_connect &&
+		(!frontend_link_offline(snapshot_) || preferences_requested_ || fast_forward_requested_ > 1 ||
+		 snapshot_.fast_forward_speed > 1 || rewind_requested_ || snapshot_.rewinding)) return false;
+	if (command.action == frontend_action::printer_disconnect && !snapshot_.printer_connected) return false;
+	if (command.action == frontend_action::printer_clear &&
+		(!frontend_can_clear_printer(snapshot_) || preferences_requested_ || fast_forward_requested_ > 1 || rewind_requested_))
+		return false;
 	if (command.action == frontend_action::pause || command.action == frontend_action::resume)
 	{
 		if (!snapshot_.loaded || preferences_requested_) return false;
@@ -279,7 +287,7 @@ void frontend_session::sync_rewind()
 
 void frontend_session::record_rewind()
 {
-	if (!core_rewind_record())
+	if (!guest_.printer_connected && !core_rewind_record())
 		guest_.error = "Rewind history could not be allocated. Capture is disabled until a new ROM or preference change.";
 }
 
@@ -376,6 +384,8 @@ void frontend_session::publish(bool instruction_boundary)
 	if (guest_.loaded)
 		guest_.double_speed = cgb_clock.native_mode && cgb_clock.double_speed;
 	guest_.link = link_bgb_get_info();
+	guest_.printer_status = printer_.status();
+	guest_.printer_paper = printer_.paper();
 	std::lock_guard<std::mutex> lock(mutex_);
 	// A command can arrive while a completed frame is being published.
 	guest_.busy = pending_.has_value() || pause_changed();
@@ -406,6 +416,28 @@ void frontend_session::publish(bool instruction_boundary)
 	snapshot_ = guest_;
 }
 
+void frontend_session::attach_printer()
+{
+	// The worker owns both endpoints. No BGB callbacks can be active
+	// here, including a listener or a reconnecting transport.
+	printer_.reset_session(guest_.path);
+	serial_set_console_output(false);
+	serial_set_control_callback([](uint8_t control, uint8_t, void* context) {
+		static_cast<gb_printer*>(context)->control(control);
+	}, &printer_);
+	serial_set_exchange_callback([](bool outgoing, void* context) {
+		return static_cast<gb_printer*>(context)->exchange_bit(outgoing);
+	}, &printer_);
+}
+
+void frontend_session::detach_printer()
+{
+	serial_set_exchange_callback(nullptr);
+	serial_set_control_callback(nullptr);
+	serial_set_console_output(true);
+	printer_.reset_session();
+}
+
 void frontend_session::close(bool command_line)
 {
 	if (!guest_.loaded) return;
@@ -424,6 +456,7 @@ void frontend_session::close(bool command_line)
 	guest_.fast_forward_speed = 1;
 	if (guest_.paused) core_set_paused(false); // anchor a deliberate pause, no guest ticks
 	std::string errors;
+	if (guest_.printer_connected) detach_printer();
 	core_shutdown(command_line ? nullptr : &errors);
 	queue_file_errors(errors);
 	command_line_cartridge_ = false;
@@ -473,6 +506,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line)
 	}
 	guest_.paused = false;
 	guest_.path = std::move(path);
+	if (guest_.printer_connected) attach_printer(); // serial_init has completed
 	guest_.model = current_hardware_model;
 	guest_.native_cgb = hardware_native_cgb(cartridge_header->cgb_flag);
 	guest_.mbc7 = cartridge_header->cartridge_type == 0x22;
@@ -544,7 +578,7 @@ void frontend_session::execute(frontend_command command)
 		// Keep manual pause asserted; never advertise a link resume.
 		guest_.link = link_bgb_get_info();
 		if (!frontend_can_frame_advance(guest_) || !manual_requested_ || preferences_requested_)
-			guest_.error = "Frame advance requires a manually paused ROM with no active link.";
+			guest_.error = "Frame advance requires a manually paused ROM with no attached link device.";
 		else if (!core_quitting())
 		{
 			ppu_debug_sync_request(true);
@@ -563,7 +597,7 @@ void frontend_session::execute(frontend_command command)
 	{
 		guest_.link = link_bgb_get_info();
 		if (!frontend_can_save_state(guest_) || preferences_requested_)
-			guest_.error = "Save states require a loaded ROM and a disconnected link.";
+			guest_.error = "Save states require a loaded ROM and no attached link device.";
 		else if (command.value.size() != 1 || command.value[0] < '1' || command.value[0] > '9')
 			guest_.error = "Invalid save state slot.";
 		else
@@ -656,10 +690,41 @@ void frontend_session::execute(frontend_command command)
 		}
 		break;
 	}
+	case frontend_action::printer_connect:
+	{
+		guest_.link = link_bgb_get_info();
+		if (!frontend_link_offline(guest_) || guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_)
+		{
+			guest_.error = "Disconnect the BGB link and stop fast-forward or rewind before connecting the printer.";
+			break;
+		}
+		core_rewind_clear();
+		cpu_breakpoints_.reset_stop();
+		memory_watches_.reset_stop();
+		guest_.printer_connected = true;
+		if (guest_.loaded) attach_printer();
+		guest_.notice = "Game Boy Printer connected";
+		++guest_.notice_serial;
+		break;
+	}
+	case frontend_action::printer_disconnect:
+		if (guest_.printer_connected)
+		{
+			if (guest_.loaded) detach_printer();
+			else printer_.reset_session();
+			guest_.printer_connected = false;
+			core_rewind_clear();
+			guest_.notice = "Game Boy Printer disconnected";
+			++guest_.notice_serial;
+		}
+		break;
+	case frontend_action::printer_clear:
+		printer_.clear_paper();
+		break;
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
-		if (guest_.paused || guest_.fast_forward_speed > 1 || guest_.rewinding) break;
+		if (guest_.printer_connected || guest_.paused || guest_.fast_forward_speed > 1 || guest_.rewinding) break;
 		// Even a failed connection attempt must not bridge link epochs.
 		core_rewind_clear();
 		cpu_breakpoints_.reset_stop();
@@ -784,6 +849,9 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			const bool watching = frontend_can_watch_memory(guest_) && memory_watches_.armed();
 			if (!(debugging || watching ? core_iterate_debug(debugging ? &cpu_breakpoints_ : nullptr,
 				watching ? &memory_watches_ : nullptr) : core_iterate())) break;
+			// A printer session has no BGB wait slices or debugger stops:
+			// each successful iteration completes one ordinary guest frame.
+			if (guest_.printer_connected) printer_.advance_frame();
 			const bool hit = debugging && cpu_breakpoints_.hit.has_value();
 			const bool memory_hit = watching && memory_watches_.hit.has_value();
 			if (hit)

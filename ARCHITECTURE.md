@@ -2122,6 +2122,35 @@ qualification and no-progress handling. See
 [BGB-protocol.md](BGB-protocol.md) for wire protocol findings and
 the historical stress tests.
 
+### Game Boy Printer
+
+[`gb_printer.cpp`](src/gb_printer.cpp) is an external serial endpoint,
+owned by the frontend worker. It receives individual bits through the
+existing internal-clock exchange callback; SC writes arm reception,
+and the existing serial controller still owns shifts, DIV phase and
+interrupts. The printer and BGB transport are mutually exclusive,
+including listeners, handshakes and reconnects. Attaching or removing
+the printer does not change the core clock or RTC policy.
+
+The printer decodes packet framing, checksums, compressed/uncompressed
+tile data, palette, margins and exposure. An empty DATA packet marks
+the end of the image. A bounded guest-frame countdown approximates
+paper movement; it advances only after completed guest frames, not
+during pause or host rendering. Incomplete packet framing times out
+after a nominal 15 idle guest frames. The mechanical timing and
+thermal density are approximate.
+
+The receive buffer and paper history are external device state, not
+part of the hardware save-state format. Attaching the printer clears
+rewind history; state operations, rewind, fast-forward, frame advance
+and CPU/memory debugging stay unavailable while attached. ROM
+replacement resets the device protocol but preserves completed paper.
+The preview receives immutable paper snapshots, retaining at most 32
+images with a 4096-row bound per strip. The main thread presents them
+using an independent SDL renderer; PNG export uses the existing host
+image writer on a background task. Neither preview nor export
+enables tracing or changes quiet-path admission.
+
 ## 10. Developing and changing the emulator
 
 The architecture works because its boundaries are explicit. In
