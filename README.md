@@ -4,7 +4,7 @@ GoodBoy is a Game Boy and Game Boy Color emulator with an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
 use save states, fast-forward, rewind, the CPU debugger and runtime diagnostics, and connect a link
-cable over the network or attach a virtual Game Boy Printer — no command-line options
+cable or infrared over the network, or attach a virtual Game Boy Printer — no command-line options
 are required for ordinary gameplay.
 
 GoodBoy is written in C++20 and maintained by oppernerd, building on
@@ -44,7 +44,7 @@ the animated boot sequence.
 | --- | --- |
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
 | Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
-| Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; may attach either before loading a ROM |
+| Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared |
 | View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, CPU debugger, memory viewer, independent PPU/APU diagnostics |
 | Audio | Volume and mute |
 | Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
@@ -532,6 +532,35 @@ until cleared or GoodBoy exits. Export anything you want to keep. Thermal
 density and paper movement time are approximations, not a physical printer
 simulation.
 
+### Infrared communication
+
+Load IR-capable games in two GoodBoy instances: native CGB mode for
+the built-in optical port, or a HuC1/HuC3 cartridge for cartridge IR.
+
+1. In one instance, choose **Link → Infrared → Listen...** and use
+   `127.0.0.1:8766` for local play.
+2. In the other instance, choose **Link → Infrared → Connect...** with
+   the same address and port. For LAN play, listen on the host's LAN
+   IPv4 address and connect to that address from the other computer.
+3. Wait until both status bars say **IR connected**, then use the
+   game's infrared communication feature. Do not select the ordinary
+   serial link option.
+4. Choose **Link → Infrared → Disconnect / cancel** to end a session.
+
+The endpoints synchronize guest-timestamped optical transitions, not
+serial bytes or host-frame LED samples. Native CGB and cartridge IR
+share the virtual optical medium; the local CGB receiver envelope
+and cartridge input model remain unchanged. Pausing either instance
+also pauses its peer, and the existing RTC pause setting applies.
+BGB, the Game Boy Printer, fast-forward, rewind, state operations and
+debugger execution controls cannot coexist with an IR session.
+Disconnect before resetting or loading another cartridge.
+
+Infrared uses a GoodBoy-specific TCP protocol, not the BGB cable
+protocol. Other emulators require a compatible transport adapter.
+The virtual propagation delay and optical envelope are nominal;
+network latency can slow emulation during active IR exchanges.
+
 ## Features
 
 | Subsystem | Support |
@@ -551,7 +580,7 @@ simulation.
 | CPU | SM83 instruction set, interrupts, HALT and STOP, intra-cycle bus timing, CGB KEY1 speed switching and held CPU states |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
-| Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared with core optical input/output hooks |
+| Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared; networked GoodBoy-to-GoodBoy optical communication |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
 ### Scope and limitations
@@ -567,9 +596,8 @@ simulation.
   sequence, so boot-time button combinations for manual palette selection
   are not emulated. Physical DMG models retain the four-shade display.
 - Infrared receiver timings are a deterministic nominal envelope, not a
-  calibrated analog optical simulation. The core exposes optical input
-  and output hooks; there is no IR network transport or user-facing IR
-  device setting. BGB networking carries the serial link, not infrared.
+  calibrated analog optical simulation. GoodBoy uses a nominal fixed virtual propagation delay for
+  networked IR; BGB networking carries only the serial link.
 - Specialty cartridge behavior is modeled within available hardware
   evidence: MBC7 sensor calibration and EEPROM programming time,
   Hudson optical behavior, HuC3 MCU service latency and buzzer output

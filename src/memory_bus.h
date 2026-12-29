@@ -33,6 +33,8 @@ const uint8_t* memory_bus_boot_compat_palettes();
 using memory_bus_ir_output_callback = void (*)(bool light, uint64_t master_ticks);
 void memory_bus_reset_infrared();
 void memory_bus_set_infrared_input(bool light);
+void memory_bus_set_infrared_input_at(uint64_t master_ticks, bool light);
+void memory_bus_set_infrared_sync_callback(void (*callback)());
 bool memory_bus_infrared_led();
 void memory_bus_set_infrared_output_callback(memory_bus_ir_output_callback callback);
 

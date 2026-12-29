@@ -101,6 +101,7 @@ namespace
 		{"Game Boy ROMs", "gb;gbc"}, {"All files", "*"}
 	};
 	char endpoint[96] = "127.0.0.1:8765";
+	char ir_endpoint[96] = "127.0.0.1:8766";
 	frontend_action endpoint_action = frontend_action::connect;
 	bool request_endpoint = false;
 
@@ -193,6 +194,7 @@ namespace
 	bool can_replace_rom()
 	{
 		return !dialog_open && !latest.busy && !settings_ui.active() && !about_ui.active() &&
+			latest.ir.state == link_ir_state::disconnected &&
 			(!latest.paused || latest.link.state == link_bgb_state::disconnected);
 	}
 
@@ -378,6 +380,14 @@ namespace
 	const char* link_label()
 	{
 		if (latest.printer_connected) return "Printer";
+		switch (latest.ir.state)
+		{
+		case link_ir_state::listening: return "IR listening";
+		case link_ir_state::connecting: return "IR connecting";
+		case link_ir_state::handshaking: return "IR handshake";
+		case link_ir_state::connected: return latest.ir.peer_paused ? "IR peer paused" : "IR connected";
+		default: break;
+		}
 		switch (latest.link.state)
 		{
 		case link_bgb_state::listening: return "Listening";
@@ -664,7 +674,8 @@ namespace
 		case hotkey::pause: toggle_pause(); break;
 		case hotkey::frame_advance: advance_frame(); break;
 		case hotkey::reset:
-			if (latest.loaded && !latest.busy && (!latest.paused || link_idle())) send(frontend_action::reset);
+			if (latest.loaded && !latest.busy && latest.ir.state == link_ir_state::disconnected &&
+				(!latest.paused || link_idle())) send(frontend_action::reset);
 			break;
 		case hotkey::fullscreen: toggle_fullscreen(); break;
 		case hotkey::screenshot: save_screenshot(); break;
@@ -716,6 +727,7 @@ namespace
 		if (ImGui::BeginMenu("Emulation"))
 		{
 			if (latest.printer_connected) ImGui::TextUnformatted("Disconnect the printer for offline playback tools.");
+			if (latest.ir.state != link_ir_state::disconnected) ImGui::TextUnformatted("Disconnect infrared for offline playback tools.");
 			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", hotkey_hint(hotkey::pause).c_str(), false,
 				free && latest.loaded)) toggle_pause();
 			const bool can_fast = free && !rewind_engaged() && frontend_can_fast_forward(latest);
@@ -790,7 +802,7 @@ namespace
 		if (ImGui::BeginMenu("Link"))
 		{
 			const bool ready = free && !latest.paused && !fast_forward_engaged() && !rewind_engaged() &&
-				!latest.printer_connected;
+				!latest.printer_connected && latest.ir.state == link_ir_state::disconnected;
 			if (latest.printer_connected) ImGui::TextUnformatted("Disconnect the printer to use BGB.");
 			if (fast_forward_engaged()) ImGui::TextUnformatted("Stop fast-forward to use the link.");
 			if (rewind_engaged()) ImGui::TextUnformatted("Stop rewind to use the link.");
@@ -821,6 +833,27 @@ namespace
 				send(frontend_action::printer_disconnect);
 			if (ImGui::MenuItem("Printer preview", nullptr, printer_window.visible()))
 				if (!printer_window.set_visible(!printer_window.visible())) ui_error = "Could not open printer preview.";
+			ImGui::Separator();
+			if (ImGui::BeginMenu("Infrared"))
+			{
+				const bool ir_ready = ready && latest.loaded && latest.ir_supported && frontend_link_offline(latest);
+				if (!latest.loaded || !latest.ir_supported)
+					ImGui::TextUnformatted("Load a native CGB or Hudson IR cartridge.");
+				if (ImGui::MenuItem("Listen...", nullptr, false, ir_ready))
+				{
+					endpoint_action = frontend_action::ir_listen;
+					request_endpoint = true;
+				}
+				if (ImGui::MenuItem("Connect...", nullptr, false, ir_ready))
+				{
+					endpoint_action = frontend_action::ir_connect;
+					request_endpoint = true;
+				}
+				if (ImGui::MenuItem("Disconnect / cancel", nullptr, false,
+					free && latest.ir.state != link_ir_state::disconnected))
+					send(frontend_action::ir_disconnect);
+				ImGui::EndMenu();
+			}
 			ImGui::EndMenu();
 		}
 		if (ImGui::BeginMenu("View"))
@@ -928,28 +961,33 @@ namespace
 
 	void dialogs()
 	{
+		const bool infrared = endpoint_action == frontend_action::ir_listen || endpoint_action == frontend_action::ir_connect;
+		const bool listening = endpoint_action == frontend_action::listen || endpoint_action == frontend_action::ir_listen;
+		const char* popup = infrared ? "Infrared link" : "BGB link";
+		char* address = infrared ? ir_endpoint : endpoint;
 		if (request_endpoint)
 		{
-			ImGui::OpenPopup("BGB link");
+			ImGui::OpenPopup(popup);
 			request_endpoint = false;
 		}
-		if (ImGui::BeginPopupModal("BGB link", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+		if (ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 		{
-			ImGui::TextUnformatted(endpoint_action == frontend_action::listen ? "Listen on IPv4 address and port" : "Connect to IPv4 address and port");
+			ImGui::TextUnformatted(listening ? "Listen on IPv4 address and port" : "Connect to IPv4 address and port");
 			ImGui::SetNextItemWidth(280);
-			ImGui::InputText("##endpoint", endpoint, sizeof(endpoint));
-			const bool submit = ImGui::Button(endpoint_action == frontend_action::listen ? "Listen" : "Connect", ImVec2(110, 0));
+			ImGui::InputText("##endpoint", address, sizeof(endpoint));
+			const bool submit = ImGui::Button(listening ? "Listen" : "Connect", ImVec2(110, 0));
 			ImGui::SameLine();
 			const bool cancel = ImGui::Button("Cancel", ImVec2(90, 0));
 			if (submit)
 			{
 				options::endpoint parsed;
-				if (options::parse_endpoint(endpoint, parsed))
+				if (options::parse_endpoint(address, parsed))
 				{
-					send(endpoint_action, endpoint);
+					send(endpoint_action, address);
 					ImGui::CloseCurrentPopup();
 				}
-				else ui_error = "Use a numeric IPv4 address and port, e.g. 127.0.0.1:8765.";
+				else ui_error = infrared ? "Use a numeric IPv4 address and port, e.g. 127.0.0.1:8766." :
+					"Use a numeric IPv4 address and port, e.g. 127.0.0.1:8765.";
 			}
 			if (cancel) ImGui::CloseCurrentPopup();
 			ImGui::EndPopup();
@@ -981,7 +1019,7 @@ namespace
 	{
 		return !latest.loaded || latest.paused || latest.busy ||
 			dialog_open || settings_ui.active() || about_ui.active() || request_endpoint || !ui_error.empty() || !ui_file_errors.empty() ||
-			ImGui::IsPopupOpen("BGB link");
+			ImGui::IsPopupOpen("BGB link") || ImGui::IsPopupOpen("Infrared link");
 	}
 
 	bool chrome_popup_open()

@@ -2151,6 +2151,44 @@ using an independent SDL renderer; PNG export uses the existing host
 image writer on a background task. Neither preview nor export
 enables tracing or changes quiet-path admission.
 
+### Network infrared
+
+[`link_ir.cpp`](src/link_ir.cpp) is an independent worker-owned TCP
+transport. It does not install serial callbacks or modify BGB packets.
+An IR session requires a native CGB RP port or a HuC1/HuC3 cartridge.
+The frontend excludes other attached link devices and time-changing
+execution controls, and clears rewind history before connecting. Close
+the transport before replacing/resetting hardware. No host socket,
+queue, epoch or watermark is part of a save state.
+
+Each endpoint establishes a local origin at the TCP handshake, in
+8,388,608 Hz master periods (including on DMG cartridge IR). The
+version-1 wire format is a fixed 12-byte record: type, value, ASCII
+`I`, version byte 1, and an unsigned little-endian 64-bit timestamp.
+Types are HELLO (1, initial LED in bit 0, local pause in bit 1, tick 0),
+PROGRESS (2, value 0), EDGE (3, value 0/1), and PAUSE (4, value 0/1,
+tick 0). The LED is the OR of the local hardware transmitters. TCP
+ordering and strictly advancing exclusive progress watermarks guarantee
+that no subsequently received edge precedes a published watermark.
+
+At a CGB RP access, cartridge optical access, or completed frame, each
+side publishes guest progress before waiting for a peer watermark that
+covers the timestamp being sampled. Incoming edges are delivered at
+their guest timestamp plus 64 master periods (a nominal 7.6 microsecond
+virtual propagation delay). The native receiver settles at the edge's
+actual virtual arrival time, not the time the socket was serviced;
+cartridge IR remains digital. This lookahead permits simultaneous
+polling without requiring a network round trip on every guest clock.
+Host delay never dispatches CPU, RTC or peripheral clocks. The existing
+peer-wait RTC anchor and pause policy are used. Pause control records
+are serviced during blocked reads and peer waits; cancelling the
+session releases both optical inputs and clears transport queues.
+
+With no IR session, no optical transport callbacks are installed.
+Neither the per-clock scheduler nor quiet interval certificates
+are changed. This protocol is explicitly separate from BGB and is not
+wire-compatible with other emulators' network features.
+
 ## 10. Developing and changing the emulator
 
 The architecture works because its boundaries are explicit. In

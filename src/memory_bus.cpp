@@ -94,6 +94,7 @@ static uint8_t cgb_svbk = 0;
 // in the oscillator coordinate, independent of CPU speed and DIV resets.
 static cgb_infrared_receiver infrared_receiver;
 static memory_bus_ir_output_callback infrared_output_callback = nullptr;
+static void (*infrared_sync_callback)() = nullptr;
 
 void memory_bus_reset_infrared()
 {
@@ -106,8 +107,18 @@ void memory_bus_reset_infrared()
 
 void memory_bus_set_infrared_input(bool light)
 {
+	memory_bus_set_infrared_input_at(cgb_clock.master_ticks, light);
+}
+
+void memory_bus_set_infrared_input_at(uint64_t master_ticks, bool light)
+{
 	if (cgb_clock.native_mode)
-		infrared_receiver.set_input(cgb_clock.master_ticks, memory[0xFF56], light);
+		infrared_receiver.set_input(master_ticks, memory[0xFF56], light);
+}
+
+void memory_bus_set_infrared_sync_callback(void (*callback)())
+{
+	infrared_sync_callback = callback;
 }
 
 bool memory_bus_infrared_led()
@@ -669,6 +680,7 @@ uint8_t memory_bus_read(
 		case 0xFF4F: return hardware_is_cgb() ? uint8_t(0xFE | cgb_vbk) : 0xFF;
 		case 0xFF55: return cgb_clock.native_mode ? cgb_vram_dma_status() : 0xFF;
 		case 0xFF56:
+			if (cgb_clock.native_mode && infrared_sync_callback) infrared_sync_callback();
 			return cgb_clock.native_mode ? infrared_receiver.read(
 				cgb_clock.master_ticks, memory[addr], current_hardware_model == hardware_model::cgb_e) : 0xFF;
 		case 0xFF70: return cgb_clock.native_mode ? uint8_t(0xF8 | cgb_svbk) : 0xFF;
@@ -847,6 +859,7 @@ void memory_bus_write(uint16_t addr,
 		case 0xFF56:
 			if (cgb_clock.native_mode)
 			{
+				if (infrared_sync_callback) infrared_sync_callback();
 				const uint8_t old = memory[addr];
 				infrared_receiver.settle(cgb_clock.master_ticks, old);
 				memory[addr] = value & 0xC1;

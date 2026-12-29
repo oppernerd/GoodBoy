@@ -54,8 +54,17 @@ bool frontend_session::submit(frontend_command command)
 		  command.memory_value != memory_watch_read && command.memory_value != memory_watch_write)))
 		return false;
 	if (frontend_is_link_start(command.action) &&
-		(snapshot_.printer_connected || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
+		(snapshot_.printer_connected || snapshot_.ir.state != link_ir_state::disconnected || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
 		 rewind_requested_ || snapshot_.rewinding)) return false;
+	if (command.action == frontend_action::ir_listen || command.action == frontend_action::ir_connect)
+	{
+		if (!snapshot_.loaded || !snapshot_.ir_supported || !frontend_link_offline(snapshot_) ||
+			snapshot_.paused || preferences_requested_ || manual_requested_ || fast_forward_requested_ > 1 ||
+			snapshot_.fast_forward_speed > 1 || rewind_requested_ || snapshot_.rewinding) return false;
+	}
+	if (command.action == frontend_action::ir_disconnect && snapshot_.ir.state == link_ir_state::disconnected) return false;
+	if (snapshot_.ir.state != link_ir_state::disconnected &&
+		(command.action == frontend_action::load || command.action == frontend_action::reset)) return false;
 	if (command.action == frontend_action::printer_connect &&
 		(!frontend_link_offline(snapshot_) || preferences_requested_ || fast_forward_requested_ > 1 ||
 		 snapshot_.fast_forward_speed > 1 || rewind_requested_ || snapshot_.rewinding)) return false;
@@ -87,7 +96,7 @@ bool frontend_session::submit(frontend_command command)
 		return false;
 	// A deliberate close/disconnect must be able to leave a stalled
 	// peer gate or exact-edge byte wait. No other command interrupts it.
-	if (command.action == frontend_action::disconnect || command.action == frontend_action::close)
+	if (command.action == frontend_action::disconnect || command.action == frontend_action::ir_disconnect || command.action == frontend_action::close)
 		cancel_link_wait_.store(true, std::memory_order_relaxed);
 	fast_forward_requested_ = 1;
 	snapshot_.fast_forward_requested = false;
@@ -204,6 +213,7 @@ void frontend_session::sync_fast_forward()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	guest_.link = link_bgb_get_info();
+	guest_.ir = link_ir_get_info();
 	if (!frontend_can_fast_forward(guest_) || rewind_requested_ || guest_.rewinding || manual_requested_ || preferences_requested_ || pending_)
 		fast_forward_requested_ = 1;
 	if (guest_.loaded)
@@ -253,6 +263,7 @@ void frontend_session::sync_rewind()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	guest_.link = link_bgb_get_info();
+	guest_.ir = link_ir_get_info();
 	const bool offline = frontend_link_offline(guest_);
 	if (!guest_.loaded || !offline || preferences_requested_ || pending_ ||
 		core_quitting() || pause_changed() || !rewind_seconds_requested_)
@@ -313,7 +324,8 @@ void frontend_session::sync_pause()
 	guest_.preferences_open = preferences_requested_;
 	const bool local = guest_.loaded && (guest_.manual_paused || guest_.preferences_open);
 	link_bgb_set_local_paused(local);
-	const bool paused = guest_.loaded && (local || link_bgb_peer_paused());
+	link_ir_set_local_paused(local);
+	const bool paused = guest_.loaded && (local || link_bgb_peer_paused() || link_ir_get_info().peer_paused);
 	if (paused != guest_.paused)
 	{
 		core_set_paused(paused);
@@ -355,7 +367,11 @@ void frontend_session::service_pause_at_edge()
 				return pause_changed() || core_quitting() || cancel_link_wait_;
 			});
 		}
-		if (!core_quitting() && !cancel_link_wait_) link_bgb_poll();
+		if (!core_quitting() && !cancel_link_wait_)
+		{
+			link_bgb_poll();
+			link_ir_poll();
+		}
 	}
 }
 
@@ -384,6 +400,9 @@ void frontend_session::publish(bool instruction_boundary)
 	if (guest_.loaded)
 		guest_.double_speed = cgb_clock.native_mode && cgb_clock.double_speed;
 	guest_.link = link_bgb_get_info();
+	guest_.ir = link_ir_get_info();
+	guest_.ir_supported = guest_.loaded && link_ir_supported();
+	if (auto ir_error = link_ir_take_error(); !ir_error.empty()) guest_.error = std::move(ir_error);
 	guest_.printer_status = printer_.status();
 	guest_.printer_paper = printer_.paper();
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -456,6 +475,7 @@ void frontend_session::close(bool command_line)
 	guest_.fast_forward_speed = 1;
 	if (guest_.paused) core_set_paused(false); // anchor a deliberate pause, no guest ticks
 	std::string errors;
+	link_ir_close();
 	if (guest_.printer_connected) detach_printer();
 	core_shutdown(command_line ? nullptr : &errors);
 	queue_file_errors(errors);
@@ -492,6 +512,15 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line)
 		return !core_quitting() && !self->cancel_link_wait_.load(std::memory_order_relaxed);
 	}, this);
 	link_bgb_set_pause_callbacks([](void* context) {
+		auto* self = static_cast<frontend_session*>(context);
+		return self->manual_requested_.load() || self->preferences_requested_.load();
+	}, [](void* context) {
+		static_cast<frontend_session*>(context)->service_pause_at_edge();
+	}, this);
+	link_ir_set_callbacks([](void* context) {
+		auto* self = static_cast<frontend_session*>(context);
+		return !core_quitting() && !self->cancel_link_wait_.load(std::memory_order_relaxed);
+	}, [](void* context) {
 		auto* self = static_cast<frontend_session*>(context);
 		return self->manual_requested_.load() || self->preferences_requested_.load();
 	}, [](void* context) {
@@ -539,6 +568,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::load:
 	case frontend_action::reset:
 	{
+		if (link_ir_get_info().state != link_ir_state::disconnected) break;
 		const std::string path = command.action == frontend_action::reset ? guest_.path : command.value;
 		if (path.empty()) break;
 		prepared_cartridge cartridge;
@@ -577,6 +607,7 @@ void frontend_session::execute(frontend_command command)
 		// Recheck on the worker, including every live transport state.
 		// Keep manual pause asserted; never advertise a link resume.
 		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
 		if (!frontend_can_frame_advance(guest_) || !manual_requested_ || preferences_requested_)
 			guest_.error = "Frame advance requires a manually paused ROM with no attached link device.";
 		else if (!core_quitting())
@@ -596,6 +627,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::load_state:
 	{
 		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
 		if (!frontend_can_save_state(guest_) || preferences_requested_)
 			guest_.error = "Save states require a loaded ROM and no attached link device.";
 		else if (command.value.size() != 1 || command.value[0] < '1' || command.value[0] > '9')
@@ -617,6 +649,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::memory_watch_clear:
 	{
 		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
 		std::lock_guard<std::mutex> lock(mutex_);
 		const auto& view = guest_.memory_debug;
 		if (!memory_viewer_requested_ || !frontend_can_debug_memory(guest_) ||
@@ -647,6 +680,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::breakpoint_clear:
 	{
 		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (!cpu_debugger_requested_ || !frontend_can_cpu_debug(guest_) ||
@@ -693,6 +727,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::printer_connect:
 	{
 		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
 		if (!frontend_link_offline(guest_) || guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_)
 		{
 			guest_.error = "Disconnect the BGB link and stop fast-forward or rewind before connecting the printer.";
@@ -724,7 +759,8 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
-		if (guest_.printer_connected || guest_.paused || guest_.fast_forward_speed > 1 || guest_.rewinding) break;
+		if (guest_.printer_connected || link_ir_get_info().state != link_ir_state::disconnected ||
+			guest_.paused || guest_.fast_forward_speed > 1 || guest_.rewinding) break;
 		// Even a failed connection attempt must not bridge link epochs.
 		core_rewind_clear();
 		cpu_breakpoints_.reset_stop();
@@ -741,6 +777,26 @@ void frontend_session::execute(frontend_command command)
 		}
 		break;
 	}
+	case frontend_action::ir_listen:
+	case frontend_action::ir_connect:
+	{
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		if (!guest_.loaded || !link_ir_supported() || !frontend_link_offline(guest_) || guest_.paused ||
+			guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_) break;
+		core_rewind_clear();
+		cpu_breakpoints_.reset_stop();
+		memory_watches_.reset_stop();
+		options::endpoint endpoint;
+		if (!options::parse_endpoint(command.value.c_str(), endpoint))
+			guest_.error = "Enter a numeric IPv4 address and port (e.g. 127.0.0.1:8766).";
+		else if (!link_ir_open(endpoint.address.c_str(), endpoint.port, command.action == frontend_action::ir_listen))
+			guest_.error = "Could not start infrared communication.";
+		break;
+	}
+	case frontend_action::ir_disconnect:
+		link_ir_close();
+		break;
 	case frontend_action::disconnect:
 		link_bgb_close();
 		break;
@@ -776,7 +832,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		std::optional<frontend_command> command;
 		{
 			std::unique_lock<std::mutex> lock(mutex_);
-			if (!guest_.loaded || guest_.paused || guest_.rewinding)
+			if (!guest_.loaded || guest_.paused || guest_.rewinding || link_ir_get_info().state == link_ir_state::handshaking)
 			{
 				auto wake = [&]{ return pending_.has_value() || pause_changed() || rewind_changed() ||
 					core_quitting() || ppu_debug_request_pending() || apu_debug_request_pending() ||
@@ -787,7 +843,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 					guest_.memory_debug.bank != memory_bank_requested_; };
 				if (guest_.rewinding)
 					changed_.wait_until(lock, rewind_deadline, wake);
-				else if (link_bgb_get_state() != link_bgb_state::disconnected)
+				else if (link_bgb_get_state() != link_bgb_state::disconnected || link_ir_get_info().state != link_ir_state::disconnected)
 					changed_.wait_for(lock, std::chrono::milliseconds(2), wake);
 				else
 					changed_.wait(lock, wake);
@@ -803,6 +859,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			sync_fast_forward(); // stop before state/lifetime/transport commands
 			execute(std::move(*command));
 		}
+		link_ir_poll(); // handshake starts only at a worker/frame boundary
 		sync_pause();
 		// Commands may have replaced the cartridge or changed transport.
 		sync_rewind();
@@ -842,7 +899,8 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 				publish();
 			}
 		}
-		else if (guest_.loaded && !guest_.paused && !core_quitting())
+		else if (guest_.loaded && !guest_.paused && !core_quitting() &&
+			link_ir_get_info().state != link_ir_state::handshaking)
 		{
 			const bool offline = frontend_link_offline(guest_);
 			const bool debugging = frontend_can_cpu_debug(guest_) && cpu_breakpoints_.armed();
@@ -891,7 +949,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			publish();
 		}
 		else if (!core_quitting() &&
-			link_bgb_get_state() != link_bgb_state::disconnected)
+			(link_bgb_get_state() != link_bgb_state::disconnected || link_ir_get_info().state != link_ir_state::disconnected))
 		{
 			// Service only transport while empty or paused; no guest
 			// CPU, peripheral or serial clocks advance.
@@ -902,6 +960,8 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 	}
 	if (guest_.loaded) close(command_line_cartridge_);
 	else link_bgb_close();
+	link_ir_close();
+	link_ir_set_callbacks(nullptr, nullptr, nullptr, nullptr);
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_pause_callbacks(nullptr, nullptr);
 	publish();

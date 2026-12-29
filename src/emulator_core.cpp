@@ -28,6 +28,7 @@
 #include "dma.h"
 #include "serial.h"
 #include "link_bgb.h"
+#include "link_ir.h"
 #include <chrono>
 #include <thread>
 #include <cstdlib>
@@ -1158,6 +1159,7 @@ void core_start(bool startup_link, std::string* errors)
 	link_bgb_set_wait_callback(core_link_wait_events);
 	core_previous_linked = link_bgb_connected;
 	link_bgb_take_host_wait();
+	link_ir_take_host_wait();
 	// Load the RTC at the emulation boundary, after host initialization.
 	core_cartridge_has_rtc = cart_has_rtc();
 	core_cartridge_has_mbc7 = cartridge_header->cartridge_type == 0x22;
@@ -1198,7 +1200,8 @@ bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed)
 {
 	if (speed != 1 && (speed < unsigned(host_fast_forward_pacer::min_speed) ||
 		speed > unsigned(host_fast_forward_pacer::max_speed) || core_guest_paused || core_rewinding ||
-		link_bgb_get_state() != link_bgb_state::disconnected || core_quitting()))
+		link_bgb_get_state() != link_bgb_state::disconnected ||
+		link_ir_get_info().state != link_ir_state::disconnected || core_quitting()))
 		return false;
 	if (speed == core_fast_forward_speed && (speed == 1 || rtc_follows_speed == core_fast_forward_rtc))
 		return true;
@@ -1441,7 +1444,8 @@ bool core_advance_frame()
 {
 	// A listener, handshake or automatic reconnect is as ineligible as
 	// an established link. Do not disturb transport or its pause state.
-	if (!core_guest_paused || core_rewinding || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected)
+	if (!core_guest_paused || core_rewinding || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected ||
+		link_ir_get_info().state != link_ir_state::disconnected)
 		return false;
 	core_catch_up_paused_rtc(); // idle time before, not during, this step
 	apu_host_set_frame_step(true);
@@ -1470,13 +1474,15 @@ void core_shutdown(std::string* errors)
 		// Distinguish frame-wakeup jitter from late execution of this
 		// partial frame. Preserve the existing checkpoint for the latter,
 		// and for genuine peer holds; do not repay outstanding clock debt.
-		const bool peer_waited = link_bgb_take_host_wait();
+		const bool ir_waited = link_ir_take_host_wait();
+		const bool peer_waited = link_bgb_take_host_wait() || ir_waited;
 		if (!peer_waited && now <= core_rtc_execution_anchor + phase &&
 			rtc_pacing_complete(projected))
 			rtc_exit_deadline = projected;
 		else
 			rtc_checkpoint();
 	}
+	link_ir_close();
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_host_frame_pacing(false);
 	link_bgb_close();
@@ -1516,11 +1522,13 @@ void core_on_frame()
 	// Stepping runs all normal guest frame work above. It deliberately
 	// does not enter the real-time/audio recovery or BGB delivery gates.
 	if (core_frame_stepping) return;
+	link_ir_frame();
 	if (core_fast_forward_speed > 1)
 	{
 		// No listener, reconnect, handshake or peer can coexist with
 		// fast-forward. Defensive fallback for non-frontend callers.
-		if (link_bgb_get_state() == link_bgb_state::disconnected)
+		if (link_bgb_get_state() == link_bgb_state::disconnected &&
+			link_ir_get_info().state == link_ir_state::disconnected)
 		{
 			const auto now = host_frame_pacer::clock::now();
 			const auto target = core_fast_forward_pacer.target(now);
@@ -1599,7 +1607,8 @@ void core_on_frame()
 	// Audio observes local PCM production independently of this gate.
 	if (!core_quit_requested.load(std::memory_order_relaxed) && link_bgb_connected)
 		link_bgb_pace_peer_at_frame();
-	const bool rtc_peer_waited = link_bgb_take_host_wait();
+	const bool ir_waited = link_ir_take_host_wait();
+	const bool rtc_peer_waited = link_bgb_take_host_wait() || ir_waited;
 	// A transport failure can also occur during packet service or a hold.
 	if (linked != link_bgb_connected)
 	{
@@ -1790,7 +1799,8 @@ static bool core_restore_payload(std::vector<uint8_t>& payload, bool restore_rtc
 static bool core_rewind_offline()
 {
 	const auto link = link_bgb_get_info();
-	return link.state == link_bgb_state::disconnected && !link.listener &&
+	return link_ir_get_info().state == link_ir_state::disconnected &&
+		link.state == link_bgb_state::disconnected && !link.listener &&
 		!link.reconnecting && !link.peer_paused;
 }
 
@@ -1881,6 +1891,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 	error.clear();
 	const auto link = link_bgb_get_info();
 	if (!cartridge_loaded || core_quitting() || core_frame_stepping || core_rewinding ||
+		link_ir_get_info().state != link_ir_state::disconnected ||
 		link.state != link_bgb_state::disconnected || link.listener || link.reconnecting || link.peer_paused)
 	{
 		error = "Save states require a loaded ROM and a disconnected link.";

@@ -19,3 +19,4 @@ bool cartridge_ir_input();
 void cartridge_ir_write_led(bool light);
 bool cartridge_ir_led();
 void cartridge_ir_set_output_callback(cartridge_ir_output_callback callback);
+void cartridge_ir_set_sync_callback(void (*callback)());

@@ -15,6 +15,7 @@ namespace
 	} port;
 
 	cartridge_ir_output_callback output_callback = nullptr;
+	void (*sync_callback)() = nullptr;
 
 	uint64_t master_time()
 	{
@@ -61,6 +62,7 @@ void cartridge_ir_frame_boundary(uint32_t frame_clocks)
 void cartridge_ir_select(bool selected)
 {
 	if (!port.attached) return;
+	if (sync_callback && port.selected != selected) sync_callback();
 	port.selected = selected;
 	// Nominal cartridge behavior: exiting the optical window turns the
 	// transmitter off. Do not feed the LED back into its own detector.
@@ -72,11 +74,19 @@ void cartridge_ir_set_input(bool light)
 	if (port.attached) port.input = light;
 }
 
-bool cartridge_ir_input() { return port.attached && port.selected && port.input; }
+bool cartridge_ir_input()
+{
+	if (port.attached && port.selected && sync_callback) sync_callback();
+	return port.attached && port.selected && port.input;
+}
 
 void cartridge_ir_write_led(bool light)
 {
-	if (port.attached && port.selected) change_led(light);
+	if (port.attached && port.selected)
+	{
+		if (sync_callback) sync_callback();
+		change_led(light);
+	}
 }
 
 bool cartridge_ir_led() { return port.led; }
@@ -87,6 +97,11 @@ void cartridge_ir_set_output_callback(cartridge_ir_output_callback callback)
 }
 
 
+
+void cartridge_ir_set_sync_callback(void (*callback)())
+{
+	sync_callback = callback;
+}
 
 void cartridge_ir_state(state_archive& ar)
 {
