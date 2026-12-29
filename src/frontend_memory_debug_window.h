@@ -26,11 +26,9 @@ public:
 			if (context_) return false;
 			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - Memory viewer", 1, 1, debug_window_kind::memory);
 			if (!context) return false;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 			// Native widgets no longer need the legacy 1.5x SDL canvas.
 			if (gfx_is_gpu_viewer(context))
 			{ context->fixed_width = 740; context->fixed_height = 410; }
-#endif
 			if (!gfx_set_logical_presentation(context, width, height))
 			{
 				gfx_destroy(context);
@@ -56,9 +54,7 @@ public:
 	void present(const frontend_status& status, bool controls_allowed)
 	{
 		if (!visible() || presenting_) return;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 		if (gfx_is_gpu_viewer(context_)) return;
-#endif
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
 		const auto view = make_view(status, controls_allowed);
@@ -73,7 +69,6 @@ public:
 		finish_close();
 	}
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	void prepare_imgui(frontend_status& status, bool controls_allowed, frontend_session& session)
 	{
 		if (!visible() || !gfx_is_gpu_viewer(context_)) return;
@@ -84,7 +79,6 @@ public:
 			draw_imgui(view, status, session);
 		});
 	}
-#endif
 
 	void event(const SDL_Event& event, frontend_status& status, bool controls_allowed, frontend_session& session)
 	{
@@ -504,7 +498,6 @@ private:
 			fill({rect.x + 6 + 8.f * caret_, rect.y + 5, 1, 12}, white_);
 	}
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	void draw_imgui(const view_state& view, frontend_status& status, frontend_session& session)
 	{
 		const debug_imgui::compact_layout compact;
@@ -661,7 +654,6 @@ private:
 		ImGui::SameLine(); debug_imgui::text({210,120,230,255}, "Purple: R/W");
 		ImGui::PopID(); ImGui::PopID(); ImGui::PopID(); ImGui::PopID();
 	}
-#endif
 
 	void draw(const view_state& view)
 	{

@@ -37,9 +37,7 @@ namespace
 		{"bgb-stall-timeout-ms", "MS", kind::bounded, 1, 10000, "Peer gate no-progress watchdog (default 250)."},
 		{"bgb-reply-timeout-ms", "MS", kind::bounded, 1, 10000, "Mandatory serial reply deadline (default 250)."},
 		{"bgb-send-timeout-ms", "MS", kind::bounded, 1, 10000, "Transport send deadline (default 250)."},
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
-		{"sdl-renderer", nullptr, kind::flag, 0, 0, "Disable the experimental SDL_GPU frontend for this launch."},
-#endif
+		{"sdl-renderer", nullptr, kind::flag, 0, 0, "Use the compatibility SDL_Renderer backend for this launch."},
 		{"help", nullptr, kind::flag, 0, 0, "Show this help and exit."}
 	};
 

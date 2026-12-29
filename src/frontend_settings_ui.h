@@ -171,14 +171,10 @@ class frontend_settings_ui
 		}
 	}
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	ImGuiID preferences_viewport = 0;
-#endif
 
 public:
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	ImGuiID viewport_id() const { return active() ? preferences_viewport : 0; }
-#endif
 	bool active() const { return opened || request; }
 
 	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused, bool rtc_state_restore,
@@ -257,9 +253,7 @@ public:
 	{
 		if (request)
 		{
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 			preferences_viewport = 0;
-#endif
 			ImGui::OpenPopup("Settings");
 			request = false;
 		}
@@ -275,9 +269,7 @@ public:
 			if (!opened) capture.reset();
 			return;
 		}
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 		preferences_viewport = ImGui::GetWindowViewport()->ID;
-#endif
 		const auto end = []() { ImGui::EndPopup(); };
 		const auto close = [this]() {
 			opened = false;

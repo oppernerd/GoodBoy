@@ -1,5 +1,4 @@
 #pragma once
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 
 #include <imgui.h>
 #include <imgui_impl_sdlgpu3.h>
@@ -304,5 +303,3 @@ static void draw_gpu_viewer(gfx_context* ctx, bool controls_allowed)
 	ImGui::End();
 	ImGui::PopStyleVar();
 }
-
-#endif

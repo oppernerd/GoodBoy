@@ -44,9 +44,7 @@ public:
 	void present(const frontend_status& status, bool exporting)
 	{
 		if (!visible() || presenting_) return;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 		if (gfx_is_gpu_viewer(context_)) return;
-#endif
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
 		sync(status);
@@ -65,7 +63,6 @@ public:
 		finish_close();
 	}
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	void prepare_imgui(frontend_status& status, bool exporting, bool controls_allowed, frontend_session& session,
 		std::function<void(std::shared_ptr<const gb_printer_page>)> save)
 	{
@@ -113,7 +110,6 @@ public:
 			}
 		});
 	}
-#endif
 
 	// Return a completed sheet only for an export click. It is safe to
 	// hold this immutable image while a later print/clear is published.
@@ -164,9 +160,7 @@ private:
 	gfx_context* context_ = nullptr;
 	bool closing_ = false, presenting_ = false, dirty_ = true;
 	bool connected_ = false, exporting_ = false, available_ = false;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	bool image_ready_ = false;
-#endif
 	uint8_t device_status_ = 0;
 	std::shared_ptr<const gb_printer_paper> paper_;
 	size_t page_ = 0;
@@ -229,7 +223,6 @@ private:
 	}
 	bool upload(const gb_printer_page& page, unsigned rows)
 	{
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 		if (gfx_is_gpu_viewer(context_))
 		{
 			std::vector<uint8_t> rgba(size_t(gb_printer_page::width) * rows * 4);
@@ -241,7 +234,6 @@ private:
 			}
 			return gfx_upload_gpu_viewer(context_, rgba.data(), gb_printer_page::width, rows);
 		}
-#endif
 		void* pixels = nullptr;
 		int pitch = 0;
 		const SDL_Rect region{0, 0, int(gb_printer_page::width), int(rows)};

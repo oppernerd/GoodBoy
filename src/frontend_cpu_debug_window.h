@@ -31,11 +31,9 @@ public:
 			if (context_) return false; // a reentrant close is still unwinding
 			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - CPU debugger", 1, 1, debug_window_kind::cpu);
 			if (!context) return false;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 			// Native widgets no longer need the legacy 1.5x SDL canvas.
 			if (gfx_is_gpu_viewer(context))
 			{ context->fixed_width = 800; context->fixed_height = 370; }
-#endif
 			// A fixed-size viewer can still be resized by some Linux WMs.
 			// Use a single logical coordinate space for drawing and input.
 			if (!gfx_set_logical_presentation(context, width, height))
@@ -81,9 +79,7 @@ public:
 	void present(const frontend_status& status, bool controls_allowed)
 	{
 		if (!visible() || presenting_) return;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 		if (gfx_is_gpu_viewer(context_)) return;
-#endif
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
 		sync_navigation(status);
@@ -102,7 +98,6 @@ public:
 		finish_close();
 	}
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	void prepare_imgui(frontend_status& status, bool controls_allowed, frontend_session& session)
 	{
 		if (!visible() || !gfx_is_gpu_viewer(context_)) return;
@@ -114,7 +109,6 @@ public:
 			draw_imgui(view, status, session);
 		});
 	}
-#endif
 
 	// Called exclusively for this window's events, before ImGui/gameplay
 	// routing. Controls use the same eligibility checks as their rendering.
@@ -445,7 +439,6 @@ private:
 			enabled ? white_ : muted_, label);
 	}
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	void draw_imgui_disassembly(const view_state& view, frontend_status& status, frontend_session& session)
 	{
 		const auto& debug = view.debug;
@@ -603,7 +596,6 @@ private:
 		}
 		ImGui::PopID(); ImGui::PopID();
 	}
-#endif
 
 	void draw_disassembly(const view_state& view)
 	{

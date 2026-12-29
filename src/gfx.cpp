@@ -146,9 +146,6 @@ static SDL_Surface* gfx_icon_surface(int size)
 	return surface;
 }
 
-#ifndef GOODBOY_EXPERIMENTAL_SDL_GPU
-static
-#endif
 void gfx_set_window_icon(SDL_Window* window)
 {
 	auto* icon = gfx_icon_surface(32);
@@ -167,7 +164,6 @@ void gfx_set_window_icon(SDL_Window* window)
 	SDL_DestroySurface(icon);
 }
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 gfx_context* gfx_init_gpu_window(int width, int height, const char* title)
 {
 	auto* ctx = static_cast<gfx_context*>(calloc(1, sizeof(gfx_context)));
@@ -182,7 +178,6 @@ gfx_context* gfx_init_gpu_window(int width, int height, const char* title)
 	gfx_set_window_icon(ctx->window);
 	return ctx;
 }
-#endif
 
 static gfx_context* gfx_init_impl(unsigned int width, unsigned int height, const char* windowTitle,
 	unsigned int texture_width, unsigned int texture_height, bool opaque, bool fixed_size, debug_window_kind kind);
@@ -272,7 +267,6 @@ gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 	unsigned texture_width, unsigned texture_height, debug_window_kind kind)
 {
 	gfx_context* ctx = nullptr;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (viewer_device)
 	{
 		ctx = static_cast<gfx_context*>(calloc(1, sizeof(gfx_context)));
@@ -294,7 +288,6 @@ gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 		gpu_viewers.push_back(ctx);
 	}
 	else
-#endif
 		ctx = gfx_init_impl(width, height, title, texture_width, texture_height, true, true, kind);
 	if (ctx && kind != debug_window_kind::none)
 	{
@@ -312,10 +305,8 @@ gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 bool gfx_enforce_fixed_size(gfx_context* ctx)
 {
 	if (!ctx || !ctx->fixed_width || !ctx->fixed_height) return false;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	// ImGui owns this client's size and reapplies the fixed-size hints.
 	if (ctx->gpu_viewer) return false;
-#endif
 
 	const auto flags = SDL_GetWindowFlags(ctx->window);
 	if (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) return false;
@@ -389,9 +380,7 @@ bool gfx_covers_output(const gfx_context* ctx, int width, int height)
 
 void gfx_clear(gfx_context* ctx, SDL_Color color)
 {
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (ctx->gpu_viewer) return;
-#endif
 	SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
 	SDL_RenderClear(ctx->renderer);
 }
@@ -404,9 +393,7 @@ void gfx_putpixel(gfx_context* ctx, unsigned int x, unsigned int y, SDL_Color co
 
 void gfx_update(gfx_context* ctx)
 {
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (ctx->gpu_viewer) return; // presented by the common ImGui frame
-#endif
 	SDL_RenderPresent(ctx->renderer);
 }
 
@@ -418,7 +405,6 @@ void gfx_destroy(gfx_context* ctx)
 		record_debug_position(ctx);
 		positioned_viewers[debug_index(ctx->debug_kind)] = nullptr;
 	}
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (auto* viewer = ctx->gpu_viewer)
 	{
 		// SDL defers GPU texture destruction until submitted draws retire.
@@ -428,7 +414,6 @@ void gfx_destroy(gfx_context* ctx)
 		free(ctx);
 		return;
 	}
-#endif
 	if (ctx->texture) SDL_DestroyTexture(ctx->texture);
 	if (ctx->renderer) SDL_DestroyRenderer(ctx->renderer);
 	if (ctx->window) SDL_DestroyWindow(ctx->window);
@@ -440,9 +425,7 @@ void gfx_destroy(gfx_context* ctx)
 SDL_Window* gfx_viewer_window(const gfx_context* ctx)
 {
 	if (!ctx) return nullptr;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (ctx->gpu_viewer) return ctx->gpu_viewer->window_id ? SDL_GetWindowFromID(ctx->gpu_viewer->window_id) : nullptr;
-#endif
 	return ctx->window;
 }
 
@@ -454,18 +437,14 @@ SDL_WindowID gfx_window_id(const gfx_context* ctx)
 
 bool gfx_set_logical_presentation(gfx_context* ctx, int width, int height)
 {
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (ctx->gpu_viewer) return true; // Native ImGui widgets need no logical transform.
-#endif
 	return SDL_SetRenderLogicalPresentation(ctx->renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
 }
 
 bool gfx_viewer_coordinates(gfx_context* ctx, float x, float y, float* logical_x, float* logical_y)
 {
 	if (!ctx) return false;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (ctx->gpu_viewer) return false; // ImGui handles GPU window input.
-#endif
 	return SDL_RenderCoordinatesFromWindow(ctx->renderer, x, y, logical_x, logical_y);
 }
 
@@ -482,23 +461,18 @@ void gfx_stop_text_input(gfx_context* ctx)
 
 void gfx_fill_rect(gfx_context* ctx, const SDL_FRect& rect, SDL_Color color)
 {
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (ctx->gpu_viewer) return;
-#endif
 	SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
 	SDL_RenderFillRect(ctx->renderer, &rect);
 }
 
 void gfx_text(gfx_context* ctx, float x, float y, SDL_Color color, const char* text)
 {
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (ctx->gpu_viewer) return;
-#endif
 	SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
 	SDL_RenderDebugTextFormat(ctx->renderer, x, y, "%s", text);
 }
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 void gfx_enable_gpu_viewers(SDL_GPUDevice* device, SDL_GPUSampler* sampler)
 {
 	viewer_device = device;
@@ -585,7 +559,6 @@ void gfx_sync_gpu_viewers()
 		}
 	}
 }
-#endif
 
 // The bank buttons share the same logical coordinates as the atlas and
 // the label beneath it. Input is converted to these render coordinates.
@@ -678,7 +651,6 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 	const ppu_debug_presentation_frame* ppu, unsigned bank, const char* waiting, int apu_mutes = -1)
 {
 	if (!ctx) return;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (auto* viewer = ctx->gpu_viewer)
 	{
 		viewer->diagnostic_type = apu_mutes >= 0 ? gfx_gpu_viewer::diagnostic::apu : gfx_gpu_viewer::diagnostic::ppu;
@@ -692,7 +664,6 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 			return;
 		}
 	}
-#endif
 	if (!frame || !frame->width || !frame->height)
 	{
 		gfx_clear(ctx, {16, 16, 16, 255});
@@ -701,7 +672,6 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 		gfx_update(ctx);
 		return;
 	}
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (gfx_is_gpu_viewer(ctx))
 	{
 		if (frame->width != ctx->gpu_viewer->texture_width ||
@@ -730,7 +700,6 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 		ctx->gpu_viewer->labels = frame->labels;
 		return;
 	}
-#endif
 	if (frame->width > (unsigned)ctx->texture->w || frame->height > (unsigned)ctx->texture->h ||
 		frame->pixels.size() != size_t(frame->width) * frame->height * 4)
 		return;

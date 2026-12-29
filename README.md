@@ -634,7 +634,7 @@ Requirements:
 - A C++20-capable toolchain (MSVC, GCC or Clang) and a C compiler for
   building SDL3 when necessary.
 - The platform's usual development tools and libraries.
-- Internet access for the first build to download Dear ImGui and, if necessary, SDL3.
+- Git and internet access for the first build to fetch Dear ImGui and, if necessary, SDL3.
 
 **SDL3 is managed automatically.** CMake first looks for an installed SDL3
 package compatible with version 3.2 or newer. If it cannot find one, it
@@ -644,13 +644,19 @@ the same build directory reuse the downloaded source and build artifacts.
 There is no need to download an SDK, copy headers or configure library
 paths by hand.
 
-**Dear ImGui is also managed automatically.** CMake downloads and
-SHA-256-verifies Dear ImGui v1.92.5 and builds its SDL3 platform and
-SDL_Renderer3 backends into GoodBoy. It uses the same SDL renderer as the
-LCD: no additional graphics SDK, runtime DLL or GUI toolkit is needed.
-CMake caches the download in the build directory. For an offline build
-using a previously obtained copy of the exact release, CMake accepts
-`-DFETCHCONTENT_SOURCE_DIR_IMGUI=/path/to/imgui-1.92.5`.
+**Dear ImGui is also managed automatically.** CMake fetches the pinned
+Dear ImGui v1.92.5-docking commit and builds its SDL3 platform,
+SDL_GPU and SDL_Renderer3 backends into GoodBoy. CMake caches the
+checkout in the build directory. For an offline build using a previously
+obtained copy of the exact docking release, use
+`-DFETCHCONTENT_SOURCE_DIR_IMGUI=/path/to/imgui-1.92.5-docking`.
+
+SDL_GPU is the default renderer and uses a shared ImGui context for
+floating diagnostic windows. If the graphics device or platform does not
+support that path, GoodBoy automatically uses SDL_Renderer instead.
+To explicitly select the compatibility renderer for one launch, use
+`--sdl-renderer`. **Help → About GoodBoy** reports the active renderer
+and graphics driver.
 
 #### Windows
 
@@ -1676,6 +1682,7 @@ No environment configuration is needed for normal use.
 | `-model MODEL` | `auto` | Physical hardware: `auto`, `dmg` (alias of `dmg-b`), `dmg-0`, `dmg-a`, `dmg-b`, `dmg-c`, `cgb` (alias of `cgb-c`), `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d`, `cgb-e`. |
 | `-compat MODE` | `auto` | CGB mode selection: `auto`, `force` (A=11h), `dmg` (A=01h). |
 | `-motion MODE` | `auto` | MBC7 input: `auto`, `sensor`, `stick`, `off`. See [motion controls](#mbc7-motion-controls). |
+| `-sdl-renderer` | Off | Force the SDL_Renderer compatibility backend for this launch. |
 | `-help` | Off | Print the list of switches and exit. |
 
 ### MBC7 motion controls

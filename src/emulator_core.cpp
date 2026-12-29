@@ -962,7 +962,6 @@ bool core_set_apu_debug_visible(bool visible)
 	return true;
 }
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 // Only host presentation actions, with the same mute/redraw behaviour as
 // the legacy SDL buttons. No guest clocks or register writes here.
 bool core_handle_gpu_debug_actions()
@@ -979,7 +978,6 @@ bool core_handle_gpu_debug_actions()
 	core_apu_debug_redraw = true;
 	return true;
 }
-#endif
 
 bool core_handle_debug_window_event(const SDL_Event& event)
 {

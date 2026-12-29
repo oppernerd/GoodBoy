@@ -1,7 +1,5 @@
 #pragma once
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
-
 #include <SDL3/SDL.h>
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
@@ -14,7 +12,7 @@
 #include "gfx.h"
 #include "ppu.h"
 
-// Main-thread only, experimental alternative to the existing SDL_Renderer.
+// Main-thread only, primary SDL_GPU frontend. SDL_Renderer remains the fallback.
 // A single device backs the emulator and every ImGui-created viewport.
 // The emulator's worker never holds a GPU object or calls SDL_GPU.
 class frontend_sdl_gpu
@@ -319,4 +317,3 @@ public:
 		decorated_windows.clear();
 	}
 };
-#endif

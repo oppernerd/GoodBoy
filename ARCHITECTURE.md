@@ -81,7 +81,12 @@ once, even when several devices observe the same edge.
 
 ### Desktop frontend and session boundaries
 
-Dear ImGui uses the existing SDL3 renderer on the SDL main thread.
+The SDL main thread owns the SDL_GPU device and shared Dear ImGui
+context, including independent floating diagnostic viewports. Both
+renderers are built unconditionally. If GPU initialization or the
+platform is unsupported, the existing SDL_Renderer path remains
+available automatically or through `--sdl-renderer`. The latter
+uses separate SDL diagnostic windows.
 The UI is a consumer, never a guest clock source. It reads a snapshot of
 the active session, including model, compatibility, CPU speed and link
 state, and draws the latest LCD texture from the existing presentation
@@ -915,7 +920,8 @@ stress.
 ### Runtime diagnostic instrumentation
 
 PPU and APU diagnostic windows are independent and may be open together.
-The UI owns each SDL window and renderer; the worker produces diagnostic
+The UI owns the shared GPU device and diagnostic viewports (or the
+separate compatibility renderers); the worker produces diagnostic
 snapshots through the presentation mailboxes. Visibility requests are
 synchronized at scheduler boundaries, including while paused. Opening
 a viewer invalidates the relevant quiet-path certificates or materializes
@@ -1837,9 +1843,9 @@ a copied register/latch snapshot at a scheduler boundary; it never
 reads mutable hardware from the SDL thread or accesses the guest
 memory bus to inspect IF/IE.
 
-The independent SDL viewer sits alongside the PPU/APU viewers and
-uses the existing copied CPU snapshot. Its keyboard and mouse events
-are isolated from the main ImGui context and guest input.
+The floating CPU viewer sits alongside the PPU/APU viewers and
+uses the existing copied CPU snapshot. It shares the main ImGui context
+under SDL_GPU; its keyboard and mouse events are isolated from guest input.
 
 The worker additionally decodes a bounded 18-instruction window at
 the PC or a host-requested address, using [`cpu_disassembly.h`](src/cpu_disassembly.h)
@@ -2147,7 +2153,8 @@ and CPU/memory debugging stay unavailable while attached. ROM
 replacement resets the device protocol but preserves completed paper.
 The preview receives immutable paper snapshots, retaining at most 32
 images with a 4096-row bound per strip. The main thread presents them
-using an independent SDL renderer; PNG export uses the existing host
+in a floating viewport (or a separate compatibility SDL window); PNG
+export uses the existing host
 image writer on a background task. Neither preview nor export
 enables tracing or changes quiet-path admission.
 

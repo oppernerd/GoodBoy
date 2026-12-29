@@ -1,5 +1,4 @@
 #pragma once
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 #include <imgui.h>
 #include <cstdio>
 #include <string>
@@ -68,4 +67,3 @@ namespace debug_imgui
 		return hit && enabled;
 	}
 }
-#endif

@@ -4,19 +4,13 @@
 #include "host_debug_positions.h"
 #include <cstdio>
 #include <vector>
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 #include <functional>
-#endif
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 struct gfx_gpu_viewer;
-#endif
 
 struct gfx_context
 {
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	gfx_gpu_viewer* gpu_viewer;
-#endif
 	SDL_Window* window;
 	SDL_Renderer* renderer;
 	SDL_Event event;
@@ -33,7 +27,6 @@ struct gfx_context
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle);
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle,
 	unsigned int texture_width, unsigned int texture_height, bool opaque, bool fixed_size = false);
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 // A hidden window for a transactional GPU initialization attempt.
 gfx_context* gfx_init_gpu_window(int width, int height, const char* title);
 void gfx_set_window_icon(SDL_Window* window);
@@ -49,7 +42,6 @@ bool gfx_is_gpu_viewer_window(SDL_WindowID id);
 bool gfx_is_gpu_viewer(const gfx_context* context);
 // Upload a snapshot on the presentation thread; the native widget draws it.
 bool gfx_upload_gpu_viewer(gfx_context* context, const uint8_t* rgba, unsigned width, unsigned height);
-#endif
 // Shared diagnostic operations. The native renderer remains the fallback.
 gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 	unsigned texture_width, unsigned texture_height, debug_window_kind kind = debug_window_kind::none);

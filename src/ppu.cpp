@@ -3620,10 +3620,8 @@ void render_frame()
 	mailbox.publish();
 }
 
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 static ppu_host_upload alternate_lcd_upload = nullptr;
 void ppu_set_host_upload(ppu_host_upload upload) { alternate_lcd_upload = upload; }
-#endif
 
 // SDL thread: draw a completed snapshot, never read live PPU registers.
 // Host presentation thread only. Blank LCDs use the same texture as
@@ -3635,7 +3633,6 @@ bool ppu_upload_frame(bool redraw)
 	// consume may have released the previous reader slot to the producer.
 	host_uploaded_lcd = nullptr;
 	if (!gfx_render_ctx) return false;
-#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (alternate_lcd_upload)
 	{
 		// Use the original color conversion and selected DMG palette. Do not
@@ -3657,7 +3654,6 @@ bool ppu_upload_frame(bool redraw)
 		host_uploaded_palette = selected.id;
 		return true;
 	}
-#endif
 	SDL_Texture* texture = gfx_render_ctx->texture;
 	void* pixels = nullptr;
 	int pitch = 0;
