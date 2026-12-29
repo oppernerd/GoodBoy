@@ -31,6 +31,7 @@ struct gfx_gpu_viewer
 	enum class diagnostic { none, ppu, apu } diagnostic_type = diagnostic::none;
 	std::vector<debug_presentation_frame::label> labels;
 	bool bank1 = false;
+	bool full_scanline_height = false; // Presentation only; never part of a PPU snapshot.
 	unsigned bank = 0;
 	uint8_t mutes = 0;
 	int action = -1;
@@ -209,8 +210,18 @@ static void draw_ppu_viewer(gfx_gpu_viewer& viewer)
 	for (const auto& panel : {std::array<float,3>{430, 444, 272}, {616, 630, 458}, {804, 816, 646}})
 	{
 		viewer_labels(viewer, panel[0]);
+		if (panel[0] == 430)
+		{
+			ImGui::SameLine();
+			ImGui::Checkbox("Full scanline height", &viewer.full_scanline_height);
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Show all 154 scanlines at native height. Scroll to see the other graphs.");
+		}
 		viewer_labels(viewer, panel[1], 0, 512, true);
-		draw_viewer_image(viewer, {0, panel[2], 512, 154}, width, 154);
+		// Keep the full source rectangle and the same horizontal scale for
+		// all three graphs. The optional native-height view preserves each
+		// individual scanline when investigating a one-line timing event.
+		draw_viewer_image(viewer, {0, panel[2], 512, 154}, width, viewer.full_scanline_height ? 154.f : 112.f);
 	}
 	for (float y : {830.f, 842.f, 862.f, 874.f}) viewer_labels(viewer, y);
 }
@@ -223,16 +234,18 @@ static void draw_apu_viewer(gfx_gpu_viewer& viewer)
 	{
 		ImGui::PushID(int(channel));
 		bool muted = (viewer.mutes & (1u << channel)) != 0;
-		ImGui::TextUnformatted(names[channel]);
-		ImGui::SameLine();
 		if (ImGui::Checkbox("Mute", &muted)) viewer.action = int(channel);
+		ImGui::SameLine();
 		if (viewer.texture_valid)
 		{
+			// The status text already names the channel; put the mute
+			// control on this line instead of repeating the heading.
 			viewer_labels(viewer, 4.f + channel * 60);
 			viewer_labels(viewer, 14.f + channel * 60);
 			// Crop only unused vertical padding (amplitude 0..15, baseline 52).
 			draw_viewer_image(viewer, {0, float(channel * 60 + 20), 512, 36}, ImGui::GetContentRegionAvail().x, 36);
 		}
+		else ImGui::TextUnformatted(names[channel]);
 		ImGui::PopID();
 	}
 	if (!viewer.texture_valid) return;
@@ -267,8 +280,12 @@ static void draw_gpu_viewer(gfx_context* ctx, bool controls_allowed)
 		else
 		{
 			ImGui::BeginDisabled(!controls_allowed);
+			// Compact vertical spacing only in the PPU/APU viewers. Keep
+			// the stock font, control heights and normal horizontal gaps.
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2.f));
 			if (viewer.diagnostic_type == gfx_gpu_viewer::diagnostic::ppu) draw_ppu_viewer(viewer);
 			else if (viewer.diagnostic_type == gfx_gpu_viewer::diagnostic::apu) draw_apu_viewer(viewer);
+			ImGui::PopStyleVar();
 			ImGui::EndDisabled();
 		}
 	}

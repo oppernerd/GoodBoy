@@ -184,12 +184,12 @@ gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 		if (!ctx) return nullptr;
 		ctx->fixed_width = int(width);
 		ctx->fixed_height = int(height);
-		// Allow padding and native labels around the existing pixel plots.
-		// Keep the window fixed; ImGui scrolls the content if needed.
+		// Compact native diagnostic layouts. ImGui still scrolls the
+		// content if the user selects full-height PPU timing graphs.
 		if (texture_width == VRAM_DEBUG_WIDTH && texture_height == PPU_DEBUG_HEIGHT)
-		{ ctx->fixed_width = 560; ctx->fixed_height = 960; }
+		{ ctx->fixed_width = 560; ctx->fixed_height = 810; }
 		else if (texture_width == APU_DEBUG_WIDTH && texture_height == APU_DEBUG_HEIGHT)
-		{ ctx->fixed_width = 560; ctx->fixed_height = 760; }
+		{ ctx->fixed_width = 560; ctx->fixed_height = 620; }
 		ctx->gpu_viewer = create_gpu_viewer(title, texture_width, texture_height);
 		if (!ctx->gpu_viewer)
 		{
