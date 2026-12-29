@@ -3,11 +3,8 @@
 // branches, additional counters or hooks are needed in the shipped emulator.
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL_main.h>
-#ifdef GOODBOY_EXTERNAL_SOURCE
+// Resolved through the separate production checkout's src include directory.
 #include "emulator_core.cpp"
-#else
-#include "../src/emulator_core.cpp"
-#endif
 #include <algorithm>
 #include <array>
 #include <cstdlib>

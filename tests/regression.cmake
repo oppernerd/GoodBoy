@@ -22,7 +22,6 @@ function(goodboy_infrastructure_add_regression)
 	add_executable(GoodBoyRegression
 		"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/headless.cpp" ${goodboy_test_sources})
 	target_compile_features(GoodBoyRegression PRIVATE cxx_std_20)
-	target_compile_definitions(GoodBoyRegression PRIVATE GOODBOY_EXTERNAL_SOURCE)
 	target_include_directories(GoodBoyRegression PRIVATE
 		"${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}")
 	set_target_properties(GoodBoyRegression PROPERTIES CXX_EXTENSIONS OFF FOLDER Tests)

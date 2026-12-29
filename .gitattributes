@@ -5,5 +5,4 @@
 *.ico binary -eol
 *.png binary -eol
 *.aps binary -eol
-assets/icons/RCa15264 binary -eol
 tests/fixtures/roms.zip binary -eol

@@ -12,9 +12,9 @@ unchanged. This is not a GUI, live audio, RTC persistence or BGB test.
 
 Keep this branch permanently separate from `master`. Never merge it into
 `master`, and do not merge or cherry-pick its infrastructure files into
-the production source. There is no need to synchronize the two trees:
-the workflow checks out the existing source tag at its resolved commit in
-a separate directory, and uses the scripts and fixtures from this branch.
+the production source. This branch contains no production tree. The workflow checks out the
+existing source tag at its resolved commit in a separate directory, and uses
+the scripts and fixtures from this branch.
 
 First bump the CMake version on `master`, push that commit, and tag and
 push the intended clean source revision. For example, on Windows or Linux:
@@ -82,8 +82,8 @@ ctest --test-dir build -C Release --output-on-failure
 The CMake hook belongs to the infrastructure branch; it adds the test
 target after the normal GoodBoy targets are declared, without editing
 the source checkout. Normal builds of `master` do not need Python and
-do not build the test executable. The version of the source tree left
-over on the infrastructure branch is not used by the workflow.
+do not build the test executable. All production files are taken from the
+separate source checkout; this branch is not a standalone CMake project.
 
 The test writes `build/regression-results.json`, with individual ROM/model
 verdicts. For a direct run, use `python3 tests/run_regression.py
