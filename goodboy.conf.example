@@ -45,6 +45,10 @@
 # WindowWidth = 960
 # WindowHeight = 912
 # WindowScale = 6
+# Normal window position on the desktop, maintained automatically.
+# WindowX = 100
+# WindowY = 100
+# WindowMaximized = 0
 # Fullscreen = 0
 # AutoHideBars = 0
 # Show transient on-screen notifications (1 = enabled, 0 = disabled).

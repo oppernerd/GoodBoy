@@ -53,6 +53,10 @@ bool gfx_upload_gpu_viewer(gfx_context* context, const uint8_t* rgba, unsigned w
 // Shared diagnostic operations. The native renderer remains the fallback.
 gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 	unsigned texture_width, unsigned texture_height, debug_window_kind kind = debug_window_kind::none);
+// Shared desktop placement checks for the main window and diagnostics.
+// A valid position keeps the title area reachable on a current monitor.
+std::optional<host_window_position> gfx_get_window_position(SDL_Window* window);
+bool gfx_restore_window_position(SDL_Window* window, host_window_position position);
 // Presentation-thread only: positions of the four diagnostic windows.
 void gfx_set_debug_positions(const debug_window_positions& positions);
 debug_window_positions gfx_get_debug_positions();

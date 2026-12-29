@@ -153,6 +153,8 @@ namespace frontend_preferences
 	struct settings
 	{
 		window_settings window;
+		std::optional<host_window_position> main_position;
+		bool main_maximized = false;
 		output_settings output;
 		bool auto_hide_bars = false;
 		bool toast_notifications = true;
@@ -169,7 +171,7 @@ namespace frontend_preferences
 	inline settings read(const host_config::document& doc)
 	{
 		settings result;
-		std::optional<int> width, height;
+		std::optional<int> width, height, window_x, window_y;
 		int scale = 6;
 		bool fullscreen = false;
 		if (const auto* entries = doc.find("options"))
@@ -180,6 +182,9 @@ namespace frontend_preferences
 				key = host_config::section_name(key);
 				if (key == "windowwidth") width = integer(value, min_width, max_size);
 				else if (key == "windowheight") height = integer(value, min_height, max_size);
+				else if (key == "windowx") window_x = integer(value, -window_position_limit, window_position_limit);
+				else if (key == "windowy") window_y = integer(value, -window_position_limit, window_position_limit);
+				else if (key == "windowmaximized") result.main_maximized = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "windowscale") scale = integer(value, 2, 6).value_or(6);
 				else if (key == "fullscreen") fullscreen = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "volume") result.output.volume = integer(value, 0, 100).value_or(100);
@@ -215,9 +220,9 @@ namespace frontend_preferences
 				const auto comma = value.find(',');
 				if (comma == std::string::npos) continue;
 				const auto x = integer(host_config::trim(value.substr(0, comma)),
-					-debug_position_limit, debug_position_limit);
+					-window_position_limit, window_position_limit);
 				const auto y = integer(host_config::trim(value.substr(comma + 1)),
-					-debug_position_limit, debug_position_limit);
+					-window_position_limit, window_position_limit);
 				if (!x || !y) continue;
 				for (size_t i = 0; i < debug_window_keys.size(); ++i)
 					if (key == host_config::section_name(debug_window_keys[i]))
@@ -226,6 +231,7 @@ namespace frontend_preferences
 		result.window = scaled_window(scale);
 		result.window.fullscreen = fullscreen;
 		if (width && height) { result.window.width = *width; result.window.height = *height; }
+		if (window_x && window_y) result.main_position = host_window_position{*window_x, *window_y};
 		return result;
 	}
 
@@ -391,6 +397,8 @@ namespace frontend_preferences
 	struct changes
 	{
 		std::optional<window_settings> window;
+		std::optional<host_window_position> main_position;
+		std::optional<bool> main_maximized;
 		debug_window_positions debug_positions;
 		std::optional<output_settings> output;
 		std::optional<bool> auto_hide_bars;
@@ -498,6 +506,24 @@ namespace frontend_preferences
 					"WindowHeight = " + std::to_string(saved.window.height),
 					"WindowScale = " + std::to_string(saved.window.scale),
 					"Fullscreen = " + std::to_string(saved.window.fullscreen)});
+			}
+			// Geometry and maximized state are independent of the display
+			// presets. Only update them if this instance actually changed them.
+			if (change.main_position)
+			{
+				const auto position = *change.main_position;
+				if (position.x < -window_position_limit || position.x > window_position_limit ||
+					position.y < -window_position_limit || position.y > window_position_limit)
+				{ error = "Invalid window position."; return false; }
+				saved.main_position = position;
+				replace(text, "options", {"windowx", "windowy"}, {
+					"WindowX = " + std::to_string(position.x), "WindowY = " + std::to_string(position.y)});
+			}
+			if (change.main_maximized.has_value())
+			{
+				saved.main_maximized = *change.main_maximized;
+				replace(text, "options", {"windowmaximized"},
+					{"WindowMaximized = " + std::to_string(saved.main_maximized)});
 			}
 			if (change.output || status == host_config::load_result::missing)
 			{

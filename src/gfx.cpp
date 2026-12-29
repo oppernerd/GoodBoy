@@ -23,10 +23,10 @@ static bool desktop_positions_supported()
 	return driver && std::strcmp(driver, "wayland") != 0;
 }
 
-static bool visible_debug_position(debug_window_position position)
+static bool visible_window_position(host_window_position position)
 {
-	if (position.x < -debug_position_limit || position.x > debug_position_limit ||
-		position.y < -debug_position_limit || position.y > debug_position_limit) return false;
+	if (position.x < -window_position_limit || position.x > window_position_limit ||
+		position.y < -window_position_limit || position.y > window_position_limit) return false;
 	int count = 0;
 	auto* displays = SDL_GetDisplays(&count);
 	bool visible = false;
@@ -49,17 +49,29 @@ static std::optional<debug_window_position> restored_debug_position(debug_window
 {
 	if (kind == debug_window_kind::none || !desktop_positions_supported()) return {};
 	const auto position = debug_positions[debug_index(kind)];
-	return position && visible_debug_position(*position) ? position : std::nullopt;
+	return position && visible_window_position(*position) ? position : std::nullopt;
+}
+
+std::optional<host_window_position> gfx_get_window_position(SDL_Window* window)
+{
+	if (!window || !desktop_positions_supported() || (SDL_GetWindowFlags(window) &
+		(SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))) return {};
+	host_window_position position{};
+	if (SDL_GetWindowPosition(window, &position.x, &position.y) && visible_window_position(position))
+		return position;
+	return {};
+}
+
+bool gfx_restore_window_position(SDL_Window* window, host_window_position position)
+{
+	return window && desktop_positions_supported() && visible_window_position(position) &&
+		SDL_SetWindowPosition(window, position.x, position.y);
 }
 
 static void record_debug_position(gfx_context* ctx)
 {
-	if (!ctx || ctx->debug_kind == debug_window_kind::none || !desktop_positions_supported()) return;
-	auto* window = gfx_viewer_window(ctx);
-	if (!window || (SDL_GetWindowFlags(window) &
-		(SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))) return;
-	debug_window_position position{};
-	if (SDL_GetWindowPosition(window, &position.x, &position.y) && visible_debug_position(position))
+	if (!ctx || ctx->debug_kind == debug_window_kind::none) return;
+	if (const auto position = gfx_get_window_position(gfx_viewer_window(ctx)))
 		debug_positions[debug_index(ctx->debug_kind)] = position;
 }
 

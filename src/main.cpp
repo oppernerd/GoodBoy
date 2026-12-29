@@ -71,6 +71,9 @@ namespace
 	uint64_t presented_generation = UINT64_MAX;
 	bool lcd_ready = false, previous_paused = false, keyboard_captured = false;
 	frontend_preferences::window_settings window_settings, saved_window, fullscreen_entry_window;
+	std::optional<host_window_position> main_window_position, saved_main_position;
+	bool main_window_maximized = false, saved_main_maximized = false;
+	bool window_mode_changing = false;
 	frontend_preferences::output_settings output_settings, saved_output;
 	bool redraw_lcd = false;
 	bool auto_hide_bars = false, saved_auto_hide_bars = false;
@@ -427,9 +430,22 @@ namespace
 		return int(std::ceil(2 * ImGui::GetFrameHeight() + 4));
 	}
 
+	void read_main_window_placement()
+	{
+		if (!gfx_render_ctx || window_mode_changing) return;
+		auto* window = gfx_render_ctx->window;
+		const auto flags = SDL_GetWindowFlags(window);
+		// Minimized and fullscreen windows do not have meaningful normal
+		// placement. Keep both the last normal position and maximized state.
+		if (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_FULLSCREEN)) return;
+		main_window_maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+		if (const auto position = gfx_get_window_position(window))
+			main_window_position = position;
+	}
+
 	void read_window_size()
 	{
-		if (!settings_ready) return;
+		if (!settings_ready || window_mode_changing) return;
 		auto* window = gfx_render_ctx->window;
 		// Record normal size, not zero/minimized or temporary fullscreen
 		// dimensions. Manual resizing preserves the last chosen preset.
@@ -442,7 +458,9 @@ namespace
 			window_settings.fullscreen = fullscreen;
 			return;
 		}
-		if (fullscreen || (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED))) return;
+		if (fullscreen || (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) return;
+		main_window_maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+		if (main_window_maximized) return;
 		auto next = window_settings;
 		if (SDL_GetWindowSize(window, &next.width, &next.height) && frontend_preferences::valid_window(next))
 			window_settings = next;
@@ -480,6 +498,12 @@ namespace
 						return false;
 				}
 			}
+			// Some window managers restore a normal window after desktop
+			// fullscreen even if it was maximized before entering. Preserve
+			// the maximized mode unless a preset changed the normal size.
+			if (was_fullscreen && !size_changed && main_window_maximized &&
+				!(SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED))
+				if (SDL_MaximizeWindow(window)) SDL_SyncWindow(window);
 			if (next.fullscreen)
 			{
 				if (!SDL_SetWindowFullscreen(window, true) || !SDL_SyncWindow(window) ||
@@ -493,15 +517,22 @@ namespace
 	bool resize_window(const frontend_preferences::window_settings& next)
 	{
 		if (!frontend_preferences::valid_window(next)) return false;
+		if (settings_ready) read_main_window_placement();
 		const auto previous = window_settings;
-		if (!apply_window_mode(next))
 		{
-			// A transition may have partially succeeded; restore the
-			// previous mode and desired window size where possible.
-			apply_window_mode(previous);
-			return false;
+			// SDL may deliver movement/restoration callbacks during a
+			// fullscreen transition. Do not capture intermediate geometry.
+			frame_guard changing(window_mode_changing);
+			if (!apply_window_mode(next))
+			{
+				// A transition may have partially succeeded; restore the
+				// previous mode and desired window size where possible.
+				apply_window_mode(previous);
+				return false;
+			}
+			window_settings = next;
 		}
-		window_settings = next;
+		if (settings_ready) read_main_window_placement();
 		return true;
 	}
 
@@ -535,6 +566,8 @@ namespace
 		frontend_preferences::settings saved;
 		if (!frontend_preferences::save(config_path, change, saved, error)) return false;
 		if (change.window) saved_window = saved.window;
+		if (change.main_position) saved_main_position = saved.main_position;
+		if (change.main_maximized.has_value()) saved_main_maximized = saved.main_maximized;
 		if (change.output) saved_output = saved.output;
 		if (change.auto_hide_bars.has_value()) saved_auto_hide_bars = saved.auto_hide_bars;
 		// Only replace our list when it was updated, incorporating recent
@@ -1439,6 +1472,8 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	{
 		const auto settings = frontend_preferences::read(config);
 		window_settings = settings.window;
+		main_window_position = saved_main_position = settings.main_position;
+		main_window_maximized = saved_main_maximized = settings.main_maximized;
 		output_settings = settings.output;
 		auto_hide_bars = settings.auto_hide_bars;
 		toasts.set_enabled(settings.toast_notifications);
@@ -1478,11 +1513,26 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 #endif
 	SDL_SetWindowResizable(gfx_render_ctx->window, true);
 	SDL_SetWindowMinimumSize(gfx_render_ctx->window, frontend_preferences::min_width, frontend_preferences::min_height);
-	// Set the normal window dimensions before restoring fullscreen.
+	// The renderer has selected the final main window. Restore its normal
+	// position and dimensions before maximizing or entering fullscreen,
+	// so SDL remembers the correct rectangle and chooses the right monitor.
 	const auto restored_window = window_settings;
+	const bool restore_maximized = main_window_maximized;
+	auto normal_window = restored_window;
+	normal_window.fullscreen = false;
 	window_settings.fullscreen = false;
-	if (!resize_window(restored_window))
-		errorprintf("[Config] Could not restore window size or mode: %s\n", SDL_GetError());
+	if (main_window_position && gfx_restore_window_position(gfx_render_ctx->window, *main_window_position))
+		SDL_SyncWindow(gfx_render_ctx->window);
+	if (!resize_window(normal_window))
+		errorprintf("[Config] Could not restore window size: %s\n", SDL_GetError());
+	read_main_window_placement();
+	if (restore_maximized)
+	{
+		if (SDL_MaximizeWindow(gfx_render_ctx->window)) SDL_SyncWindow(gfx_render_ctx->window);
+		read_main_window_placement();
+	}
+	if (restored_window.fullscreen && !resize_window(restored_window))
+		errorprintf("[Config] Could not restore fullscreen mode: %s\n", SDL_GetError());
 #ifndef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (!init_imgui())
 	{
@@ -1670,6 +1720,24 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	// global events (such as gamepads) retain their normal routing.
 	const SDL_WindowID main_id = gfx_render_ctx ? SDL_GetWindowID(gfx_render_ctx->window) : 0;
 	if (event->type == SDL_EVENT_WINDOW_MOVED) gfx_debug_window_moved(event->window.windowID);
+	if (settings_ready && main_id && event->type >= SDL_EVENT_WINDOW_FIRST &&
+		event->type <= SDL_EVENT_WINDOW_LAST && event->window.windowID == main_id)
+	{
+		switch (event->type)
+		{
+		case SDL_EVENT_WINDOW_MOVED:
+		case SDL_EVENT_WINDOW_RESIZED:
+		case SDL_EVENT_WINDOW_MAXIMIZED:
+		case SDL_EVENT_WINDOW_RESTORED:
+		case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+			read_window_size();
+			read_main_window_placement();
+			break;
+		default:
+			break;
+		}
+	}
 	if (handle_rom_drop(*event, main_id)) return SDL_APP_CONTINUE;
 	if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
 	{
@@ -1878,14 +1946,18 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 	if (settings_ready)
 	{
 		read_window_size();
+		read_main_window_placement();
 		frontend_preferences::changes change;
+		if (main_window_position != saved_main_position) change.main_position = main_window_position;
+		if (main_window_maximized != saved_main_maximized) change.main_maximized = main_window_maximized;
 		const auto positions = gfx_get_debug_positions();
 		for (size_t i = 0; i < positions.size(); ++i)
 			if (positions[i] != saved_debug_positions[i]) change.debug_positions[i] = positions[i];
 		const bool positions_changed = std::any_of(change.debug_positions.begin(), change.debug_positions.end(),
 			[](const auto& position) { return position.has_value(); });
 		if (window_settings != saved_window || output_settings != saved_output ||
-			auto_hide_bars != saved_auto_hide_bars || positions_changed)
+			auto_hide_bars != saved_auto_hide_bars || positions_changed ||
+			change.main_position.has_value() || change.main_maximized.has_value())
 		{
 			if (window_settings != saved_window) change.window = window_settings;
 			if (output_settings != saved_output) change.output = output_settings;
