@@ -48,9 +48,13 @@ or test fixtures are copied back to `master`.
 
 All three jobs must succeed before release attachment. This job verifies
 the three packages and their SHA-256 files, rechecks the tag against the
-built commit, and attaches the six files to the corresponding GitHub
-release. If the release does not exist, it creates a **draft** for manual
-review and publication. Existing release notes and assets are preserved;
+built commit, and attaches only the three binary packages to the corresponding
+GitHub release. The checksum files remain in the workflow artifacts for
+internal verification; GitHub displays the published assets' SHA-256
+digests. If the release does not exist, it creates a **draft** for
+manual review and publication. The release lookup uses a bounded wait after draft
+creation to account for delayed visibility in GitHub's release listing.
+Existing release notes and assets are preserved;
 conflicting asset names are an error rather than silently overwritten.
 An interrupted upload can be retried using the same workflow run's
 artifacts. A fresh rebuild is not guaranteed to be byte-identical.

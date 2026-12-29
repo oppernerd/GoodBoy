@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import attach_release as job
 
@@ -77,6 +77,102 @@ class ReleaseJobTests(unittest.TestCase):
         self.attach()
         self.assertEqual(self.api.created, 1)
         self.assertEqual(self.api.uploaded, [])
+
+    def test_draft_creation_delayed_listing(self):
+        # The real release request created a draft, but the next few
+        # authenticated list calls did not see it. No extra create or
+        # package upload may occur until the draft is visible.
+        lookup = self.api.find_release
+        hidden = 3
+
+        def delayed(tag):
+            nonlocal hidden
+            if self.api.release is not None and hidden:
+                hidden -= 1
+                return None
+            return lookup(tag)
+
+        self.api.find_release = delayed
+        with patch.object(job.time, "sleep") as sleep:
+            self.attach()
+        self.assertEqual(self.api.created, 1)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(set(self.api.uploaded), set(self.files))
+
+    def test_draft_never_visible_stops_after_bounded_wait(self):
+        self.api.find_release = Mock(return_value=None)
+        with patch.object(job.time, "sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "re-run only the failed job"):
+                self.attach()
+        self.assertEqual(self.api.created, 1)
+        self.assertEqual(self.api.uploaded, [])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list],
+                         [1, 2, 4, 8, 16, 30])
+
+    def test_eventually_visible_creation_race(self):
+        create = self.api.create_draft
+        lookup = self.api.find_release
+        hidden = 2
+
+        def race(*args):
+            create(*args)
+            raise subprocess.CalledProcessError(1, ["gh", "release", "create"])
+
+        def delayed(tag):
+            nonlocal hidden
+            if self.api.release is not None and hidden:
+                hidden -= 1
+                return None
+            return lookup(tag)
+
+        self.api.create_draft = race
+        self.api.find_release = delayed
+        with patch.object(job.time, "sleep") as sleep:
+            self.attach()
+        self.assertEqual(self.api.created, 1)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(set(self.api.uploaded), set(self.files))
+
+    def test_wait_for_final_release_listing(self):
+        lookup = self.api.find_release
+        hidden = 1
+
+        def delayed(tag):
+            nonlocal hidden
+            if self.api.uploaded and hidden:
+                hidden -= 1
+                return None
+            return lookup(tag)
+
+        self.api.find_release = delayed
+        with patch.object(job.time, "sleep") as sleep:
+            self.attach()
+        sleep.assert_called_once_with(1)
+        self.assertEqual(self.api.created, 1)
+        self.assertEqual(set(self.api.uploaded), set(self.files))
+
+    def test_only_packages_are_published(self):
+        # Checksums are mandatory for integrity verification, but remain
+        # inside the workflow artifacts rather than cluttering the release.
+        self.assertEqual(set(self.files), set(self.filenames.values()))
+        self.attach()
+        self.assertEqual(set(self.api.uploaded), set(self.filenames.values()))
+        self.assertEqual(len(self.api.uploaded), 3)
+        self.assertFalse(any(name.endswith(".sha256") for name in self.api.uploaded))
+
+    def test_old_checksum_assets_are_not_modified(self):
+        self.api.create_draft("1.2.0", "1.2.0")
+        name = next(iter(self.files)) + ".sha256"
+        self.api.existing[name] = "existing checksum"
+        self.attach()
+        self.assertEqual(self.api.existing[name], "existing checksum")
+        self.assertEqual(set(self.api.uploaded), set(self.filenames.values()))
+
+    def test_missing_build_checksum_rejected(self):
+        directory, filename = next(iter(self.filenames.items()))
+        (self.artifacts / directory / (filename + ".sha256")).unlink()
+        with self.assertRaisesRegex(ValueError, "expected exactly"):
+            job.verified_files(self.artifacts, "1.2.0")
 
     def test_existing_published_release_retains_notes_and_assets(self):
         self.api.create_draft("1.2.0", "1.2.0")

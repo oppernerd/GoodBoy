@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 from select_source import requested_tag, clean_source, git, release_version
 
@@ -19,7 +20,7 @@ def sha256(path):
 
 
 def verified_files(artifacts, version):
-    """Accept only the three named packages and their own SHA-256 files."""
+    """Verify both artifact members; return only the three release packages."""
     names = {
         "GoodBoy-windows-x86": f"GoodBoy-{version}-windows-x86.zip",
         "GoodBoy-windows-x64": f"GoodBoy-{version}-windows-x64.zip",
@@ -45,7 +46,8 @@ def verified_files(artifacts, version):
         if not expected or expected[1].lower() != digest:
             raise ValueError(f"{filename}: SHA-256 verification failed")
         result[package.name] = (package, digest)
-        result[checksum.name] = (checksum, sha256(checksum))
+        # The checksum is a build-artifact integrity check, not a release
+        # asset. GitHub exposes the SHA-256 digest of uploaded packages.
     return result
 
 
@@ -121,6 +123,22 @@ class GitHub:
         self.gh("release", "upload", tag, "--repo", self.repo, *map(str, paths))
 
 
+def wait_for_release(api, tag):
+    """Wait for GitHub's authenticated release listing to catch up.
+
+    Creating a draft can succeed before it appears in the list. Only retry
+    the read: creating another draft or overwriting assets would be unsafe.
+    """
+    for delay in (0, 1, 2, 4, 8, 16, 30):
+        if delay:
+            print(f"Waiting {delay}s for release {tag} to become visible", flush=True)
+            time.sleep(delay)
+        release = api.find_release(tag)
+        if release is not None:
+            return release
+    return None
+
+
 def attach(api, tag, version, commit, files):
     api.verify_tag(tag, commit)
     release = api.find_release(tag)
@@ -128,13 +146,17 @@ def attach(api, tag, version, commit, files):
         try:
             api.create_draft(tag, version)
         except subprocess.CalledProcessError:
-            # A maintainer can create the release while CI is in flight.
-            # Only recover if the matching release actually exists now.
-            if api.find_release(tag) is None:
+            # A maintainer can create the release while CI is in flight,
+            # or creation may have succeeded despite the request failing.
+            # Do not retry the mutating request.
+            release = wait_for_release(api, tag)
+            if release is None:
                 raise
-        release = api.find_release(tag)
-        if release is None:
-            raise ValueError("Draft release was not found after creation")
+        else:
+            release = wait_for_release(api, tag)
+            if release is None:
+                raise ValueError("Draft release is not yet visible after creation; "
+                                 "check the Releases page and re-run only the failed job")
     before = api.assets(release)
     # Preflight all existing assets before uploading any new files.
     missing = []
@@ -152,7 +174,7 @@ def attach(api, tag, version, commit, files):
         # the same run's artifacts, and existing release assets stay intact.
         api.upload(tag, missing)
     api.verify_tag(tag, commit)
-    after = api.find_release(tag)
+    after = wait_for_release(api, tag)
     if after is None or after["id"] != release["id"]:
         raise ValueError("Release changed during attachment")
     assets = api.assets(after)
