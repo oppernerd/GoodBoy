@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=GoodBoy
+GenericName=Game Boy Emulator
+Comment=Play Game Boy and Game Boy Color games
+Exec=GoodBoy -- %f
+TryExec=GoodBoy
+Icon=io.github.oppernerd.goodboy
+Terminal=false
+Categories=Game;Emulator;
+MimeType=application/x-gameboy-rom;application/x-gameboy-color-rom;
+StartupWMClass=io.github.oppernerd.goodboy
+Keywords=Game Boy;Game Boy Color;Emulator;

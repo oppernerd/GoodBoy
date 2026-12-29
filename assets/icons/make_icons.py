@@ -222,6 +222,12 @@ def main():
     ico("gb-rom.ico", cartridge(False), cartridge(False, True))
     ico("gbc-rom.ico", cartridge(True), cartridge(True, True))
     (OUT / "goodboy.png").write_bytes(png(resize(app, 256)))
+    # Native-sized hicolor assets for Linux launchers. Keep the existing
+    # 256px PNG and all Windows resources byte-identical.
+    linux = OUT / "linux"
+    linux.mkdir(exist_ok=True)
+    for size in (16, 32, 48, 64, 128):
+        (linux / f"goodboy-{size}.png").write_bytes(png(small if size == 16 else resize(app, size)))
     sdl_header(app, small)
 
 

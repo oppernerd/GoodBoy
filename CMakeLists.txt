@@ -170,6 +170,10 @@ endif()
 # path so the installation does not depend on the original build tree.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	include(GNUInstallDirs)
+	# Keep the desktop entry, hicolor icon name and SDL application ID
+	# identical. No desktop metadata or resources are added to Windows.
+	set(goodboy_linux_app_id "io.github.oppernerd.goodboy")
+	target_compile_definitions(GoodBoy PRIVATE GOODBOY_LINUX_APP_ID="${goodboy_linux_app_id}")
 	if(goodboy_sdl_fetched AND TARGET SDL3-shared)
 		set(goodboy_sdl_install_dir "${CMAKE_INSTALL_LIBDIR}/goodboy")
 		file(RELATIVE_PATH goodboy_sdl_from_bin
@@ -193,4 +197,20 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 		DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/GoodBoy"
 		RENAME Dear-ImGui-LICENSE.txt)
 	install(TARGETS GoodBoy RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
+	# Desktop environments locate this entry by app ID and associate it with
+	# the system's existing ROM MIME types. Do not overwrite MIME defaults.
+	install(FILES "assets/linux/${goodboy_linux_app_id}.desktop"
+		DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+	foreach(size IN ITEMS 16 32 48 64 128)
+		install(FILES "assets/icons/linux/goodboy-${size}.png"
+			DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps"
+			RENAME "${goodboy_linux_app_id}.png")
+	endforeach()
+	install(FILES "assets/icons/goodboy.png"
+		DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps"
+		RENAME "${goodboy_linux_app_id}.png")
+	configure_file("assets/linux/refresh-desktop.cmake.in"
+		"${CMAKE_CURRENT_BINARY_DIR}/goodboy-refresh-desktop.cmake" @ONLY)
+	install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/goodboy-refresh-desktop.cmake")
 endif()

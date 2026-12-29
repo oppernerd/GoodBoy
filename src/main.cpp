@@ -25,6 +25,9 @@
 #include "frontend_chrome.h"
 #include "frontend_settings_ui.h"
 #include "frontend_about_ui.h"
+#ifdef GOODBOY_LINUX_APP_ID
+#include "goodboy_version.h"
+#endif
 #include "options.h"
 #include "ppu.h"
 #include "apu.h"
@@ -1154,6 +1157,11 @@ namespace
 
 SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 {
+#ifdef GOODBOY_LINUX_APP_ID
+	// Set before SDL_Init so X11/Wayland can associate every window with
+	// the installed desktop entry and application icon. Cosmetic only.
+	SDL_SetAppMetadata("GoodBoy", GOODBOY_VERSION_STRING, GOODBOY_LINUX_APP_ID);
+#endif
 	host_console::initialize();
 	std::string error;
 	if (!options::parse(argc, argv, error))
