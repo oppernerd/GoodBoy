@@ -1,6 +1,7 @@
 # A package staged with DESTDIR leaves cache updates to its package manager.
-# For a direct install, refresh only this installation's desktop and
-# icon caches when the relevant tools are available. Never set MIME defaults.
+# For a direct install, refresh only this installation's desktop,
+# MIME and icon caches when the relevant tools are available.
+# Never set MIME defaults.
 if(NOT "$ENV{DESTDIR}" STREQUAL "")
     return()
 endif()
@@ -15,6 +16,21 @@ if(_update_desktop_database)
         RESULT_VARIABLE _status)
     if(NOT _status STREQUAL "0")
         message(WARNING "GoodBoy: could not refresh the desktop application cache")
+    endif()
+endif()
+
+# Register the icon-only MIME metadata in the installation's data
+# directory. The package manager handles this for staged packages.
+set(_mime_dir "@CMAKE_INSTALL_DATADIR@/mime")
+if(NOT IS_ABSOLUTE "${_mime_dir}")
+    set(_mime_dir "${CMAKE_INSTALL_PREFIX}/${_mime_dir}")
+endif()
+find_program(_update_mime_database update-mime-database)
+if(_update_mime_database AND IS_DIRECTORY "${_mime_dir}/packages")
+    execute_process(COMMAND "${_update_mime_database}" "${_mime_dir}"
+        RESULT_VARIABLE _status)
+    if(NOT _status STREQUAL "0")
+        message(WARNING "GoodBoy: could not refresh the MIME database")
     endif()
 endif()
 

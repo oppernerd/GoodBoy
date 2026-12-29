@@ -767,10 +767,11 @@ The Linux install also adds **GoodBoy** to the desktop application menu,
 with an application icon, distinct Game Boy and Game Boy Color file-type
 icons in the standard hicolor theme, and a matching SDL application ID
 (`io.github.oppernerd.goodboy`). An active icon theme can supply its own
-ROM icons in preference to the installed fallback icons. Open a ROM
-from the file manager via **Open With → GoodBoy**. Installation registers
-the existing Game Boy ROM MIME types but does not choose a default
-emulator on your behalf. If desired, choose GoodBoy as the default in
+ROM icons in preference to the installed fallback icons. The icon-only
+MIME metadata also prevents a generic executable icon from masking the
+ROM artwork. Open a ROM from the file manager via **Open With → GoodBoy**.
+Installation uses the existing Game Boy ROM MIME types without changing
+their recognition rules or choosing a default emulator on your behalf. If desired, choose GoodBoy as the default in
 your desktop's file association settings. No additional launcher package
 or administrator privileges are required for a user-local install.
 
@@ -779,7 +780,7 @@ must be discoverable by your desktop: standard `/usr`, `/usr/local` and
 `$HOME/.local` prefixes are intended. For a custom prefix, make its bin
 directory available on `PATH` and its data directory available in
 `XDG_DATA_DIRS` (or install the desktop entry/icons under your configured
-`XDG_DATA_HOME`). Direct installs refresh the desktop application and
+`XDG_DATA_HOME`). Direct installs refresh the desktop application, MIME and
 icon caches when the respective update tools are available; staged packages
 leave cache updates to their package manager. Window decorations, including title-bar icons and
 non-resizable window behavior, are still subject to the compositor/window

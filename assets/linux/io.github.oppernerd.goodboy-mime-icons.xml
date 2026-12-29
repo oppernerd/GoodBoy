@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+    <!-- GTK may find the generic executable icon in the current theme
+         before the specific ROM icon in hicolor. Use the ROM-specific
+         icon name as the fallback too, without changing file matching
+         rules, MIME descriptions, or default application associations. -->
+    <mime-type type="application/x-gameboy-rom">
+        <generic-icon name="application-x-gameboy-rom"/>
+    </mime-type>
+    <mime-type type="application/x-gameboy-color-rom">
+        <generic-icon name="application-x-gameboy-color-rom"/>
+    </mime-type>
+</mime-info>

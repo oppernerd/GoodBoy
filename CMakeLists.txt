@@ -221,6 +221,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 			DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/mimetypes"
 			RENAME "application-x-gameboy-color-rom.png")
 	endforeach()
+	# Keep GTK from selecting a generic executable icon before it reaches
+	# the ROM-specific hicolor fallback. Only icon metadata is provided;
+	# the system MIME types and default handlers remain unchanged.
+	install(FILES "assets/linux/${goodboy_linux_app_id}-mime-icons.xml"
+		DESTINATION "${CMAKE_INSTALL_DATADIR}/mime/packages")
 	configure_file("assets/linux/refresh-desktop.cmake.in"
 		"${CMAKE_CURRENT_BINARY_DIR}/goodboy-refresh-desktop.cmake" @ONLY)
 	install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/goodboy-refresh-desktop.cmake")
