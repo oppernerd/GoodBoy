@@ -17,6 +17,73 @@ legitimately produce different results.
 
 ## Current release test matrix
 
+### Development regression — 29 December 2026
+
+The debugger/watchpoint-enabled development snapshot was rechecked against
+the final 1.1.0 endpoints with the same headless GCC/C++20 audit and the
+same local ROM/reference corpus. This is a pre-release check, not a new
+physical-hardware measurement or a replacement for the tagged release
+matrix below.
+
+| Regression selection | Matching / exercised |
+| --- | ---: |
+| ROM/model configurations (all DMG and CGB revisions/modes) | **27,875/27,875** |
+| Endpoint comparisons, including extended-budget repeats | **28,009/28,009** |
+| Gambatte numeric, freshly scored | **19,703/19,789** |
+| Gambatte images / audio, freshly scored | **1,253/1,321** / **788/875** |
+| AGE named register / image references, freshly scored | **95/95** / **24/24** |
+| Mealybug named reference images | **71/71** |
+| dmg-acid2 / cgb-acid2 / cgb-acid-hell | **10/10** / **6/6** / **5/6** |
+| Strikethrough / Bully | **10/10** / **5/6** |
+| GBMicrotest, scored DMG-B / DMG-C | **481/483** / **481/483** |
+
+All 19,789 numeric score rows, 2,305 image/audio score rows,
+167 selected register results (including mapper and sprite probes), and
+24 rebuilt AGE image results exactly match their 1.1.0 counterparts.
+The paired endpoint replay also retains the prior SameSuite and other
+suite outcomes. No new discrepancies were observed.
+
+### Continuous regression testing
+
+GitHub Actions builds Windows x86, Windows x64 and Linux amd64 and runs
+the licensed, SHA-256-pinned fixture selection in [tests/](tests/).
+The local headless trial of that selection on the development snapshot
+produced:
+
+| CI fixture suite | Pass | Known fail | Unexpected |
+| --- | ---: | ---: | ---: |
+| GBMicrotest | 960 | 4 | 0 |
+| Mooneye (2021-10-31 snapshot) | 651 | 0 | 0 |
+| SameSuite, source-built | 320 | 0 | 0 |
+| AGE, source-built | 57 | 0 | 0 |
+| **Total** | **1,988** | **4** | **0** |
+
+The four known failures are the two documented GBMicrotest oracle
+discrepancies on both DMG-B and DMG-C. Their actual/expected bytes are
+checked as well; changed failures and unexpected passes fail the job.
+The first native GitHub Actions run must confirm the same selection on
+each target. This CI gate is not the full hardware-reference audit.
+
+Before publishing the next release:
+
+- Require successful workflow runs for all three native builds at the
+  intended tag, matching the version in CMakeLists.txt.
+- Repeat the full local hardware-reference regression against the last
+  release with the pinned ROMs and oracles below, rebuild the source-based
+  suites where needed and review any changed endpoints or verdicts.
+- Repeat guest save-state, rewind, RTC, quiet-interval, debugger and live
+  GoodBoy/BGB interoperability probes; verify native desktop behavior and
+  package install/uninstall on Windows and Linux.
+- Record the final revision, test matrix, remaining known discrepancies
+  and verification dates in this document. Only then promote the
+  workflow artifacts to release assets.
+
+The private/local full corpus and reference files are not uploaded to
+GitHub. The workflow's test builds use the normal production guest
+scheduler with host frame delivery bypassed; runtime debug windows
+remain closed. See [tests/README.md](tests/README.md) for fixture
+provenance and local CTest commands.
+
 ### 1.1.0 release regression — 28 December 2026
 
 The final 1.1.0 source was compared with the tagged 1.0.0 release in a

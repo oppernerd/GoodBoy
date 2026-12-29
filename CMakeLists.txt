@@ -214,3 +214,31 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 		"${CMAKE_CURRENT_BINARY_DIR}/goodboy-refresh-desktop.cmake" @ONLY)
 	install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/goodboy-refresh-desktop.cmake")
 endif()
+
+# Optional, separate headless regression executable. The shipping targets,
+# optimization paths, desktop integration and CLI remain unchanged.
+option(GOODBOY_BUILD_TESTS "Build the headless ROM regression runner" OFF)
+if(GOODBOY_BUILD_TESTS)
+	enable_testing()
+	find_package(Python3 REQUIRED COMPONENTS Interpreter)
+	set(goodboy_test_sources ${goodboy_sources})
+	list(REMOVE_ITEM goodboy_test_sources
+		"${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/src/emulator_core.cpp")
+	add_executable(GoodBoyRegression tests/headless.cpp ${goodboy_test_sources})
+	target_compile_features(GoodBoyRegression PRIVATE cxx_std_20)
+	target_include_directories(GoodBoyRegression PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+	set_target_properties(GoodBoyRegression PROPERTIES CXX_EXTENSIONS OFF FOLDER Tests)
+	target_link_libraries(GoodBoyRegression PRIVATE SDL3::SDL3 Threads::Threads goodboy_imgui)
+	if(WIN32)
+		target_compile_definitions(GoodBoyRegression PRIVATE _CRT_SECURE_NO_WARNINGS)
+		target_link_libraries(GoodBoyRegression PRIVATE ws2_32 user32 advapi32 shell32)
+		# Both executables use the same staged SDL runtime. This dependency
+		# also covers a direct build of the test target.
+		add_dependencies(GoodBoyRegression GoodBoy)
+	endif()
+	add_test(NAME rom-regression
+		COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_regression.py"
+			"$<TARGET_FILE:GoodBoyRegression>")
+	set_tests_properties(rom-regression PROPERTIES TIMEOUT 900)
+endif()

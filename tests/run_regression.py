@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Run the pinned redistributable ROM selection, without user ROMs or saves."""
+import argparse
+import collections
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+MODELS = ("DMG-0", "DMG-A", "DMG-B", "DMG-C",
+          "CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E")
+RESULT = re.compile(rb"(?m)^GOODBOY_RESULT (\w+) (\d+) (\d+) (\d+)\r?$")
+
+
+def load_cases(fixture_dir):
+    manifest = json.loads((fixture_dir / "manifest.json").read_text(encoding="utf-8"))
+    suites = {name.split("/")[0] for name in manifest}
+    licenses = {f"{suite}/LICENSE.txt" for suite in suites}
+    cases = []
+    with zipfile.ZipFile(fixture_dir / "roms.zip") as archive:
+        members = archive.namelist()
+        if len(set(members)) != len(members) or set(members) != set(manifest) | licenses:
+            raise ValueError("fixture archive and manifest differ")
+        for suite in suites:
+            if archive.read(f"{suite}/LICENSE.txt") != (fixture_dir / f"{suite}-LICENSE.txt").read_bytes():
+                raise ValueError(f"{suite}: license differs from the included notice")
+        for name, spec in sorted(manifest.items()):
+            data = archive.read(name)
+            if hashlib.sha256(data).hexdigest() != spec["sha256"]:
+                raise ValueError(f"{name}: ROM checksum mismatch")
+            if spec["protocol"] not in ("register", "micro") or not spec["models"]:
+                raise ValueError(f"{name}: invalid test specification")
+            for model, expected in spec["models"].items():
+                failure_bytes = spec.get("known_failure_bytes", {}).get(model)
+                model = int(model)
+                if not 0 <= model < len(MODELS) or expected not in ("pass", "fail"):
+                    raise ValueError(f"{name}: invalid model or verdict")
+                if expected == "fail" and (spec["protocol"] != "micro" or
+                                           not isinstance(failure_bytes, list) or len(failure_bytes) != 2):
+                    raise ValueError(f"{name}: expected failure must identify actual/oracle bytes")
+                cases.append((name, data, model, expected, spec["dots"], spec["protocol"], failure_bytes))
+    if not cases:
+        raise ValueError("no test cases")
+    return cases
+
+
+def run_case(exe, case):
+    name, data, model, expected, dots, protocol, failure_bytes = case
+    result = {"rom": name, "model": MODELS[model], "expected": expected,
+              "result": "error"}
+    # Even battery-backed mapper tests get a private ROM/SRAM location.
+    with tempfile.TemporaryDirectory(prefix="goodboy-regression-") as directory:
+        path = Path(directory) / "probe.gb"
+        path.write_bytes(data)
+        env = dict(os.environ, SDL_AUDIO_DRIVER="dummy")
+        try:
+            proc = subprocess.run(
+                [str(exe), str(path), str(model), str(dots), protocol],
+                cwd=directory, env=env, capture_output=True, timeout=60, check=False)
+            matches = RESULT.findall(proc.stdout)
+            if len(matches) == 1:
+                verdict, elapsed, actual, oracle = matches[0]
+                result.update(result=verdict.decode(), dots=int(elapsed),
+                              actual=int(actual), oracle=int(oracle))
+            # A crash, timeout, invalid ROM or shutdown failure cannot
+            # masquerade as an expected guest failure.
+            if expected == "fail" and result["result"] == "fail":
+                if [result["actual"], result["oracle"]] != failure_bytes:
+                    result["result"] = "changed-failure"
+            if proc.returncode != 0 and result["result"] in ("pass", "fail"):
+                result["result"] = "error"
+            if proc.returncode != 0 or result["result"] != expected:
+                result["log"] = (proc.stdout + proc.stderr).decode(errors="replace")[-2000:]
+        except subprocess.TimeoutExpired:
+            result["result"] = "host-timeout"
+        except OSError as exc:
+            result["log"] = str(exc)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runner", type=Path)
+    parser.add_argument("--fixtures", type=Path, default=Path(__file__).parent / "fixtures")
+    parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
+    parser.add_argument("--output", type=Path, default=Path("regression-results.json"))
+    args = parser.parse_args()
+    exe = args.runner.resolve(strict=True)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    cases = load_cases(args.fixtures)
+    print(f"Running {len(cases)} ROM/model cases", flush=True)
+    results = []
+    totals = collections.defaultdict(collections.Counter)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for index, result in enumerate(pool.map(lambda case: run_case(exe, case), cases), 1):
+            results.append(result)
+            expected, actual = result["expected"], result["result"]
+            status = ("PASS" if actual == expected == "pass" else
+                      "KNOWN FAIL" if actual == expected == "fail" else
+                      "XPASS" if expected == "fail" and actual == "pass" else
+                      "UNEXPECTED")
+            totals[result["rom"].split("/")[0]][status] += 1
+            if status != "PASS":
+                print(f"{status}: {result['rom']} [{result['model']}] "
+                      f"expected {expected}, observed {actual}", flush=True)
+            if index % 200 == 0:
+                print(f"{index}/{len(cases)}", flush=True)
+
+    args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    print("\nSuite           Pass  Known fail  Unexpected  XPASS")
+    for suite, counts in sorted(totals.items()):
+        print(f"{suite:15} {counts['PASS']:4} {counts['KNOWN FAIL']:11} "
+              f"{counts['UNEXPECTED']:11} {counts['XPASS']:6}")
+    unexpected = sum(c["UNEXPECTED"] + c["XPASS"] for c in totals.values())
+    print(f"{len(cases)} cases, {unexpected} unexpected results. Report: {args.output}")
+    return int(bool(unexpected))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

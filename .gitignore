@@ -84,3 +84,7 @@ logfile.txt
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local regression runner outputs
+__pycache__/
+regression-results.json

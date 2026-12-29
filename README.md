@@ -565,8 +565,9 @@ cartridge-loading interface is used for every supported mapper.
 GoodBoy uses a single CMake build for Windows and Linux, also intended for
 macOS. The hardware core is shared across platforms; SDL3 handles desktop
 windows, native file selection, audio and gamepads. The repository contains
-source code and documentation rather than prebuilt binaries, generated IDE
-projects or a bundled SDL SDK. For prebuilt Windows binaries and stable source code,
+source code and documentation rather than prebuilt emulator binaries, generated IDE
+projects or a bundled SDL SDK. A pinned, licensed ROM fixture selection lives in
+[tests/fixtures](tests/fixtures) for continuous regression testing. For prebuilt Windows binaries and stable source code,
 see [Releases](https://github.com/oppernerd/GoodBoy/releases)
 
 Requirements:
@@ -592,6 +593,37 @@ LCD: no additional graphics SDK, runtime DLL or GUI toolkit is needed.
 CMake caches the download in the build directory. For an offline build
 using a previously obtained copy of the exact release, CMake accepts
 `-DFETCHCONTENT_SOURCE_DIR_IMGUI=/path/to/imgui-1.92.5`.
+
+#### Automated builds and testing
+
+The [GitHub Actions workflow](https://github.com/oppernerd/GoodBoy/actions)
+builds Windows x86 (Win32), Windows x64 and Linux amd64 (Ubuntu 24.04)
+on pushes, pull requests, tags and manual runs. All three builds use the
+pinned SDL3 and Dear ImGui versions; each runs the headless ROM regression
+selection before its package is made available.
+
+Open a successful workflow run and download its build artifacts. The
+Windows ZIPs contain GoodBoy.exe, the matching SDL3.dll, dependency
+licenses and the configuration example. The Linux DEB contains the
+native desktop entry, icons, executable, private SDL runtime, licenses
+and documentation. It is built for Ubuntu 24.04 amd64 rather than
+claimed to support every Linux distribution. Each package includes a
+SHA-256 checksum file as a separate artifact member.
+
+For the Linux artifact, extract the workflow's outer ZIP and install
+the DEB using your package manager:
+
+```sh
+sudo apt install ./goodboy_X.Y.Z_amd64.deb
+```
+
+Substitute the downloaded package's actual version. GoodBoy can then
+be started from the application menu or using `GoodBoy`.
+CI creates build artifacts only; it does not publish a GitHub Release.
+Before tagging a release, update the CMake version and complete the
+full local hardware-reference and interoperability audit described in
+[TESTING.md](TESTING.md). The optional test target can also be built
+locally; see [tests/README.md](tests/README.md).
 
 #### Windows
 
