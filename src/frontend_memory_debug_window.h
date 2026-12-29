@@ -1,6 +1,7 @@
 #pragma once
 #include "frontend_session.h"
 #include "gfx.h"
+#include "frontend_debug_imgui.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -15,7 +16,7 @@ public:
 	static constexpr int window_width = width * 3 / 2, window_height = height * 3 / 2;
 
 	bool visible() const { return context_ && !closing_; }
-	bool owns(SDL_WindowID id) const { return context_ && id && SDL_GetWindowID(context_->window) == id; }
+	bool owns(SDL_WindowID id) const { return context_ && id && gfx_window_id(context_) == id; }
 
 	bool set_visible(bool show, frontend_session& session)
 	{
@@ -23,9 +24,9 @@ public:
 		if (show)
 		{
 			if (context_) return false;
-			auto* context = gfx_init(window_width, window_height, "GoodBoy - Memory viewer", 1, 1, true, true);
+			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - Memory viewer", 1, 1);
 			if (!context) return false;
-			if (!SDL_SetRenderLogicalPresentation(context->renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX))
+			if (!gfx_set_logical_presentation(context, width, height))
 			{
 				gfx_destroy(context);
 				return false;
@@ -50,6 +51,9 @@ public:
 	void present(const frontend_status& status, bool controls_allowed)
 	{
 		if (!visible() || presenting_) return;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (gfx_is_gpu_viewer(context_)) return;
+#endif
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
 		const auto view = make_view(status, controls_allowed);
@@ -63,6 +67,19 @@ public:
 		presenting_ = false;
 		finish_close();
 	}
+
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	void prepare_imgui(frontend_status& status, bool controls_allowed, frontend_session& session)
+	{
+		if (!visible() || !gfx_is_gpu_viewer(context_)) return;
+		gfx_set_gpu_viewer_draw(context_, [this, &status, controls_allowed, &session] {
+			const auto view = make_view(status, controls_allowed);
+			sync(view);
+			last_view_ = view;
+			draw_imgui(view, status, session);
+		});
+	}
+#endif
 
 	void event(const SDL_Event& event, frontend_status& status, bool controls_allowed, frontend_session& session)
 	{
@@ -91,7 +108,7 @@ public:
 		if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT)
 		{
 			float x, y;
-			if (!SDL_RenderCoordinatesFromWindow(context_->renderer, event.button.x, event.button.y, &x, &y)) return;
+			if (!gfx_viewer_coordinates(context_, event.button.x, event.button.y, &x, &y)) return;
 			if (inside(address_box, x, y)) { start_editing(field::address); return; }
 			if (inside(value_box, x, y) && writable(view)) { start_editing(field::value); return; }
 			if (inside(bank_box, x, y) && view.debug.banks.count) { start_editing(field::bank); return; }
@@ -398,7 +415,7 @@ private:
 
 	void start_editing(field next)
 	{
-		if (editing_ == field::none && !SDL_StartTextInput(context_->window)) return;
+		if (editing_ == field::none && !gfx_start_text_input(context_)) return;
 		editing_ = next;
 		select_all_ = true;
 		caret_ = edit_input().size();
@@ -411,7 +428,7 @@ private:
 		editing_ = field::none;
 		select_all_ = false;
 		dirty_ = true;
-		SDL_StopTextInput(context_->window);
+		gfx_stop_text_input(context_);
 	}
 
 	std::string& edit_input()
@@ -459,17 +476,12 @@ private:
 
 	void fill(const SDL_FRect& rect, SDL_Color color)
 	{
-		SDL_SetRenderDrawColor(context_->renderer, color.r, color.g, color.b, color.a);
-		SDL_RenderFillRect(context_->renderer, &rect);
+		gfx_fill_rect(context_, rect, color);
 	}
 	template<typename... Args>
 	void text(float x, float y, SDL_Color color, const char* format, Args... args)
 	{
-		SDL_SetRenderDrawColor(context_->renderer, color.r, color.g, color.b, color.a);
-		if constexpr (sizeof...(Args) == 0)
-			SDL_RenderDebugTextFormat(context_->renderer, x, y, "%s", format);
-		else
-			SDL_RenderDebugTextFormat(context_->renderer, x, y, format, args...);
+		gfx_text_format(context_, x, y, color, format, args...);
 	}
 	void button(const SDL_FRect& rect, const char* label, bool enabled, bool selected = false)
 	{
@@ -486,6 +498,163 @@ private:
 		if (active && !select_all_)
 			fill({rect.x + 6 + 8.f * caret_, rect.y + 5, 1, 12}, white_);
 	}
+
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	void draw_imgui(const view_state& view, frontend_status& status, frontend_session& session)
+	{
+		const auto& debug = view.debug;
+		const bool enabled = ready(view);
+		// Revisions and generations protect both editable fields and the hex
+		// grid against a press/release spanning a worker page change.
+		ImGui::PushID(int(view.generation >> 32)); ImGui::PushID(int(view.generation));
+		ImGui::PushID(int(debug.revision >> 32)); ImGui::PushID(int(debug.revision));
+		if (view.reason) ImGui::TextWrapped("%s", view.reason);
+		else debug_imgui::text(green_, navigation_pending_ ? "Updating page..." :
+			debug.bank == memory_debug_mapped_bank ? "Paused | currently mapped CPU memory" : "Paused | physical bank memory");
+		uint16_t hex = 0;
+		ImGui::TextUnformatted("Address"); ImGui::SameLine();
+		const bool enter_addr = debug_imgui::hex_input("##address", address_, 96, enabled);
+		ImGui::SameLine();
+		const bool valid_addr = parse(address_, 4, hex);
+		if ((debug_imgui::button("Go", enabled && valid_addr) || enter_addr) && enabled && valid_addr) navigate(hex, session);
+		ImGui::SameLine();
+		if (debug_imgui::button("Prev", enabled && !navigation_pending_ && debug.base)) navigate(uint16_t(debug.base - 256), session);
+		ImGui::SameLine();
+		if (debug_imgui::button("Next", enabled && !navigation_pending_ && debug.base < 0xFF00)) navigate(uint16_t(debug.base + 256), session);
+		ImGui::SameLine();
+		if (debug_imgui::button("Go to PC", enabled && !navigation_pending_)) navigate(debug.pc, session, memory_debug_mapped_bank);
+		if (enabled) { ImGui::SameLine(); debug_imgui::text(green_, "PC $%04X", unsigned(debug.pc)); }
+		ImGui::TextUnformatted("Bank"); ImGui::SameLine();
+		const bool bank_enabled = enabled && !navigation_pending_ && debug.banks.count;
+		const bool enter_bank = debug_imgui::hex_input("##bank", bank_, 96, bank_enabled);
+		ImGui::SameLine();
+		const bool valid_bank = parse(bank_, 3, hex) && debug.banks.contains(hex);
+		if ((debug_imgui::button("Select", bank_enabled && valid_bank) || enter_bank) && bank_enabled && valid_bank) select_bank(view, session);
+		ImGui::SameLine();
+		if (debug_imgui::button("-", bank_enabled && !navigation_pending_ && adjacent_bank_number(view, -1) != memory_debug_mapped_bank)) adjacent_bank(view, session, -1);
+		ImGui::SameLine();
+		if (debug_imgui::button("+", bank_enabled && !navigation_pending_ && adjacent_bank_number(view, 1) != memory_debug_mapped_bank)) adjacent_bank(view, session, 1);
+		ImGui::SameLine();
+		if (debug_imgui::button("Mapped", enabled && !navigation_pending_ && debug.bank != memory_debug_mapped_bank)) navigate(selected_, session, memory_debug_mapped_bank);
+		if (enabled && debug.banks.count)
+		{
+			ImGui::Text("%s | banks $%03X-$%03X", bank_region(debug.base), unsigned(debug.banks.first),
+				unsigned(debug.banks.first + debug.banks.count - 1));
+			ImGui::SameLine();
+			if (debug.banks.mapped == memory_debug_mapped_bank) ImGui::TextUnformatted("CPU bank ---");
+			else ImGui::Text("CPU bank $%03X", unsigned(debug.banks.mapped));
+			ImGui::SameLine();
+			ImGui::TextUnformatted(debug.bank == memory_debug_mapped_bank ? "Mapped" : "Physical");
+		}
+		const bool grid_enabled = enabled && !navigation_pending_;
+		const auto grid_start = ImGui::GetCursorScreenPos();
+		const float grid_width = ImGui::GetContentRegionAvail().x;
+		if (ImGui::BeginTable("hex dump", 18, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+		{
+			ImGui::TableSetupColumn("ADDR", ImGuiTableColumnFlags_WidthFixed, 52);
+			for (unsigned col = 0; col < 16; ++col)
+			{
+				char title[4]; std::snprintf(title, sizeof(title), "%02X", col);
+				ImGui::TableSetupColumn(title, ImGuiTableColumnFlags_WidthStretch);
+			}
+			ImGui::TableSetupColumn("ASCII", ImGuiTableColumnFlags_WidthFixed, 16 * ImGui::CalcTextSize("M").x + 4);
+			ImGui::TableHeadersRow();
+			if (grid_enabled)
+				for (unsigned row = 0; row < 16; ++row)
+				{
+					ImGui::PushID(int(row));
+					ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
+					ImGui::Text("%04X", unsigned(debug.base + row * 16));
+					for (unsigned col = 0; col < 16; ++col)
+					{
+						const unsigned i = row * 16 + col;
+						const auto address = uint16_t(debug.base + i);
+						const bool pc = address == debug.pc && (debug.bank == memory_debug_mapped_bank || debug.bank == debug.banks.mapped);
+						const auto permission = debug.permissions[i];
+						const auto color = pc ? green_ : permission == memory_debug_snapshot::writable ? white_ : muted_;
+						const auto flags = watch_flags(view, address);
+						ImGui::TableSetColumnIndex(int(col + 1)); ImGui::PushID(int(col));
+						if (flags) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg,
+							flags == (memory_watch_read | memory_watch_write) ? IM_COL32(105,50,115,255) :
+							flags & memory_watch_read ? IM_COL32(30,83,100,255) : IM_COL32(115,45,45,255));
+						char label[4];
+						if (permission == memory_debug_snapshot::unavailable) std::strcpy(label, "??");
+						else std::snprintf(label, sizeof(label), "%02X", unsigned(debug.bytes[i]));
+						if (debug_imgui::selectable(label, color, selected_ == address, !status.busy))
+						{ selected_ = address; reset_fields(view); }
+						ImGui::PopID();
+					}
+					ImGui::TableSetColumnIndex(17);
+					ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+					const float cell = ImGui::CalcTextSize("M").x;
+					for (unsigned col = 0; col < 16; ++col)
+					{
+						if (col) ImGui::SameLine(0, 0);
+						const unsigned i = row * 16 + col;
+						const auto address = uint16_t(debug.base + i);
+						const unsigned byte = debug.bytes[i];
+						const char c = debug.permissions[i] == memory_debug_snapshot::unavailable ? '?' : byte >= 32 && byte < 127 ? char(byte) : '.';
+						char label[]{c, '\0'};
+						ImGui::PushID(int(col + 16));
+						const bool pc = address == debug.pc && (debug.bank == memory_debug_mapped_bank || debug.bank == debug.banks.mapped);
+						const auto color = pc ? green_ : debug.permissions[i] == memory_debug_snapshot::writable ? white_ : muted_;
+						if (debug_imgui::selectable(label, color, selected_ == address, !status.busy, 0, ImVec2(cell, 0)))
+						{ selected_ = address; reset_fields(view); }
+						ImGui::PopID();
+					}
+					ImGui::PopStyleVar(); ImGui::PopID();
+				}
+			ImGui::EndTable();
+		}
+		const float scroll = debug_imgui::wheel_over(grid_start, ImVec2(grid_start.x + grid_width, ImGui::GetCursorScreenPos().y));
+		if (grid_enabled && !navigation_pending_ && !status.busy)
+		{
+			if (scroll > 0 && debug.base) navigate(uint16_t(debug.base - 256), session);
+			else if (scroll < 0 && debug.base < 0xFF00) navigate(uint16_t(debug.base + 256), session);
+		}
+		ImGui::Separator();
+		ImGui::PushID(int(selected_));
+		if (grid_enabled)
+		{
+			const auto p = debug.permissions[selected_ & 0xFF];
+			ImGui::Text("$%04X | %s", unsigned(selected_), p == memory_debug_snapshot::writable ? "RAM" : p == memory_debug_snapshot::read_only ? "Read-only" : "Unavailable");
+		}
+		const bool edit = grid_enabled && !navigation_pending_ && !status.busy && writable(view);
+		ImGui::TextUnformatted("Value"); ImGui::SameLine();
+		const bool enter_val = debug_imgui::hex_input("##value", value_, 80, edit);
+		ImGui::SameLine();
+		if ((debug_imgui::button("Apply", edit && parse(value_, 2, hex)) || enter_val) && edit) apply(view, status, session);
+		ImGui::SameLine(); ImGui::TextDisabled("RAM edits clear rewind");
+		const auto flags = grid_enabled ? watch_flags(view, selected_) : 0;
+		const bool watch_enabled = grid_enabled && !navigation_pending_ && !status.busy && watch_room(view);
+		bool read = (flags & memory_watch_read) != 0, write = (flags & memory_watch_write) != 0;
+		ImGui::BeginDisabled(!watch_enabled);
+		if (ImGui::Checkbox("Read BP", &read)) watch(view, status, session, memory_watch_read);
+		ImGui::SameLine();
+		if (ImGui::Checkbox("Write BP", &write) && !status.busy) watch(view, status, session, memory_watch_write);
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		if (debug_imgui::button("Clear all", grid_enabled && !navigation_pending_ && !status.busy && debug.watchpoint_count)) watch(view, status, session, 0);
+		ImGui::SameLine();
+		if (grid_enabled && debug.bank != memory_debug_mapped_bank)
+			ImGui::Text("%u/64 | Bank $%03X", debug.watchpoint_count, unsigned(debug.bank));
+		else ImGui::Text("%u/64 | All banks", debug.watchpoint_count);
+		ImGui::PopID();
+		if (grid_enabled && debug.watch_hit)
+		{
+			const auto& hit = *debug.watch_hit;
+			const char* access = hit.access == memory_watch_read ? "Read" : "Write";
+			if (hit.mapped_bank == memory_debug_mapped_bank)
+				debug_imgui::text(amber_, "%s $%04X = $%02X | dispatch PC $%04X", access, unsigned(hit.address), unsigned(hit.value), unsigned(hit.dispatch_pc));
+			else debug_imgui::text(amber_, "%s $%04X = $%02X | bank $%03X | dispatch PC $%04X", access, unsigned(hit.address), unsigned(hit.value), unsigned(hit.mapped_bank), unsigned(hit.dispatch_pc));
+		}
+		ImGui::TextUnformatted("White: RAM   Gray: protected   Green: PC");
+		ImGui::SameLine(); debug_imgui::text(cyan_, "Cyan: R");
+		ImGui::SameLine(); debug_imgui::text(red_, "Red: W");
+		ImGui::SameLine(); debug_imgui::text({210,120,230,255}, "Purple: R/W");
+		ImGui::PopID(); ImGui::PopID(); ImGui::PopID(); ImGui::PopID();
+	}
+#endif
 
 	void draw(const view_state& view)
 	{

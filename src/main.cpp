@@ -52,7 +52,7 @@ namespace
 	bool detached_preferences()
 	{
 #ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
-		return gpu.active();
+		return gpu.active() && gpu.preferences_window_id() != 0;
 #else
 		return false;
 #endif
@@ -724,9 +724,8 @@ namespace
 		const bool free = !latest.busy && !dialog_open && !settings_ui.active() && !about_ui.active();
 		const bool replace_rom = can_replace_rom();
 		if (!ImGui::BeginMainMenuBar()) return;
-		// The detached Preferences window replaces a modal. Preserve its
-		// input lock on the main menu, even if it is not the focused window.
-		const bool settings_lock = detached_preferences() && settings_ui.active();
+		// Preferences remains modal even if its ImGui window detaches.
+		const bool settings_lock = settings_ui.active();
 		ImGui::BeginDisabled(settings_lock);
 		if (ImGui::BeginMenu("File"))
 		{
@@ -987,6 +986,17 @@ namespace
 			ui_error.empty() && ui_file_errors.empty();
 	}
 
+	// Common close path for a native SDL close request or the ImGui X.
+	bool close_auxiliary_window(SDL_WindowID id)
+	{
+		if (cpu_debugger.owns(id)) cpu_debugger.set_visible(false, session);
+		else if (memory_viewer.owns(id)) memory_viewer.set_visible(false, session);
+		else if (printer_window.owns(id)) printer_window.set_visible(false);
+		else if (core_close_debug_window(id)) session.notify_host_change();
+		else return false;
+		return true;
+	}
+
 	void dialogs()
 	{
 		const bool infrared = endpoint_action == frontend_action::ir_listen || endpoint_action == frontend_action::ir_connect;
@@ -1021,7 +1031,7 @@ namespace
 			ImGui::EndPopup();
 		}
 		const bool was_open = settings_ui.active();
-		settings_ui.draw(input_editable(), window_chrome(), apply_settings, detached_preferences());
+		settings_ui.draw(input_editable(), window_chrome(), apply_settings);
 		if (was_open && !settings_ui.active()) session.set_preferences_open(false);
 #ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 		const std::string renderer_name = gpu.active() ? std::string("SDL_GPU / ") + gpu.driver() : "SDL_Renderer";
@@ -1361,6 +1371,9 @@ namespace
 				gfx_render_ctx = candidate;
 				gfx_destroy(original);
 				ppu_set_host_upload(gpu_lcd_upload);
+				// Canvas hit testing remains with the debugger controllers;
+				// only the ImGui title bars should initiate window drags.
+				io.ConfigWindowsMoveFromTitleBarOnly = true;
 				imgui_platform = imgui_renderer = true;
 				return true;
 			}
@@ -1562,6 +1575,20 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	draw_lcd_and_status(visible.status || !auto_hide_bars || keep_chrome_visible());
 	draw_toasts();
 	dialogs();
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (gpu.active())
+	{
+		const bool controls = debug_controls_allowed();
+		cpu_debugger.prepare_imgui(latest, controls, session);
+		memory_viewer.prepare_imgui(latest, controls, session);
+		printer_window.prepare_imgui(latest, printer_write.valid(), controls, session,
+			[](std::shared_ptr<const gb_printer_page> page) { request_print_export(std::move(page)); });
+		// Execute native widgets in the shared ImGui context. Closed viewers
+		// omit their image from the draw list before releasing its texture.
+		for (const auto id : gfx_draw_gpu_viewers(controls)) close_auxiliary_window(id);
+		if (core_handle_gpu_debug_actions()) session.notify_host_change();
+	}
+#endif
 	update_cursor_visibility();
 	ImGui::Render();
 	const ImGuiIO& io = ImGui::GetIO();
@@ -1576,8 +1603,13 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		// SDL may pump events while creating/destroying windows. Defer those
 		// events until the complete platform-window update has returned.
 		frame_guard updating(viewport_update);
+		// The modal may be dragged in or out of the main viewport.
+		// Release the old native child relationship before ImGui merges it.
+		gpu.prepare_preferences_modal(settings_ui.viewport_id());
 		ImGui::UpdatePlatformWindows();
+		gfx_sync_gpu_viewers();
 		gpu.set_viewport_icons();
+		gpu.sync_preferences_modal(settings_ui.viewport_id());
 		ImGui::RenderPlatformWindowsDefault();
 	}
 	else
@@ -1589,10 +1621,10 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		SDL_RenderClear(renderer);
 		ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
 		SDL_RenderPresent(renderer);
+		cpu_debugger.present(latest, debug_controls_allowed());
+		memory_viewer.present(latest, debug_controls_allowed());
+		printer_window.present(latest, printer_write.valid());
 	}
-	cpu_debugger.present(latest, debug_controls_allowed());
-	memory_viewer.present(latest, debug_controls_allowed());
-	printer_window.present(latest, printer_write.valid());
 	if (io.WantCaptureKeyboard && !keyboard_captured) core_frontend_input_release();
 	keyboard_captured = io.WantCaptureKeyboard;
 	return core_quitting() ? SDL_APP_SUCCESS : SDL_APP_CONTINUE;
@@ -1631,26 +1663,29 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		return SDL_APP_CONTINUE;
 	}
 	// A diagnostic window is not the application window. Its close button
-	// only stops that viewer, and its keyboard/mouse events must never be
-	// sent to ImGui or the guest. Keep global events (e.g. gamepads) intact.
+	// only stops that viewer. Guest input is confined to the main window;
+	// global events (such as gamepads) retain their normal routing.
 	const SDL_WindowID main_id = gfx_render_ctx ? SDL_GetWindowID(gfx_render_ctx->window) : 0;
 	if (handle_rom_drop(*event, main_id)) return SDL_APP_CONTINUE;
 	if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
 	{
-		if (main_id && event->window.windowID == main_id)
-			core_request_quit();
+		const auto id = event->window.windowID;
 #ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
-		else if (gpu.owns(event->window.windowID))
-			ImGui_ImplSDL3_ProcessEvent(event); // close only that ImGui window
+		if (gpu.active() && settings_ui.active() && id != gpu.preferences_window_id() &&
+			(id == main_id || gfx_is_gpu_viewer_window(id)))
+		{
+			gpu.refocus_preferences(id);
+			return SDL_APP_CONTINUE;
+		}
 #endif
-		else if (cpu_debugger.owns(event->window.windowID))
-			cpu_debugger.set_visible(false, session);
-		else if (memory_viewer.owns(event->window.windowID))
-			memory_viewer.set_visible(false, session);
-		else if (printer_window.owns(event->window.windowID))
-			printer_window.set_visible(false);
-		else if (core_close_debug_window(event->window.windowID))
-			session.notify_host_change();
+		if (main_id && id == main_id)
+			core_request_quit();
+		else if (!close_auxiliary_window(id))
+		{
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+			if (gpu.owns(id)) ImGui_ImplSDL3_ProcessEvent(event);
+#endif
+		}
 		return SDL_APP_CONTINUE;
 	}
 	SDL_WindowID event_id = 0;
@@ -1671,16 +1706,56 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		default: break;
 		}
 	}
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	const bool gpu_diagnostic = gfx_is_gpu_viewer_window(event_id);
+	if (gpu.active() && settings_ui.active() && event_id && event_id != gpu.preferences_window_id() &&
+		((event_id == main_id && detached_preferences()) || gpu_diagnostic))
+	{
+		if ((event->type == SDL_EVENT_WINDOW_FOCUS_GAINED || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN) &&
+			!ImGui::IsAnyMouseDown())
+			gpu.refocus_preferences(event_id);
+		// Still process native window bookkeeping and release text input
+		// on focus loss; never allow a viewer action under Preferences.
+		if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST)
+		{
+			if (event_id != main_id) ImGui_ImplSDL3_ProcessEvent(event);
+			if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST && gpu_diagnostic)
+			{
+				if (cpu_debugger.owns(event_id)) cpu_debugger.event(*event, latest, false, session);
+				else if (memory_viewer.owns(event_id)) memory_viewer.event(*event, latest, false, session);
+			}
+			if (event_id != main_id) return SDL_APP_CONTINUE;
+		}
+		else
+		{
+			// Keep ImGui's drag tracking and releases alive when a modal
+			// crosses a viewport boundary. No guest/viewer actions here.
+			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_KEY_UP ||
+				event->type == SDL_EVENT_MOUSE_BUTTON_UP)
+				ImGui_ImplSDL3_ProcessEvent(event);
+			if (event->type == SDL_EVENT_KEY_UP) hotkey_router.cancel(true);
+			return SDL_APP_CONTINUE;
+		}
+	}
+#endif
 	if (event_id && event_id != main_id)
 	{
 #ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
-		if (gpu.owns(event_id))
+		if (gpu_diagnostic)
+		{
+			// All controls and text entry now belong to ImGui. Never also
+			// send these events to the old SDL hit-testing controllers.
+			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+				event->type == SDL_EVENT_MOUSE_WHEEL || event->type == SDL_EVENT_WINDOW_MOUSE_ENTER ||
+				event->type == SDL_EVENT_WINDOW_FOCUS_GAINED) note_cursor_activity();
+			ImGui_ImplSDL3_ProcessEvent(event);
+			return SDL_APP_CONTINUE;
+		}
+		else if (gpu.owns(event_id))
 		{
 			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
 				event->type == SDL_EVENT_WINDOW_MOUSE_ENTER || event->type == SDL_EVENT_WINDOW_FOCUS_GAINED)
 				note_cursor_activity();
-			// Capture key bindings here too. Secondary-window input never
-			// reaches the hotkey router or the emulated keyboard/joypad.
 			if (settings_ui.active() && settings_ui.event(*event, input_editable())) return SDL_APP_CONTINUE;
 			ImGui_ImplSDL3_ProcessEvent(event);
 			return SDL_APP_CONTINUE;
@@ -1745,8 +1820,8 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	const bool pad_shortcuts = shortcuts && (!gfx_render_ctx || SDL_GetKeyboardFocus() == gfx_render_ctx->window);
 	// Observe releases even during modal capture, focus loss and remaps.
 	const bool consumed = hotkey_router.event(*event, keyboard_shortcuts, pad_shortcuts, eligible_hotkey, dispatch_hotkey);
-	// Gamepad captures remain global, but keyboard captures belong to the
-	// detached window rather than the primary game window.
+	// Gamepad captures remain global. Keyboard captures use the primary
+	// window for an in-window modal, or its detached viewport otherwise.
 	if (settings_ui.active() && (!detached_preferences() || !event_id) &&
 		settings_ui.event(*event, input_editable())) return SDL_APP_CONTINUE;
 	if (imgui_platform) ImGui_ImplSDL3_ProcessEvent(event);
@@ -1779,6 +1854,15 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 	gpu_shutdown_started = true;
 #endif
 	set_cursor_hidden(false);
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (gpu.active())
+	{
+		frame_guard updating(viewport_update);
+		gpu.clear_preferences_modal();
+		core_set_ppu_debug_visible(false);
+		core_set_apu_debug_visible(false);
+	}
+#endif
 	cpu_debugger.set_visible(false, session);
 	memory_viewer.set_visible(false, session);
 	printer_window.set_visible(false);

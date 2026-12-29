@@ -916,8 +916,8 @@ bool core_set_ppu_debug_visible(bool visible)
 	if (visible == core_ppu_debug_visible()) return true;
 	if (visible)
 	{
-		gfx_ppu_debug_ctx = gfx_init(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT,
-			"GoodBoy - PPU diagnostics", VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT, true, true);
+		gfx_ppu_debug_ctx = gfx_init_viewer(VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT,
+			"GoodBoy - PPU diagnostics", VRAM_DEBUG_WIDTH, PPU_DEBUG_HEIGHT);
 		if (!gfx_ppu_debug_ctx) return false;
 		gfx_present_ppu_debug_frame(gfx_ppu_debug_ctx, nullptr, 0);
 		core_ppu_debug_redraw = true;
@@ -944,8 +944,8 @@ bool core_set_apu_debug_visible(bool visible)
 	if (visible == core_apu_debug_visible()) return true;
 	if (visible)
 	{
-		gfx_apu_debug_ctx = gfx_init(APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT,
-			"GoodBoy - APU diagnostics", APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT, true, true);
+		gfx_apu_debug_ctx = gfx_init_viewer(APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT,
+			"GoodBoy - APU diagnostics", APU_DEBUG_WIDTH, APU_DEBUG_HEIGHT);
 		if (!gfx_apu_debug_ctx) return false;
 		gfx_present_apu_debug_frame(gfx_apu_debug_ctx, nullptr, apu_debug_channel_mutes());
 		core_apu_debug_redraw = true;
@@ -962,11 +962,30 @@ bool core_set_apu_debug_visible(bool visible)
 	return true;
 }
 
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+// Only host presentation actions, with the same mute/redraw behaviour as
+// the legacy SDL buttons. No guest clocks or register writes here.
+bool core_handle_gpu_debug_actions()
+{
+	const int bank = gfx_take_gpu_viewer_action(gfx_ppu_debug_ctx);
+	if (core_ppu_debug_has_bank1 && bank >= 0 && bank <= 1 && unsigned(bank) != core_ppu_debug_bank)
+	{
+		core_ppu_debug_bank = unsigned(bank);
+		core_ppu_debug_redraw = true;
+	}
+	const int channel = gfx_take_gpu_viewer_action(gfx_apu_debug_ctx);
+	if (channel < 0 || channel >= 4) return false;
+	apu_debug_set_channel_mutes(apu_debug_channel_mutes() ^ (1u << channel));
+	core_apu_debug_redraw = true;
+	return true;
+}
+#endif
+
 bool core_handle_debug_window_event(const SDL_Event& event)
 {
-	if (event.type != SDL_EVENT_MOUSE_BUTTON_DOWN || event.button.button != SDL_BUTTON_LEFT)
+	if (event.type != SDL_EVENT_MOUSE_BUTTON_DOWN || event.button.button != SDL_BUTTON_LEFT || !event.button.windowID)
 		return false;
-	if (gfx_apu_debug_ctx && event.button.windowID == SDL_GetWindowID(gfx_apu_debug_ctx->window))
+	if (gfx_apu_debug_ctx && event.button.windowID == gfx_window_id(gfx_apu_debug_ctx))
 	{
 		const int channel = gfx_apu_debug_channel_at(gfx_apu_debug_ctx, event.button.x, event.button.y);
 		if (channel < 0) return false;
@@ -975,7 +994,7 @@ bool core_handle_debug_window_event(const SDL_Event& event)
 		return true; // Wake the worker, including when paused or empty.
 	}
 	if (!gfx_ppu_debug_ctx || !core_ppu_debug_has_bank1 ||
-		event.button.windowID != SDL_GetWindowID(gfx_ppu_debug_ctx->window))
+		event.button.windowID != gfx_window_id(gfx_ppu_debug_ctx))
 		return false;
 	const int bank = gfx_ppu_debug_bank_at(gfx_ppu_debug_ctx, event.button.x, event.button.y);
 	if (bank >= 0 && unsigned(bank) != core_ppu_debug_bank)
@@ -988,9 +1007,10 @@ bool core_handle_debug_window_event(const SDL_Event& event)
 
 bool core_close_debug_window(SDL_WindowID id)
 {
-	if (gfx_ppu_debug_ctx && SDL_GetWindowID(gfx_ppu_debug_ctx->window) == id)
+	if (!id) return false;
+	if (gfx_ppu_debug_ctx && gfx_window_id(gfx_ppu_debug_ctx) == id)
 		return core_set_ppu_debug_visible(false);
-	if (gfx_apu_debug_ctx && SDL_GetWindowID(gfx_apu_debug_ctx->window) == id)
+	if (gfx_apu_debug_ctx && gfx_window_id(gfx_apu_debug_ctx) == id)
 		return core_set_apu_debug_visible(false);
 	return false;
 }

@@ -1,9 +1,21 @@
 #pragma once
 
 #include <SDL3/SDL.h>
+#include <cstdio>
+#include <vector>
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+#include <functional>
+#endif
+
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+struct gfx_gpu_viewer;
+#endif
 
 struct gfx_context
 {
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	gfx_gpu_viewer* gpu_viewer;
+#endif
 	SDL_Window* window;
 	SDL_Renderer* renderer;
 	SDL_Event event;
@@ -23,7 +35,42 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 // A hidden window for a transactional GPU initialization attempt.
 gfx_context* gfx_init_gpu_window(int width, int height, const char* title);
 void gfx_set_window_icon(SDL_Window* window);
+void gfx_enable_gpu_viewers(SDL_GPUDevice* device, SDL_GPUSampler* sampler);
+void gfx_disable_gpu_viewers();
+std::vector<SDL_WindowID> gfx_draw_gpu_viewers(bool controls_allowed = true);
+// The callback is consumed inside the next ImGui Begin/End on the main thread.
+void gfx_set_gpu_viewer_draw(gfx_context* context, std::function<void()> draw);
+void gfx_draw_gpu_image(gfx_context* context, const SDL_FRect& src, float width, float height);
+int gfx_take_gpu_viewer_action(gfx_context* context);
+void gfx_sync_gpu_viewers();
+bool gfx_is_gpu_viewer_window(SDL_WindowID id);
+bool gfx_is_gpu_viewer(const gfx_context* context);
+// Upload a snapshot on the presentation thread; the native widget draws it.
+bool gfx_upload_gpu_viewer(gfx_context* context, const uint8_t* rgba, unsigned width, unsigned height);
 #endif
+// Shared diagnostic operations. The native renderer remains the fallback.
+gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
+	unsigned texture_width, unsigned texture_height);
+SDL_Window* gfx_viewer_window(const gfx_context* context);
+SDL_WindowID gfx_window_id(const gfx_context* context);
+bool gfx_set_logical_presentation(gfx_context* context, int width, int height);
+bool gfx_viewer_coordinates(gfx_context* context, float x, float y, float* logical_x, float* logical_y);
+bool gfx_start_text_input(gfx_context* context);
+void gfx_stop_text_input(gfx_context* context);
+void gfx_fill_rect(gfx_context* context, const SDL_FRect& rect, SDL_Color color);
+void gfx_text(gfx_context* context, float x, float y, SDL_Color color, const char* text);
+template<typename... Args>
+void gfx_text_format(gfx_context* context, float x, float y, SDL_Color color, const char* format, Args... args)
+{
+	if constexpr (sizeof...(Args) == 0)
+		gfx_text(context, x, y, color, format);
+	else
+	{
+		char text[512];
+		std::snprintf(text, sizeof(text), format, args...);
+		gfx_text(context, x, y, color, text);
+	}
+}
 // Main thread only: correct a rejected fixed-size hint without blocking.
 bool gfx_enforce_fixed_size(gfx_context* context);
 bool gfx_covers_output(const gfx_context* context, int width, int height);

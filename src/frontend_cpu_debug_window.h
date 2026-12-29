@@ -1,6 +1,7 @@
 #pragma once
 #include "frontend_session.h"
 #include "gfx.h"
+#include "frontend_debug_imgui.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -20,7 +21,7 @@ public:
 	static constexpr unsigned page_size = 8;
 
 	bool visible() const { return context_ && !closing_; }
-	bool owns(SDL_WindowID id) const { return context_ && id && SDL_GetWindowID(context_->window) == id; }
+	bool owns(SDL_WindowID id) const { return context_ && id && gfx_window_id(context_) == id; }
 
 	bool set_visible(bool show, frontend_session& session)
 	{
@@ -28,11 +29,11 @@ public:
 		if (show)
 		{
 			if (context_) return false; // a reentrant close is still unwinding
-			auto* context = gfx_init(window_width, window_height, "GoodBoy - CPU debugger", 1, 1, true, true);
+			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - CPU debugger", 1, 1);
 			if (!context) return false;
 			// A fixed-size viewer can still be resized by some Linux WMs.
 			// Use a single logical coordinate space for drawing and input.
-			if (!SDL_SetRenderLogicalPresentation(context->renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX))
+			if (!gfx_set_logical_presentation(context, width, height))
 			{
 				gfx_destroy(context);
 				return false;
@@ -75,6 +76,9 @@ public:
 	void present(const frontend_status& status, bool controls_allowed)
 	{
 		if (!visible() || presenting_) return;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (gfx_is_gpu_viewer(context_)) return;
+#endif
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
 		sync_navigation(status);
@@ -92,6 +96,20 @@ public:
 		presenting_ = false;
 		finish_close();
 	}
+
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	void prepare_imgui(frontend_status& status, bool controls_allowed, frontend_session& session)
+	{
+		if (!visible() || !gfx_is_gpu_viewer(context_)) return;
+		gfx_set_gpu_viewer_draw(context_, [this, &status, controls_allowed, &session] {
+			sync_navigation(status);
+			const auto view = make_view(status, controls_allowed);
+			clamp_page(view.debug.count);
+			last_view_ = view;
+			draw_imgui(view, status, session);
+		});
+	}
+#endif
 
 	// Called exclusively for this window's events, before ImGui/gameplay
 	// routing. Controls use the same eligibility checks as their rendering.
@@ -112,7 +130,7 @@ public:
 			float scroll = event.wheel.y;
 			if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) scroll = -scroll;
 			float x, y;
-			if (SDL_RenderCoordinatesFromWindow(context_->renderer, event.wheel.mouse_x, event.wheel.mouse_y, &x, &y) &&
+			if (gfx_viewer_coordinates(context_, event.wheel.mouse_x, event.wheel.mouse_y, &x, &y) &&
 				x >= disassembly_x)
 			{
 				if (scroll > 0) disassembly_previous(view, session);
@@ -126,10 +144,10 @@ public:
 		if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT)
 		{
 			float x, y;
-			if (!SDL_RenderCoordinatesFromWindow(context_->renderer, event.button.x, event.button.y, &x, &y)) return;
+			if (!gfx_viewer_coordinates(context_, event.button.x, event.button.y, &x, &y)) return;
 			if (inside(address_box, x, y) && view.ready)
 			{
-				if (!editing_ && SDL_StartTextInput(context_->window))
+				if (!editing_ && gfx_start_text_input(context_))
 				{
 					editing_ = true;
 					select_all_ = true;
@@ -312,7 +330,7 @@ private:
 		if (!editing_) return;
 		editing_ = select_all_ = false;
 		dirty_ = true;
-		SDL_StopTextInput(context_->window);
+		gfx_stop_text_input(context_);
 	}
 
 	void finish_close()
@@ -408,17 +426,12 @@ private:
 
 	void fill(const SDL_FRect& rect, SDL_Color color)
 	{
-		SDL_SetRenderDrawColor(context_->renderer, color.r, color.g, color.b, color.a);
-		SDL_RenderFillRect(context_->renderer, &rect);
+		gfx_fill_rect(context_, rect, color);
 	}
 	template<typename... Args>
 	void text(float x, float y, SDL_Color color, const char* format, Args... args)
 	{
-		SDL_SetRenderDrawColor(context_->renderer, color.r, color.g, color.b, color.a);
-		if constexpr (sizeof...(Args) == 0)
-			SDL_RenderDebugTextFormat(context_->renderer, x, y, "%s", format);
-		else
-			SDL_RenderDebugTextFormat(context_->renderer, x, y, format, args...);
+		gfx_text_format(context_, x, y, color, format, args...);
 	}
 	void button(const SDL_FRect& rect, const char* label, bool enabled)
 	{
@@ -426,6 +439,158 @@ private:
 		text(rect.x + (rect.w - 8.f * std::strlen(label)) / 2, rect.y + (rect.h - 8) / 2,
 			enabled ? white_ : muted_, label);
 	}
+
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	void draw_imgui_disassembly(const view_state& view, frontend_status& status, frontend_session& session)
+	{
+		const auto& debug = view.debug;
+		ImGui::TextUnformatted("Disassembly");
+		ImGui::SameLine();
+		if (navigation_pending_) debug_imgui::text(muted_, "Updating...");
+		else if (debug.available)
+		{
+			if (debug.disassembly_address) debug_imgui::text(muted_, "From $%04X", unsigned(*debug.disassembly_address));
+			else debug_imgui::text(green_, "Following PC");
+		}
+		const bool nav = navigation_ready(view) && !status.busy;
+		uint16_t address = 0;
+		if (debug_imgui::button("Follow PC", nav && debug.disassembly_address.has_value()) && navigate(session, std::nullopt))
+			disassembly_history_.clear();
+		ImGui::SameLine();
+		if (debug_imgui::button("Go to input", nav && !navigation_pending_ && parse_address(address_, address)) && navigate(session, address))
+			disassembly_history_.clear();
+		ImGui::SameLine();
+		if (debug_imgui::button("Prev", nav && !navigation_pending_ && !disassembly_history_.empty())) disassembly_previous(view, session);
+		ImGui::SameLine();
+		if (debug_imgui::button("Next", nav && !navigation_pending_)) disassembly_next(view, session);
+		const auto table_start = ImGui::GetCursorScreenPos();
+		const float table_width = ImGui::GetContentRegionAvail().x;
+		if (ImGui::BeginTable("instructions", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+		{
+			ImGui::TableSetupColumn("BP", ImGuiTableColumnFlags_WidthFixed, 24);
+			ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 64);
+			ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 84);
+			ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableHeadersRow();
+			if (debug.available)
+				for (const auto& line : debug.disassembly)
+				{
+					const bool pc = line.address == debug.pc;
+					const bool marked = has_breakpoint(debug, line.address);
+					ImGui::PushID(int(line.address));
+					ImGui::TableNextRow();
+					ImGui::TableSetColumnIndex(0);
+					const bool room = debug.count < debug.breakpoints.size();
+					// The ID is the address, not the row index. A running PC may
+					// change between press and release; never toggle a different instruction.
+					if (debug_imgui::selectable(marked ? "B###bp" : pc ? ">###bp" : ".###bp",
+						marked ? breakpoint_color_ : pc ? green_ : muted_, pc || marked,
+						view.ready && !status.busy && !navigation_pending_ && (room || marked), ImGuiSelectableFlags_SpanAllColumns))
+						submit(session, status, marked ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, line.address);
+					ImGui::TableSetColumnIndex(1);
+					debug_imgui::text(pc ? green_ : white_, "$%04X", unsigned(line.address));
+					ImGui::TableSetColumnIndex(2);
+					char bytes[3][3]{};
+					for (unsigned j = 0; j < line.length; ++j)
+						cpu_disassembly_byte(bytes[j], line.bytes[j], (line.valid & (1u << j)) != 0);
+					debug_imgui::text(white_, "%s %s %s", bytes[0], bytes[1], bytes[2]);
+					ImGui::TableSetColumnIndex(3);
+					debug_imgui::text(line.valid & 1 ? white_ : muted_, line.mnemonic.data());
+					ImGui::PopID();
+				}
+			ImGui::EndTable();
+		}
+		const float scroll = debug_imgui::wheel_over(table_start, ImVec2(table_start.x + table_width, ImGui::GetCursorScreenPos().y));
+		if (nav && !status.busy && !navigation_pending_)
+		{
+			if (scroll > 0) disassembly_previous(view, session);
+			else if (scroll < 0) disassembly_next(view, session);
+		}
+		ImGui::TextUnformatted("Click an instruction to toggle its breakpoint.");
+	}
+
+	void draw_imgui(const view_state& view, frontend_status& status, frontend_session& session)
+	{
+		const auto& debug = view.debug;
+		// Include the ROM generation in IDs so a release from the old ROM
+		// cannot activate a row or input belonging to the next ROM.
+		ImGui::PushID(int(view.generation >> 32));
+		ImGui::PushID(int(view.generation));
+		if (ImGui::BeginTable("cpu layout", 2))
+		{
+			ImGui::TableNextRow();
+			ImGui::TableSetColumnIndex(0);
+			if (view.reason) ImGui::TextWrapped("%s", view.reason);
+			else
+			{
+				const char* states[] = {"Active", "HALT", "STOP", "Speed switch"};
+				debug_imgui::text(view.paused ? amber_ : green_, "%s | %s", view.paused ? "Paused" : "Running",
+					debug.crashed ? "Illegal opcode" : states[debug.halt & 3]);
+			}
+			if (debug.available)
+			{
+				if (ImGui::BeginTable("registers", 2))
+				{
+					const auto reg = [&](const char* left, uint16_t a, const char* right, uint16_t b) {
+						ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
+						ImGui::Text("%s $%04X", left, unsigned(a));
+						ImGui::TableSetColumnIndex(1); ImGui::Text("%s $%04X", right, unsigned(b));
+					};
+					reg("PC", debug.pc, "SP", debug.sp);
+					reg("AF", debug.af, "BC", debug.bc);
+					reg("DE", debug.de, "HL", debug.hl);
+					ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
+					ImGui::Text("IF $%02X", unsigned(debug.interrupt_flags));
+					ImGui::TableSetColumnIndex(1); ImGui::Text("IE $%02X", unsigned(debug.interrupt_enable));
+					ImGui::EndTable();
+				}
+				ImGui::Text("Z:%u  N:%u  H:%u  C:%u     IME:%u", unsigned((debug.af >> 7) & 1),
+					unsigned((debug.af >> 6) & 1), unsigned((debug.af >> 5) & 1), unsigned((debug.af >> 4) & 1), unsigned(debug.ime));
+				if (debug.hit) debug_imgui::text(amber_, "Breakpoint at $%04X", unsigned(*debug.hit));
+			}
+			if (debug_imgui::button(view.manual_paused ? "Resume" : "Pause", view.ready && !status.busy))
+				submit(session, status, view.manual_paused ? frontend_action::debug_resume : frontend_action::debug_pause);
+			ImGui::SameLine();
+			if (debug_imgui::button("Step instruction", view.step && !status.busy)) submit(session, status, frontend_action::debug_step);
+			ImGui::Separator();
+			ImGui::Text("Address breakpoints (%u/64)", debug.count);
+			const bool enter = debug_imgui::hex_input("##breakpoint", address_, 104, view.ready && !status.busy);
+			uint16_t address = 0;
+			const bool can_add = view.ready && !status.busy && debug.count < debug.breakpoints.size();
+			ImGui::SameLine();
+			const bool valid = parse_address(address_, address);
+			if ((debug_imgui::button("Add", can_add && valid) || enter) && can_add && valid)
+				submit(session, status, frontend_action::breakpoint_add, address);
+			ImGui::SameLine();
+			if (debug_imgui::button("Add PC", can_add && !status.busy)) submit(session, status, frontend_action::breakpoint_add, debug.pc);
+			ImGui::SameLine();
+			if (debug_imgui::button("Clear all", view.ready && !status.busy && debug.count)) submit(session, status, frontend_action::breakpoint_clear);
+			const auto bp_start = ImGui::GetCursorScreenPos();
+			const float bp_width = ImGui::GetContentRegionAvail().x;
+			if (!debug.count) ImGui::TextDisabled("No breakpoints");
+			for (unsigned i = 0; i < page_size && page_ * page_size + i < debug.count; ++i)
+			{
+				const auto pc = debug.breakpoints[page_ * page_size + i];
+				ImGui::PushID(int(pc));
+				debug_imgui::text(debug.hit == pc ? amber_ : white_, "$%04X", unsigned(pc));
+				ImGui::SameLine();
+				if (debug_imgui::button("Remove", view.ready && !status.busy)) submit(session, status, frontend_action::breakpoint_remove, pc);
+				ImGui::PopID();
+			}
+			const float bp_scroll = debug_imgui::wheel_over(bp_start, ImVec2(bp_start.x + bp_width, ImGui::GetCursorScreenPos().y));
+			if (bp_scroll > 0 && view.ready && page_) --page_;
+			else if (bp_scroll < 0 && view.ready && page_ + 1 < pages(debug.count)) ++page_;
+			if (debug_imgui::button("Prev##breakpoints", view.ready && page_ > 0)) --page_;
+			ImGui::SameLine(); ImGui::Text("Page %u/%u", page_ + 1, pages(debug.count));
+			ImGui::SameLine(); if (debug_imgui::button("Next##breakpoints", view.ready && page_ + 1 < pages(debug.count))) ++page_;
+			ImGui::TextWrapped("Breakpoints active only with this window open; frame advance ignores them.");
+			ImGui::TableSetColumnIndex(1);
+			draw_imgui_disassembly(view, status, session);
+			ImGui::EndTable();
+		}
+		ImGui::PopID(); ImGui::PopID();
+	}
+#endif
 
 	void draw_disassembly(const view_state& view)
 	{

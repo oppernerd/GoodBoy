@@ -171,7 +171,14 @@ class frontend_settings_ui
 		}
 	}
 
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	ImGuiID preferences_viewport = 0;
+#endif
+
 public:
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	ImGuiID viewport_id() const { return active() ? preferences_viewport : 0; }
+#endif
 	bool active() const { return opened || request; }
 
 	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused, bool rtc_state_restore,
@@ -246,49 +253,36 @@ public:
 	// apply() returns an error string on failure, so an unsuccessful save
 	// leaves the draft open rather than silently discarding it.
 	template<typename Apply>
-	void draw(bool can_capture, int chrome, Apply apply, bool detached = false)
+	void draw(bool can_capture, int chrome, Apply apply)
 	{
 		if (request)
 		{
-			if (!detached) ImGui::OpenPopup("Settings");
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+			preferences_viewport = 0;
+#endif
+			ImGui::OpenPopup("Settings");
 			request = false;
 		}
 		if (!opened) return;
 		if (!can_capture) capture.reset();
 		const auto viewport = ImGui::GetMainViewport();
+		ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
+			(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
+		// Let ImGui host this modal in the main window or a borderless
+		// platform viewport, just like About. No forced native window.
+		if (!ImGui::BeginPopupModal("Settings", &opened))
+		{
+			if (!opened) capture.reset();
+			return;
+		}
 #ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
-		if (detached)
-		{
-			// This is the only independently hosted ImGui window in the
-			// experiment. Do not merge it into the emulator window or dock it.
-			ImGuiWindowClass window_class;
-			window_class.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
-			window_class.ViewportFlagsOverrideClear = ImGuiViewportFlags_NoDecoration;
-			ImGui::SetNextWindowClass(&window_class);
-			ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * .5f,
-				viewport->Pos.y + viewport->Size.y * .5f), ImGuiCond_Appearing, ImVec2(.5f, .5f));
-			ImGui::SetNextWindowSize(ImVec2(680.f, 610.f), ImGuiCond_Appearing);
-			if (!ImGui::Begin("GoodBoy - Preferences", &opened,
-				ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
-				ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar))
-			{
-				ImGui::End();
-				if (!opened) capture.reset();
-				return;
-			}
-		}
-		else
+		preferences_viewport = ImGui::GetWindowViewport()->ID;
 #endif
-		{
-			ImGui::SetNextWindowSize(ImVec2((std::min)(680.f, viewport->Size.x - 16.f),
-				(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
-			if (!ImGui::BeginPopupModal("Settings", &opened)) return;
-		}
-		const auto end = [detached]() { if (detached) ImGui::End(); else ImGui::EndPopup(); };
-		const auto close = [this, detached]() {
+		const auto end = []() { ImGui::EndPopup(); };
+		const auto close = [this]() {
 			opened = false;
 			capture.reset();
-			if (!detached) ImGui::CloseCurrentPopup();
+			ImGui::CloseCurrentPopup();
 		};
 		if (!opened) { capture.reset(); end(); return; }
 		if (!can_capture)

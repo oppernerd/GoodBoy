@@ -4,6 +4,7 @@
 #include "host_window_icon_data.h"
 #include "presentation.h"
 #include "apu.h"
+#include "gfx_gpu_viewers.h"
 #include <cstring>
 #include <initializer_list>
 #include <stdlib.h>
@@ -171,6 +172,37 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 	return ctx;
 }
 
+// Viewer creation is explicit: gfx_init() always retains its SDL_Renderer
+// contract, so other fixed-size windows cannot accidentally get a GPU canvas.
+gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
+	unsigned texture_width, unsigned texture_height)
+{
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (viewer_device)
+	{
+		auto* ctx = static_cast<gfx_context*>(calloc(1, sizeof(gfx_context)));
+		if (!ctx) return nullptr;
+		ctx->fixed_width = int(width);
+		ctx->fixed_height = int(height);
+		// Allow padding and native labels around the existing pixel plots.
+		// Keep the window fixed; ImGui scrolls the content if needed.
+		if (texture_width == VRAM_DEBUG_WIDTH && texture_height == PPU_DEBUG_HEIGHT)
+		{ ctx->fixed_width = 560; ctx->fixed_height = 960; }
+		else if (texture_width == APU_DEBUG_WIDTH && texture_height == APU_DEBUG_HEIGHT)
+		{ ctx->fixed_width = 560; ctx->fixed_height = 760; }
+		ctx->gpu_viewer = create_gpu_viewer(title, texture_width, texture_height);
+		if (!ctx->gpu_viewer)
+		{
+			free(ctx);
+			return nullptr;
+		}
+		gpu_viewers.push_back(ctx);
+		return ctx;
+	}
+#endif
+	return gfx_init(width, height, title, texture_width, texture_height, true, true);
+}
+
 // X11/Wayland window managers can ignore fixed-size hints (especially
 // horizontal/vertical maximize). Check the actual client geometry on the
 // host presentation thread, including while paused. Never busy-wait on a
@@ -178,6 +210,10 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 bool gfx_enforce_fixed_size(gfx_context* ctx)
 {
 	if (!ctx || !ctx->fixed_width || !ctx->fixed_height) return false;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	// ImGui owns this client's size and reapplies the fixed-size hints.
+	if (ctx->gpu_viewer) return false;
+#endif
 
 	const auto flags = SDL_GetWindowFlags(ctx->window);
 	if (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) return false;
@@ -251,6 +287,9 @@ bool gfx_covers_output(const gfx_context* ctx, int width, int height)
 
 void gfx_clear(gfx_context* ctx, SDL_Color color)
 {
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (ctx->gpu_viewer) return;
+#endif
 	SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
 	SDL_RenderClear(ctx->renderer);
 }
@@ -263,12 +302,26 @@ void gfx_putpixel(gfx_context* ctx, unsigned int x, unsigned int y, SDL_Color co
 
 void gfx_update(gfx_context* ctx)
 {
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (ctx->gpu_viewer) return; // presented by the common ImGui frame
+#endif
 	SDL_RenderPresent(ctx->renderer);
 }
 
 void gfx_destroy(gfx_context* ctx)
 {
 	if (!ctx) return;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (auto* viewer = ctx->gpu_viewer)
+	{
+		// SDL defers GPU texture destruction until submitted draws retire.
+		release_viewer_texture(*viewer);
+		gpu_viewers.erase(std::remove(gpu_viewers.begin(), gpu_viewers.end(), ctx), gpu_viewers.end());
+		delete viewer;
+		free(ctx);
+		return;
+	}
+#endif
 	if (ctx->texture) SDL_DestroyTexture(ctx->texture);
 	if (ctx->renderer) SDL_DestroyRenderer(ctx->renderer);
 	if (ctx->window) SDL_DestroyWindow(ctx->window);
@@ -276,6 +329,155 @@ void gfx_destroy(gfx_context* ctx)
 }
 
 
+
+SDL_Window* gfx_viewer_window(const gfx_context* ctx)
+{
+	if (!ctx) return nullptr;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (ctx->gpu_viewer) return ctx->gpu_viewer->window_id ? SDL_GetWindowFromID(ctx->gpu_viewer->window_id) : nullptr;
+#endif
+	return ctx->window;
+}
+
+SDL_WindowID gfx_window_id(const gfx_context* ctx)
+{
+	auto* window = gfx_viewer_window(ctx);
+	return window ? SDL_GetWindowID(window) : 0;
+}
+
+bool gfx_set_logical_presentation(gfx_context* ctx, int width, int height)
+{
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (ctx->gpu_viewer) return true; // Native ImGui widgets need no logical transform.
+#endif
+	return SDL_SetRenderLogicalPresentation(ctx->renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+}
+
+bool gfx_viewer_coordinates(gfx_context* ctx, float x, float y, float* logical_x, float* logical_y)
+{
+	if (!ctx) return false;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (ctx->gpu_viewer) return false; // ImGui handles GPU window input.
+#endif
+	return SDL_RenderCoordinatesFromWindow(ctx->renderer, x, y, logical_x, logical_y);
+}
+
+bool gfx_start_text_input(gfx_context* ctx)
+{
+	auto* window = gfx_viewer_window(ctx);
+	return window && SDL_StartTextInput(window);
+}
+
+void gfx_stop_text_input(gfx_context* ctx)
+{
+	if (auto* window = gfx_viewer_window(ctx)) SDL_StopTextInput(window);
+}
+
+void gfx_fill_rect(gfx_context* ctx, const SDL_FRect& rect, SDL_Color color)
+{
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (ctx->gpu_viewer) return;
+#endif
+	SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
+	SDL_RenderFillRect(ctx->renderer, &rect);
+}
+
+void gfx_text(gfx_context* ctx, float x, float y, SDL_Color color, const char* text)
+{
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (ctx->gpu_viewer) return;
+#endif
+	SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
+	SDL_RenderDebugTextFormat(ctx->renderer, x, y, "%s", text);
+}
+
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+void gfx_enable_gpu_viewers(SDL_GPUDevice* device, SDL_GPUSampler* sampler)
+{
+	viewer_device = device;
+	viewer_sampler = sampler;
+}
+
+void gfx_disable_gpu_viewers()
+{
+	// The normal shutdown closes every viewer first. Also allow cleanup
+	// of any remaining canvas before releasing the borrowed device.
+	for (auto* ctx : gpu_viewers) release_viewer_texture(*ctx->gpu_viewer);
+	viewer_device = nullptr;
+	viewer_sampler = nullptr;
+}
+
+bool gfx_is_gpu_viewer(const gfx_context* ctx) { return ctx && ctx->gpu_viewer; }
+
+bool gfx_is_gpu_viewer_window(SDL_WindowID id)
+{
+	return id && std::any_of(gpu_viewers.begin(), gpu_viewers.end(),
+		[id](const gfx_context* ctx) { return gfx_window_id(ctx) == id; });
+}
+
+bool gfx_upload_gpu_viewer(gfx_context* ctx, const uint8_t* rgba, unsigned width, unsigned height)
+{
+	return gfx_is_gpu_viewer(ctx) && upload_viewer_pixels(*ctx->gpu_viewer, rgba, width, height);
+}
+
+void gfx_set_gpu_viewer_draw(gfx_context* ctx, std::function<void()> draw)
+{
+	if (gfx_is_gpu_viewer(ctx)) ctx->gpu_viewer->draw = std::move(draw);
+}
+
+void gfx_draw_gpu_image(gfx_context* ctx, const SDL_FRect& src, float width, float height)
+{
+	if (gfx_is_gpu_viewer(ctx)) draw_viewer_image(*ctx->gpu_viewer, src, width, height);
+}
+
+int gfx_take_gpu_viewer_action(gfx_context* ctx)
+{
+	if (!gfx_is_gpu_viewer(ctx)) return -1;
+	const int action = ctx->gpu_viewer->action;
+	ctx->gpu_viewer->action = -1;
+	return action;
+}
+
+std::vector<SDL_WindowID> gfx_draw_gpu_viewers(bool controls_allowed)
+{
+	std::vector<SDL_WindowID> closed;
+	for (auto* ctx : gpu_viewers)
+	{
+		draw_gpu_viewer(ctx, controls_allowed);
+		if (ctx->gpu_viewer->close_requested)
+			if (const auto id = gfx_window_id(ctx)) closed.push_back(id);
+	}
+	return closed;
+}
+
+void gfx_sync_gpu_viewers()
+{
+	// Only after UpdatePlatformWindows: SDL windows are created by ImGui.
+	for (auto* ctx : gpu_viewers)
+	{
+		auto& viewer = *ctx->gpu_viewer;
+		const auto* viewport = ImGui::FindViewportByID(viewer.viewport_id);
+		const auto id = viewport && viewport != ImGui::GetMainViewport() ?
+			static_cast<SDL_WindowID>(reinterpret_cast<uintptr_t>(viewport->PlatformHandle)) : 0;
+		if (id == viewer.window_id) continue;
+		viewer.window_id = id;
+		if (auto* window = gfx_viewer_window(ctx))
+		{
+			// The borderless native viewport contains ImGui's chrome as
+			// well as the fixed-size canvas.
+			const int width = int(viewport->Size.x + .5f), height = int(viewport->Size.y + .5f);
+			SDL_SetWindowMinimumSize(window, width, height);
+			SDL_SetWindowMaximumSize(window, width, height);
+			SDL_SetWindowResizable(window, false);
+			// Do not add a separate vblank wait per diagnostic when the
+			// driver supports immediate presentation on that swapchain.
+			if (SDL_WindowSupportsGPUPresentMode(viewer_device, window, SDL_GPU_PRESENTMODE_IMMEDIATE))
+				SDL_SetGPUSwapchainParameters(viewer_device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+					SDL_GPU_PRESENTMODE_IMMEDIATE);
+		}
+	}
+}
+#endif
 
 // The bank buttons share the same logical coordinates as the atlas and
 // the label beneath it. Input is converted to these render coordinates.
@@ -286,7 +488,7 @@ static constexpr SDL_FRect gfx_ppu_bank_buttons[2] = {
 int gfx_ppu_debug_bank_at(gfx_context* ctx, float window_x, float window_y)
 {
 	float x, y;
-	if (!ctx || !SDL_RenderCoordinatesFromWindow(ctx->renderer, window_x, window_y, &x, &y))
+	if (!ctx || !gfx_viewer_coordinates(ctx, window_x, window_y, &x, &y))
 		return -1;
 	for (int bank = 0; bank < 2; ++bank)
 	{
@@ -304,10 +506,8 @@ static void gfx_draw_ppu_bank_buttons(gfx_context* ctx, unsigned selected)
 		const auto& rect = gfx_ppu_bank_buttons[bank];
 		const SDL_Color bg = bank == selected ? SDL_Color{51, 102, 160, 255} :
 			SDL_Color{54, 54, 60, 255};
-		SDL_SetRenderDrawColor(ctx->renderer, bg.r, bg.g, bg.b, bg.a);
-		SDL_RenderFillRect(ctx->renderer, &rect);
-		SDL_SetRenderDrawColor(ctx->renderer, 255, 255, 255, 255);
-		SDL_RenderDebugTextFormat(ctx->renderer, rect.x + 13, rect.y + 3, "%u", bank);
+		gfx_fill_rect(ctx, rect, bg);
+		gfx_text_format(ctx, rect.x + 13, rect.y + 3, {255,255,255,255}, "%u", bank);
 	}
 }
 
@@ -323,7 +523,7 @@ static constexpr SDL_FRect gfx_apu_mute_buttons[4] = {
 int gfx_apu_debug_channel_at(gfx_context* ctx, float window_x, float window_y)
 {
 	float x, y;
-	if (!ctx || !SDL_RenderCoordinatesFromWindow(ctx->renderer, window_x, window_y, &x, &y))
+	if (!ctx || !gfx_viewer_coordinates(ctx, window_x, window_y, &x, &y))
 		return -1;
 	for (int channel = 0; channel < 4; ++channel)
 	{
@@ -337,21 +537,18 @@ int gfx_apu_debug_channel_at(gfx_context* ctx, float window_x, float window_y)
 static void gfx_draw_apu_mute_buttons(gfx_context* ctx, uint8_t muted)
 {
 	constexpr const char* names[] = {"SQ1", "SQ2", "Wave", "Noise"};
-	SDL_SetRenderDrawColor(ctx->renderer, 220, 220, 220, 255);
-	SDL_RenderDebugTextFormat(ctx->renderer, 8, APU_DEBUG_HEIGHT - 38, "Monitor mix (click to toggle)");
+	gfx_text(ctx, 8, APU_DEBUG_HEIGHT - 38, {220,220,220,255}, "Monitor mix (click to toggle)");
 	for (unsigned channel = 0; channel < 4; ++channel)
 	{
 		const auto& rect = gfx_apu_mute_buttons[channel];
 		const bool is_muted = muted & (1u << channel);
 		const SDL_Color bg = is_muted ? SDL_Color{132, 52, 52, 255} :
 			SDL_Color{54, 54, 60, 255};
-		SDL_SetRenderDrawColor(ctx->renderer, bg.r, bg.g, bg.b, bg.a);
-		SDL_RenderFillRect(ctx->renderer, &rect);
-		SDL_SetRenderDrawColor(ctx->renderer, 255, 255, 255, 255);
+		gfx_fill_rect(ctx, rect, bg);
 		const char* state = is_muted ? "muted" : "audible";
 		const float text_width = 8.f * (strlen(names[channel]) + 2 + strlen(state));
-		SDL_RenderDebugTextFormat(ctx->renderer, rect.x + (rect.w - text_width) / 2, rect.y + 6,
-			"%s: %s", names[channel], state);
+		gfx_text_format(ctx, rect.x + (rect.w - text_width) / 2, rect.y + 6,
+			{255,255,255,255}, "%s: %s", names[channel], state);
 	}
 }
 
@@ -373,15 +570,59 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 	const ppu_debug_presentation_frame* ppu, unsigned bank, const char* waiting, int apu_mutes = -1)
 {
 	if (!ctx) return;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (auto* viewer = ctx->gpu_viewer)
+	{
+		viewer->diagnostic_type = apu_mutes >= 0 ? gfx_gpu_viewer::diagnostic::apu : gfx_gpu_viewer::diagnostic::ppu;
+		viewer->mutes = uint8_t(apu_mutes < 0 ? 0 : apu_mutes);
+		viewer->bank = bank;
+		viewer->bank1 = ppu && ppu->has_bank1();
+		if (!frame || !frame->width || !frame->height)
+		{
+			viewer->texture_valid = false;
+			viewer->labels.clear();
+			return;
+		}
+	}
+#endif
 	if (!frame || !frame->width || !frame->height)
 	{
 		gfx_clear(ctx, {16, 16, 16, 255});
-		SDL_SetRenderDrawColor(ctx->renderer, 255, 255, 255, 255);
-		SDL_RenderDebugTextFormat(ctx->renderer, 8, 8, "%s", waiting);
+		gfx_text(ctx, 8, 8, {255,255,255,255}, waiting);
 		if (apu_mutes >= 0) gfx_draw_apu_mute_buttons(ctx, uint8_t(apu_mutes));
 		gfx_update(ctx);
 		return;
 	}
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	if (gfx_is_gpu_viewer(ctx))
+	{
+		if (frame->width != ctx->gpu_viewer->texture_width ||
+			frame->height != ctx->gpu_viewer->texture_height ||
+			frame->pixels.size() != size_t(frame->width) * frame->height * 4) return;
+		// RGBA8888 is a packed native-endian word. Convert to byte-ordered
+		// RGBA32, not a reinterpret_cast (important for x86 and x64).
+		auto& rgba = ctx->gpu_viewer->upload_rgba;
+		rgba.resize(frame->pixels.size());
+		const unsigned pitch = frame->width * 4;
+		bool converted = SDL_ConvertPixels(frame->width, frame->height, SDL_PIXELFORMAT_RGBA8888,
+			frame->pixels.data(), pitch, SDL_PIXELFORMAT_RGBA32, rgba.data(), pitch);
+		const bool has_bank1 = ppu && ppu->has_bank1();
+		if (converted && has_bank1 && bank == 1)
+		{
+			using atlas = ppu_debug_presentation_frame;
+			converted = SDL_ConvertPixels(atlas::atlas_width, atlas::atlas_height, SDL_PIXELFORMAT_RGBA8888,
+				ppu->bank1_tiles.data(), atlas::atlas_width * 4, SDL_PIXELFORMAT_RGBA32,
+				rgba.data() + atlas::atlas_y * pitch + atlas::atlas_x * 4, pitch);
+		}
+		if (!converted) return;
+		// The original diagnostic texture is opaque. Ignore its stored
+		// alpha just as SDL_BLENDMODE_NONE did.
+		for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
+		if (!gfx_upload_gpu_viewer(ctx, rgba.data(), frame->width, frame->height)) return;
+		ctx->gpu_viewer->labels = frame->labels;
+		return;
+	}
+#endif
 	if (frame->width > (unsigned)ctx->texture->w || frame->height > (unsigned)ctx->texture->h ||
 		frame->pixels.size() != size_t(frame->width) * frame->height * 4)
 		return;

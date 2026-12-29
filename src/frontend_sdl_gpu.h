@@ -26,6 +26,9 @@ class frontend_sdl_gpu
 	SDL_GPUSampler* nearest = nullptr;
 	bool claimed = false, platform = false, renderer = false;
 	std::vector<SDL_WindowID> decorated_windows;
+	SDL_WindowID preferences_window = 0;
+	ImGuiID preferences_native_viewport = 0;
+	bool preferences_modal = false, preferences_modal_attempted = false;
 	std::string failure;
 	static constexpr Uint32 lcd_bytes = LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 4;
 
@@ -128,6 +131,7 @@ public:
 			return false;
 		}
 		failure.clear();
+		gfx_enable_gpu_viewers(device, nearest);
 		return true;
 	}
 
@@ -231,11 +235,76 @@ public:
 		decorated_windows.swap(current);
 	}
 
+	SDL_WindowID preferences_window_id() const { return preferences_window; }
+
+	// If the ImGui modal merges back into the main viewport (or closes),
+	// release the native modal relationship before its old child is gone.
+	void prepare_preferences_modal(ImGuiID id)
+	{
+		if (preferences_window && id != preferences_native_viewport) clear_preferences_modal(id == 0);
+	}
+
+	// Set modality only on this child, not SDL_WINDOW_ALWAYS_ON_TOP:
+	// other applications must remain focusable. The event router also
+	// redirects focus if the desktop declines the native modal hint.
+	void sync_preferences_modal(ImGuiID id)
+	{
+		auto* viewport = id ? ImGui::FindViewportByID(id) : nullptr;
+		const SDL_WindowID next = viewport && viewport != ImGui::GetMainViewport() ?
+			static_cast<SDL_WindowID>(reinterpret_cast<uintptr_t>(viewport->PlatformHandle)) : 0;
+		if (next != preferences_window)
+		{
+			clear_preferences_modal(false);
+			preferences_window = next;
+			preferences_native_viewport = id;
+		}
+		auto* child = next ? SDL_GetWindowFromID(next) : nullptr;
+		// ImGui may create the secondary viewport in the middle of a
+		// title-bar drag. Changing native ownership/focus at that point
+		// may break mouse capture. Defer modality until the button is up.
+		if (!child || preferences_modal_attempted || ImGui::IsAnyMouseDown()) return;
+		preferences_modal_attempted = true;
+		const bool parented = SDL_GetWindowParent(child) == window || SDL_SetWindowParent(child, window);
+		preferences_modal = parented && SDL_SetWindowModal(child, true);
+		// In case a newly created diagnostic took focus during the same
+		// platform update, only redirect focus from this application.
+		if (auto* focused = SDL_GetKeyboardFocus())
+		{
+			const auto focused_id = SDL_GetWindowID(focused);
+			if (focused == window || gfx_is_gpu_viewer_window(focused_id))
+				SDL_RaiseWindow(child);
+		}
+	}
+
+	void clear_preferences_modal(bool restore_main_focus = true)
+	{
+		auto* child = preferences_window ? SDL_GetWindowFromID(preferences_window) : nullptr;
+		const bool restore_focus = child && SDL_GetKeyboardFocus() == child;
+		if (child && preferences_modal) SDL_SetWindowModal(child, false);
+		preferences_window = 0;
+		preferences_native_viewport = 0;
+		preferences_modal = preferences_modal_attempted = false;
+		if (restore_main_focus && restore_focus && window) SDL_RaiseWindow(window);
+	}
+
+	void refocus_preferences(SDL_WindowID from) const
+	{
+		// An in-window ImGui modal lives in the primary SDL window.
+		auto* target = preferences_window ? SDL_GetWindowFromID(preferences_window) : window;
+		auto* focused = SDL_GetKeyboardFocus();
+		// Deferred events can arrive after switching to another app.
+		// Never pull focus back from another application's window.
+		if (target && focused && SDL_GetWindowID(focused) == from && focused != target)
+			SDL_RaiseWindow(target);
+	}
+
 	// Must run while the ImGui context and borrowed window still exist.
 	// Also handles partial initialization before falling back to SDL_Renderer.
 	void shutdown()
 	{
+		clear_preferences_modal();
 		if (device) SDL_WaitForGPUIdle(device);
+		if (renderer) gfx_disable_gpu_viewers();
 		if (renderer && platform) ImGui::DestroyPlatformWindows();
 		if (renderer) ImGui_ImplSDLGPU3_Shutdown();
 		if (platform) ImGui_ImplSDL3_Shutdown();

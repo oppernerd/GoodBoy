@@ -2,9 +2,11 @@
 
 #include "frontend_session.h"
 #include "gfx.h"
+#include "frontend_debug_imgui.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <vector>
 
 // Native SDL window like the other diagnostic tools. No guest reads,
 // renderer access from the worker, or additional ImGui contexts.
@@ -12,7 +14,7 @@ class frontend_printer_window
 {
 public:
 	bool visible() const { return context_ && !closing_; }
-	bool owns(SDL_WindowID id) const { return context_ && id && SDL_GetWindowID(context_->window) == id; }
+	bool owns(SDL_WindowID id) const { return context_ && id && gfx_window_id(context_) == id; }
 
 	bool set_visible(bool show)
 	{
@@ -20,10 +22,10 @@ public:
 		if (show)
 		{
 			if (context_) return false;
-			auto* ctx = gfx_init(width, height, "GoodBoy - Game Boy Printer",
-				gb_printer_page::width, view_rows, true, true);
+			auto* ctx = gfx_init_viewer(width, height, "GoodBoy - Game Boy Printer",
+				gb_printer_page::width, view_rows);
 			if (!ctx) return false;
-			if (!SDL_SetRenderLogicalPresentation(ctx->renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX))
+			if (!gfx_set_logical_presentation(ctx, width, height))
 			{
 				gfx_destroy(ctx);
 				return false;
@@ -42,6 +44,9 @@ public:
 	void present(const frontend_status& status, bool exporting)
 	{
 		if (!visible() || presenting_) return;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (gfx_is_gpu_viewer(context_)) return;
+#endif
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
 		sync(status);
@@ -59,6 +64,56 @@ public:
 		presenting_ = false;
 		finish_close();
 	}
+
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	void prepare_imgui(frontend_status& status, bool exporting, bool controls_allowed, frontend_session& session,
+		std::function<void(std::shared_ptr<const gb_printer_page>)> save)
+	{
+		if (!visible() || !gfx_is_gpu_viewer(context_)) return;
+		gfx_set_gpu_viewer_draw(context_, [this, &status, exporting, controls_allowed, &session, save = std::move(save)] {
+			sync(status);
+			const auto enabled = controls_allowed;
+			ImGui::TextUnformatted(!status.printer_connected ? "Printer disconnected" :
+				(status.printer_status & 2) ? "Printer: printing..." : "Printer connected");
+			if (debug_imgui::button("Prev", enabled && page_ > 0)) { --page_; scroll_ = 0; dirty_ = true; }
+			ImGui::SameLine();
+			if (debug_imgui::button("Next", enabled && paper_ && page_ + 1 < paper_->size())) { ++page_; scroll_ = 0; dirty_ = true; }
+			const auto page = current();
+			ImGui::SameLine();
+			if (debug_imgui::button(exporting ? "Saving..." : "Save PNG", enabled && page && !exporting)) save(page);
+			ImGui::SameLine();
+			if (debug_imgui::button("Clear", enabled && page && frontend_can_clear_printer(status)) && session.submit({frontend_action::printer_clear, {}})) status.busy = true;
+			if (!page) { ImGui::TextDisabled("No completed print yet."); return; }
+			ImGui::Text("Paper %u/%u   160 x %u", unsigned(page_ + 1), unsigned(paper_->size()), page->height());
+			if (max_scroll())
+			{
+				int scroll = int(scroll_);
+				ImGui::BeginDisabled(!enabled);
+				ImGui::SetNextItemWidth(-1);
+				if (ImGui::SliderInt("##paper scroll", &scroll, 0, int(max_scroll()), "Row %d", ImGuiSliderFlags_NoInput))
+				{ scroll_ = unsigned(scroll); dirty_ = true; }
+				ImGui::EndDisabled();
+			}
+			const unsigned rows = (std::min)(view_rows, page->height() - scroll_);
+			if (rows && dirty_) { image_ready_ = upload(*page, rows); dirty_ = !image_ready_; }
+			if (rows && image_ready_)
+			{
+				const float room = ImGui::GetContentRegionAvail().x;
+				const float w = (std::min)(320.f, room);
+				ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (room - w) * .5f);
+				gfx_draw_gpu_image(context_, {0, 0, float(gb_printer_page::width), float(rows)}, w, rows * w / 160.f);
+				if (enabled && max_scroll() && ImGui::IsItemHovered())
+				{
+					const float wheel = ImGui::GetIO().MouseWheel;
+					const auto old = scroll_;
+					if (wheel > 0) scroll_ = scroll_ >= 24 ? scroll_ - 24 : 0;
+					else if (wheel < 0) scroll_ = (std::min)(scroll_ + 24, max_scroll());
+					dirty_ |= old != scroll_;
+				}
+			}
+		});
+	}
+#endif
 
 	// Return a completed sheet only for an export click. It is safe to
 	// hold this immutable image while a later print/clear is published.
@@ -80,7 +135,7 @@ public:
 		else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT)
 		{
 			float x, y;
-			if (!SDL_RenderCoordinatesFromWindow(context_->renderer, event.button.x, event.button.y, &x, &y))
+			if (!gfx_viewer_coordinates(context_, event.button.x, event.button.y, &x, &y))
 				return {};
 			if (inside(prev_button, x, y) && page_)
 			{
@@ -109,6 +164,9 @@ private:
 	gfx_context* context_ = nullptr;
 	bool closing_ = false, presenting_ = false, dirty_ = true;
 	bool connected_ = false, exporting_ = false, available_ = false;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+	bool image_ready_ = false;
+#endif
 	uint8_t device_status_ = 0;
 	std::shared_ptr<const gb_printer_paper> paper_;
 	size_t page_ = 0;
@@ -157,17 +215,12 @@ private:
 	}
 	void fill(const SDL_FRect& r, SDL_Color c)
 	{
-		SDL_SetRenderDrawColor(context_->renderer, c.r, c.g, c.b, c.a);
-		SDL_RenderFillRect(context_->renderer, &r);
+		gfx_fill_rect(context_, r, c);
 	}
 	template<typename... Args>
 	void text(float x, float y, const char* format, Args... args)
 	{
-		SDL_SetRenderDrawColor(context_->renderer, 224, 224, 228, 255);
-		if constexpr (sizeof...(Args) == 0)
-			SDL_RenderDebugTextFormat(context_->renderer, x, y, "%s", format);
-		else
-			SDL_RenderDebugTextFormat(context_->renderer, x, y, format, args...);
+		gfx_text_format(context_, x, y, {224,224,228,255}, format, args...);
 	}
 	void button(const SDL_FRect& r, const char* label, bool enabled)
 	{
@@ -176,6 +229,19 @@ private:
 	}
 	bool upload(const gb_printer_page& page, unsigned rows)
 	{
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+		if (gfx_is_gpu_viewer(context_))
+		{
+			std::vector<uint8_t> rgba(size_t(gb_printer_page::width) * rows * 4);
+			for (size_t i = 0; i < rgba.size() / 4; ++i)
+			{
+				const uint8_t shade = page.pixels[size_t(scroll_) * gb_printer_page::width + i];
+				rgba[i*4] = rgba[i*4+1] = rgba[i*4+2] = shade;
+				rgba[i*4+3] = 255;
+			}
+			return gfx_upload_gpu_viewer(context_, rgba.data(), gb_printer_page::width, rows);
+		}
+#endif
 		void* pixels = nullptr;
 		int pitch = 0;
 		const SDL_Rect region{0, 0, int(gb_printer_page::width), int(rows)};
@@ -203,9 +269,7 @@ private:
 	}
 	void draw()
 	{
-		auto* r = context_->renderer;
-		SDL_SetRenderDrawColor(r, 18, 19, 22, 255);
-		SDL_RenderClear(r);
+		gfx_clear(context_, {18,19,22,255});
 		const auto page = current();
 		text(12, 10, "%s", !connected_ ? "Printer disconnected" :
 			(device_status_ & 2) ? "Printer: printing..." : "Printer connected");
@@ -221,11 +285,11 @@ private:
 			{
 				const SDL_FRect src{0, 0, float(gb_printer_page::width), float(rows)};
 				const SDL_FRect dst{32, 76, 320, float(rows * 2)};
-				SDL_RenderTexture(r, context_->texture, &src, &dst);
+				SDL_RenderTexture(context_->renderer, context_->texture, &src, &dst);
 			}
 			if (max_scroll()) text(12, 536, "Rows %u-%u/%u  (mouse wheel)", scroll_ + 1, scroll_ + rows, page->height());
 		}
 		else text(56, 240, "No completed print yet.");
-		SDL_RenderPresent(r);
+		gfx_update(context_);
 	}
 };
