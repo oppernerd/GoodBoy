@@ -40,6 +40,7 @@ bool core_iterate();
 // Optional offline CPU debugger. The ordinary hot loop has no breakpoint
 // checks. Step uses the same atomic CPU dispatch as normal execution.
 bool core_iterate_debug(cpu_debug_breakpoints& debugger);
+bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* watches);
 void core_cpu_debug_snapshot(cpu_debug_snapshot& out);
 bool core_cpu_debug_step(bool& retired);
 bool core_memory_debug_snapshot(memory_debug_snapshot& out);

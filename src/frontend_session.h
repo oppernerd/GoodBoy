@@ -12,7 +12,7 @@
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
-	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write };
+	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear };
 struct frontend_command
 {
 	frontend_action action;
@@ -82,6 +82,19 @@ inline bool frontend_can_cpu_debug(const frontend_status& status)
 inline bool frontend_can_cpu_step(const frontend_status& status)
 {
 	return frontend_can_cpu_debug(status) && status.paused && status.manual_paused;
+}
+
+inline bool frontend_is_memory_debug_action(frontend_action action)
+{
+	return action == frontend_action::memory_write || action == frontend_action::memory_watch_toggle ||
+		action == frontend_action::memory_watch_clear;
+}
+
+inline bool frontend_can_watch_memory(const frontend_status& status)
+{
+	return status.loaded && status.memory_debug.visible && !status.preferences_open &&
+		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
+		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
 }
 
 inline bool frontend_can_debug_memory(const frontend_status& status)
@@ -166,6 +179,7 @@ private:
 	bool memory_viewer_requested_ = false; // mutex protected
 	uint16_t memory_page_requested_ = 0, memory_bank_requested_ = memory_debug_mapped_bank; // mutex protected
 	cpu_debug_breakpoints cpu_breakpoints_; // worker only
+	memory_watchpoints memory_watches_; // worker only
 	// Protected by mutex_; guest_.fast_forward_speed is worker-owned.
 	unsigned fast_forward_requested_ = 1;
 	bool fast_forward_rtc_requested_ = true;

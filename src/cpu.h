@@ -72,6 +72,9 @@ void cpu_reset();
 // A nonzero budget is the distance (in LCD dots) to the next caller
 // observation. HALT may batch complete M-cycles strictly before it.
 void cpu_tick(uint32_t halt_dot_budget = 0);
+// Worker-only CPU access observer, active only inside an offline debug slice.
+class memory_watchpoints;
+void cpu_set_memory_watchpoints(memory_watchpoints* watches);
 bool cpu_fetch();
 bool cpu_execute();
 void cpu_wake_from_stop();

@@ -358,6 +358,32 @@ edits to battery-backed SRAM are included in normal cartridge saves.
 The viewer is suspended during link sessions, fast-forward, rewind and
 modal dialogs. Closing it does not resume emulation.
 
+#### Memory read/write breakpoints
+
+While paused, select any CPU address (including ROM or protected I/O)
+and toggle **Read BP**, **Write BP**, or both. Cyan and red underlines
+mark the read and write breakpoints in the current bank scope. In
+**Mapped** mode a breakpoint matches that CPU address in any bank;
+in physical bank mode it also requires that bank to be mapped at
+the time of access. Up to 64 address/bank entries are supported.
+
+Resume emulation to arm the breakpoints. A matching CPU read sample
+(including opcode/operand reads) or issued CPU write stops after the
+current CPU dispatch, without interrupting an instruction or bus cycle.
+Write breakpoints report the issued byte even if hardware blocks the
+write or the byte does not change. The viewer jumps to the watched
+address and reports the access, byte and dispatch PC. A debugger
+peek/edit, autonomous DMA or internal peripheral storage access does
+not trigger a breakpoint. Toggle the same control to remove it,
+or use **Clear all**.
+
+Memory breakpoints are active only with the memory viewer open during
+normal-speed offline execution. Closing it disarms but retains the
+list; reset retains it, and closing or replacing the ROM clears it.
+Frame advance and single stepping ignore memory breakpoints, as do
+fast-forward, rewind and link sessions. A partial-frame stop clears
+rewind history; no breakpoint data is stored in save states.
+
 ### PPU and APU diagnostics
 
 Open **View → PPU diagnostics** and/or **View → APU diagnostics** to

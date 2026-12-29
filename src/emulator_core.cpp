@@ -1258,8 +1258,8 @@ void core_set_paused(bool paused)
 // One frame or one bounded serial-reply service slice. The worker is
 // independent of SDL's iteration cadence. Keep the existing precise
 // instruction boundary and mandatory BGB waits.
-template<bool Debug>
-static bool core_iterate_impl(cpu_debug_breakpoints* debugger)
+template<bool Debug, bool Watch>
+static bool core_iterate_impl(cpu_debug_breakpoints* debugger, memory_watchpoints* watches)
 {
 	if (core_rewinding) return false;
 	const bool was_completed = core_frame_completed;
@@ -1299,21 +1299,50 @@ static bool core_iterate_impl(cpu_debug_breakpoints* debugger)
 			}
 			dispatched = true;
 		}
+		if constexpr (Watch) watches->dispatch_pc = cpu_registers.pc;
 		cpu_tick(uint32_t(host_frame_pacer::clocks_per_frame - frame_clock_counter));
+		if constexpr (Watch)
+		{
+			// A watchpoint never interrupts a bus cycle or instruction.
+			// The first matching sample/issued write survives until here.
+			if (watches->hit)
+			{
+				if (!core_frame_completed && frame_clock_counter != 0)
+					core_rewind_clear();
+				return !core_quitting();
+			}
+		}
 	}
 	return !core_quitting();
 }
 
-bool core_iterate() { return core_iterate_impl<false>(nullptr); }
+bool core_iterate() { return core_iterate_impl<false, false>(nullptr, nullptr); }
 
 static bool core_rewind_offline();
 
+bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* watches)
+{
+	if (debugger) debugger->hit.reset();
+	if (watches) watches->reset_stop();
+	if (!core_rewind_offline() || core_fast_forward_speed != 1) return core_iterate();
+	const bool execute = debugger && debugger->armed();
+	const bool memory = watches && watches->armed();
+	if (!memory)
+		return execute ? core_iterate_impl<true, false>(debugger, nullptr) : core_iterate();
+	// The observer is installed only for this worker-owned normal-speed
+	// offline slice, and removed on every exit (including a hit or quit).
+	struct watch_scope
+	{
+		explicit watch_scope(memory_watchpoints* table) { cpu_set_memory_watchpoints(table); }
+		~watch_scope() { cpu_set_memory_watchpoints(nullptr); }
+	} scope(watches);
+	return execute ? core_iterate_impl<true, true>(debugger, watches) :
+		core_iterate_impl<false, true>(nullptr, watches);
+}
+
 bool core_iterate_debug(cpu_debug_breakpoints& debugger)
 {
-	debugger.hit.reset();
-	if (!debugger.armed() || !core_rewind_offline() || core_fast_forward_speed != 1)
-		return core_iterate();
-	return core_iterate_impl<true>(&debugger);
+	return core_iterate_debug(&debugger, nullptr);
 }
 
 void core_cpu_debug_snapshot(cpu_debug_snapshot& out)

@@ -1908,7 +1908,41 @@ visible diagnostics without executing raster dots. Unchanged/rejected
 edits do not invalidate anything; actual edits clear the rewind ring.
 The existing state format and battery-backed SRAM save path handle the
 modified bytes without new serialized fields. The viewer performs no
-memory inspection or per-instruction work when closed.
+memory inspection when closed.
+
+#### Memory access breakpoints
+
+The worker owns `memory_watchpoints` in
+[`memory_debugger.h`](src/memory_debugger.h). Each host-only entry
+contains a CPU address, optional physical bank qualifier and independent
+read/write flags. The UI submits revisions of paused memory pages;
+arming/removing a watch does not read or write guest memory. Address
+bitmaps reject nonmatching accesses before a bank-qualified lookup.
+Bank qualification uses the existing decoded mapper output, including
+the pre-write mapping for MBC control writes.
+
+The observer in `cpu.cpp` is installed only for an armed, offline,
+normal-speed execution slice. It observes resolved CPU read bytes
+(including opcode, operand and retained HDMA prefetch samples) and
+issued CPU write cycles. The phased bus implementation and retained
+fetch pipeline are unchanged; multiple electrical observations within
+a read/write cycle do not create multiple watch events. Autonomous DMA,
+peripheral-internal accesses, debugger peeks/edits and trace dumps are
+not CPU access events. Already retained data is not re-sampled to
+produce a watchpoint. An unarmed CPU access only tests a null observer;
+the ordinary scheduler specialization has no watchpoint stop check.
+
+The first matching event in a dispatch is recorded with its access
+type, address, byte, mapped bank and dispatch-start PC. The worker
+checks it only after `cpu_tick()` returns, uses the existing manual
+pause reason, and publishes the watched page. Resume executes the
+next dispatch normally: unlike a pre-execution breakpoint, no skip
+exemption is required. Partial-frame stops clear rewind history.
+A watchpoint never introduces clocks, modifies a guest latch or
+disables a peripheral quiet certificate. The observer is removed
+on every slice exit and is not installed during link, fast-forward,
+rewind, frame advance or single stepping. Watch metadata is not
+serialized or restored with guest state.
 
 ### RTC pause and fast-forward policies
 

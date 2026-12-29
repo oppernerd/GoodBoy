@@ -11,7 +11,7 @@
 class frontend_memory_debug_window
 {
 public:
-	static constexpr int width = 576, height = 398;
+	static constexpr int width = 576, height = 440;
 	static constexpr int window_width = width * 3 / 2, window_height = height * 3 / 2;
 
 	bool visible() const { return context_ && !closing_; }
@@ -32,6 +32,7 @@ public:
 			}
 			context_ = context;
 			selected_ = 0;
+			last_watch_hit_ = 0;
 			navigation_pending_ = false;
 			last_view_ = {};
 			dirty_ = true;
@@ -106,6 +107,10 @@ public:
 			else if (inside(mapped_button, x, y) && view.debug.bank != memory_debug_mapped_bank)
 				navigate(selected_, session, memory_debug_mapped_bank);
 			else if (inside(apply_button, x, y)) apply(view, status, session);
+			else if (inside(read_watch_button, x, y)) watch(view, status, session, memory_watch_read);
+			else if (inside(write_watch_button, x, y)) watch(view, status, session, memory_watch_write);
+			else if (inside(clear_watch_button, x, y) && view.debug.watchpoint_count)
+				watch(view, status, session, 0);
 			else if (y >= grid_y && y < grid_y + 16 * row_height)
 			{
 				int col = -1;
@@ -196,7 +201,9 @@ private:
 			view.reason = "Memory viewer suspended: fast-forward/rewind";
 		else if (status.preferences_open || !controls_allowed) view.reason = "Memory viewer suspended: dialog open";
 		else if (status.busy) view.reason = "Waiting for emulation worker...";
-		else if (!status.paused || !status.manual_paused) view.reason = "Pause emulation to inspect or edit memory.";
+		else if (!status.paused || !status.manual_paused)
+			view.reason = view.debug.watchpoint_count && frontend_can_watch_memory(status) ?
+				"Running | memory breakpoints armed" : "Pause emulation to inspect or edit memory.";
 		else if (!view.debug.available) view.reason = "Waiting for memory snapshot...";
 		return view;
 	}
@@ -218,6 +225,7 @@ private:
 		if (view.generation != last_view_.generation)
 		{
 			navigation_pending_ = false;
+			last_watch_hit_ = 0;
 			selected_ = view.debug.base;
 		}
 		if (!view.ready) stop_editing();
@@ -228,6 +236,18 @@ private:
 			if (navigation_pending_ && (selected_ & 0xFF00) == view.debug.base && pending_bank_ == view.debug.bank)
 				navigation_pending_ = false;
 			if (!navigation_pending_ && (selected_ & 0xFF00) != view.debug.base) selected_ = view.debug.base;
+			if (view.debug.watch_hit && view.debug.watch_hit->serial != last_watch_hit_)
+			{
+				const auto& hit = *view.debug.watch_hit;
+				last_watch_hit_ = hit.serial;
+				// The worker jumps to the watched page and scope on a hit.
+				// Select the precise byte once; later browsing stays manual.
+				if ((hit.address & 0xFF00) == view.debug.base && hit.bank == view.debug.bank)
+				{
+					selected_ = hit.address;
+					navigation_pending_ = false;
+				}
+			}
 			if (!navigation_pending_) reset_fields(view);
 		}
 	}
@@ -350,6 +370,32 @@ private:
 		}
 	}
 
+	static uint8_t watch_flags(const view_state& view, uint16_t address)
+	{
+		for (unsigned i = 0; i < view.debug.watchpoint_count; ++i)
+		{
+			const auto& watchpoint = view.debug.watchpoints[i];
+			if (watchpoint.address == address && watchpoint.bank == view.debug.bank)
+				return watchpoint.access;
+		}
+		return 0;
+	}
+
+	bool watch_room(const view_state& view) const
+	{
+		return watch_flags(view, selected_) || view.debug.watchpoint_count < memory_watchpoint_limit;
+	}
+
+	void watch(const view_state& view, frontend_status& status, frontend_session& session, uint8_t access)
+	{
+		if (!ready(view) || (selected_ & 0xFF00) != view.debug.base || (access && !watch_room(view))) return;
+		frontend_command command{access ? frontend_action::memory_watch_toggle : frontend_action::memory_watch_clear};
+		command.address = selected_;
+		command.memory_value = access;
+		command.memory_revision = view.debug.revision;
+		if (session.submit(std::move(command))) status.busy = true;
+	}
+
 	void start_editing(field next)
 	{
 		if (editing_ == field::none && !SDL_StartTextInput(context_->window)) return;
@@ -404,6 +450,8 @@ private:
 	static constexpr SDL_FRect bank_box{76, 56, 64, 22}, bank_select_button{148, 56, 64, 22},
 		bank_prev_button{220, 56, 30, 22}, bank_next_button{258, 56, 30, 22}, mapped_button{296, 56, 72, 22};
 	static constexpr SDL_FRect value_box{210, 352, 58, 22}, apply_button{276, 352, 64, 22};
+	static constexpr SDL_FRect read_watch_button{76, 380, 88, 22}, write_watch_button{172, 380, 96, 22},
+		clear_watch_button{276, 380, 88, 22};
 	static bool inside(const SDL_FRect& r, float x, float y)
 	{
 		return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
@@ -423,9 +471,9 @@ private:
 		else
 			SDL_RenderDebugTextFormat(context_->renderer, x, y, format, args...);
 	}
-	void button(const SDL_FRect& rect, const char* label, bool enabled)
+	void button(const SDL_FRect& rect, const char* label, bool enabled, bool selected = false)
 	{
-		fill(rect, enabled ? SDL_Color{51, 102, 160, 255} : SDL_Color{44, 44, 48, 255});
+		fill(rect, enabled ? selected ? SDL_Color{114, 81, 35, 255} : SDL_Color{51, 102, 160, 255} : SDL_Color{44, 44, 48, 255});
 		text(rect.x + (rect.w - 8.f * std::strlen(label)) / 2, rect.y + 7, enabled ? white_ : muted_, label);
 	}
 	void draw_field(SDL_FRect rect, field type, const std::string& input, bool enabled)
@@ -493,6 +541,9 @@ private:
 						fill({x, y, hex_stride, row_height}, {51, 102, 160, 255});
 						fill({ascii_x + col * 8, y, 8, row_height}, {51, 102, 160, 255});
 					}
+					const uint8_t flags = watch_flags(view, uint16_t(view.debug.base + i));
+					if (flags & memory_watch_read) fill({x + 2, y + row_height - 2, 8, 2}, cyan_);
+					if (flags & memory_watch_write) fill({x + 10, y + row_height - 2, 8, 2}, red_);
 					const bool pc = view.debug.pc == view.debug.base + i &&
 						(view.debug.bank == memory_debug_mapped_bank || view.debug.bank == view.debug.banks.mapped);
 					const auto color = pc ? green_ : permission == memory_debug_snapshot::writable ? white_ : muted_;
@@ -515,7 +566,30 @@ private:
 		draw_field(value_box, field::value, enabled ? value_ : std::string{}, edit);
 		button(apply_button, "Apply", edit && parse(value_, 2, hex));
 		text(350, 359, muted_, "RAM edits clear rewind");
-		text(12, 383, muted_, "White: RAM   Gray: read-only / unknown   Green: PC");
+		text(12, 387, muted_, "Watch");
+		const auto flags = enabled ? watch_flags(view, selected_) : 0;
+		const bool watch_enabled = enabled && watch_room(view);
+		button(read_watch_button, "Read BP", watch_enabled, (flags & memory_watch_read) != 0);
+		button(write_watch_button, "Write BP", watch_enabled, (flags & memory_watch_write) != 0);
+		button(clear_watch_button, "Clear all", enabled && view.debug.watchpoint_count);
+		if (enabled && view.debug.bank != memory_debug_mapped_bank)
+			text(376, 387, muted_, "%u/64 Bank $%03X", view.debug.watchpoint_count, unsigned(view.debug.bank));
+		else text(376, 387, muted_, "%u/64 All banks", view.debug.watchpoint_count);
+		if (enabled && view.debug.watch_hit)
+		{
+			const auto& hit = *view.debug.watch_hit;
+			const char* access = hit.access == memory_watch_read ? "Read" : "Write";
+			if (hit.mapped_bank == memory_debug_mapped_bank)
+				text(12, 409, amber_, "%s $%04X = $%02X | dispatch PC $%04X", access,
+					unsigned(hit.address), unsigned(hit.value), unsigned(hit.dispatch_pc));
+			else
+				text(12, 409, amber_, "%s $%04X = $%02X | bank $%03X | dispatch PC $%04X", access,
+					unsigned(hit.address), unsigned(hit.value), unsigned(hit.mapped_bank), unsigned(hit.dispatch_pc));
+		}
+		else text(12, 409, muted_, "Select an address and toggle Read BP / Write BP while paused.");
+		text(12, 423, muted_, "White: RAM  Gray: protected  Green: PC");
+		text(324, 423, cyan_, "Cyan: R");
+		text(412, 423, red_, "Red: W");
 		gfx_update(context_);
 	}
 
@@ -525,7 +599,9 @@ private:
 	bool select_all_ = false;
 	size_t caret_ = 0;
 	uint16_t selected_ = 0, pending_bank_ = memory_debug_mapped_bank;
+	uint64_t last_watch_hit_ = 0;
 	std::string address_, value_, bank_;
 	view_state last_view_{};
-	static constexpr SDL_Color white_{230, 230, 230, 255}, muted_{152, 152, 160, 255}, green_{140, 230, 160, 255};
+	static constexpr SDL_Color white_{230, 230, 230, 255}, muted_{152, 152, 160, 255}, green_{140, 230, 160, 255},
+		cyan_{112, 220, 245, 255}, red_{255, 112, 112, 255}, amber_{255, 195, 106, 255};
 };

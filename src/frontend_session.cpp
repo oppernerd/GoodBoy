@@ -41,13 +41,16 @@ bool frontend_session::submit(frontend_command command)
 		 rewind_requested_ || fast_forward_requested_ > 1 ||
 		 (command.action == frontend_action::debug_step && !frontend_can_cpu_step(snapshot_))))
 		return false;
-	if (command.action == frontend_action::memory_write &&
+	if (frontend_is_memory_debug_action(command.action) &&
 		(!memory_viewer_requested_ || !frontend_can_debug_memory(snapshot_) || !manual_requested_ ||
 		 preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
 		 command.memory_revision != snapshot_.memory_debug.revision ||
 		 (command.address & 0xFF00) != memory_page_requested_ ||
 		 snapshot_.memory_debug.base != memory_page_requested_ || snapshot_.memory_debug.bank != memory_bank_requested_ ||
-		 snapshot_.memory_debug.permissions[command.address & 0xFF] != memory_debug_snapshot::writable))
+		 (command.action == frontend_action::memory_write &&
+		  snapshot_.memory_debug.permissions[command.address & 0xFF] != memory_debug_snapshot::writable) ||
+		 (command.action == frontend_action::memory_watch_toggle &&
+		  command.memory_value != memory_watch_read && command.memory_value != memory_watch_write)))
 		return false;
 	if (frontend_is_link_start(command.action) &&
 		(fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
@@ -322,14 +325,14 @@ void frontend_session::service_pause_at_edge()
 			if (guest_.paused && pending_ &&
 				(pending_->action == frontend_action::load || pending_->action == frontend_action::reset ||
 					pending_->action == frontend_action::frame_advance || frontend_is_state_action(pending_->action) ||
-					frontend_is_cpu_debug_action(pending_->action) || pending_->action == frontend_action::memory_write))
+					frontend_is_cpu_debug_action(pending_->action) || frontend_is_memory_debug_action(pending_->action)))
 			{
 				const bool step = pending_->action == frontend_action::frame_advance;
 				const bool state = frontend_is_state_action(pending_->action);
 				const bool debug = frontend_is_cpu_debug_action(pending_->action);
-				const bool memory_edit = pending_->action == frontend_action::memory_write;
+				const bool memory_edit = frontend_is_memory_debug_action(pending_->action);
 				pending_.reset();
-				guest_.error = memory_edit ? "Disconnect the link before editing memory." :
+				guest_.error = memory_edit ? "Disconnect the link before using memory debugger controls." :
 					debug ? "Disconnect the link before using CPU execution controls." :
 					state ? "Disconnect the link before using save states." :
 					step ? "Disconnect the link before advancing a frame." :
@@ -388,6 +391,7 @@ void frontend_session::publish(bool instruction_boundary)
 	if (guest_.cpu_debug.available) core_cpu_debug_snapshot(guest_.cpu_debug);
 	cpu_breakpoints_.publish(guest_.cpu_debug);
 	auto& memory_view = guest_.memory_debug;
+	if (memory_view.visible != memory_viewer_requested_) memory_watches_.reset_stop();
 	memory_view.visible = memory_viewer_requested_;
 	memory_view.base = memory_page_requested_;
 	memory_view.bank = memory_bank_requested_;
@@ -398,6 +402,7 @@ void frontend_session::publish(bool instruction_boundary)
 		frontend_link_offline(guest_) && core_memory_debug_snapshot(memory_view);
 	// A new publication invalidates any queued edit of an older page.
 	if (memory_view.available) ++memory_view.revision;
+	memory_watches_.publish(memory_view);
 	snapshot_ = guest_;
 }
 
@@ -405,6 +410,7 @@ void frontend_session::close(bool command_line)
 {
 	if (!guest_.loaded) return;
 	cpu_breakpoints_.clear();
+	memory_watches_.clear();
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		cpu_disassembly_requested_.reset();
@@ -511,11 +517,14 @@ void frontend_session::execute(frontend_command command)
 			// A reset retains address breakpoints for this cartridge,
 			// but never the old one-shot resume exemption.
 			auto saved_breakpoints = cpu_breakpoints_;
+			auto saved_watches = memory_watches_;
 			launch(std::move(cartridge));
 			if (command.action == frontend_action::reset && guest_.loaded)
 			{
 				cpu_breakpoints_ = std::move(saved_breakpoints);
 				cpu_breakpoints_.reset_stop();
+				memory_watches_ = std::move(saved_watches);
+				memory_watches_.reset_stop();
 				guest_.notice = "Reset";
 				++guest_.notice_serial;
 			}
@@ -530,6 +539,7 @@ void frontend_session::execute(frontend_command command)
 		break; // independent pause requests are handled by sync_pause()
 	case frontend_action::frame_advance:
 		cpu_breakpoints_.reset_stop();
+		memory_watches_.reset_stop();
 		// Recheck on the worker, including every live transport state.
 		// Keep manual pause asserted; never advertise a link resume.
 		guest_.link = link_bgb_get_info();
@@ -561,7 +571,7 @@ void frontend_session::execute(frontend_command command)
 			const bool load = command.action == frontend_action::load_state;
 			if (core_save_state(unsigned(command.value[0] - '0'), load, command.restore_rtc, guest_.error))
 			{
-				if (load) cpu_breakpoints_.reset_stop();
+				if (load) { cpu_breakpoints_.reset_stop(); memory_watches_.reset_stop(); }
 				guest_.notice = std::string(load ? "Loaded state " : "Saved state ") + command.value;
 				++guest_.notice_serial;
 			}
@@ -569,6 +579,8 @@ void frontend_session::execute(frontend_command command)
 		break;
 	}
 	case frontend_action::memory_write:
+	case frontend_action::memory_watch_toggle:
+	case frontend_action::memory_watch_clear:
 	{
 		guest_.link = link_bgb_get_info();
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -576,11 +588,21 @@ void frontend_session::execute(frontend_command command)
 		if (!memory_viewer_requested_ || !frontend_can_debug_memory(guest_) ||
 			!manual_requested_ || preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
 			command.memory_revision != view.revision || view.base != memory_page_requested_ ||
-			view.bank != memory_bank_requested_ ||
-			(command.address & 0xFF00) != view.base ||
-			view.permissions[command.address & 0xFF] != memory_debug_snapshot::writable ||
-			core_memory_debug_write(command.address, command.memory_value, view.bank) == memory_debug_write_result::rejected)
-			guest_.error = "Memory edits require a current paused RAM snapshot and no active link.";
+			view.bank != memory_bank_requested_ || (command.address & 0xFF00) != view.base)
+		{
+			guest_.error = "Memory controls require a current paused snapshot and no active link.";
+			break;
+		}
+		if (command.action == frontend_action::memory_write)
+		{
+			if (view.permissions[command.address & 0xFF] != memory_debug_snapshot::writable ||
+				core_memory_debug_write(command.address, command.memory_value, view.bank) == memory_debug_write_result::rejected)
+				guest_.error = "Memory edits require a writable RAM byte.";
+		}
+		else if (command.action == frontend_action::memory_watch_clear)
+			memory_watches_.clear();
+		else if (!memory_watches_.toggle(command.address, view.bank, command.memory_value))
+			guest_.error = "At most 64 memory watchpoints are supported.";
 		break;
 	}
 	case frontend_action::debug_pause:
@@ -619,6 +641,7 @@ void frontend_session::execute(frontend_command command)
 				break;
 			}
 			cpu_breakpoints_.reset_stop();
+			memory_watches_.reset_stop();
 			record_rewind(); // only if the step completed a whole frame
 			guest_.notice = retired ? "Instruction stepped" : "CPU slice stepped (no retired instruction)";
 			++guest_.notice_serial;
@@ -640,6 +663,7 @@ void frontend_session::execute(frontend_command command)
 		// Even a failed connection attempt must not bridge link epochs.
 		core_rewind_clear();
 		cpu_breakpoints_.reset_stop();
+		memory_watches_.reset_stop();
 		options::endpoint endpoint;
 		if (!options::parse_endpoint(command.value.c_str(), endpoint))
 			guest_.error = "Enter a numeric IPv4 address and port (e.g. 127.0.0.1:8765).";
@@ -720,10 +744,14 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		if (!was_rewinding && guest_.rewinding)
 		{
 			cpu_breakpoints_.reset_stop();
+			memory_watches_.reset_stop();
 			rewind_deadline = host_frame_pacer::clock::now();
 		}
 		if (guest_.fast_forward_speed > 1 || !frontend_link_offline(guest_))
+		{
 			cpu_breakpoints_.reset_stop();
+			memory_watches_.reset_stop();
+		}
 		publish();
 		if (!core_quitting())
 		{
@@ -753,8 +781,11 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		{
 			const bool offline = frontend_link_offline(guest_);
 			const bool debugging = frontend_can_cpu_debug(guest_) && cpu_breakpoints_.armed();
-			if (!(debugging ? core_iterate_debug(cpu_breakpoints_) : core_iterate())) break;
+			const bool watching = frontend_can_watch_memory(guest_) && memory_watches_.armed();
+			if (!(debugging || watching ? core_iterate_debug(debugging ? &cpu_breakpoints_ : nullptr,
+				watching ? &memory_watches_ : nullptr) : core_iterate())) break;
 			const bool hit = debugging && cpu_breakpoints_.hit.has_value();
+			const bool memory_hit = watching && memory_watches_.hit.has_value();
 			if (hit)
 			{
 				std::lock_guard<std::mutex> lock(mutex_);
@@ -768,9 +799,26 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 				}
 				else cpu_breakpoints_.reset_stop();
 			}
+			if (memory_hit)
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				if (memory_viewer_requested_)
+				{
+					manual_requested_ = true;
+					const auto& access = *memory_watches_.hit;
+					memory_page_requested_ = access.address & 0xFF00;
+					memory_bank_requested_ = access.bank;
+					char message[64];
+					std::snprintf(message, sizeof(message), "Memory %s breakpoint at $%04X",
+						access.access == memory_watch_read ? "read" : "write", unsigned(access.address));
+					guest_.notice = message;
+					++guest_.notice_serial;
+				}
+				else memory_watches_.reset_stop();
+			}
 			// A slice that started linked can end disconnected. Never
 			// record its state in the new offline history.
-			if (offline && !hit) record_rewind();
+			if (offline && !hit && !memory_hit) record_rewind();
 			sync_pause();
 			publish();
 		}

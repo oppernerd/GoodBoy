@@ -51,6 +51,37 @@ static uint8_t cpu_dma_prefetched = 0;
 static uint8_t cpu_stop_operand = 0;
 static bool cpu_stop_irq_pending = false;
 
+// Only actual CPU samples/issued writes are observed, not DMA reads,
+// intermediate bus-driver observations, debugger peeks or trace dumps.
+static memory_watchpoints* cpu_memory_watches = nullptr;
+
+void cpu_set_memory_watchpoints(memory_watchpoints* watches)
+{
+	cpu_memory_watches = watches;
+}
+
+static inline void cpu_watch_access(uint16_t addr, uint8_t value, uint8_t access)
+{
+	if (cpu_memory_watches && cpu_memory_watches->candidate(addr, access)) [[unlikely]]
+		cpu_memory_watches->observe(addr, memory_bus_debug_banks(addr).mapped, access, value);
+}
+
+static inline uint8_t cpu_watch_read_result(uint16_t addr, uint8_t value)
+{
+	cpu_watch_access(addr, value, memory_watch_read);
+	return value;
+}
+
+static inline uint8_t cpu_watch_opcode_read(uint16_t addr)
+{
+	return cpu_watch_read_result(addr, memory_bus_read(addr));
+}
+
+static inline uint8_t cpu_watch_prefetch_read(uint16_t addr)
+{
+	return cpu_watch_read_result(addr, cgb_vram_dma_prefetch_read(addr));
+}
+
 static uint8_t cpu_take_fetch_tail()
 {
 	const uint8_t clocks = cpu_pending_fetch_clocks.level();
@@ -101,7 +132,7 @@ static void cpu_wait_vram_dma_at_boundary()
 	if (!cgb_vram_dma_request || cpu_halt_count != 0 || cgb_clock.cpu_held()) return;
 	if (!cpu_dma_prefetch_pending && !cpu_crashed)
 	{
-		cpu_dma_prefetched = cgb_vram_dma_prefetch_read(cpu_registers.pc);
+		cpu_dma_prefetched = cpu_watch_prefetch_read(cpu_registers.pc);
 		cpu_dma_prefetch_pending = true;
 		cpu_dma_prefetch_credit = false;
 		cpu_dma_prefetch_advance_pc = !cpu_halt_bug;
@@ -179,7 +210,7 @@ static inline uint8_t cpu_execute_read_mcycle(
 	}
 
 	if (!mcycles)
-		return cpu_sample_read<kind>(addr);
+		return cpu_watch_read_result(addr, cpu_sample_read<kind>(addr));
 
 	const auto plan = memory_bus_plan_cpu_read(
 		addr, kind, cpu_early_ppu_write_phase);
@@ -214,6 +245,7 @@ static inline uint8_t cpu_execute_read_mcycle(
 			value = cpu_sample_read<kind>(addr);
 		});
 
+	cpu_watch_access(addr, value, memory_watch_read);
 	cpu_complete_read_window(cpu_mcycle_window{ plan.sample.clock }, plan.retain_tail);
 
 	return value;
@@ -301,6 +333,7 @@ void cpu_write_mcycle_with_events(uint16_t addr, uint8_t value,
 	const cpu_cycle_event* events, uint8_t count, void* context)
 {
 	cpu_prepare_write_mcycle(addr);
+	cpu_watch_access(addr, value, memory_watch_write);
 	cpu_bus_write_plan plan;
 	if (!memory_bus_plan_io_write(addr, value, plan))
 		plan = cpu_bus_write_plan::commit({ cpu_machine_cycle_clocks }, value);
@@ -312,6 +345,7 @@ void cpu_write_mcycle_with_events(uint16_t addr, uint8_t value,
 void cpu_write_mcycle(const uint16_t addr, const uint8_t value)
 {
 	cpu_prepare_write_mcycle(addr);
+	cpu_watch_access(addr, value, memory_watch_write);
 
 	if (memory_bus_cpu_write_may_be_phased(addr))
 		cpu_write_phased_mcycle(addr, value);
@@ -589,7 +623,7 @@ void cpu_tick(uint32_t halt_dot_budget)
 				{
 					// The fetch cycle already occurred; execute the
 					// sampled opcode without a PC increment.
-					cpu_current_op_code = memory_bus_read(cpu_registers.pc);
+					cpu_current_op_code = cpu_watch_opcode_read(cpu_registers.pc);
 					if (cpu_decode_fetched_opcode(cpu_mcycle_window{ cpu_machine_cycle_clocks }))
 						cpu_finish_instruction();
 					cpu_service_instruction_interrupt();
@@ -636,7 +670,7 @@ void cpu_tick(uint32_t halt_dot_budget)
 						cpu_dma_prefetch_pending = true;
 						cpu_dma_prefetch_credit = false;
 						cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
-							? cgb_vram_dma_prefetch_read(operand_addr) : cpu_stop_operand;
+							? cpu_watch_prefetch_read(operand_addr) : cpu_stop_operand;
 						cpu_dma_prefetch_advance_pc = false;
 					}
 					if (cpu_stop_irq_pending)
@@ -706,7 +740,7 @@ static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
 			cpu_finish_opcode_read_window(cpu_registers.pc, strobe, window);
 
 		const uint8_t cpu_current_op_code_cb =
-			memory_bus_read(cpu_registers.pc++);
+			cpu_watch_opcode_read(cpu_registers.pc++);
 		const gb_cpu_pre_cb_instruction& cb_instruction =
 			cb_instructions[cpu_current_op_code_cb];
 		cpu_current_instruction_execute =
@@ -792,7 +826,7 @@ bool cpu_fetch()
 	if (halt_bug_fetch && cgb_clock.native_mode)
 		cpu_dma_retiring_prefetch = true;
 	if (!late_sample)
-		cpu_current_op_code = memory_bus_read(fetch_pc);
+		cpu_current_op_code = cpu_watch_opcode_read(fetch_pc);
 
 	if (cpu_halt_bug)
 	{
@@ -821,7 +855,7 @@ bool cpu_fetch()
 	if (late_sample)
 	{
 		cpu_finish_opcode_read_window(fetch_pc, strobe, window);
-		cpu_current_op_code = memory_bus_read(fetch_pc);
+		cpu_current_op_code = cpu_watch_opcode_read(fetch_pc);
 	}
 
 	return cpu_decode_fetched_opcode(window);
@@ -988,7 +1022,7 @@ void cpu_stop()
 		cgb_vram_dma_capture_request();
 		// A coincident normal-speed raster request belongs to the
 		// STOP handoff, not to an ordinary running-CPU grant.
-		operand = memory_bus_read(cpu_registers.pc);
+		operand = cpu_watch_opcode_read(cpu_registers.pc);
 		cpu_stop_irq_pending = cpu_pending_interrupt_pins() != 0;
 		if (!cpu_stop_irq_pending)
 			++cpu_registers.pc;
@@ -1017,7 +1051,7 @@ void cpu_stop()
 			cpu_dma_prefetch_credit = true;
 			const uint16_t operand_addr = cpu_registers.pc - (cpu_stop_irq_pending ? 0 : 1);
 			cpu_dma_prefetched = operand_addr >= 0x8000 && operand_addr < 0xA000
-				? cgb_vram_dma_prefetch_read(operand_addr) : operand;
+				? cpu_watch_prefetch_read(operand_addr) : operand;
 			cpu_dma_prefetch_advance_pc = false;
 		}
 		cpu_halt_count = 3;
@@ -1643,7 +1677,7 @@ void cpu_halt()
 			cgb_vram_dma_cpu_sleep();
 			if (cgb_vram_dma_request)
 			{
-				cpu_dma_prefetched = cgb_vram_dma_prefetch_read(cpu_registers.pc);
+				cpu_dma_prefetched = cpu_watch_prefetch_read(cpu_registers.pc);
 				cpu_dma_prefetch_advance_pc = false;
 				cpu_dma_prefetch_pending = true;
 				cpu_dma_prefetch_credit = true;
