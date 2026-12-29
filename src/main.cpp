@@ -25,6 +25,7 @@
 #include "frontend_chrome.h"
 #include "frontend_settings_ui.h"
 #include "frontend_about_ui.h"
+#include "frontend_cpu_debug_window.h"
 #ifdef GOODBOY_LINUX_APP_ID
 #include "goodboy_version.h"
 #endif
@@ -64,6 +65,7 @@ namespace
 	frontend_preferences::input_settings configured_input;
 	frontend_settings_ui settings_ui;
 	frontend_about_ui about_ui;
+	frontend_cpu_debug_window cpu_debugger;
 	std::vector<std::string> recent_roms;
 	std::string config_path;
 	bool settings_ready = false;
@@ -776,6 +778,11 @@ namespace
 				toggle_fullscreen();
 			if (ImGui::MenuItem("Auto-hide menu and status bars", nullptr, auto_hide_bars))
 				auto_hide_bars = !auto_hide_bars;
+			if (ImGui::MenuItem("CPU debugger", nullptr, cpu_debugger.visible()))
+			{
+				if (!cpu_debugger.set_visible(!cpu_debugger.visible(), session) && host_console::stderr_available())
+					ui_error = "Could not open CPU debugger.";
+			}
 			if (ImGui::MenuItem("PPU diagnostics", nullptr, core_ppu_debug_visible()))
 			{
 				if (!core_set_ppu_debug_visible(!core_ppu_debug_visible()))
@@ -854,6 +861,13 @@ namespace
 			ImGui::EndMenu();
 		}
 		ImGui::EndMainMenuBar();
+	}
+
+	// The separate SDL viewer cannot bypass frontend modal operations.
+	bool cpu_debug_controls_allowed()
+	{
+		return !dialog_open && !settings_ui.active() && !about_ui.active() && !request_endpoint &&
+			ui_error.empty() && ui_file_errors.empty();
 	}
 
 	void dialogs()
@@ -1366,6 +1380,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	SDL_RenderClear(renderer);
 	ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
 	SDL_RenderPresent(renderer);
+	cpu_debugger.present(latest, cpu_debug_controls_allowed());
 	if (io.WantCaptureKeyboard && !keyboard_captured) core_frontend_input_release();
 	keyboard_captured = io.WantCaptureKeyboard;
 	return core_quitting() ? SDL_APP_SUCCESS : SDL_APP_CONTINUE;
@@ -1404,6 +1419,8 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	{
 		if (main_id && event->window.windowID == main_id)
 			core_request_quit();
+		else if (cpu_debugger.owns(event->window.windowID))
+			cpu_debugger.set_visible(false, session);
 		else if (core_close_debug_window(event->window.windowID))
 			session.notify_host_change();
 		return SDL_APP_CONTINUE;
@@ -1428,6 +1445,14 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	}
 	if (event_id && event_id != main_id)
 	{
+		if (cpu_debugger.owns(event_id))
+		{
+			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+				event->type == SDL_EVENT_WINDOW_MOUSE_ENTER || event->type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+				note_cursor_activity();
+			cpu_debugger.event(*event, latest, cpu_debug_controls_allowed(), session);
+			return SDL_APP_CONTINUE;
+		}
 		if (event->type == SDL_EVENT_WINDOW_EXPOSED)
 			core_handle_event(*event);
 		else if (core_handle_debug_window_event(*event))
@@ -1497,6 +1522,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 {
 	set_cursor_hidden(false);
+	cpu_debugger.set_visible(false, session);
 	session.stop();
 	finish_screenshot(true); // complete a pending host write before exit
 	const auto file_errors = session.take_file_errors();

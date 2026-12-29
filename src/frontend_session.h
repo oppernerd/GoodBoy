@@ -1,6 +1,7 @@
 #pragma once
 #include "cart.h"
 #include "link_bgb.h"
+#include "cpu_debugger.h"
 #include <condition_variable>
 #include <atomic>
 #include <mutex>
@@ -9,7 +10,8 @@
 #include <thread>
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
-enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen };
+enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
+	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear };
 struct frontend_command
 {
 	frontend_action action;
@@ -17,6 +19,7 @@ struct frontend_command
 	hardware_request model = hardware_request::automatic;
 	compatibility_request compatibility = compatibility_request::automatic;
 	bool restore_rtc = false;
+	uint16_t address = 0;
 };
 struct frontend_status
 {
@@ -30,6 +33,7 @@ struct frontend_status
 	hardware_model model = default_dmg_model;
 	std::string path, error, notice;
 	link_bgb_info link;
+	cpu_debug_snapshot cpu_debug;
 	uint64_t generation = 0;
 	// Increment on each successful command, including repeated saves
 	// to the same slot. The notice itself survives snapshot publication.
@@ -55,6 +59,25 @@ inline bool frontend_link_offline(const frontend_status& status)
 {
 	return status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
+}
+
+inline bool frontend_is_cpu_debug_action(frontend_action action)
+{
+	return action == frontend_action::debug_pause || action == frontend_action::debug_resume ||
+		action == frontend_action::debug_step || action == frontend_action::breakpoint_add ||
+		action == frontend_action::breakpoint_remove || action == frontend_action::breakpoint_clear;
+}
+
+inline bool frontend_can_cpu_debug(const frontend_status& status)
+{
+	return status.loaded && status.cpu_debug.visible && status.cpu_debug.available && !status.preferences_open &&
+		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
+		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
+}
+
+inline bool frontend_can_cpu_step(const frontend_status& status)
+{
+	return frontend_can_cpu_debug(status) && status.paused && status.manual_paused;
 }
 
 inline bool frontend_can_rewind(const frontend_status& status)
@@ -91,6 +114,7 @@ public:
 	std::string take_file_errors();
 	void notify_host_change();
 	void set_preferences_open(bool open);
+	void set_cpu_debugger_visible(bool visible);
 	void set_rtc_while_paused(bool enabled);
 	bool set_fast_forward(unsigned speed, bool rtc_follows_speed);
 	void set_rewind_seconds(int seconds);
@@ -98,7 +122,7 @@ public:
 	void stop();
 private:
 	void run(std::optional<prepared_cartridge> initial);
-	void publish();
+	void publish(bool instruction_boundary = true);
 	void execute(frontend_command command);
 	void launch(prepared_cartridge&& cartridge, bool command_line = false);
 	void close(bool command_line = false);
@@ -122,6 +146,8 @@ private:
 	std::atomic<bool> manual_requested_{false}, preferences_requested_{false};
 	std::atomic<bool> rtc_pause_requested_{false};
 	bool rtc_pause_applied_ = false;
+	bool cpu_debugger_requested_ = false; // mutex protected
+	cpu_debug_breakpoints cpu_breakpoints_; // worker only
 	// Protected by mutex_; guest_.fast_forward_speed is worker-owned.
 	unsigned fast_forward_requested_ = 1;
 	bool fast_forward_rtc_requested_ = true;

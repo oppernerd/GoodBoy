@@ -1806,6 +1806,7 @@ not alternate emulation implementations.
 | Running | Ordinary frames, subject to normal pacing/recovery | Adaptive PCM | Allowed |
 | Paused | None until a pause reason clears or a permitted step occurs | Suspended | Protocol serviced; local pause signaled |
 | Frame advance | One ordinary completed frame per accepted request, remaining paused | Suppressed for the step | Fully disconnected only |
+| CPU step | One atomic CPU dispatch per accepted request, remaining paused | Suppressed for the step | Fully disconnected only |
 | Fast-forward | Ordinary frames with shorter host deadlines (2–16×) | Muted | Fully disconnected only |
 
 Manual pause, Preferences and peer pause are independent reasons.
@@ -1828,6 +1829,42 @@ host delivery is reset/reanchored rather than feeding old fast-forward
 audio or time debt into normal recovery. Quiet-path admission and clock
 accounting remain the same for ordinary frames and accelerated frames.
 
+### CPU debugger boundaries
+
+The breakpoint table and one-dispatch resume exemption are host-only
+worker state in [`cpu_debugger.h`](src/cpu_debugger.h). The frontend receives
+a copied register/latch snapshot at a scheduler boundary; it never
+reads mutable hardware from the SDL thread or accesses the guest
+memory bus to inspect IF/IE.
+
+The independent SDL viewer sits alongside the PPU/APU viewers and
+uses the existing copied CPU snapshot. Its keyboard and mouse events
+are isolated from the main ImGui context and guest input.
+
+When the debugger window is visible, at normal speed and fully disconnected, the
+worker may select a specialization of the ordinary frame loop that
+checks the current PC before a dispatch. With no armed breakpoints the
+ordinary frame loop has no per-dispatch breakpoint check. The check
+includes the HALT instruction's overlapping first prefetch but not
+later idle M-cycles. A breakpoint uses the existing manual pause
+reason, and resuming exempts only the stopped boundary from detection.
+An interrupt or DMA arbitration may occur in that atomic dispatch.
+
+Single stepping uses the existing `cpu_tick(0)` dispatch and shared
+paused-frame audio/pacing cleanup. It does not batch HALT idle cycles
+past the requested dispatch, but the normal PPU/APU/timer quiet paths
+remain eligible. The same guest clock scheduler advances devices and
+the RTC; the existing optional offline RTC catch-up settles idle
+paused time before stepping. No timing caches or debugger metadata
+enter the save-state schema. A partial-frame stop or single step clears
+rewind history; capture resumes only at a completed frame. Frame
+advance uses the normal frame loop and skips breakpoint detection.
+
+No debugger execution request is accepted while a listener, handshake,
+connection, reconnect or peer pause is active. The worker also
+rechecks transport eligibility; an exact-edge serial callback cannot
+publish a CPU-boundary snapshot or execute a debugger command.
+
 ### RTC pause and fast-forward policies
 
 The RTC is the single battery-backed peripheral with explicit policy
@@ -1841,7 +1878,7 @@ not drive the CPU, PPU, APU, serial or other cartridge devices.
 | Rewind RTC with save states | Off | If enabled, restore live calendar and divider; otherwise retain current live state and restore the guest latch/hardware. |
 
 Pause catch-up is settled at synchronization boundaries (for example
-before frame advance, state capture/restore, policy change, resume or
+before frame advance, CPU step, state capture/restore, policy change, resume or
 shutdown), not by running the guest in the background. The frame
 advanced while paused contributes ordinary guest time; idle catch-up
 does not count the same interval again.

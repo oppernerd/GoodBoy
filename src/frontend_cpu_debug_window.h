@@ -1,0 +1,390 @@
+#pragma once
+#include "frontend_session.h"
+#include "gfx.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <utility>
+
+// The CPU viewer has the same native SDL ownership model as the PPU/APU
+// viewers. All drawing, text editing and hit testing are main-thread only;
+// the emulator worker still owns breakpoints and all hardware state.
+class frontend_cpu_debug_window
+{
+public:
+	static constexpr int width = 344, height = 366;
+	static constexpr int window_width = width * 3 / 2, window_height = height * 3 / 2;
+	static constexpr unsigned page_size = 8;
+
+	bool visible() const { return context_ && !closing_; }
+	bool owns(SDL_WindowID id) const { return context_ && id && SDL_GetWindowID(context_->window) == id; }
+
+	bool set_visible(bool show, frontend_session& session)
+	{
+		if (show == visible()) return true;
+		if (show)
+		{
+			if (context_) return false; // a reentrant close is still unwinding
+			auto* context = gfx_init(window_width, window_height, "GoodBoy - CPU debugger", 1, 1, true, true);
+			if (!context) return false;
+			// A fixed-size viewer can still be resized by some Linux WMs.
+			// Use a single logical coordinate space for drawing and input.
+			if (!SDL_SetRenderLogicalPresentation(context->renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX))
+			{
+				gfx_destroy(context);
+				return false;
+			}
+			context_ = context;
+			page_ = 0;
+			dirty_ = true;
+		}
+		else
+		{
+			closing_ = true;
+			stop_editing();
+		}
+		session.set_cpu_debugger_visible(show);
+		if (!presenting_) finish_close();
+		return true;
+	}
+
+	// Strict unsigned 16-bit hexadecimal CPU address; no bus access.
+	static bool parse_address(std::string_view text, uint16_t& address)
+	{
+		if (!valid_prefix(text)) return false;
+		if (text.starts_with('$')) text.remove_prefix(1);
+		else if (text.starts_with("0x") || text.starts_with("0X")) text.remove_prefix(2);
+		if (text.empty()) return false;
+		unsigned value = 0;
+		for (char c : text)
+		{
+			const unsigned digit = c >= '0' && c <= '9' ? unsigned(c - '0') :
+				c >= 'A' && c <= 'F' ? unsigned(c - 'A') + 10 : unsigned(c - 'a') + 10;
+			value = (value << 4) | digit;
+		}
+		address = uint16_t(value);
+		return true;
+	}
+
+	void present(const frontend_status& status, bool controls_allowed)
+	{
+		if (!visible() || presenting_) return;
+		presenting_ = true;
+		const bool correcting = gfx_enforce_fixed_size(context_);
+		const auto view = make_view(status, controls_allowed);
+		if (!view.ready) stop_editing();
+		clamp_page(view.debug.count);
+		// Redraw on the actual snapshot, edit, expose or size correction.
+		// Opening a viewer during a pause never requires guest execution.
+		if (!closing_ && (dirty_ || correcting || view != last_view_))
+		{
+			last_view_ = view;
+			dirty_ = false;
+			draw(view);
+		}
+		presenting_ = false;
+		finish_close();
+	}
+
+	// Called exclusively for this window's events, before ImGui/gameplay
+	// routing. Controls use the same eligibility checks as their rendering.
+	void event(const SDL_Event& event, frontend_status& status, bool controls_allowed, frontend_session& session)
+	{
+		if (!visible()) return;
+		const auto view = make_view(status, controls_allowed);
+		clamp_page(view.debug.count);
+		if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST)
+		{
+			dirty_ = true;
+			if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) stop_editing();
+			return;
+		}
+		if (event.type == SDL_EVENT_MOUSE_WHEEL)
+		{
+			float scroll = event.wheel.y;
+			if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) scroll = -scroll;
+			if (scroll > 0 && page_) { --page_; dirty_ = true; }
+			else if (scroll < 0 && page_ + 1 < pages(view.debug.count)) { ++page_; dirty_ = true; }
+			return;
+		}
+		if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT)
+		{
+			float x, y;
+			if (!SDL_RenderCoordinatesFromWindow(context_->renderer, event.button.x, event.button.y, &x, &y)) return;
+			if (inside(address_box, x, y) && view.ready)
+			{
+				if (!editing_ && SDL_StartTextInput(context_->window))
+				{
+					editing_ = true;
+					select_all_ = true;
+					caret_ = address_.size();
+				}
+				dirty_ = true;
+				return;
+			}
+			stop_editing();
+			if (inside(prev_button, x, y) && page_) { --page_; dirty_ = true; return; }
+			if (inside(next_button, x, y) && page_ + 1 < pages(view.debug.count)) { ++page_; dirty_ = true; return; }
+			if (!view.ready) return;
+			uint16_t address = 0;
+			const bool room = view.debug.count < view.debug.breakpoints.size();
+			if (inside(pause_button, x, y)) submit(session, status, view.manual_paused ? frontend_action::debug_resume : frontend_action::debug_pause);
+			else if (inside(step_button, x, y) && view.step) submit(session, status, frontend_action::debug_step);
+			else if (inside(add_button, x, y) && room && parse_address(address_, address)) submit(session, status, frontend_action::breakpoint_add, address);
+			else if (inside(pc_button, x, y) && room) submit(session, status, frontend_action::breakpoint_add, view.debug.pc);
+			else if (inside(clear_button, x, y) && view.debug.count) submit(session, status, frontend_action::breakpoint_clear);
+			else
+				for (unsigned i = 0; i < page_size && page_ * page_size + i < view.debug.count; ++i)
+					if (inside(remove_button(i), x, y))
+					{
+						submit(session, status, frontend_action::breakpoint_remove, view.debug.breakpoints[page_ * page_size + i]);
+						break;
+					}
+			return;
+		}
+		if (!editing_) return;
+		if (!view.ready) { stop_editing(); return; }
+		if (event.type == SDL_EVENT_TEXT_INPUT && event.text.text)
+		{
+			insert(event.text.text);
+			return;
+		}
+		if (event.type != SDL_EVENT_KEY_DOWN) return;
+		const bool control = (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+		switch (event.key.scancode)
+		{
+		case SDL_SCANCODE_A:
+			if (control) select_all_ = true;
+			break;
+		case SDL_SCANCODE_C:
+			if (control) SDL_SetClipboardText(address_.c_str());
+			break;
+		case SDL_SCANCODE_V:
+			if (control && !event.key.repeat)
+				if (char* text = SDL_GetClipboardText()) { insert(text); SDL_free(text); }
+			break;
+		case SDL_SCANCODE_BACKSPACE:
+			if (select_all_) { address_.clear(); caret_ = 0; }
+			else if (caret_) address_.erase(--caret_, 1);
+			select_all_ = false;
+			break;
+		case SDL_SCANCODE_DELETE:
+			if (select_all_) { address_.clear(); caret_ = 0; }
+			else if (caret_ < address_.size()) address_.erase(caret_, 1);
+			select_all_ = false;
+			break;
+		case SDL_SCANCODE_LEFT:
+			if (select_all_) caret_ = 0;
+			else if (caret_) --caret_;
+			select_all_ = false;
+			break;
+		case SDL_SCANCODE_RIGHT:
+			if (select_all_) caret_ = address_.size();
+			else if (caret_ < address_.size()) ++caret_;
+			select_all_ = false;
+			break;
+		case SDL_SCANCODE_HOME: caret_ = 0; select_all_ = false; break;
+		case SDL_SCANCODE_END: caret_ = address_.size(); select_all_ = false; break;
+		case SDL_SCANCODE_ESCAPE: stop_editing(); break;
+		case SDL_SCANCODE_RETURN:
+		case SDL_SCANCODE_KP_ENTER:
+		{
+			uint16_t address;
+			if (!event.key.repeat && view.debug.count < view.debug.breakpoints.size() && parse_address(address_, address))
+			{
+				submit(session, status, frontend_action::breakpoint_add, address);
+				stop_editing();
+			}
+			break;
+		}
+		default: break;
+		}
+		dirty_ = true;
+	}
+
+private:
+	struct view_state
+	{
+		cpu_debug_snapshot debug;
+		bool ready = false, step = false, paused = false, manual_paused = false;
+		const char* reason = nullptr;
+		bool operator==(const view_state&) const = default;
+	};
+
+	static view_state make_view(const frontend_status& status, bool controls_allowed)
+	{
+		view_state view;
+		view.debug = status.cpu_debug;
+		view.paused = status.paused;
+		view.manual_paused = status.manual_paused;
+		view.ready = controls_allowed && !status.busy && frontend_can_cpu_debug(status);
+		view.step = view.ready && frontend_can_cpu_step(status);
+		if (!status.loaded) view.reason = "Load a ROM to inspect the CPU.";
+		else if (!frontend_link_offline(status)) view.reason = "Debugger suspended: active link";
+		else if (status.fast_forward_speed > 1 || status.fast_forward_requested || status.rewinding || status.rewind_requested)
+			view.reason = "Debugger suspended: fast-forward/rewind";
+		else if (status.preferences_open || !controls_allowed) view.reason = "Debugger suspended: dialog open";
+		else if (status.busy) view.reason = "Waiting for emulation worker...";
+		else if (!view.debug.available) view.reason = "Waiting for CPU snapshot...";
+		return view;
+	}
+
+	static bool valid_prefix(std::string_view text)
+	{
+		if (text.starts_with('$')) text.remove_prefix(1);
+		else if (text.starts_with("0x") || text.starts_with("0X")) text.remove_prefix(2);
+		if (text.size() > 4) return false;
+		for (char c : text)
+			if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+				return false;
+		return true;
+	}
+
+	void insert(std::string_view text)
+	{
+		// Reject overlong clipboard/text input before allocating it.
+		if (text.size() > 6) return;
+		auto next = select_all_ ? std::string{} : address_;
+		const size_t pos = select_all_ ? 0 : caret_;
+		next.insert(pos, text);
+		if (!valid_prefix(next)) return;
+		address_ = std::move(next);
+		caret_ = pos + text.size();
+		select_all_ = false;
+		dirty_ = true;
+	}
+
+	void stop_editing()
+	{
+		if (!editing_) return;
+		editing_ = select_all_ = false;
+		dirty_ = true;
+		SDL_StopTextInput(context_->window);
+	}
+
+	void finish_close()
+	{
+		if (!closing_) return;
+		auto* context = context_;
+		context_ = nullptr;
+		closing_ = false;
+		last_view_ = {};
+		gfx_destroy(context);
+	}
+
+	static void submit(frontend_session& session, frontend_status& status, frontend_action action, uint16_t address = 0)
+	{
+		frontend_command command{action};
+		command.address = address;
+		if (session.submit(std::move(command))) status.busy = true;
+	}
+
+	static unsigned pages(unsigned count) { return (std::max)(1u, (count + page_size - 1) / page_size); }
+	void clamp_page(unsigned count)
+	{
+		if (page_ >= pages(count)) { page_ = pages(count) - 1; dirty_ = true; }
+	}
+
+	static constexpr SDL_FRect pause_button{12, 114, 116, 22}, step_button{136, 114, 196, 22};
+	static constexpr SDL_FRect address_box{12, 160, 92, 22}, add_button{112, 160, 48, 22},
+		pc_button{168, 160, 72, 22}, clear_button{248, 160, 84, 22};
+	static constexpr SDL_FRect prev_button{12, 312, 64, 22}, next_button{268, 312, 64, 22};
+	static constexpr SDL_FRect remove_button(unsigned row) { return {260, 186.f + row * 15, 72, 14}; }
+	static bool inside(const SDL_FRect& r, float x, float y)
+	{
+		return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+	}
+
+	void fill(const SDL_FRect& rect, SDL_Color color)
+	{
+		SDL_SetRenderDrawColor(context_->renderer, color.r, color.g, color.b, color.a);
+		SDL_RenderFillRect(context_->renderer, &rect);
+	}
+	template<typename... Args>
+	void text(float x, float y, SDL_Color color, const char* format, Args... args)
+	{
+		SDL_SetRenderDrawColor(context_->renderer, color.r, color.g, color.b, color.a);
+		if constexpr (sizeof...(Args) == 0)
+			SDL_RenderDebugTextFormat(context_->renderer, x, y, "%s", format);
+		else
+			SDL_RenderDebugTextFormat(context_->renderer, x, y, format, args...);
+	}
+	void button(const SDL_FRect& rect, const char* label, bool enabled)
+	{
+		fill(rect, enabled ? SDL_Color{51, 102, 160, 255} : SDL_Color{44, 44, 48, 255});
+		text(rect.x + (rect.w - 8.f * std::strlen(label)) / 2, rect.y + (rect.h - 8) / 2,
+			enabled ? white_ : muted_, label);
+	}
+
+	void draw(const view_state& view)
+	{
+		const auto& debug = view.debug;
+		gfx_clear(context_, {16, 16, 16, 255});
+		if (view.reason) text(12, 10, muted_, view.reason);
+		else
+		{
+			const char* states[] = {"Active", "HALT", "STOP", "Speed switch"};
+			text(12, 10, view.paused ? amber_ : green_, "%s | %s", view.paused ? "Paused" : "Running",
+				debug.crashed ? "Illegal opcode" : states[debug.halt & 3]);
+		}
+		if (debug.available)
+		{
+			const auto reg = [&](float y, const char* left, uint16_t a, const char* right, uint16_t b) {
+				text(12, y, white_, "%s $%04X", left, unsigned(a));
+				text(180, y, white_, "%s $%04X", right, unsigned(b));
+			};
+			reg(28, "PC", debug.pc, "SP", debug.sp);
+			reg(42, "AF", debug.af, "BC", debug.bc);
+			reg(56, "DE", debug.de, "HL", debug.hl);
+			text(12, 70, white_, "Z:%u  N:%u  H:%u  C:%u     IME:%u",
+				unsigned((debug.af >> 7) & 1), unsigned((debug.af >> 6) & 1),
+				unsigned((debug.af >> 5) & 1), unsigned((debug.af >> 4) & 1), unsigned(debug.ime));
+			text(12, 84, white_, "IF $%02X", unsigned(debug.interrupt_flags));
+			text(180, 84, white_, "IE $%02X", unsigned(debug.interrupt_enable));
+			if (debug.hit) text(12, 98, amber_, "Breakpoint at $%04X", unsigned(*debug.hit));
+		}
+		button(pause_button, view.manual_paused ? "Resume" : "Pause", view.ready);
+		button(step_button, "Step instruction", view.step);
+		text(12, 146, white_, "Address breakpoints (hex)");
+		text(284, 146, muted_, "%u/64", debug.count);
+		const bool room = debug.count < debug.breakpoints.size();
+		uint16_t address;
+		fill(address_box, editing_ ? SDL_Color{44, 80, 120, 255} : SDL_Color{44, 44, 48, 255});
+		if (select_all_ && editing_ && !address_.empty())
+			fill({address_box.x + 6, address_box.y + 4, 8.f * address_.size(), 14}, {70, 120, 180, 255});
+		text(address_box.x + 6, address_box.y + 7, view.ready ? white_ : muted_, address_.empty() && !editing_ ? "$0000" : address_.c_str());
+		if (editing_ && !select_all_)
+			fill({address_box.x + 6 + 8.f * caret_, address_box.y + 5, 1, 12}, white_);
+		button(add_button, "Add", view.ready && room && parse_address(address_, address));
+		button(pc_button, "Add PC", view.ready && room);
+		button(clear_button, "Clear all", view.ready && debug.count);
+		for (unsigned i = 0; i < page_size && page_ * page_size + i < debug.count; ++i)
+		{
+			const auto pc = debug.breakpoints[page_ * page_size + i];
+			const bool hit = debug.hit == pc;
+			const auto rect = remove_button(i);
+			if (hit) fill({12, rect.y, 240, rect.h}, {82, 61, 32, 255});
+			text(16, rect.y + 3, hit ? amber_ : white_, "$%04X", unsigned(pc));
+			button(rect, "Remove", view.ready);
+		}
+		if (!debug.count) text(16, 193, muted_, "No breakpoints");
+		button(prev_button, "Prev", page_ > 0);
+		button(next_button, "Next", page_ + 1 < pages(debug.count));
+		text(128, 319, muted_, "Page %u/%u", page_ + 1, pages(debug.count));
+		text(12, 342, muted_, "Breakpoints active only with this");
+		text(12, 354, muted_, "window open; frame advance ignores them.");
+		gfx_update(context_);
+	}
+
+	gfx_context* context_ = nullptr;
+	bool presenting_ = false, closing_ = false, dirty_ = true;
+	bool editing_ = false, select_all_ = false;
+	std::string address_;
+	size_t caret_ = 0;
+	unsigned page_ = 0;
+	view_state last_view_{};
+	static constexpr SDL_Color white_{230, 230, 230, 255}, muted_{152, 152, 160, 255},
+		amber_{255, 195, 106, 255}, green_{140, 230, 160, 255};
+};

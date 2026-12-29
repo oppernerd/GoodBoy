@@ -36,6 +36,11 @@ bool frontend_session::submit(frontend_command command)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if (snapshot_.busy || pending_ || core_quitting()) return false;
+	if (frontend_is_cpu_debug_action(command.action) &&
+		(!cpu_debugger_requested_ || !frontend_can_cpu_debug(snapshot_) || preferences_requested_ ||
+		 rewind_requested_ || fast_forward_requested_ > 1 ||
+		 (command.action == frontend_action::debug_step && !frontend_can_cpu_step(snapshot_))))
+		return false;
 	if (frontend_is_link_start(command.action) &&
 		(fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
 		 rewind_requested_ || snapshot_.rewinding)) return false;
@@ -105,6 +110,13 @@ void frontend_session::set_preferences_open(bool open)
 		fast_forward_requested_ = 1;
 		snapshot_.fast_forward_requested = false;
 	}
+	changed_.notify_one();
+}
+
+void frontend_session::set_cpu_debugger_visible(bool visible)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	cpu_debugger_requested_ = visible;
 	changed_.notify_one();
 }
 
@@ -261,17 +273,20 @@ void frontend_session::service_pause_at_edge()
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (guest_.paused && pending_ &&
 				(pending_->action == frontend_action::load || pending_->action == frontend_action::reset ||
-					pending_->action == frontend_action::frame_advance || frontend_is_state_action(pending_->action)))
+					pending_->action == frontend_action::frame_advance || frontend_is_state_action(pending_->action) ||
+					frontend_is_cpu_debug_action(pending_->action)))
 			{
 				const bool step = pending_->action == frontend_action::frame_advance;
 				const bool state = frontend_is_state_action(pending_->action);
+				const bool debug = frontend_is_cpu_debug_action(pending_->action);
 				pending_.reset();
-				guest_.error = state ? "Disconnect the link before using save states." :
+				guest_.error = debug ? "Disconnect the link before using CPU execution controls." :
+					state ? "Disconnect the link before using save states." :
 					step ? "Disconnect the link before advancing a frame." :
 					"Resume or disconnect the link before replacing the ROM.";
 			}
 		}
-		publish();
+		publish(false); // a live serial callback is not an instruction boundary
 		if (!guest_.paused) break;
 		{
 			std::unique_lock<std::mutex> lock(mutex_);
@@ -303,7 +318,7 @@ void frontend_session::stop()
 	worker_.join();
 }
 
-void frontend_session::publish()
+void frontend_session::publish(bool instruction_boundary)
 {
 	if (guest_.loaded)
 		guest_.double_speed = cgb_clock.native_mode && cgb_clock.double_speed;
@@ -314,12 +329,20 @@ void frontend_session::publish()
 	guest_.fast_forward_requested = fast_forward_requested_ > 1;
 	guest_.rewind_requested = rewind_requested_;
 	guest_.rewind_available = core_rewind_available();
+	if (guest_.cpu_debug.visible != cpu_debugger_requested_)
+		cpu_breakpoints_.reset_stop();
+	guest_.cpu_debug.visible = cpu_debugger_requested_;
+	guest_.cpu_debug.available = guest_.loaded && guest_.cpu_debug.visible &&
+		instruction_boundary && frontend_link_offline(guest_);
+	if (guest_.cpu_debug.available) core_cpu_debug_snapshot(guest_.cpu_debug);
+	cpu_breakpoints_.publish(guest_.cpu_debug);
 	snapshot_ = guest_;
 }
 
 void frontend_session::close(bool command_line)
 {
 	if (!guest_.loaded) return;
+	cpu_breakpoints_.clear();
 	core_rewind_end();
 	core_rewind_clear();
 	guest_.rewinding = false;
@@ -418,9 +441,14 @@ void frontend_session::execute(frontend_command command)
 			queue_file_errors(errors);
 		else
 		{
+			// A reset retains address breakpoints for this cartridge,
+			// but never the old one-shot resume exemption.
+			auto saved_breakpoints = cpu_breakpoints_;
 			launch(std::move(cartridge));
 			if (command.action == frontend_action::reset && guest_.loaded)
 			{
+				cpu_breakpoints_ = std::move(saved_breakpoints);
+				cpu_breakpoints_.reset_stop();
 				guest_.notice = "Reset";
 				++guest_.notice_serial;
 			}
@@ -434,6 +462,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::resume:
 		break; // independent pause requests are handled by sync_pause()
 	case frontend_action::frame_advance:
+		cpu_breakpoints_.reset_stop();
 		// Recheck on the worker, including every live transport state.
 		// Keep manual pause asserted; never advertise a link resume.
 		guest_.link = link_bgb_get_info();
@@ -465,9 +494,60 @@ void frontend_session::execute(frontend_command command)
 			const bool load = command.action == frontend_action::load_state;
 			if (core_save_state(unsigned(command.value[0] - '0'), load, command.restore_rtc, guest_.error))
 			{
+				if (load) cpu_breakpoints_.reset_stop();
 				guest_.notice = std::string(load ? "Loaded state " : "Saved state ") + command.value;
 				++guest_.notice_serial;
 			}
+		}
+		break;
+	}
+	case frontend_action::debug_pause:
+	case frontend_action::debug_resume:
+	case frontend_action::debug_step:
+	case frontend_action::breakpoint_add:
+	case frontend_action::breakpoint_remove:
+	case frontend_action::breakpoint_clear:
+	{
+		guest_.link = link_bgb_get_info();
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (!cpu_debugger_requested_ || !frontend_can_cpu_debug(guest_) ||
+				preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1)
+			{
+				guest_.error = "CPU debugger controls require a loaded ROM, normal speed and no active link.";
+				break;
+			}
+		}
+		switch (command.action)
+		{
+		case frontend_action::debug_pause: manual_requested_ = true; break;
+		case frontend_action::debug_resume: manual_requested_ = false; break;
+		case frontend_action::debug_step:
+		{
+			bool retired = false;
+			if (frontend_can_cpu_step(guest_) && manual_requested_)
+			{
+				ppu_debug_sync_request(true);
+				apu_debug_sync_request(true);
+			}
+			if (!frontend_can_cpu_step(guest_) || !manual_requested_ ||
+				!core_cpu_debug_step(retired))
+			{
+				if (!core_quitting()) guest_.error = "CPU stepping requires a manually paused ROM with no active link.";
+				break;
+			}
+			cpu_breakpoints_.reset_stop();
+			record_rewind(); // only if the step completed a whole frame
+			guest_.notice = retired ? "Instruction stepped" : "CPU slice stepped (no retired instruction)";
+			++guest_.notice_serial;
+			break;
+		}
+		case frontend_action::breakpoint_add:
+			if (!cpu_breakpoints_.add(command.address)) guest_.error = "At most 64 CPU breakpoints are supported.";
+			break;
+		case frontend_action::breakpoint_remove: cpu_breakpoints_.remove(command.address); break;
+		case frontend_action::breakpoint_clear: cpu_breakpoints_.clear(); break;
+		default: break;
 		}
 		break;
 	}
@@ -477,6 +557,7 @@ void frontend_session::execute(frontend_command command)
 		if (guest_.paused || guest_.fast_forward_speed > 1 || guest_.rewinding) break;
 		// Even a failed connection attempt must not bridge link epochs.
 		core_rewind_clear();
+		cpu_breakpoints_.reset_stop();
 		options::endpoint endpoint;
 		if (!options::parse_endpoint(command.value.c_str(), endpoint))
 			guest_.error = "Enter a numeric IPv4 address and port (e.g. 127.0.0.1:8765).";
@@ -527,7 +608,8 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			if (!guest_.loaded || guest_.paused || guest_.rewinding)
 			{
 				auto wake = [&]{ return pending_.has_value() || pause_changed() || rewind_changed() ||
-					core_quitting() || ppu_debug_request_pending() || apu_debug_request_pending(); };
+					core_quitting() || ppu_debug_request_pending() || apu_debug_request_pending() ||
+					guest_.cpu_debug.visible != cpu_debugger_requested_; };
 				if (guest_.rewinding)
 					changed_.wait_until(lock, rewind_deadline, wake);
 				else if (link_bgb_get_state() != link_bgb_state::disconnected)
@@ -549,7 +631,13 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		sync_pause();
 		// Commands may have replaced the cartridge or changed transport.
 		sync_rewind();
-		if (!was_rewinding && guest_.rewinding) rewind_deadline = host_frame_pacer::clock::now();
+		if (!was_rewinding && guest_.rewinding)
+		{
+			cpu_breakpoints_.reset_stop();
+			rewind_deadline = host_frame_pacer::clock::now();
+		}
+		if (guest_.fast_forward_speed > 1 || !frontend_link_offline(guest_))
+			cpu_breakpoints_.reset_stop();
 		publish();
 		if (!core_quitting())
 		{
@@ -578,10 +666,25 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		else if (guest_.loaded && !guest_.paused && !core_quitting())
 		{
 			const bool offline = frontend_link_offline(guest_);
-			if (!core_iterate()) break;
+			const bool debugging = frontend_can_cpu_debug(guest_) && cpu_breakpoints_.armed();
+			if (!(debugging ? core_iterate_debug(cpu_breakpoints_) : core_iterate())) break;
+			const bool hit = debugging && cpu_breakpoints_.hit.has_value();
+			if (hit)
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				if (cpu_debugger_requested_)
+				{
+					manual_requested_ = true;
+					char message[32];
+					std::snprintf(message, sizeof(message), "Breakpoint at $%04X", unsigned(*cpu_breakpoints_.hit));
+					guest_.notice = message;
+					++guest_.notice_serial;
+				}
+				else cpu_breakpoints_.reset_stop();
+			}
 			// A slice that started linked can end disconnected. Never
 			// record its state in the new offline history.
-			if (offline) record_rewind();
+			if (offline && !hit) record_rewind();
 			sync_pause();
 			publish();
 		}

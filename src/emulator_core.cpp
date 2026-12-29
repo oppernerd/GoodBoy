@@ -52,6 +52,8 @@ static bool core_ppu_debug_redraw = false;
 static bool core_apu_debug_redraw = false;
 gfx_context* gfx_render_ctx = nullptr;
 extern uint8_t cpu_halt_count;
+extern bool cpu_crashed;
+extern uint32_t cpu_instruction_counter;
 
 // Only callbacks publish host events. The emulation thread consumes
 // them at the same frame boundary as the old event loop.
@@ -1256,9 +1258,12 @@ void core_set_paused(bool paused)
 // One frame or one bounded serial-reply service slice. The worker is
 // independent of SDL's iteration cadence. Keep the existing precise
 // instruction boundary and mandatory BGB waits.
-bool core_iterate()
+template<bool Debug>
+static bool core_iterate_impl(cpu_debug_breakpoints* debugger)
 {
 	if (core_rewinding) return false;
+	const bool was_completed = core_frame_completed;
+	bool dispatched = false;
 	core_frame_completed = false;
 	while (!core_frame_completed && !core_quitting())
 	{
@@ -1278,21 +1283,57 @@ bool core_iterate()
 			continue;
 		}
 		if (link_bgb_connected && link_bgb_pause_pending()) break;
+		if constexpr (Debug)
+		{
+			// Include HALT's first overlapping opcode prefetch, but not
+			// subsequent idle M-cycles. Never split the physical bus cycle.
+			if (!cpu_crashed && cpu_data_clock_running() &&
+				debugger->stop_before(cpu_registers.pc))
+			{
+				if (!dispatched) core_frame_completed = was_completed;
+				// Rewind stores only whole frames. Do not retain a partial
+				// debugging timeline as if it ended at a frame boundary.
+				if (!core_frame_completed && frame_clock_counter != 0)
+					core_rewind_clear();
+				return true;
+			}
+			dispatched = true;
+		}
 		cpu_tick(uint32_t(host_frame_pacer::clocks_per_frame - frame_clock_counter));
 	}
 	return !core_quitting();
 }
 
-bool core_advance_frame()
+bool core_iterate() { return core_iterate_impl<false>(nullptr); }
+
+static bool core_rewind_offline();
+
+bool core_iterate_debug(cpu_debug_breakpoints& debugger)
 {
-	// A listener, handshake or automatic reconnect is as ineligible as
-	// an established link. Do not disturb transport or its pause state.
-	if (!core_guest_paused || core_rewinding || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected)
-		return false;
-	core_catch_up_paused_rtc(); // idle time before, not during, this step
-	apu_host_set_frame_step(true);
-	core_frame_stepping = true;
-	const bool ok = core_iterate();
+	debugger.hit.reset();
+	if (!debugger.armed() || !core_rewind_offline() || core_fast_forward_speed != 1)
+		return core_iterate();
+	return core_iterate_impl<true>(&debugger);
+}
+
+void core_cpu_debug_snapshot(cpu_debug_snapshot& out)
+{
+	out.pc = cpu_registers.pc;
+	out.sp = cpu_registers.sp;
+	out.af = cpu_registers.af;
+	out.bc = cpu_registers.bc;
+	out.de = cpu_registers.de;
+	out.hl = cpu_registers.hl;
+	out.halt = cpu_halt_count;
+	out.crashed = cpu_crashed;
+	out.ime = interrupt_master_enable;
+	// Read the backing latches, never issue a guest memory bus access.
+	out.interrupt_flags = memory[ADDR_IO_IF] & INTERRUPT_REQUEST_MASK;
+	out.interrupt_enable = memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK;
+}
+
+static void core_finish_paused_step()
+{
 	core_frame_stepping = false;
 	apu_host_set_frame_step(false);
 	// Preserve the normal instruction-boundary overshoot. No guest
@@ -1307,6 +1348,41 @@ bool core_advance_frame()
 			rtc_pacing_complete(now); // new offline anchor, step ticks already counted
 		core_rtc_frame_anchor = core_rtc_execution_anchor = anchor;
 	}
+}
+
+bool core_cpu_debug_step(bool& retired)
+{
+	retired = false;
+	if (!cartridge_loaded || !core_guest_paused || core_rewinding ||
+		core_fast_forward_speed != 1 || core_quitting() || !core_rewind_offline())
+		return false;
+	core_catch_up_paused_rtc();
+	// The next complete frame begins a new rewind history. No partial
+	// instruction/frame snapshots are added to the existing ring.
+	core_rewind_clear();
+	apu_host_set_frame_step(true);
+	core_frame_stepping = true;
+	core_frame_completed = false;
+	const auto before = cpu_instruction_counter;
+	// No HALT batching past the single requested hardware dispatch.
+	// PPU/APU/timer quiet paths still use their ordinary clock scheduler.
+	cpu_tick(0);
+	retired = cpu_instruction_counter != before;
+	core_finish_paused_step();
+	return !core_quitting();
+}
+
+bool core_advance_frame()
+{
+	// A listener, handshake or automatic reconnect is as ineligible as
+	// an established link. Do not disturb transport or its pause state.
+	if (!core_guest_paused || core_rewinding || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected)
+		return false;
+	core_catch_up_paused_rtc(); // idle time before, not during, this step
+	apu_host_set_frame_step(true);
+	core_frame_stepping = true;
+	const bool ok = core_iterate();
+	core_finish_paused_step();
 	return ok && core_frame_completed;
 }
 

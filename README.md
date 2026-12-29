@@ -3,7 +3,7 @@
 GoodBoy is a Game Boy and Game Boy Color emulator with an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
-use save states, fast-forward, rewind and runtime diagnostics, and connect a link
+use save states, fast-forward, rewind, the CPU debugger and runtime diagnostics, and connect a link
 cable over the network — no command-line options
 are required for ordinary gameplay.
 
@@ -45,7 +45,7 @@ the animated boot sequence.
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
 | Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
 | Link | Listen, connect, disconnect, cancel listen and cancel reconnect; may establish the link before loading a ROM |
-| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, independent PPU/APU diagnostics |
+| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, CPU debugger, independent PPU/APU diagnostics |
 | Audio | Volume and mute |
 | Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
 | Help | About GoodBoy, version and credits |
@@ -284,6 +284,32 @@ state slot changes and successful state operations also display
 notifications. To disable transient notices, uncheck **Show toast
 notifications** in Preferences → Display. This does not suppress errors.
 
+### CPU debugger
+
+Open **View → CPU debugger** to inspect PC, SP, AF, BC, DE, HL,
+flags, IME, IF/IE and CPU execution state in a separate SDL window.
+The viewer updates at safe scheduler boundaries. Enter a 16-bit hexadecimal CPU address and click
+**Add**, or use **Add PC** to set a breakpoint at the displayed address.
+Up to 64 breakpoints can be removed individually or cleared together;
+use **Prev** / **Next** or the mouse wheel to browse them.
+Addresses refer to the current CPU address space (all mapped banks).
+
+A breakpoint pauses before its next CPU dispatch. **Resume** permits
+that stopped boundary to execute once; **Step instruction** executes
+one CPU dispatch while remaining manually paused and silencing host
+audio. An IRQ, HALT/STOP or speed-switch slice can advance hardware
+without retiring an instruction. Breakpoints do not interrupt a
+hardware bus cycle.
+
+Breakpoints are active only with the debugger window open, during normal-speed
+offline execution. Closing the debugger keeps the list and any manual
+pause; reset retains the list, but closing or replacing the ROM clears
+it. Frame advance ignores breakpoints. A partial-frame breakpoint or
+instruction step clears rewind history; disk save states still require
+a completed frame (use frame advance if necessary). Instruction steps
+respect the existing paused RTC policy. CPU debugging is suspended
+during any link session, fast-forward or rewind.
+
 ### PPU and APU diagnostics
 
 Open **View → PPU diagnostics** and/or **View → APU diagnostics** to
@@ -413,7 +439,7 @@ command-line setup and advanced controls.
 | --- | --- |
 | Desktop frontend | Native ROM picker, drag-and-drop, persistent recent ROMs, fullscreen, aspect-preserving scaling, DMG palettes, auto-hide chrome/cursor, notifications, About, Windows ROM file associations and Linux desktop integration |
 | Playback controls | Linked pause/resume, offline frame advance, muted 2×–16× fast-forward, bounded in-memory 2×–16× rewind, screenshot capture, nine save-state slots and configurable RTC pause/restore/fast-forward policy |
-| Diagnostics | Independently toggled PPU and APU windows, CGB VRAM bank selection, game palettes and highlighted FIFO sources, per-channel audio mute |
+| Diagnostics | CPU register inspection, address breakpoints and instruction stepping; independently toggled PPU and APU windows, CGB VRAM bank selection, game palettes and highlighted FIFO sources, per-channel audio mute |
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol |
 | Hardware | DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |

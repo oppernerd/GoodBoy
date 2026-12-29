@@ -1,6 +1,7 @@
 #pragma once
 #include "gfx.h"
 #include "clock_phase.h"
+#include "cpu_debugger.h"
 #include <stdint.h>
 #include <string>
 
@@ -35,6 +36,11 @@ bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed);
 // Worker-only preference; the default freezes the RTC during a pause.
 void core_set_rtc_while_paused(bool enabled);
 bool core_iterate();
+// Optional offline CPU debugger. The ordinary hot loop has no breakpoint
+// checks. Step uses the same atomic CPU dispatch as normal execution.
+bool core_iterate_debug(cpu_debug_breakpoints& debugger);
+void core_cpu_debug_snapshot(cpu_debug_snapshot& out);
+bool core_cpu_debug_step(bool& retired);
 // A single normal host-frame boundary while manually paused/offline.
 bool core_advance_frame();
 // Worker-only rewind: record after a completed scheduler frame; restore
