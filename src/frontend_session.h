@@ -25,6 +25,8 @@ struct frontend_status
 	bool native_cgb = false, double_speed = false;
 	unsigned fast_forward_speed = 1;
 	bool fast_forward_requested = false;
+	bool rewind_requested = false, rewinding = false;
+	unsigned rewind_available = 0, rewind_speed = 1;
 	hardware_model model = default_dmg_model;
 	std::string path, error, notice;
 	link_bgb_info link;
@@ -47,6 +49,18 @@ inline bool frontend_can_fast_forward(const frontend_status& status)
 	return status.loaded && !status.paused && !status.preferences_open &&
 		status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
+}
+
+inline bool frontend_link_offline(const frontend_status& status)
+{
+	return status.link.state == link_bgb_state::disconnected && !status.link.listener &&
+		!status.link.reconnecting && !status.link.peer_paused;
+}
+
+inline bool frontend_can_rewind(const frontend_status& status)
+{
+	return status.loaded && !status.preferences_open && status.rewind_available &&
+		status.fast_forward_speed == 1 && !status.fast_forward_requested && frontend_link_offline(status);
 }
 
 inline bool frontend_is_link_start(frontend_action action)
@@ -79,6 +93,8 @@ public:
 	void set_preferences_open(bool open);
 	void set_rtc_while_paused(bool enabled);
 	bool set_fast_forward(unsigned speed, bool rtc_follows_speed);
+	void set_rewind_seconds(int seconds);
+	bool set_rewind(bool held, bool restore_rtc, unsigned speed);
 	void stop();
 private:
 	void run(std::optional<prepared_cartridge> initial);
@@ -89,6 +105,9 @@ private:
 	void queue_file_errors(const std::string& errors);
 	void sync_pause();
 	void sync_fast_forward();
+	void sync_rewind();
+	void record_rewind();
+	bool rewind_changed() const; // mutex held
 	void service_pause_at_edge();
 	bool pause_changed() const;
 	std::mutex mutex_;
@@ -106,4 +125,8 @@ private:
 	// Protected by mutex_; guest_.fast_forward_speed is worker-owned.
 	unsigned fast_forward_requested_ = 1;
 	bool fast_forward_rtc_requested_ = true;
+	// Protected by mutex_; history and active restores are worker-owned.
+	int rewind_seconds_requested_ = 0, rewind_seconds_applied_ = -1;
+	bool rewind_requested_ = false, rewind_restore_rtc_requested_ = false;
+	unsigned rewind_speed_requested_ = 1;
 };

@@ -9,6 +9,7 @@
 #include "options.h"
 #include "host_path.h"
 #include "host_pacing.h"
+#include "rewind_history.h"
 #include <chrono>
 #include <cstdio>
 #include <utility>
@@ -36,13 +37,15 @@ bool frontend_session::submit(frontend_command command)
 	std::lock_guard<std::mutex> lock(mutex_);
 	if (snapshot_.busy || pending_ || core_quitting()) return false;
 	if (frontend_is_link_start(command.action) &&
-		(fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1)) return false;
+		(fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
+		 rewind_requested_ || snapshot_.rewinding)) return false;
 	if (command.action == frontend_action::pause || command.action == frontend_action::resume)
 	{
 		if (!snapshot_.loaded || preferences_requested_) return false;
 		const bool requested = command.action == frontend_action::pause;
 		if (manual_requested_ == requested) return false;
 		manual_requested_ = requested;
+		rewind_requested_ = snapshot_.rewind_requested = false;
 		fast_forward_requested_ = 1;
 		snapshot_.fast_forward_requested = false;
 		snapshot_.busy = true;
@@ -64,6 +67,7 @@ bool frontend_session::submit(frontend_command command)
 		cancel_link_wait_.store(true, std::memory_order_relaxed);
 	fast_forward_requested_ = 1;
 	snapshot_.fast_forward_requested = false;
+	rewind_requested_ = snapshot_.rewind_requested = false;
 	pending_ = std::move(command);
 	snapshot_.busy = true;
 	changed_.notify_one();
@@ -97,6 +101,7 @@ void frontend_session::set_preferences_open(bool open)
 	preferences_requested_ = open;
 	if (open)
 	{
+		rewind_requested_ = snapshot_.rewind_requested = false;
 		fast_forward_requested_ = 1;
 		snapshot_.fast_forward_requested = false;
 	}
@@ -115,7 +120,7 @@ bool frontend_session::set_fast_forward(unsigned speed, bool rtc_follows_speed)
 	std::lock_guard<std::mutex> lock(mutex_);
 	if (speed != 1 && (speed < unsigned(host_fast_forward_pacer::min_speed) ||
 		speed > unsigned(host_fast_forward_pacer::max_speed) || snapshot_.busy || pending_ ||
-		!frontend_can_fast_forward(snapshot_) || manual_requested_ || preferences_requested_ || core_quitting()))
+		!frontend_can_fast_forward(snapshot_) || rewind_requested_ || snapshot_.rewinding || manual_requested_ || preferences_requested_ || core_quitting()))
 		return false;
 	fast_forward_requested_ = speed;
 	fast_forward_rtc_requested_ = rtc_follows_speed;
@@ -128,7 +133,7 @@ void frontend_session::sync_fast_forward()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	guest_.link = link_bgb_get_info();
-	if (!frontend_can_fast_forward(guest_) || manual_requested_ || preferences_requested_ || pending_)
+	if (!frontend_can_fast_forward(guest_) || rewind_requested_ || guest_.rewinding || manual_requested_ || preferences_requested_ || pending_)
 		fast_forward_requested_ = 1;
 	if (guest_.loaded)
 	{
@@ -142,6 +147,77 @@ void frontend_session::sync_fast_forward()
 	else guest_.fast_forward_speed = 1;
 	snapshot_.fast_forward_speed = guest_.fast_forward_speed;
 	snapshot_.fast_forward_requested = fast_forward_requested_ > 1;
+}
+
+void frontend_session::set_rewind_seconds(int seconds)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	rewind_seconds_requested_ = std::clamp(seconds, 0, rewind_history::max_seconds);
+	if (rewind_seconds_requested_ != rewind_seconds_applied_)
+		rewind_requested_ = snapshot_.rewind_requested = false;
+	changed_.notify_one();
+}
+
+bool frontend_session::set_rewind(bool held, bool restore_rtc, unsigned speed)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (held && (speed < unsigned(host_fast_forward_pacer::min_speed) ||
+		speed > unsigned(host_fast_forward_pacer::max_speed) ||
+		!rewind_seconds_requested_ || snapshot_.busy || pending_ ||
+		!frontend_can_rewind(snapshot_) || preferences_requested_ || core_quitting()))
+		return false;
+	rewind_requested_ = snapshot_.rewind_requested = held;
+	rewind_restore_rtc_requested_ = restore_rtc;
+	if (held) rewind_speed_requested_ = speed;
+	changed_.notify_one();
+	return true;
+}
+
+bool frontend_session::rewind_changed() const
+{
+	return rewind_requested_ != guest_.rewinding || rewind_seconds_requested_ != rewind_seconds_applied_;
+}
+
+void frontend_session::sync_rewind()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	guest_.link = link_bgb_get_info();
+	const bool offline = frontend_link_offline(guest_);
+	if (!guest_.loaded || !offline || preferences_requested_ || pending_ ||
+		core_quitting() || pause_changed() || !rewind_seconds_requested_)
+		rewind_requested_ = false;
+	if (guest_.rewinding && !rewind_requested_)
+	{
+		core_rewind_end();
+		guest_.rewinding = false;
+		guest_.rewind_speed = 1;
+	}
+	if (rewind_seconds_requested_ != rewind_seconds_applied_)
+	{
+		core_rewind_configure(unsigned(rewind_seconds_requested_));
+		rewind_seconds_applied_ = rewind_seconds_requested_;
+	}
+	if (!offline) core_rewind_clear();
+	guest_.rewind_available = core_rewind_available();
+	if (!guest_.rewinding && rewind_requested_)
+	{
+		if (frontend_can_rewind(guest_) && core_rewind_begin(rewind_restore_rtc_requested_))
+		{
+			guest_.rewinding = true;
+			guest_.rewind_speed = rewind_speed_requested_;
+		}
+		else rewind_requested_ = false;
+	}
+	snapshot_.rewind_requested = rewind_requested_;
+	snapshot_.rewinding = guest_.rewinding;
+	snapshot_.rewind_speed = guest_.rewind_speed;
+	snapshot_.rewind_available = guest_.rewind_available;
+}
+
+void frontend_session::record_rewind()
+{
+	if (!core_rewind_record())
+		guest_.error = "Rewind history could not be allocated. Capture is disabled until a new ROM or preference change.";
 }
 
 bool frontend_session::pause_changed() const
@@ -236,12 +312,18 @@ void frontend_session::publish()
 	// A command can arrive while a completed frame is being published.
 	guest_.busy = pending_.has_value() || pause_changed();
 	guest_.fast_forward_requested = fast_forward_requested_ > 1;
+	guest_.rewind_requested = rewind_requested_;
+	guest_.rewind_available = core_rewind_available();
 	snapshot_ = guest_;
 }
 
 void frontend_session::close(bool command_line)
 {
 	if (!guest_.loaded) return;
+	core_rewind_end();
+	core_rewind_clear();
+	guest_.rewinding = false;
+	guest_.rewind_speed = 1;
 	core_set_fast_forward(1, true);
 	guest_.fast_forward_speed = 1;
 	if (guest_.paused) core_set_paused(false); // anchor a deliberate pause, no guest ticks
@@ -288,6 +370,11 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line)
 	}, this);
 	startup_link_ = false;
 	guest_.loaded = true;
+	// Re-enable a capture suspended by allocation failure in the old ROM.
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		rewind_seconds_applied_ = -1;
+	}
 	guest_.paused = false;
 	guest_.path = std::move(path);
 	guest_.model = current_hardware_model;
@@ -358,6 +445,7 @@ void frontend_session::execute(frontend_command command)
 			apu_debug_sync_request(true);
 			if (core_advance_frame())
 			{
+				record_rewind();
 				guest_.notice = "Frame advanced";
 				++guest_.notice_serial;
 			}
@@ -386,7 +474,9 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
-		if (guest_.paused || guest_.fast_forward_speed > 1) break;
+		if (guest_.paused || guest_.fast_forward_speed > 1 || guest_.rewinding) break;
+		// Even a failed connection attempt must not bridge link epochs.
+		core_rewind_clear();
 		options::endpoint endpoint;
 		if (!options::parse_endpoint(command.value.c_str(), endpoint))
 			guest_.error = "Enter a numeric IPv4 address and port (e.g. 127.0.0.1:8765).";
@@ -424,16 +514,23 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		}
 	}
 	sync_pause();
+	sync_rewind();
 	publish();
+	auto rewind_deadline = host_frame_pacer::clock::now();
+	constexpr auto rewind_interval = std::chrono::nanoseconds(
+		host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
 	while (!core_quitting())
 	{
 		std::optional<frontend_command> command;
 		{
 			std::unique_lock<std::mutex> lock(mutex_);
-			if (!guest_.loaded || guest_.paused)
+			if (!guest_.loaded || guest_.paused || guest_.rewinding)
 			{
-				auto wake = [&]{ return pending_.has_value() || pause_changed() || core_quitting() || ppu_debug_request_pending() || apu_debug_request_pending(); };
-				if (link_bgb_get_state() != link_bgb_state::disconnected)
+				auto wake = [&]{ return pending_.has_value() || pause_changed() || rewind_changed() ||
+					core_quitting() || ppu_debug_request_pending() || apu_debug_request_pending(); };
+				if (guest_.rewinding)
+					changed_.wait_until(lock, rewind_deadline, wake);
+				else if (link_bgb_get_state() != link_bgb_state::disconnected)
 					changed_.wait_for(lock, std::chrono::milliseconds(2), wake);
 				else
 					changed_.wait(lock, wake);
@@ -442,21 +539,49 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			command.swap(pending_);
 			if (command) cancel_link_wait_.store(false, std::memory_order_relaxed);
 		}
+		const bool was_rewinding = guest_.rewinding;
+		sync_rewind(); // end rewind before pause/state/lifetime/transport commands
 		if (command)
 		{
 			sync_fast_forward(); // stop before state/lifetime/transport commands
 			execute(std::move(*command));
 		}
 		sync_pause();
+		// Commands may have replaced the cartridge or changed transport.
+		sync_rewind();
+		if (!was_rewinding && guest_.rewinding) rewind_deadline = host_frame_pacer::clock::now();
 		publish();
 		if (!core_quitting())
 		{
 			ppu_debug_sync_request(guest_.loaded);
 			apu_debug_sync_request(guest_.loaded);
 		}
-		if (guest_.loaded && !guest_.paused && !core_quitting())
+		if (guest_.rewinding && !core_quitting())
 		{
+			if (host_frame_pacer::clock::now() >= rewind_deadline)
+			{
+				// Restore at most one snapshot per host display interval. Rewind
+				// speed controls how many historical frames are skipped.
+				if (!core_rewind_step(guest_.rewind_speed))
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					rewind_requested_ = false;
+					if (!core_quitting()) guest_.error = "Could not restore rewind history.";
+				}
+				// No catch-up bursts after a slow restore or host stall.
+				rewind_deadline += rewind_interval;
+				const auto now = host_frame_pacer::clock::now();
+				if (rewind_deadline < now) rewind_deadline = now + rewind_interval;
+				publish();
+			}
+		}
+		else if (guest_.loaded && !guest_.paused && !core_quitting())
+		{
+			const bool offline = frontend_link_offline(guest_);
 			if (!core_iterate()) break;
+			// A slice that started linked can end disconnected. Never
+			// record its state in the new offline history.
+			if (offline) record_rewind();
 			sync_pause();
 			publish();
 		}

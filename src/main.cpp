@@ -51,6 +51,7 @@ namespace
 	bool rtc_while_paused = false, rtc_state_restore = false;
 	int fast_forward_speed = host_fast_forward_pacer::default_speed;
 	bool fast_forward_toggle = false, fast_forward_rtc = true;
+	int rewind_seconds = rewind_history::default_seconds;
 	using hotkey = host_hotkeys::action;
 	host_hotkeys::settings configured_hotkeys = host_hotkeys::defaults();
 	host_hotkeys::router hotkey_router;
@@ -152,7 +153,7 @@ namespace
 	bool request_fast_forward(bool enable)
 	{
 		if (enable && (latest.busy || dialog_open || settings_ui.active() || about_ui.active() || request_endpoint ||
-			!frontend_can_fast_forward(latest))) return false;
+			!frontend_can_fast_forward(latest) || latest.rewind_requested || latest.rewinding)) return false;
 		if (!session.set_fast_forward(enable ? unsigned(fast_forward_speed) : 1, fast_forward_rtc))
 			return false;
 		latest.fast_forward_requested = enable;
@@ -162,6 +163,25 @@ namespace
 	void stop_fast_forward()
 	{
 		if (fast_forward_engaged()) request_fast_forward(false);
+	}
+
+	bool rewind_engaged()
+	{
+		return latest.rewind_requested || latest.rewinding;
+	}
+
+	bool request_rewind(bool enable)
+	{
+		if (enable && (latest.busy || dialog_open || settings_ui.active() || about_ui.active() || request_endpoint ||
+			!frontend_can_rewind(latest))) return false;
+		if (!session.set_rewind(enable, rtc_state_restore, unsigned(fast_forward_speed))) return false;
+		latest.rewind_requested = enable;
+		return true;
+	}
+
+	void stop_rewind()
+	{
+		if (rewind_engaged()) request_rewind(false);
 	}
 
 	bool can_replace_rom()
@@ -175,6 +195,7 @@ namespace
 		if (!can_replace_rom()) return;
 		note_cursor_activity();
 		stop_fast_forward();
+		stop_rewind();
 		dialog_open = true;
 		core_frontend_input_release();
 		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window,
@@ -187,6 +208,7 @@ namespace
 		{
 			latest.busy = true;
 			latest.fast_forward_requested = false;
+			latest.rewind_requested = false;
 			shown_worker_error.clear();
 			if (!frontend_is_state_action(action)) core_frontend_input_release();
 		}
@@ -483,7 +505,7 @@ namespace
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
 		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed, bool rtc_pause, bool rtc_restore,
-		int ff_speed, bool ff_toggle, bool ff_rtc, const host_hotkeys::settings& hotkeys, bool toast_notifications)
+		int ff_speed, bool ff_toggle, bool ff_rtc, const host_hotkeys::settings& hotkeys, bool toast_notifications, int rewind_duration)
 	{
 		if (!frontend_preferences::valid_window(window))
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
@@ -525,6 +547,7 @@ namespace
 		if (ff_speed != fast_forward_speed) change.fast_forward_speed = ff_speed;
 		if (ff_toggle != fast_forward_toggle) change.fast_forward_toggle = ff_toggle;
 		if (ff_rtc != fast_forward_rtc) change.fast_forward_rtc = ff_rtc;
+		if (rewind_duration != rewind_seconds) change.rewind_seconds = rewind_duration;
 		// Compare with the effective runtime value so an unrelated Save
 		// never writes a one-launch command-line override into the file.
 		if (overspeed != recovery_overspeed) change.recovery_overspeed = overspeed;
@@ -545,12 +568,15 @@ namespace
 		fast_forward_speed = ff_speed;
 		fast_forward_toggle = ff_toggle;
 		fast_forward_rtc = ff_rtc;
+		rewind_seconds = rewind_duration;
+		session.set_rewind_seconds(rewind_seconds);
 		session.set_rtc_while_paused(rtc_while_paused);
 		if (prepared_input) core_apply_input_settings(*prepared_input);
 		configured_input = input;
 		if (prepared_hotkeys)
 		{
 			stop_fast_forward();
+			stop_rewind();
 			hotkey_router.replace(std::move(*prepared_hotkeys));
 			configured_hotkeys = hotkeys;
 		}
@@ -567,13 +593,14 @@ namespace
 			if (!hint.empty()) hint += " / ";
 			hint += "Pad: " + configured_hotkeys.gamepad[i].front();
 		}
-		if (command == hotkey::fast_forward && !fast_forward_toggle && !hint.empty()) hint = "Hold " + hint;
+		if ((command == hotkey::rewind || (command == hotkey::fast_forward && !fast_forward_toggle)) && !hint.empty()) hint = "Hold " + hint;
 		return hint;
 	}
 
 	bool eligible_hotkey(hotkey command)
 	{
-		if (command == hotkey::fast_forward) return !latest.busy && frontend_can_fast_forward(latest);
+		if (command == hotkey::rewind) return !latest.busy && (rewind_engaged() || frontend_can_rewind(latest));
+		if (command == hotkey::fast_forward) return !latest.busy && !rewind_engaged() && frontend_can_fast_forward(latest);
 		// Retain the former F6/Tab gameplay fall-through when unavailable.
 		if (command == hotkey::frame_advance) return latest.paused;
 		return true;
@@ -584,6 +611,7 @@ namespace
 		if (!down)
 		{
 			if (command == hotkey::fast_forward && !fast_forward_toggle) stop_fast_forward();
+			if (command == hotkey::rewind) stop_rewind();
 			return;
 		}
 		if (command >= hotkey::slot1 && command <= hotkey::slot9)
@@ -604,6 +632,7 @@ namespace
 		case hotkey::save_state: request_state(false); break;
 		case hotkey::load_state: request_state(true); break;
 		case hotkey::fast_forward: request_fast_forward(!fast_forward_toggle || !latest.fast_forward_requested); break;
+		case hotkey::rewind: request_rewind(true); break;
 		case hotkey::next_slot: select_state_slot(state_slot % host_hotkeys::slot_count + 1); break;
 		case hotkey::previous_slot: select_state_slot((state_slot + host_hotkeys::slot_count - 2) % host_hotkeys::slot_count + 1); break;
 		case hotkey::mute:
@@ -649,13 +678,18 @@ namespace
 		{
 			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", hotkey_hint(hotkey::pause).c_str(), false,
 				free && latest.loaded)) toggle_pause();
-			const bool can_fast = free && frontend_can_fast_forward(latest);
+			const bool can_fast = free && !rewind_engaged() && frontend_can_fast_forward(latest);
 			if (ImGui::MenuItem("Fast-forward", hotkey_hint(hotkey::fast_forward).c_str(),
 				fast_forward_engaged(), can_fast))
 				request_fast_forward(!latest.fast_forward_requested);
 			if (!can_fast && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 				ImGui::SetTooltip("Fast-forward requires a running ROM and a fully disconnected link.");
-			const bool can_step = free && frontend_can_frame_advance(latest);
+			const bool can_rewind = free && (rewind_engaged() || frontend_can_rewind(latest));
+			if (ImGui::MenuItem("Rewind", hotkey_hint(hotkey::rewind).c_str(), rewind_engaged(), can_rewind))
+				request_rewind(!rewind_engaged());
+			if (!can_rewind && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+				ImGui::SetTooltip("Enable rewind history in Preferences and play a few frames with the link disconnected.");
+			const bool can_step = free && !rewind_engaged() && frontend_can_frame_advance(latest);
 			if (ImGui::MenuItem("Frame advance", hotkey_hint(hotkey::frame_advance).c_str(), false, can_step))
 				advance_frame();
 			if (!can_step && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -715,8 +749,9 @@ namespace
 		}
 		if (ImGui::BeginMenu("Link"))
 		{
-			const bool ready = free && !latest.paused && !fast_forward_engaged();
+			const bool ready = free && !latest.paused && !fast_forward_engaged() && !rewind_engaged();
 			if (fast_forward_engaged()) ImGui::TextUnformatted("Stop fast-forward to use the link.");
+			if (rewind_engaged()) ImGui::TextUnformatted("Stop rewind to use the link.");
 			if (ImGui::MenuItem("Listen...", nullptr, false, ready && link_idle()))
 			{
 				endpoint_action = frontend_action::listen;
@@ -800,8 +835,9 @@ namespace
 				read_window_size();
 				core_frontend_input_release();
 				stop_fast_forward();
+				stop_rewind();
 				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed,
-					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc, configured_hotkeys, toasts.enabled());
+					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc, configured_hotkeys, toasts.enabled(), rewind_seconds);
 				latest.preferences_open = false;
 				session.set_preferences_open(true);
 			}
@@ -812,6 +848,7 @@ namespace
 			if (ImGui::MenuItem("About GoodBoy..."))
 			{
 				core_frontend_input_release();
+				stop_rewind();
 				about_ui.open();
 			}
 			ImGui::EndMenu();
@@ -1042,6 +1079,11 @@ namespace
 			ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus);
 		char state[128];
 		if (!latest.loaded) std::snprintf(state, sizeof(state), "No cartridge");
+		else if (latest.rewinding)
+			std::snprintf(state, sizeof(state), "%s%s | Rewinding %ux (%.1fs history) | Slot %u",
+				hardware_model_name(latest.model), hardware_is_cgb(latest.model) ?
+					(latest.native_cgb ? " native" : " compat") : "",
+				latest.rewind_speed, latest.rewind_available * (70224.0 / 4194304.0), state_slot);
 		else if (latest.fast_forward_speed > 1)
 			std::snprintf(state, sizeof(state), "%s%s | Fast-forward %ux%s | Slot %u",
 				hardware_model_name(latest.model), hardware_is_cgb(latest.model) ?
@@ -1210,6 +1252,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		fast_forward_speed = settings.fast_forward_speed;
 		fast_forward_toggle = settings.fast_forward_toggle;
 		fast_forward_rtc = settings.fast_forward_rtc;
+		rewind_seconds = settings.rewind_seconds;
 		recent_roms = settings.recent;
 	}
 	// CLI takes precedence for this launch only; a preference edit can
@@ -1219,6 +1262,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 			value_or(host_frame_pacer::default_recovery_overspeed);
 	core_host_set_recovery_overspeed(recovery_overspeed);
 	session.set_rtc_while_paused(rtc_while_paused);
+	session.set_rewind_seconds(rewind_seconds);
 	saved_window = window_settings;
 	saved_output = output_settings;
 	saved_auto_hide_bars = auto_hide_bars;
@@ -1412,6 +1456,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST)
 	{
 		stop_fast_forward();
+		stop_rewind();
 		hotkey_router.cancel(true);
 		core_frontend_input_release();
 	}

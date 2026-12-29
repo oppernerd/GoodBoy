@@ -37,6 +37,15 @@ void core_set_rtc_while_paused(bool enabled);
 bool core_iterate();
 // A single normal host-frame boundary while manually paused/offline.
 bool core_advance_frame();
+// Worker-only rewind: record after a completed scheduler frame; restore
+// only while offline, without dispatching guest clocks.
+void core_rewind_configure(unsigned seconds);
+void core_rewind_clear();
+unsigned core_rewind_available();
+bool core_rewind_record();
+bool core_rewind_begin(bool restore_rtc);
+bool core_rewind_step(unsigned frames = 1);
+void core_rewind_end();
 // Worker only: disconnected ROM, at a completed scheduler slice.
 bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& error);
 void core_handle_event(const SDL_Event& event);

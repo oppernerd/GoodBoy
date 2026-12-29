@@ -6,6 +6,7 @@
 #include "host_hotkeys.h"
 #include "host_motion.h"
 #include "host_pacing.h"
+#include "rewind_history.h"
 #include "host_path.h"
 #include <algorithm>
 #include <array>
@@ -159,6 +160,7 @@ namespace frontend_preferences
 		uint64_t recovery_overspeed = host_frame_pacer::default_recovery_overspeed;
 		int fast_forward_speed = host_fast_forward_pacer::default_speed;
 		bool fast_forward_toggle = false, fast_forward_rtc = true;
+		int rewind_seconds = rewind_history::default_seconds;
 		std::vector<std::string> recent;
 	};
 
@@ -189,6 +191,8 @@ namespace frontend_preferences
 					host_fast_forward_pacer::min_speed, host_fast_forward_pacer::max_speed).value_or(host_fast_forward_pacer::default_speed);
 				else if (key == "fastforwardtoggle") result.fast_forward_toggle = integer(value, 0, 1).value_or(0) != 0;
 				else if (key == "fastforwardrtc") result.fast_forward_rtc = integer(value, 0, 1).value_or(1) != 0;
+				else if (key == "rewindseconds") result.rewind_seconds = integer(value, 0,
+					rewind_history::max_seconds).value_or(rewind_history::default_seconds);
 				else if (key == "maxrecoveryoverspeed")
 					result.recovery_overspeed = host_frame_pacer::parse_recovery_overspeed(value).
 						value_or(host_frame_pacer::default_recovery_overspeed);
@@ -374,7 +378,7 @@ namespace frontend_preferences
 		std::optional<bool> rtc_while_paused;
 		std::optional<bool> rtc_state_restore;
 		std::optional<uint64_t> recovery_overspeed;
-		std::optional<int> fast_forward_speed;
+		std::optional<int> fast_forward_speed, rewind_seconds;
 		std::optional<bool> fast_forward_toggle, fast_forward_rtc;
 		std::optional<std::string> recent_rom;
 		bool clear_recent = false;
@@ -533,6 +537,14 @@ namespace frontend_preferences
 			{
 				saved.fast_forward_rtc = change.fast_forward_rtc.value_or(saved.fast_forward_rtc);
 				replace(text, "options", {"fastforwardrtc"}, {"FastForwardRTC = " + std::to_string(saved.fast_forward_rtc)});
+			}
+			if (change.rewind_seconds.has_value() || status == host_config::load_result::missing)
+			{
+				const int seconds = change.rewind_seconds.value_or(saved.rewind_seconds);
+				if (seconds < 0 || seconds > rewind_history::max_seconds)
+				{ error = "Invalid rewind history duration."; return false; }
+				saved.rewind_seconds = seconds;
+				replace(text, "options", {"rewindseconds"}, {"RewindSeconds = " + std::to_string(seconds)});
 			}
 			if (change.clear_recent || change.recent_rom)
 			{

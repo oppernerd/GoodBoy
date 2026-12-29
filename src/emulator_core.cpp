@@ -2,6 +2,7 @@
 #include "debug_log.h"
 #include "save_state.h"
 #include "state_storage.h"
+#include "rewind_history.h"
 #include <fstream>
 #include "timing_debug.h"
 #include "emulator_core.h"
@@ -674,6 +675,8 @@ static bool core_frame_completed = false;
 static bool core_state_input_resync = false;
 static bool core_frame_stepping = false;
 static bool core_guest_paused = false;
+static rewind_history core_rewind;
+static bool core_rewinding = false, core_rewind_restore_rtc = false;
 static bool core_rtc_while_paused = false;
 static host_frame_pacer core_frame_pacer;
 static host_fast_forward_pacer core_fast_forward_pacer;
@@ -1110,6 +1113,8 @@ void core_prepare_new_session()
 void core_start(bool startup_link, std::string* errors)
 {
 	frame_clock_counter = 0;
+	core_rewind.clear();
+	core_rewinding = false;
 	core_frame_completed = false;
 	core_state_input_resync = false;
 	core_frame_stepping = false;
@@ -1190,7 +1195,7 @@ void core_set_rtc_while_paused(bool enabled)
 bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed)
 {
 	if (speed != 1 && (speed < unsigned(host_fast_forward_pacer::min_speed) ||
-		speed > unsigned(host_fast_forward_pacer::max_speed) || core_guest_paused ||
+		speed > unsigned(host_fast_forward_pacer::max_speed) || core_guest_paused || core_rewinding ||
 		link_bgb_get_state() != link_bgb_state::disconnected || core_quitting()))
 		return false;
 	if (speed == core_fast_forward_speed && (speed == 1 || rtc_follows_speed == core_fast_forward_rtc))
@@ -1220,6 +1225,7 @@ bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed)
 // epoch; no intentional-pause or frame-step debt enters the pacer.
 void core_set_paused(bool paused)
 {
+	core_rewind_end();
 	if (paused)
 	{
 		core_set_fast_forward(1, true);
@@ -1252,6 +1258,7 @@ void core_set_paused(bool paused)
 // instruction boundary and mandatory BGB waits.
 bool core_iterate()
 {
+	if (core_rewinding) return false;
 	core_frame_completed = false;
 	while (!core_frame_completed && !core_quitting())
 	{
@@ -1280,7 +1287,7 @@ bool core_advance_frame()
 {
 	// A listener, handshake or automatic reconnect is as ineligible as
 	// an established link. Do not disturb transport or its pause state.
-	if (!core_guest_paused || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected)
+	if (!core_guest_paused || core_rewinding || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected)
 		return false;
 	core_catch_up_paused_rtc(); // idle time before, not during, this step
 	apu_host_set_frame_step(true);
@@ -1305,6 +1312,8 @@ bool core_advance_frame()
 
 void core_shutdown(std::string* errors)
 {
+	core_rewind_end();
+	core_rewind.clear();
 	core_set_fast_forward(1, true);
 	core_catch_up_paused_rtc();
 	// Finish the same RTC/serial boundary work formerly done by core_run.
@@ -1607,11 +1616,130 @@ namespace
 	constexpr uint32_t state_version = 1;
 }
 
+// Same checked hardware schema for disk and in-memory states. Restore
+// never performs a CPU tick, or imports a host optimization certificate.
+static bool core_restore_payload(std::vector<uint8_t>& payload, bool restore_rtc)
+{
+	state_archive validate(state_archive::mode::validate, payload);
+	core_state_fields(validate, restore_rtc);
+	if (!validate.complete()) return false;
+
+	if (!core_rewinding) core_catch_up_paused_rtc();
+	state_archive restore(state_archive::mode::read, payload);
+	if (!core_rewinding) apu_host_set_frame_step(true);
+	core_state_fields(restore, restore_rtc);
+	core_rumble_state_loaded.store(true);
+	core_frame_completed = true;
+	core_state_input_resync = true;
+	if (!core_rewinding)
+	{
+		apu_host_set_frame_step(false);
+		apu_host_set_paused(core_guest_paused);
+	}
+	const auto now = host_frame_pacer::clock::now();
+	const auto anchor = now - core_rtc_frame_phase();
+	core_frame_pacer.reset(anchor);
+	core_rtc_frame_anchor = core_rtc_execution_anchor = anchor;
+	if (core_cartridge_has_rtc && (!core_rewinding || restore_rtc)) rtc_state_reanchor();
+	try { ppu_state_refresh_debug(); apu_state_refresh_debug(); }
+	catch (const std::exception& e) { errorprintf("Could not refresh state diagnostics: %s\n", e.what()); }
+	return true;
+}
+
+static bool core_rewind_offline()
+{
+	const auto link = link_bgb_get_info();
+	return link.state == link_bgb_state::disconnected && !link.listener &&
+		!link.reconnecting && !link.peer_paused;
+}
+
+void core_rewind_configure(unsigned seconds) { core_rewind.configure(seconds); }
+void core_rewind_clear() { core_rewind.clear(); }
+unsigned core_rewind_available() { return core_rewind.available(); }
+
+bool core_rewind_record()
+{
+	if (!core_rewind.enabled() || core_rewinding || !core_frame_completed || core_quitting()) return true;
+	if (!cartridge_loaded || !core_rewind_offline()) { core_rewind.clear(); return true; }
+	try
+	{
+		rewind_history::payload payload;
+		// Unlike a disk save, do not reserve the maximum for every frame.
+		payload.reserve(core_rewind.payload_size());
+		state_archive capture(state_archive::mode::write, payload);
+		core_state_fields(capture, false);
+		if (capture.complete() && payload.size() <= state_storage::max_payload_size &&
+			core_rewind.push(std::move(payload))) return true;
+	}
+	catch (const std::exception&) {}
+	// Failure disables capture for this session; it must not terminate
+	// emulation, retry allocation on every frame, or leave a history gap.
+	core_rewind.configure(0);
+	return false;
+}
+
+static void core_rewind_catch_up_rtc()
+{
+	// Rewind never dispatches cartridge ticks. Retain the live calendar
+	// using the existing offline catch-up, including the wall interval
+	// between restores. A manually paused guest keeps its pause policy.
+	if (core_cartridge_has_rtc && !core_rewind_restore_rtc &&
+		(!core_guest_paused || core_rtc_while_paused))
+		rtc_catch_up_paused();
+}
+
+bool core_rewind_begin(bool restore_rtc)
+{
+	if (core_rewinding || !cartridge_loaded || core_quitting() || !core_rewind_offline() ||
+		core_fast_forward_speed != 1 || !core_rewind.available()) return false;
+	core_catch_up_paused_rtc();
+	core_rewind_restore_rtc = restore_rtc;
+	core_rewinding = true;
+	if (core_cartridge_has_rtc)
+	{
+		rtc_checkpoint();
+		rtc_state_reanchor();
+	}
+	apu_host_set_frame_step(true);
+	return true;
+}
+
+bool core_rewind_step(unsigned frames)
+{
+	if (!core_rewinding || core_quitting() || !core_rewind_offline()) return false;
+	auto* payload = core_rewind.previous(frames);
+	if (!payload) return true; // hold at oldest frame, without forward execution
+	// The live battery clock is not restored or reanchored between
+	// samples. Settle the entire wall interval once at rewind exit.
+	if (!core_restore_payload(*payload, core_rewind_restore_rtc))
+	{
+		core_rewind.clear();
+		return false;
+	}
+	core_rewind.commit_step(frames);
+	return true;
+}
+
+void core_rewind_end()
+{
+	if (!core_rewinding) return;
+	core_rewind_catch_up_rtc();
+	core_rewinding = false;
+	apu_host_set_frame_step(false);
+	apu_host_set_paused(core_guest_paused);
+	apu_host_finish_catchup();
+	const auto now = host_frame_pacer::clock::now();
+	const auto anchor = now - core_rtc_frame_phase();
+	core_frame_pacer.reset(anchor);
+	core_rtc_frame_anchor = core_rtc_execution_anchor = anchor;
+	if (core_cartridge_has_rtc) rtc_state_reanchor();
+}
+
 bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& error)
 {
 	error.clear();
 	const auto link = link_bgb_get_info();
-	if (!cartridge_loaded || core_quitting() || core_frame_stepping ||
+	if (!cartridge_loaded || core_quitting() || core_frame_stepping || core_rewinding ||
 		link.state != link_bgb_state::disconnected || link.listener || link.reconnecting || link.peer_paused)
 	{
 		error = "Save states require a loaded ROM and a disconnected link.";
@@ -1652,31 +1780,9 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 		if (record.model != uint8_t(current_hardware_model) ||
 			record.compatibility != uint8_t(current_compatibility_request))
 		{ error = "Save state belongs to a different hardware configuration."; return false; }
-		auto& payload = record.payload;
-
-		// Check every field and the exact schema size before touching guest state.
-		state_archive validate(state_archive::mode::validate, payload);
-		core_state_fields(validate, restore_rtc);
-		if (!validate.complete()) { error = "Invalid save state payload."; return false; }
-
-		core_catch_up_paused_rtc();
-		state_archive restore(state_archive::mode::read, payload);
-		apu_host_set_frame_step(true);
-		core_state_fields(restore, restore_rtc);
-		core_rumble_state_loaded.store(true);
-		core_frame_completed = true; // restored completed-frame boundary
-		core_state_input_resync = true;
-		apu_host_set_frame_step(false);
-		apu_host_set_paused(core_guest_paused);
-		const auto now = host_frame_pacer::clock::now();
-		const auto anchor = now - core_rtc_frame_phase();
-		core_frame_pacer.reset(anchor);
-		core_rtc_frame_anchor = core_rtc_execution_anchor = anchor;
-		if (core_cartridge_has_rtc) rtc_state_reanchor();
-		// Viewer allocation is a presentation concern after the guest commit.
-		// A capture failure must not report that the state itself was rejected.
-		try { ppu_state_refresh_debug(); apu_state_refresh_debug(); }
-		catch (const std::exception& e) { errorprintf("Could not refresh state diagnostics: %s\n", e.what()); }
+		if (!core_restore_payload(record.payload, restore_rtc))
+		{ error = "Invalid save state payload."; return false; }
+		core_rewind.clear(); // the loaded state establishes a new timeline
 		return true;
 	}
 	catch (const std::exception& e)

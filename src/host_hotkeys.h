@@ -15,7 +15,7 @@ namespace host_hotkeys
 	{
 		none, open_rom, pause, frame_advance, reset, fullscreen, screenshot,
 		save_state, load_state, fast_forward, slot1, slot2, slot3, slot4,
-		slot5, slot6, slot7, slot8, slot9, next_slot, previous_slot, mute, count
+		slot5, slot6, slot7, slot8, slot9, next_slot, previous_slot, mute, rewind, count
 	};
 	inline constexpr unsigned slot_count = 9;
 	inline constexpr size_t index(action a) { return static_cast<size_t>(a); }
@@ -31,7 +31,8 @@ namespace host_hotkeys
 		{"Slot5", "Select slot 5", "Ctrl+5"}, {"Slot6", "Select slot 6", "Ctrl+6"},
 		{"Slot7", "Select slot 7", "Ctrl+7"}, {"Slot8", "Select slot 8", "Ctrl+8"},
 		{"Slot9", "Select slot 9", "Ctrl+9"}, {"NextSlot", "Next state slot", ""},
-		{"PreviousSlot", "Previous state slot", ""}, {"Mute", "Mute / unmute", ""}
+		{"PreviousSlot", "Previous state slot", ""}, {"Mute", "Mute / unmute", ""},
+		{"Rewind", "Rewind (hold)", "F7"}
 	}};
 	using rows = std::array<std::vector<std::string>, actions.size()>;
 	struct settings
@@ -169,7 +170,7 @@ namespace host_hotkeys
 			}
 		return true;
 	}
-	inline bool read_section(const host_config::document& doc, bool pad, rows& bindings, std::string& error)
+	inline bool read_section(const host_config::document& doc, bool pad, rows& bindings, std::string& error, bool* rewind_configured = nullptr)
 	{
 		std::array<bool, actions.size()> seen{}, disabled{};
 		if (const auto* entries = doc.find(section(pad)))
@@ -181,6 +182,7 @@ namespace host_hotkeys
 				for (size_t i = 1; i < actions.size(); ++i)
 					if (host_config::section_name(actions[i].key) == key)
 					{
+						if (rewind_configured && i == index(action::rewind)) *rewind_configured = true;
 						const bool none = host_config::section_name(value) == "none";
 						if (!seen[i]) { bindings[i].clear(); seen[i] = true; }
 						if (disabled[i] || (none && !bindings[i].empty()))
@@ -201,7 +203,21 @@ namespace host_hotkeys
 		result = defaults();
 		output = {};
 		std::string errors, error;
-		if (!read_section(doc, false, result.keyboard, error) || !compile_keyboard(result.keyboard, output, error))
+		bool rewind_configured = false;
+		const bool keyboard_read = read_section(doc, false, result.keyboard, error, &rewind_configured);
+		// Old configurations may already use F7 for another command.
+		// Do not invalidate an otherwise valid keyboard map when adding
+		// the default rewind binding to a pre-1.2 configuration.
+		if (keyboard_read && !rewind_configured)
+		{
+			const auto default_rewind = parse_chord(actions[index(action::rewind)].default_key);
+			for (size_t i = 1; i < result.keyboard.size(); ++i)
+				if (i != index(action::rewind))
+					for (const auto& name : result.keyboard[i])
+						if (default_rewind && parse_chord(name) == default_rewind)
+							result.keyboard[index(action::rewind)].clear();
+		}
+		if (!keyboard_read || !compile_keyboard(result.keyboard, output, error))
 		{
 			errors = "Keyboard hotkeys reset to defaults for this launch: " + error;
 			result.keyboard = defaults().keyboard;
@@ -246,7 +262,7 @@ namespace host_hotkeys
 			return active != action::none;
 		}
 	public:
-		// The caller stops fast-forward before cancelling. Keep the
+		// The caller stops fast-forward and rewind before cancelling. Keep the
 		// physical gamepad state across focus loss and preference edits.
 		void cancel(bool forget_keys = false)
 		{

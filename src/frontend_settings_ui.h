@@ -31,6 +31,7 @@ class frontend_settings_ui
 	bool draft_rtc_state_restore = false;
 	int draft_fast_forward_speed = host_fast_forward_pacer::default_speed;
 	bool draft_fast_forward_toggle = false, draft_fast_forward_rtc = true;
+	int draft_rewind_seconds = rewind_history::default_seconds;
 	// Enough for every uint64_t decimal, including pasted larger values.
 	char draft_recovery_overspeed[64]{};
 
@@ -175,7 +176,8 @@ public:
 
 	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused, bool rtc_state_restore,
 		int fast_forward_speed = host_fast_forward_pacer::default_speed, bool fast_forward_toggle = false, bool fast_forward_rtc = true,
-		const host_hotkeys::settings& hotkeys = host_hotkeys::defaults(), bool toast_notifications = true)
+		const host_hotkeys::settings& hotkeys = host_hotkeys::defaults(), bool toast_notifications = true,
+		int rewind_seconds = rewind_history::default_seconds)
 	{
 		draft_window = window;
 		draft_input = input;
@@ -188,6 +190,7 @@ public:
 		draft_fast_forward_speed = fast_forward_speed;
 		draft_fast_forward_toggle = fast_forward_toggle;
 		draft_fast_forward_rtc = fast_forward_rtc;
+		draft_rewind_seconds = rewind_seconds;
 		set_recovery_draft(recovery_overspeed);
 		capture.reset();
 		error.clear();
@@ -328,14 +331,20 @@ public:
 					ImGui::Checkbox("Keep RTC running while paused", &draft_rtc_while_paused);
 					ImGui::TextWrapped("Apply normal offline clock catch-up to paused time. "
 						"Leave disabled to freeze the RTC for deterministic debugging.");
-					ImGui::Checkbox("Rewind RTC with save states", &draft_rtc_state_restore);
-					ImGui::TextWrapped("Leave disabled to retain the live battery clock and its divider phase on load.");
+					ImGui::Checkbox("Restore RTC when loading or rewinding", &draft_rtc_state_restore);
+					ImGui::TextWrapped("Leave disabled to retain the live battery clock and its divider phase on state load or rewind.");
 					ImGui::Separator();
-					ImGui::SliderInt("Fast-forward speed", &draft_fast_forward_speed,
+					ImGui::SliderInt("Fast-forward / rewind speed", &draft_fast_forward_speed,
 						host_fast_forward_pacer::min_speed, host_fast_forward_pacer::max_speed, "%dx", ImGuiSliderFlags_NoInput);
 					ImGui::Checkbox("Toggle fast-forward instead of holding", &draft_fast_forward_toggle);
 					ImGui::Checkbox("RTC follows fast-forward speed", &draft_fast_forward_rtc);
 					ImGui::TextWrapped("Leave enabled to advance the RTC with the guest. Disable to keep normal real-time RTC progression. Fast-forward mutes audio and requires a disconnected link.");
+					ImGui::Separator();
+					ImGui::SliderInt("Rewind history (seconds)", &draft_rewind_seconds, 0,
+						rewind_history::max_seconds, "%d s", ImGuiSliderFlags_NoInput);
+					ImGui::TextWrapped("0 disables history capture. Hold the Rewind hotkey to go back through recorded frames at the selected speed. "
+						"History is limited to 128 MiB of snapshot buffers and may be shorter on large cartridges. "
+						"Rewind mutes audio and is unavailable while linked.");
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Keyboard"))
@@ -405,7 +414,7 @@ public:
 				error = "Maximum recovery overspeed must be a nonnegative whole number.";
 			else
 				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore,
-					draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys, draft_toast_notifications);
+					draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys, draft_toast_notifications, draft_rewind_seconds);
 			if (error.empty())
 			{
 				opened = false;

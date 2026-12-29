@@ -124,6 +124,9 @@ public:
 					toasts.post(now, toast_kind::pause, status.paused ?
 						(status.link.peer_paused && !status.manual_paused ? "Paused by link peer" : "Paused") : "Resumed");
 				}
+				else if (status.rewinding != previous_.rewinding)
+					toasts.post(now, toast_kind::speed, status.rewinding ?
+						"Rewinding " + std::to_string(status.rewind_speed) + "x" : "Rewind stopped");
 				else if (!status.paused && status.fast_forward_speed != previous_.fast_forward_speed)
 					toasts.post(now, toast_kind::speed, status.fast_forward_speed > 1 ?
 						"Fast-forward " + std::to_string(status.fast_forward_speed) + "x" : "Normal speed");
