@@ -764,8 +764,10 @@ set `-DCMAKE_INSTALL_PREFIX=...` when configuring CMake. For a
 multi-configuration build, add `--config Release` to the install command.
 
 The Linux install also adds **GoodBoy** to the desktop application menu,
-with icons in the standard hicolor theme and a matching SDL application ID
-(`io.github.oppernerd.goodboy`). Open a Game Boy or Game Boy Color ROM
+with an application icon, distinct Game Boy and Game Boy Color file-type
+icons in the standard hicolor theme, and a matching SDL application ID
+(`io.github.oppernerd.goodboy`). An active icon theme can supply its own
+ROM icons in preference to the installed fallback icons. Open a ROM
 from the file manager via **Open With → GoodBoy**. Installation registers
 the existing Game Boy ROM MIME types but does not choose a default
 emulator on your behalf. If desired, choose GoodBoy as the default in
@@ -777,9 +779,9 @@ must be discoverable by your desktop: standard `/usr`, `/usr/local` and
 `$HOME/.local` prefixes are intended. For a custom prefix, make its bin
 directory available on `PATH` and its data directory available in
 `XDG_DATA_DIRS` (or install the desktop entry/icons under your configured
-`XDG_DATA_HOME`). The install refreshes the desktop application cache if
-`update-desktop-database` is available; staged packages perform their
-own cache updates. Window decorations, including title-bar icons and
+`XDG_DATA_HOME`). Direct installs refresh the desktop application and
+icon caches when the respective update tools are available; staged packages
+leave cache updates to their package manager. Window decorations, including title-bar icons and
 non-resizable window behavior, are still subject to the compositor/window
 manager.
 

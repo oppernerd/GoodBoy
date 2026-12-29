@@ -218,9 +218,11 @@ def sdl_header(large, small):
 def main():
     app = application()
     small = application(True)
+    gb, gb_small = cartridge(False), cartridge(False, True)
+    gbc, gbc_small = cartridge(True), cartridge(True, True)
     ico("goodboy.ico", app, small)
-    ico("gb-rom.ico", cartridge(False), cartridge(False, True))
-    ico("gbc-rom.ico", cartridge(True), cartridge(True, True))
+    ico("gb-rom.ico", gb, gb_small)
+    ico("gbc-rom.ico", gbc, gbc_small)
     (OUT / "goodboy.png").write_bytes(png(resize(app, 256)))
     # Native-sized hicolor assets for Linux launchers. Keep the existing
     # 256px PNG and all Windows resources byte-identical.
@@ -228,6 +230,10 @@ def main():
     linux.mkdir(exist_ok=True)
     for size in (16, 32, 48, 64, 128):
         (linux / f"goodboy-{size}.png").write_bytes(png(small if size == 16 else resize(app, size)))
+    # Share the exact Windows cartridge artwork with Linux MIME icons.
+    for name, large, tiny in (("gb-rom", gb, gb_small), ("gbc-rom", gbc, gbc_small)):
+        for size in (16, 32, 48, 64, 128, 256):
+            (linux / f"{name}-{size}.png").write_bytes(png(tiny if size == 16 else resize(large, size)))
     sdl_header(app, small)
 
 

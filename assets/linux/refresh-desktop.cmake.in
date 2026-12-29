@@ -1,6 +1,6 @@
 # A package staged with DESTDIR leaves cache updates to its package manager.
-# For a direct install, refresh only this installation's desktop-entry cache
-# when the host happens to provide desktop-file-utils. Never set MIME defaults.
+# For a direct install, refresh only this installation's desktop and
+# icon caches when the relevant tools are available. Never set MIME defaults.
 if(NOT "$ENV{DESTDIR}" STREQUAL "")
     return()
 endif()
@@ -15,5 +15,20 @@ if(_update_desktop_database)
         RESULT_VARIABLE _status)
     if(NOT _status STREQUAL "0")
         message(WARNING "GoodBoy: could not refresh the desktop application cache")
+    endif()
+endif()
+
+# Direct installs can also use a user-local or custom prefix whose
+# hicolor directory has no index.theme of its own.
+set(_icons_dir "@CMAKE_INSTALL_DATADIR@/icons/hicolor")
+if(NOT IS_ABSOLUTE "${_icons_dir}")
+    set(_icons_dir "${CMAKE_INSTALL_PREFIX}/${_icons_dir}")
+endif()
+find_program(_update_icon_cache NAMES gtk-update-icon-cache gtk4-update-icon-cache)
+if(_update_icon_cache AND IS_DIRECTORY "${_icons_dir}")
+    execute_process(COMMAND "${_update_icon_cache}" --force --ignore-theme-index "${_icons_dir}"
+        RESULT_VARIABLE _status)
+    if(NOT _status STREQUAL "0")
+        message(WARNING "GoodBoy: could not refresh the icon-theme cache")
     endif()
 endif()

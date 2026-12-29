@@ -210,6 +210,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	install(FILES "assets/icons/goodboy.png"
 		DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps"
 		RENAME "${goodboy_linux_app_id}.png")
+
+	# Use the shared-mime-info names in the fallback icon theme. These
+	# icons describe ROM file types independently of their default handler.
+	foreach(size IN ITEMS 16 32 48 64 128 256)
+		install(FILES "assets/icons/linux/gb-rom-${size}.png"
+			DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/mimetypes"
+			RENAME "application-x-gameboy-rom.png")
+		install(FILES "assets/icons/linux/gbc-rom-${size}.png"
+			DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/mimetypes"
+			RENAME "application-x-gameboy-color-rom.png")
+	endforeach()
 	configure_file("assets/linux/refresh-desktop.cmake.in"
 		"${CMAKE_CURRENT_BINARY_DIR}/goodboy-refresh-desktop.cmake" @ONLY)
 	install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/goodboy-refresh-desktop.cmake")
