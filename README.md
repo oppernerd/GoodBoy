@@ -654,6 +654,8 @@ obtained copy of the exact docking release, use
 SDL_GPU is the default renderer and uses a shared ImGui context for
 floating diagnostic windows. If the graphics device or platform does not
 support that path, GoodBoy automatically uses SDL_Renderer instead.
+The compatibility diagnostic windows use the same compact ImGui layouts
+with native window title bars, including on Wayland.
 To explicitly select the compatibility renderer for one launch, use
 `--sdl-renderer`. **Help → About GoodBoy** reports the active renderer
 and graphics driver.

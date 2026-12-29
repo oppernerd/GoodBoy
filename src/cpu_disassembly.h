@@ -18,10 +18,12 @@ struct cpu_disassembly_line
 
 inline constexpr unsigned cpu_disassembly_lines = 18;
 
-inline void cpu_disassembly_byte(char* text, uint8_t value, bool valid)
+inline void cpu_disassembly_byte(char (&text)[3], uint8_t value, bool valid)
 {
-	if (valid) std::snprintf(text, 3, "%02X", unsigned(value));
-	else std::snprintf(text, 3, "??");
+	constexpr char hex[] = "0123456789ABCDEF";
+	text[0] = valid ? hex[value >> 4] : '?';
+	text[1] = valid ? hex[value & 15] : '?';
+	text[2] = '\0';
 }
 
 // Reader returns false for dynamic/unobservable device registers or

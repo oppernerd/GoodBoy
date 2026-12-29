@@ -1409,6 +1409,7 @@ namespace
 		imgui_platform = ImGui_ImplSDL3_InitForSDLRenderer(gfx_render_ctx->window, gfx_render_ctx->renderer);
 		if (!imgui_platform) return false;
 		imgui_renderer = ImGui_ImplSDLRenderer3_Init(gfx_render_ctx->renderer);
+		gfx_enable_compat_viewers(imgui_renderer);
 		return imgui_renderer;
 	}
 }
@@ -1600,17 +1601,17 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	draw_lcd_and_status(visible.status || !auto_hide_bars || keep_chrome_visible());
 	draw_toasts();
 	dialogs();
+	const bool controls = debug_controls_allowed();
+	cpu_debugger.prepare_imgui(latest, controls, session);
+	memory_viewer.prepare_imgui(latest, controls, session);
+	printer_window.prepare_imgui(latest, printer_write.valid(), controls, session,
+		[](std::shared_ptr<const gb_printer_page> page) { request_print_export(std::move(page)); });
 	if (gpu.active())
 	{
-		const bool controls = debug_controls_allowed();
-		cpu_debugger.prepare_imgui(latest, controls, session);
-		memory_viewer.prepare_imgui(latest, controls, session);
-		printer_window.prepare_imgui(latest, printer_write.valid(), controls, session,
-			[](std::shared_ptr<const gb_printer_page> page) { request_print_export(std::move(page)); });
 		// Execute native widgets in the shared ImGui context. Closed viewers
 		// omit their image from the draw list before releasing its texture.
 		for (const auto id : gfx_draw_gpu_viewers(controls)) close_auxiliary_window(id);
-		if (core_handle_gpu_debug_actions()) session.notify_host_change();
+		if (core_handle_imgui_debug_actions()) session.notify_host_change();
 	}
 	update_cursor_visibility();
 	ImGui::Render();
@@ -1642,6 +1643,9 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		SDL_RenderClear(renderer);
 		ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
 		SDL_RenderPresent(renderer);
+		gfx_draw_compat_viewers(controls);
+		if (core_handle_imgui_debug_actions()) session.notify_host_change();
+		// Raw SDL drawing is retained only if a local ImGui backend failed.
 		cpu_debugger.present(latest, debug_controls_allowed());
 		memory_viewer.present(latest, debug_controls_allowed());
 		printer_window.present(latest, printer_write.valid());
@@ -1659,7 +1663,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		return SDL_APP_CONTINUE;
 	}
 	if (!SDL_IsMainThread()
-		|| viewport_update
+		|| viewport_update || gfx_compat_viewer_busy()
 	)
 	{
 		queued_event copy{*event, {}};
@@ -1789,6 +1793,13 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 			ImGui_ImplSDL3_ProcessEvent(event);
 			return SDL_APP_CONTINUE;
 		}
+		if (gfx_process_compat_viewer_event(event_id, *event))
+		{
+			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+				event->type == SDL_EVENT_MOUSE_WHEEL || event->type == SDL_EVENT_WINDOW_MOUSE_ENTER ||
+				event->type == SDL_EVENT_WINDOW_FOCUS_GAINED) note_cursor_activity();
+			return SDL_APP_CONTINUE;
+		}
 		if (printer_window.owns(event_id))
 		{
 			if (event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
@@ -1880,13 +1891,13 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 {
 	gpu_shutdown_started = true;
 	set_cursor_hidden(false);
-	if (gpu.active())
 	{
 		frame_guard updating(viewport_update);
-		gpu.clear_preferences_modal();
+		if (gpu.active()) gpu.clear_preferences_modal();
 		core_set_ppu_debug_visible(false);
 		core_set_apu_debug_visible(false);
 	}
+	gfx_enable_compat_viewers(false);
 	cpu_debugger.set_visible(false, session);
 	memory_viewer.set_visible(false, session);
 	printer_window.set_visible(false);

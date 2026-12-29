@@ -32,7 +32,7 @@ public:
 			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - CPU debugger", 1, 1, debug_window_kind::cpu);
 			if (!context) return false;
 			// Native widgets no longer need the legacy 1.5x SDL canvas.
-			if (gfx_is_gpu_viewer(context))
+			if (gfx_is_imgui_viewer(context))
 			{ context->fixed_width = 800; context->fixed_height = 370; }
 			// A fixed-size viewer can still be resized by some Linux WMs.
 			// Use a single logical coordinate space for drawing and input.
@@ -79,7 +79,7 @@ public:
 	void present(const frontend_status& status, bool controls_allowed)
 	{
 		if (!visible() || presenting_) return;
-		if (gfx_is_gpu_viewer(context_)) return;
+		if (gfx_is_imgui_viewer(context_)) return;
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
 		sync_navigation(status);
@@ -100,8 +100,8 @@ public:
 
 	void prepare_imgui(frontend_status& status, bool controls_allowed, frontend_session& session)
 	{
-		if (!visible() || !gfx_is_gpu_viewer(context_)) return;
-		gfx_set_gpu_viewer_draw(context_, [this, &status, controls_allowed, &session] {
+		if (!visible() || !gfx_is_imgui_viewer(context_)) return;
+		gfx_set_imgui_viewer_draw(context_, [this, &status, controls_allowed, &session] {
 			sync_navigation(status);
 			const auto view = make_view(status, controls_allowed);
 			clamp_page(view.debug.count);
@@ -489,7 +489,7 @@ private:
 					debug_imgui::text(pc ? green_ : white_, "$%04X", unsigned(line.address));
 					ImGui::TableSetColumnIndex(2);
 					char bytes[3][3]{};
-					for (unsigned j = 0; j < line.length; ++j)
+					for (unsigned j = 0; j < line.length && j < std::size(bytes); ++j)
 						cpu_disassembly_byte(bytes[j], line.bytes[j], (line.valid & (1u << j)) != 0);
 					debug_imgui::text(white_, "%s %s %s", bytes[0], bytes[1], bytes[2]);
 					ImGui::TableSetColumnIndex(3);
@@ -630,7 +630,7 @@ private:
 				if (pc) text(rect.x + 10, rect.y + 3, green_, ">");
 				text(378, rect.y + 3, pc ? green_ : white_, "$%04X", unsigned(line.address));
 				char bytes[3][3]{};
-				for (unsigned j = 0; j < line.length; ++j)
+				for (unsigned j = 0; j < line.length && j < std::size(bytes); ++j)
 					cpu_disassembly_byte(bytes[j], line.bytes[j], (line.valid & (1u << j)) != 0);
 				text(432, rect.y + 3, muted_, "%s %s %s", bytes[0], bytes[1], bytes[2]);
 				text(510, rect.y + 3, line.valid & 1 ? white_ : muted_, line.mnemonic.data());

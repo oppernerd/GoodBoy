@@ -6,11 +6,11 @@
 #include <vector>
 #include <functional>
 
-struct gfx_gpu_viewer;
+struct gfx_imgui_viewer;
 
 struct gfx_context
 {
-	gfx_gpu_viewer* gpu_viewer;
+	gfx_imgui_viewer* imgui_viewer;
 	SDL_Window* window;
 	SDL_Renderer* renderer;
 	SDL_Event event;
@@ -34,14 +34,20 @@ void gfx_enable_gpu_viewers(SDL_GPUDevice* device, SDL_GPUSampler* sampler);
 void gfx_disable_gpu_viewers();
 std::vector<SDL_WindowID> gfx_draw_gpu_viewers(bool controls_allowed = true);
 // The callback is consumed inside the next ImGui Begin/End on the main thread.
-void gfx_set_gpu_viewer_draw(gfx_context* context, std::function<void()> draw);
-void gfx_draw_gpu_image(gfx_context* context, const SDL_FRect& src, float width, float height);
-int gfx_take_gpu_viewer_action(gfx_context* context);
+void gfx_set_imgui_viewer_draw(gfx_context* context, std::function<void()> draw);
+void gfx_draw_viewer_image(gfx_context* context, const SDL_FRect& src, float width, float height);
+int gfx_take_viewer_action(gfx_context* context);
 void gfx_sync_gpu_viewers();
 bool gfx_is_gpu_viewer_window(SDL_WindowID id);
 bool gfx_is_gpu_viewer(const gfx_context* context);
+bool gfx_is_imgui_viewer(const gfx_context* context);
+// Compatibility windows use separate local ImGui contexts, never GPU viewports.
+void gfx_enable_compat_viewers(bool enable);
+bool gfx_compat_viewer_busy();
+bool gfx_process_compat_viewer_event(SDL_WindowID id, const SDL_Event& event);
+void gfx_draw_compat_viewers(bool controls_allowed);
 // Upload a snapshot on the presentation thread; the native widget draws it.
-bool gfx_upload_gpu_viewer(gfx_context* context, const uint8_t* rgba, unsigned width, unsigned height);
+bool gfx_upload_viewer(gfx_context* context, const uint8_t* rgba, unsigned width, unsigned height);
 // Shared diagnostic operations. The native renderer remains the fallback.
 gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 	unsigned texture_width, unsigned texture_height, debug_window_kind kind = debug_window_kind::none);

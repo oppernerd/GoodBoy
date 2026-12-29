@@ -279,13 +279,39 @@ gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 		{ ctx->fixed_width = 560; ctx->fixed_height = 810; }
 		else if (texture_width == APU_DEBUG_WIDTH && texture_height == APU_DEBUG_HEIGHT)
 		{ ctx->fixed_width = 560; ctx->fixed_height = 620; }
-		ctx->gpu_viewer = create_gpu_viewer(title, texture_width, texture_height);
-		if (!ctx->gpu_viewer)
+		ctx->imgui_viewer = create_gpu_viewer(title, texture_width, texture_height);
+		if (!ctx->imgui_viewer)
 		{
 			free(ctx);
 			return nullptr;
 		}
 		gpu_viewers.push_back(ctx);
+	}
+	else if (compat_viewers_enabled && ImGui::GetCurrentContext())
+	{
+		compat_context_scope scope;
+		unsigned client_width = width, client_height = height;
+		switch (kind)
+		{
+		case debug_window_kind::ppu: client_width = 560; client_height = 810; break;
+		case debug_window_kind::apu: client_width = 560; client_height = 620; break;
+		case debug_window_kind::cpu: client_width = 800; client_height = 370; break;
+		case debug_window_kind::memory: client_width = 740; client_height = 410; break;
+		default: break;
+		}
+		ctx = gfx_init_impl(client_width, client_height, title, texture_width, texture_height, true, true, kind);
+		if (ctx)
+		{
+			ctx->imgui_viewer = create_compat_viewer(ctx, title, texture_width, texture_height);
+			if (ctx->imgui_viewer) compat_viewers.push_back(ctx);
+			else
+			{
+				dbgprintf("GFX Could not initialize diagnostic ImGui backend; using raw SDL viewer.\n");
+				gfx_destroy(ctx);
+				ctx = nullptr;
+			}
+		}
+		if (!ctx) ctx = gfx_init_impl(width, height, title, texture_width, texture_height, true, true, kind);
 	}
 	else
 		ctx = gfx_init_impl(width, height, title, texture_width, texture_height, true, true, kind);
@@ -306,7 +332,7 @@ bool gfx_enforce_fixed_size(gfx_context* ctx)
 {
 	if (!ctx || !ctx->fixed_width || !ctx->fixed_height) return false;
 	// ImGui owns this client's size and reapplies the fixed-size hints.
-	if (ctx->gpu_viewer) return false;
+	if (gfx_is_gpu_viewer(ctx)) return false;
 
 	const auto flags = SDL_GetWindowFlags(ctx->window);
 	if (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) return false;
@@ -380,7 +406,7 @@ bool gfx_covers_output(const gfx_context* ctx, int width, int height)
 
 void gfx_clear(gfx_context* ctx, SDL_Color color)
 {
-	if (ctx->gpu_viewer) return;
+	if (ctx->imgui_viewer) return;
 	SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
 	SDL_RenderClear(ctx->renderer);
 }
@@ -393,26 +419,38 @@ void gfx_putpixel(gfx_context* ctx, unsigned int x, unsigned int y, SDL_Color co
 
 void gfx_update(gfx_context* ctx)
 {
-	if (ctx->gpu_viewer) return; // presented by the common ImGui frame
+	if (ctx->imgui_viewer) return; // presented by the common ImGui frame
 	SDL_RenderPresent(ctx->renderer);
 }
 
 void gfx_destroy(gfx_context* ctx)
 {
 	if (!ctx) return;
+	// Native window destruction can pump SDL events as well as ImGui shutdown.
+	compat_context_scope scope;
 	if (ctx->debug_kind != debug_window_kind::none)
 	{
 		record_debug_position(ctx);
 		positioned_viewers[debug_index(ctx->debug_kind)] = nullptr;
 	}
-	if (auto* viewer = ctx->gpu_viewer)
+	if (auto* viewer = ctx->imgui_viewer)
 	{
-		// SDL defers GPU texture destruction until submitted draws retire.
-		release_viewer_texture(*viewer);
-		gpu_viewers.erase(std::remove(gpu_viewers.begin(), gpu_viewers.end(), ctx), gpu_viewers.end());
-		delete viewer;
-		free(ctx);
-		return;
+		if (viewer->compat_context)
+		{
+			destroy_compat_viewer(*viewer);
+			compat_viewers.erase(std::remove(compat_viewers.begin(), compat_viewers.end(), ctx), compat_viewers.end());
+			delete viewer;
+			ctx->imgui_viewer = nullptr;
+		}
+		else
+		{
+			// SDL defers GPU texture destruction until submitted draws retire.
+			release_viewer_texture(*viewer);
+			gpu_viewers.erase(std::remove(gpu_viewers.begin(), gpu_viewers.end(), ctx), gpu_viewers.end());
+			delete viewer;
+			free(ctx);
+			return;
+		}
 	}
 	if (ctx->texture) SDL_DestroyTexture(ctx->texture);
 	if (ctx->renderer) SDL_DestroyRenderer(ctx->renderer);
@@ -425,7 +463,7 @@ void gfx_destroy(gfx_context* ctx)
 SDL_Window* gfx_viewer_window(const gfx_context* ctx)
 {
 	if (!ctx) return nullptr;
-	if (ctx->gpu_viewer) return ctx->gpu_viewer->window_id ? SDL_GetWindowFromID(ctx->gpu_viewer->window_id) : nullptr;
+	if (gfx_is_gpu_viewer(ctx)) return ctx->imgui_viewer->window_id ? SDL_GetWindowFromID(ctx->imgui_viewer->window_id) : nullptr;
 	return ctx->window;
 }
 
@@ -437,14 +475,14 @@ SDL_WindowID gfx_window_id(const gfx_context* ctx)
 
 bool gfx_set_logical_presentation(gfx_context* ctx, int width, int height)
 {
-	if (ctx->gpu_viewer) return true; // Native ImGui widgets need no logical transform.
+	if (ctx->imgui_viewer) return true; // Native ImGui widgets need no logical transform.
 	return SDL_SetRenderLogicalPresentation(ctx->renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
 }
 
 bool gfx_viewer_coordinates(gfx_context* ctx, float x, float y, float* logical_x, float* logical_y)
 {
 	if (!ctx) return false;
-	if (ctx->gpu_viewer) return false; // ImGui handles GPU window input.
+	if (ctx->imgui_viewer) return false; // ImGui handles GPU window input.
 	return SDL_RenderCoordinatesFromWindow(ctx->renderer, x, y, logical_x, logical_y);
 }
 
@@ -461,14 +499,14 @@ void gfx_stop_text_input(gfx_context* ctx)
 
 void gfx_fill_rect(gfx_context* ctx, const SDL_FRect& rect, SDL_Color color)
 {
-	if (ctx->gpu_viewer) return;
+	if (ctx->imgui_viewer) return;
 	SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
 	SDL_RenderFillRect(ctx->renderer, &rect);
 }
 
 void gfx_text(gfx_context* ctx, float x, float y, SDL_Color color, const char* text)
 {
-	if (ctx->gpu_viewer) return;
+	if (ctx->imgui_viewer) return;
 	SDL_SetRenderDrawColor(ctx->renderer, color.r, color.g, color.b, color.a);
 	SDL_RenderDebugTextFormat(ctx->renderer, x, y, "%s", text);
 }
@@ -483,12 +521,39 @@ void gfx_disable_gpu_viewers()
 {
 	// The normal shutdown closes every viewer first. Also allow cleanup
 	// of any remaining canvas before releasing the borrowed device.
-	for (auto* ctx : gpu_viewers) release_viewer_texture(*ctx->gpu_viewer);
+	for (auto* ctx : gpu_viewers) release_viewer_texture(*ctx->imgui_viewer);
 	viewer_device = nullptr;
 	viewer_sampler = nullptr;
 }
 
-bool gfx_is_gpu_viewer(const gfx_context* ctx) { return ctx && ctx->gpu_viewer; }
+bool gfx_is_imgui_viewer(const gfx_context* ctx) { return ctx && ctx->imgui_viewer; }
+
+bool gfx_is_gpu_viewer(const gfx_context* ctx)
+{
+	return gfx_is_imgui_viewer(ctx) && !ctx->imgui_viewer->compat_context;
+}
+
+void gfx_enable_compat_viewers(bool enable) { compat_viewers_enabled = enable; }
+bool gfx_compat_viewer_busy() { return compat_context_depth != 0; }
+
+bool gfx_process_compat_viewer_event(SDL_WindowID id, const SDL_Event& event)
+{
+	if (!id) return false;
+	for (auto* ctx : compat_viewers)
+	{
+		if (gfx_window_id(ctx) != id) continue;
+		compat_context_scope scope;
+		ImGui::SetCurrentContext(ctx->imgui_viewer->compat_context);
+		ImGui_ImplSDL3_ProcessEvent(&event);
+		return true;
+	}
+	return false;
+}
+
+void gfx_draw_compat_viewers(bool controls_allowed)
+{
+	for (auto* ctx : compat_viewers) draw_compat_viewer(ctx, controls_allowed);
+}
 
 bool gfx_is_gpu_viewer_window(SDL_WindowID id)
 {
@@ -496,26 +561,26 @@ bool gfx_is_gpu_viewer_window(SDL_WindowID id)
 		[id](const gfx_context* ctx) { return gfx_window_id(ctx) == id; });
 }
 
-bool gfx_upload_gpu_viewer(gfx_context* ctx, const uint8_t* rgba, unsigned width, unsigned height)
+bool gfx_upload_viewer(gfx_context* ctx, const uint8_t* rgba, unsigned width, unsigned height)
 {
-	return gfx_is_gpu_viewer(ctx) && upload_viewer_pixels(*ctx->gpu_viewer, rgba, width, height);
+	return gfx_is_imgui_viewer(ctx) && upload_viewer_pixels(*ctx->imgui_viewer, rgba, width, height);
 }
 
-void gfx_set_gpu_viewer_draw(gfx_context* ctx, std::function<void()> draw)
+void gfx_set_imgui_viewer_draw(gfx_context* ctx, std::function<void()> draw)
 {
-	if (gfx_is_gpu_viewer(ctx)) ctx->gpu_viewer->draw = std::move(draw);
+	if (gfx_is_imgui_viewer(ctx)) ctx->imgui_viewer->draw = std::move(draw);
 }
 
-void gfx_draw_gpu_image(gfx_context* ctx, const SDL_FRect& src, float width, float height)
+void gfx_draw_viewer_image(gfx_context* ctx, const SDL_FRect& src, float width, float height)
 {
-	if (gfx_is_gpu_viewer(ctx)) draw_viewer_image(*ctx->gpu_viewer, src, width, height);
+	if (gfx_is_imgui_viewer(ctx)) draw_viewer_image(*ctx->imgui_viewer, src, width, height);
 }
 
-int gfx_take_gpu_viewer_action(gfx_context* ctx)
+int gfx_take_viewer_action(gfx_context* ctx)
 {
-	if (!gfx_is_gpu_viewer(ctx)) return -1;
-	const int action = ctx->gpu_viewer->action;
-	ctx->gpu_viewer->action = -1;
+	if (!gfx_is_imgui_viewer(ctx)) return -1;
+	const int action = ctx->imgui_viewer->action;
+	ctx->imgui_viewer->action = -1;
 	return action;
 }
 
@@ -525,7 +590,7 @@ std::vector<SDL_WindowID> gfx_draw_gpu_viewers(bool controls_allowed)
 	for (auto* ctx : gpu_viewers)
 	{
 		draw_gpu_viewer(ctx, controls_allowed);
-		if (ctx->gpu_viewer->close_requested)
+		if (ctx->imgui_viewer->close_requested)
 			if (const auto id = gfx_window_id(ctx)) closed.push_back(id);
 	}
 	return closed;
@@ -536,7 +601,7 @@ void gfx_sync_gpu_viewers()
 	// Only after UpdatePlatformWindows: SDL windows are created by ImGui.
 	for (auto* ctx : gpu_viewers)
 	{
-		auto& viewer = *ctx->gpu_viewer;
+		auto& viewer = *ctx->imgui_viewer;
 		const auto* viewport = ImGui::FindViewportByID(viewer.viewport_id);
 		const auto id = viewport && viewport != ImGui::GetMainViewport() ?
 			static_cast<SDL_WindowID>(reinterpret_cast<uintptr_t>(viewport->PlatformHandle)) : 0;
@@ -651,9 +716,9 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 	const ppu_debug_presentation_frame* ppu, unsigned bank, const char* waiting, int apu_mutes = -1)
 {
 	if (!ctx) return;
-	if (auto* viewer = ctx->gpu_viewer)
+	if (auto* viewer = ctx->imgui_viewer)
 	{
-		viewer->diagnostic_type = apu_mutes >= 0 ? gfx_gpu_viewer::diagnostic::apu : gfx_gpu_viewer::diagnostic::ppu;
+		viewer->diagnostic_type = apu_mutes >= 0 ? gfx_imgui_viewer::diagnostic::apu : gfx_imgui_viewer::diagnostic::ppu;
 		viewer->mutes = uint8_t(apu_mutes < 0 ? 0 : apu_mutes);
 		viewer->bank = bank;
 		viewer->bank1 = ppu && ppu->has_bank1();
@@ -672,14 +737,14 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 		gfx_update(ctx);
 		return;
 	}
-	if (gfx_is_gpu_viewer(ctx))
+	if (gfx_is_imgui_viewer(ctx))
 	{
-		if (frame->width != ctx->gpu_viewer->texture_width ||
-			frame->height != ctx->gpu_viewer->texture_height ||
+		if (frame->width != ctx->imgui_viewer->texture_width ||
+			frame->height != ctx->imgui_viewer->texture_height ||
 			frame->pixels.size() != size_t(frame->width) * frame->height * 4) return;
 		// RGBA8888 is a packed native-endian word. Convert to byte-ordered
 		// RGBA32, not a reinterpret_cast (important for x86 and x64).
-		auto& rgba = ctx->gpu_viewer->upload_rgba;
+		auto& rgba = ctx->imgui_viewer->upload_rgba;
 		rgba.resize(frame->pixels.size());
 		const unsigned pitch = frame->width * 4;
 		bool converted = SDL_ConvertPixels(frame->width, frame->height, SDL_PIXELFORMAT_RGBA8888,
@@ -696,8 +761,8 @@ static void gfx_present_debug_frame_impl(gfx_context* ctx, const debug_presentat
 		// The original diagnostic texture is opaque. Ignore its stored
 		// alpha just as SDL_BLENDMODE_NONE did.
 		for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
-		if (!gfx_upload_gpu_viewer(ctx, rgba.data(), frame->width, frame->height)) return;
-		ctx->gpu_viewer->labels = frame->labels;
+		if (!gfx_upload_viewer(ctx, rgba.data(), frame->width, frame->height)) return;
+		ctx->imgui_viewer->labels = frame->labels;
 		return;
 	}
 	if (frame->width > (unsigned)ctx->texture->w || frame->height > (unsigned)ctx->texture->h ||

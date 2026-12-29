@@ -24,7 +24,7 @@ bool core_set_apu_debug_visible(bool visible);
 bool core_close_debug_window(SDL_WindowID id);
 // Return true when a diagnostic control needs to wake the emulation worker.
 bool core_handle_debug_window_event(const SDL_Event& event);
-bool core_handle_gpu_debug_actions();
+bool core_handle_imgui_debug_actions();
 void core_release_host();
 void core_present();
 void core_request_quit();

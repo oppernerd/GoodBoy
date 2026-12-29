@@ -27,7 +27,7 @@ public:
 			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - Memory viewer", 1, 1, debug_window_kind::memory);
 			if (!context) return false;
 			// Native widgets no longer need the legacy 1.5x SDL canvas.
-			if (gfx_is_gpu_viewer(context))
+			if (gfx_is_imgui_viewer(context))
 			{ context->fixed_width = 740; context->fixed_height = 410; }
 			if (!gfx_set_logical_presentation(context, width, height))
 			{
@@ -54,7 +54,7 @@ public:
 	void present(const frontend_status& status, bool controls_allowed)
 	{
 		if (!visible() || presenting_) return;
-		if (gfx_is_gpu_viewer(context_)) return;
+		if (gfx_is_imgui_viewer(context_)) return;
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
 		const auto view = make_view(status, controls_allowed);
@@ -71,8 +71,8 @@ public:
 
 	void prepare_imgui(frontend_status& status, bool controls_allowed, frontend_session& session)
 	{
-		if (!visible() || !gfx_is_gpu_viewer(context_)) return;
-		gfx_set_gpu_viewer_draw(context_, [this, &status, controls_allowed, &session] {
+		if (!visible() || !gfx_is_imgui_viewer(context_)) return;
+		gfx_set_imgui_viewer_draw(context_, [this, &status, controls_allowed, &session] {
 			const auto view = make_view(status, controls_allowed);
 			sync(view);
 			last_view_ = view;

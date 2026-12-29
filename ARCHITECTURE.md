@@ -86,7 +86,11 @@ context, including independent floating diagnostic viewports. Both
 renderers are built unconditionally. If GPU initialization or the
 platform is unsupported, the existing SDL_Renderer path remains
 available automatically or through `--sdl-renderer`. The latter
-uses separate SDL diagnostic windows.
+uses separate SDL diagnostic windows with the same ImGui widget layouts.
+Each compatibility viewer has its own local ImGui context and SDL_Renderer;
+window decorations remain compositor-owned. No GPU device or multi-viewport
+support is required. The raw SDL canvas is retained if an auxiliary ImGui
+backend cannot initialize.
 The UI is a consumer, never a guest clock source. It reads a snapshot of
 the active session, including model, compatibility, CPU speed and link
 state, and draws the latest LCD texture from the existing presentation

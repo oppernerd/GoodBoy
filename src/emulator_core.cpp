@@ -964,15 +964,15 @@ bool core_set_apu_debug_visible(bool visible)
 
 // Only host presentation actions, with the same mute/redraw behaviour as
 // the legacy SDL buttons. No guest clocks or register writes here.
-bool core_handle_gpu_debug_actions()
+bool core_handle_imgui_debug_actions()
 {
-	const int bank = gfx_take_gpu_viewer_action(gfx_ppu_debug_ctx);
+	const int bank = gfx_take_viewer_action(gfx_ppu_debug_ctx);
 	if (core_ppu_debug_has_bank1 && bank >= 0 && bank <= 1 && unsigned(bank) != core_ppu_debug_bank)
 	{
 		core_ppu_debug_bank = unsigned(bank);
 		core_ppu_debug_redraw = true;
 	}
-	const int channel = gfx_take_gpu_viewer_action(gfx_apu_debug_ctx);
+	const int channel = gfx_take_viewer_action(gfx_apu_debug_ctx);
 	if (channel < 0 || channel >= 4) return false;
 	apu_debug_set_channel_mutes(apu_debug_channel_mutes() ^ (1u << channel));
 	core_apu_debug_redraw = true;

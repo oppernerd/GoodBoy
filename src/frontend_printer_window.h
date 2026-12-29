@@ -9,7 +9,7 @@
 #include <vector>
 
 // Native SDL window like the other diagnostic tools. No guest reads,
-// renderer access from the worker, or additional ImGui contexts.
+// or renderer access from the worker. Both renderer paths share the widgets.
 class frontend_printer_window
 {
 public:
@@ -44,7 +44,7 @@ public:
 	void present(const frontend_status& status, bool exporting)
 	{
 		if (!visible() || presenting_) return;
-		if (gfx_is_gpu_viewer(context_)) return;
+		if (gfx_is_imgui_viewer(context_)) return;
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
 		sync(status);
@@ -66,8 +66,8 @@ public:
 	void prepare_imgui(frontend_status& status, bool exporting, bool controls_allowed, frontend_session& session,
 		std::function<void(std::shared_ptr<const gb_printer_page>)> save)
 	{
-		if (!visible() || !gfx_is_gpu_viewer(context_)) return;
-		gfx_set_gpu_viewer_draw(context_, [this, &status, exporting, controls_allowed, &session, save = std::move(save)] {
+		if (!visible() || !gfx_is_imgui_viewer(context_)) return;
+		gfx_set_imgui_viewer_draw(context_, [this, &status, exporting, controls_allowed, &session, save = std::move(save)] {
 			sync(status);
 			const auto enabled = controls_allowed;
 			ImGui::TextUnformatted(!status.printer_connected ? "Printer disconnected" :
@@ -98,7 +98,7 @@ public:
 				const float room = ImGui::GetContentRegionAvail().x;
 				const float w = (std::min)(320.f, room);
 				ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (room - w) * .5f);
-				gfx_draw_gpu_image(context_, {0, 0, float(gb_printer_page::width), float(rows)}, w, rows * w / 160.f);
+				gfx_draw_viewer_image(context_, {0, 0, float(gb_printer_page::width), float(rows)}, w, rows * w / 160.f);
 				if (enabled && max_scroll() && ImGui::IsItemHovered())
 				{
 					const float wheel = ImGui::GetIO().MouseWheel;
@@ -223,7 +223,7 @@ private:
 	}
 	bool upload(const gb_printer_page& page, unsigned rows)
 	{
-		if (gfx_is_gpu_viewer(context_))
+		if (gfx_is_imgui_viewer(context_))
 		{
 			std::vector<uint8_t> rgba(size_t(gb_printer_page::width) * rows * 4);
 			for (size_t i = 0; i < rgba.size() / 4; ++i)
@@ -232,7 +232,7 @@ private:
 				rgba[i*4] = rgba[i*4+1] = rgba[i*4+2] = shade;
 				rgba[i*4+3] = 255;
 			}
-			return gfx_upload_gpu_viewer(context_, rgba.data(), gb_printer_page::width, rows);
+			return gfx_upload_viewer(context_, rgba.data(), gb_printer_page::width, rows);
 		}
 		void* pixels = nullptr;
 		int pitch = 0;

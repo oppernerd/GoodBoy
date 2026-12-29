@@ -2,6 +2,8 @@
 
 #include <imgui.h>
 #include <imgui_impl_sdlgpu3.h>
+#include <imgui_impl_sdlrenderer3.h>
+#include <imgui_impl_sdl3.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -15,11 +17,14 @@
 // Native diagnostic widgets live on the SDL presentation thread.
 // PPU/APU labels and images are retained from an immutable snapshot, so
 // paused viewers remain interactive without running guest clocks.
-struct gfx_gpu_viewer
+struct gfx_imgui_viewer
 {
 	std::string title;
 	unsigned texture_width = 0, texture_height = 0;
 	SDL_GPUTexture* texture = nullptr;
+	// Each SDL_Renderer window owns a local (non-viewport) ImGui context.
+	ImGuiContext* compat_context = nullptr;
+	SDL_Texture* compat_texture = nullptr; // borrowed from gfx_context
 	SDL_GPUTransferBuffer* transfer = nullptr;
 	std::vector<uint8_t> upload_rgba;
 	ImGuiID viewport_id = 0;
@@ -37,13 +42,65 @@ struct gfx_gpu_viewer
 	int action = -1;
 };
 
-// Only the presentation thread sets these; the GPU and sampler are borrowed
-// from the frontend. Neither the worker nor the hardware state owns them.
+// Only the presentation thread sets these. The GPU and sampler are borrowed
+// from the frontend; compatibility contexts own only host UI state.
 static SDL_GPUDevice* viewer_device = nullptr;
 static SDL_GPUSampler* viewer_sampler = nullptr;
-static std::vector<gfx_context*> gpu_viewers;
+static std::vector<gfx_context*> gpu_viewers, compat_viewers;
+static bool compat_viewers_enabled = false;
+static unsigned compat_context_depth = 0;
 
-static void release_viewer_texture(gfx_gpu_viewer& viewer)
+// The SDL callback model can reenter while SDL is creating a window or
+// presenting. Requeue events until the main context is current again.
+struct compat_context_scope
+{
+	ImGuiContext* previous = ImGui::GetCurrentContext();
+	compat_context_scope() { ++compat_context_depth; }
+	~compat_context_scope() { ImGui::SetCurrentContext(previous); --compat_context_depth; }
+	compat_context_scope(const compat_context_scope&) = delete;
+	compat_context_scope& operator=(const compat_context_scope&) = delete;
+};
+
+static gfx_imgui_viewer* create_compat_viewer(gfx_context* ctx, const char* title,
+	unsigned texture_width, unsigned texture_height)
+{
+	compat_context_scope scope;
+	auto* viewer = new (std::nothrow) gfx_imgui_viewer;
+	if (!viewer) return nullptr;
+	viewer->title = title;
+	viewer->texture_width = texture_width;
+	viewer->texture_height = texture_height;
+	viewer->compat_texture = ctx->texture;
+	// Copy only the visual style, not the main context's input or settings.
+	const ImGuiStyle style = ImGui::GetStyle();
+	viewer->compat_context = ImGui::CreateContext();
+	if (!viewer->compat_context) { delete viewer; return nullptr; }
+	ImGui::SetCurrentContext(viewer->compat_context);
+	ImGui::GetStyle() = style;
+	auto& io = ImGui::GetIO();
+	io.IniFilename = nullptr;
+	// The main frontend controls the global SDL cursor. No gamepad
+	// navigation, multi-viewports or independent per-window INI files.
+	io.ConfigFlags = ImGuiConfigFlags_NoMouseCursorChange;
+	const bool platform = ImGui_ImplSDL3_InitForSDLRenderer(ctx->window, ctx->renderer);
+	if (platform && ImGui_ImplSDLRenderer3_Init(ctx->renderer)) return viewer;
+	if (platform) ImGui_ImplSDL3_Shutdown();
+	ImGui::DestroyContext(viewer->compat_context);
+	delete viewer;
+	return nullptr;
+}
+
+static void destroy_compat_viewer(gfx_imgui_viewer& viewer)
+{
+	compat_context_scope scope;
+	ImGui::SetCurrentContext(viewer.compat_context);
+	ImGui_ImplSDLRenderer3_Shutdown();
+	ImGui_ImplSDL3_Shutdown();
+	ImGui::DestroyContext(viewer.compat_context);
+	viewer.compat_context = nullptr;
+}
+
+static void release_viewer_texture(gfx_imgui_viewer& viewer)
 {
 	if (viewer.transfer) SDL_ReleaseGPUTransferBuffer(viewer_device, viewer.transfer);
 	if (viewer.texture) SDL_ReleaseGPUTexture(viewer_device, viewer.texture);
@@ -52,7 +109,7 @@ static void release_viewer_texture(gfx_gpu_viewer& viewer)
 	viewer.texture_valid = false;
 }
 
-static bool create_viewer_texture(gfx_gpu_viewer& viewer)
+static bool create_viewer_texture(gfx_imgui_viewer& viewer)
 {
 	// CPU and memory views have no image plane.
 	if (viewer.texture_width == 1 && viewer.texture_height == 1) return true;
@@ -75,10 +132,10 @@ static bool create_viewer_texture(gfx_gpu_viewer& viewer)
 	return false;
 }
 
-static gfx_gpu_viewer* create_gpu_viewer(const char* title,
+static gfx_imgui_viewer* create_gpu_viewer(const char* title,
 	unsigned texture_width, unsigned texture_height)
 {
-	auto* viewer = new (std::nothrow) gfx_gpu_viewer;
+	auto* viewer = new (std::nothrow) gfx_imgui_viewer;
 	if (!viewer) return nullptr;
 	viewer->title = title;
 	viewer->texture_width = texture_width;
@@ -88,11 +145,23 @@ static gfx_gpu_viewer* create_gpu_viewer(const char* title,
 	return nullptr;
 }
 
-static bool upload_viewer_pixels(gfx_gpu_viewer& viewer, const uint8_t* pixels, unsigned width, unsigned height)
+static bool upload_viewer_pixels(gfx_imgui_viewer& viewer, const uint8_t* pixels, unsigned width, unsigned height)
 {
 	viewer.texture_valid = false;
-	if (!viewer.texture || !viewer.transfer || width != viewer.texture_width ||
-		!height || height > viewer.texture_height) return false;
+	if (width != viewer.texture_width || !height || height > viewer.texture_height) return false;
+	if (viewer.compat_texture)
+	{
+		const SDL_Rect region{0, 0, int(width), int(height)};
+		void* mapped = nullptr;
+		int pitch = 0;
+		if (!SDL_LockTexture(viewer.compat_texture, &region, &mapped, &pitch)) return false;
+		viewer.texture_valid = mapped && pitch >= int(width * 4) &&
+			SDL_ConvertPixels(width, height, SDL_PIXELFORMAT_RGBA32, pixels, width * 4,
+				viewer.compat_texture->format, mapped, pitch);
+		SDL_UnlockTexture(viewer.compat_texture);
+		return viewer.texture_valid;
+	}
+	if (!viewer.texture || !viewer.transfer) return false;
 	void* mapped = SDL_MapGPUTransferBuffer(viewer_device, viewer.transfer, true);
 	if (!mapped) return false;
 	std::memcpy(mapped, pixels, size_t(width) * height * 4);
@@ -133,19 +202,21 @@ static void viewer_restore_sampler(const ImDrawList*, const ImDrawCmd*)
 
 // A region of the existing snapshot, without the old SDL text overlays.
 // Nearest sampling is scoped to the image; ImGui keeps its normal font sampler.
-static void draw_viewer_image(gfx_gpu_viewer& viewer, const SDL_FRect& src, float width, float height)
+static void draw_viewer_image(gfx_imgui_viewer& viewer, const SDL_FRect& src, float width, float height)
 {
 	if (width <= 0 || height <= 0) return;
 	const auto pos = ImGui::GetCursorScreenPos();
 	if (viewer.texture_valid)
 	{
 		auto* list = ImGui::GetWindowDrawList();
-		list->AddCallback(viewer_nearest, nullptr);
-		list->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(viewer.texture)),
+		if (!viewer.compat_texture) list->AddCallback(viewer_nearest, nullptr);
+		const auto texture = viewer.compat_texture ? reinterpret_cast<uintptr_t>(viewer.compat_texture) :
+			reinterpret_cast<uintptr_t>(viewer.texture);
+		list->AddImage(static_cast<ImTextureID>(texture),
 			pos, ImVec2(pos.x + width, pos.y + height),
 			ImVec2(src.x / viewer.texture_width, src.y / viewer.texture_height),
 			ImVec2((src.x + src.w) / viewer.texture_width, (src.y + src.h) / viewer.texture_height));
-		list->AddCallback(viewer_restore_sampler, nullptr);
+		if (!viewer.compat_texture) list->AddCallback(viewer_restore_sampler, nullptr);
 	}
 	ImGui::Dummy(ImVec2(width, height));
 }
@@ -160,7 +231,7 @@ static void viewer_label(const debug_presentation_frame::label& label)
 
 // Snapshot labels already carry the worker's formatting and colours. The
 // coordinates identify sections of the legacy bitmap, not text placement.
-static void viewer_labels(const gfx_gpu_viewer& viewer, float y, float x_min = 0, float x_max = 512,
+static void viewer_labels(const gfx_imgui_viewer& viewer, float y, float x_min = 0, float x_max = 512,
 	bool inline_labels = false)
 {
 	bool first = true;
@@ -173,7 +244,7 @@ static void viewer_labels(const gfx_gpu_viewer& viewer, float y, float x_min = 0
 	}
 }
 
-static void draw_ppu_viewer(gfx_gpu_viewer& viewer)
+static void draw_ppu_viewer(gfx_imgui_viewer& viewer)
 {
 	if (!viewer.texture_valid) { ImGui::TextUnformatted("Waiting for PPU capture"); return; }
 	if (ImGui::BeginTable("ppu images", 2))
@@ -226,7 +297,7 @@ static void draw_ppu_viewer(gfx_gpu_viewer& viewer)
 	for (float y : {830.f, 842.f, 862.f, 874.f}) viewer_labels(viewer, y);
 }
 
-static void draw_apu_viewer(gfx_gpu_viewer& viewer)
+static void draw_apu_viewer(gfx_imgui_viewer& viewer)
 {
 	constexpr const char* names[] = {"SQ1", "SQ2", "Wave", "Noise"};
 	if (!viewer.texture_valid) ImGui::TextUnformatted("Waiting for APU capture");
@@ -257,9 +328,30 @@ static void draw_apu_viewer(gfx_gpu_viewer& viewer)
 	viewer_labels(viewer, 538);
 }
 
+static void draw_viewer_content(gfx_imgui_viewer& viewer, bool content, bool controls_allowed)
+{
+	viewer.action = -1;
+	if (content)
+	{
+		if (viewer.draw) viewer.draw();
+		else
+		{
+			ImGui::BeginDisabled(!controls_allowed);
+			// Compact vertical spacing only in the PPU/APU viewers. Keep
+			// the stock font, control heights and normal horizontal gaps.
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2.f));
+			if (viewer.diagnostic_type == gfx_imgui_viewer::diagnostic::ppu) draw_ppu_viewer(viewer);
+			else if (viewer.diagnostic_type == gfx_imgui_viewer::diagnostic::apu) draw_apu_viewer(viewer);
+			ImGui::PopStyleVar();
+			ImGui::EndDisabled();
+		}
+	}
+	viewer.draw = {}; // Never retain references to this frame's frontend status.
+}
+
 static void draw_gpu_viewer(gfx_context* ctx, bool controls_allowed)
 {
-	auto& viewer = *ctx->gpu_viewer;
+	auto& viewer = *ctx->imgui_viewer;
 	ImGuiWindowClass window_class;
 	window_class.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge | ImGuiViewportFlags_NoDecoration;
 	ImGui::SetNextWindowClass(&window_class);
@@ -283,23 +375,44 @@ static void draw_gpu_viewer(gfx_context* ctx, bool controls_allowed)
 		ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
 	viewer.close_requested = !open;
 	viewer.viewport_id = ImGui::GetWindowViewport()->ID;
-	viewer.action = -1;
-	if (content && open)
-	{
-		if (viewer.draw) viewer.draw();
-		else
-		{
-			ImGui::BeginDisabled(!controls_allowed);
-			// Compact vertical spacing only in the PPU/APU viewers. Keep
-			// the stock font, control heights and normal horizontal gaps.
-			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2.f));
-			if (viewer.diagnostic_type == gfx_gpu_viewer::diagnostic::ppu) draw_ppu_viewer(viewer);
-			else if (viewer.diagnostic_type == gfx_gpu_viewer::diagnostic::apu) draw_apu_viewer(viewer);
-			ImGui::PopStyleVar();
-			ImGui::EndDisabled();
-		}
-	}
-	viewer.draw = {}; // Never retain references to this frame's frontend status.
+	draw_viewer_content(viewer, content && open, controls_allowed);
 	ImGui::End();
 	ImGui::PopStyleVar();
+}
+
+
+// SDL_Renderer has no multi-viewport backend. Render the same widgets
+// into the existing native SDL client while retaining its WM title bar.
+static void draw_compat_viewer(gfx_context* ctx, bool controls_allowed)
+{
+	auto& viewer = *ctx->imgui_viewer;
+	compat_context_scope scope;
+	ImGui::SetCurrentContext(viewer.compat_context);
+	gfx_enforce_fixed_size(ctx);
+	if (SDL_GetWindowFlags(ctx->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))
+	{
+		viewer.draw = {};
+		viewer.action = -1;
+		return;
+	}
+	ImGui_ImplSDLRenderer3_NewFrame();
+	ImGui_ImplSDL3_NewFrame();
+	ImGui::NewFrame();
+	const auto* viewport = ImGui::GetMainViewport();
+	ImGui::SetNextWindowPos(viewport->Pos, ImGuiCond_Always);
+	ImGui::SetNextWindowSize(viewport->Size, ImGuiCond_Always);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+	const bool content = ImGui::Begin(viewer.title.c_str(), nullptr,
+		ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+		ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking);
+	draw_viewer_content(viewer, content, controls_allowed);
+	ImGui::End();
+	ImGui::PopStyleVar();
+	ImGui::Render();
+	const auto& io = ImGui::GetIO();
+	SDL_SetRenderScale(ctx->renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+	SDL_SetRenderDrawColor(ctx->renderer, 0, 0, 0, 255);
+	SDL_RenderClear(ctx->renderer);
+	ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), ctx->renderer);
+	SDL_RenderPresent(ctx->renderer);
 }
