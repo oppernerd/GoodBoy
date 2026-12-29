@@ -1,0 +1,14 @@
+root = true
+
+[*]
+end_of_line = lf
+
+# C/C++ and Windows resource source files use hard tabs.
+[*.{c,cc,cpp,cxx,h,hh,hpp,hxx,inl,rc}]
+indent_style = tab
+indent_size = tab
+
+# The existing CMake project uses tabs too.
+[CMakeLists.txt]
+indent_style = tab
+indent_size = tab

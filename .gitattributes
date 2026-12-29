@@ -1,0 +1,8 @@
+# Keep text in LF format, including on Windows checkouts.
+* text=auto eol=lf
+
+# Never normalize binary resources.
+*.ico binary -eol
+*.png binary -eol
+*.aps binary -eol
+assets/icons/RCa15264 binary -eol
