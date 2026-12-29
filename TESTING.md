@@ -17,6 +17,97 @@ legitimately produce different results.
 
 ## Current release test matrix
 
+### 1.3.0 release regression — 29 December 2026
+
+The final pre-version-bump 1.3.0 candidate, including the SDL_GPU default
+and styled SDL_Renderer fallback, was freshly built and exercised against
+the pinned 1.1.0 release-audit references. All 4,547 input hashes matched.
+The Linux run used GCC 14.2.0/C++20 with test-only SDL3/ImGui stubs;
+the maintainer also ran the full audit, rescoring, printer and infrared
+checks natively on Windows with passing results. No baseline, expected
+failure or production code was changed by the audit.
+
+| Comparison | Matching / exercised | Differences |
+| --- | ---: | ---: |
+| ROM/model endpoints | **28,009/28,009** | 0 |
+| Numeric reference scores | **19,789/19,789** | 0 |
+| Media (image/audio) reference scores | **2,305/2,305** | 0 |
+| Register selection | **167/167** | 0 |
+| AGE images | **24/24** | 0 |
+
+The endpoint manifest contains 27,875 distinct ROM/model configurations
+and 134 additional longer-budget comparisons. The per-model breakdown
+includes native and compatibility configurations on physical CGB:
+
+| Model | Unique ROM/model configurations | Matching endpoints (including longer budgets) |
+| --- | ---: | ---: |
+| DMG-0 | 316 | 327/327 |
+| DMG-A | 316 | 327/327 |
+| DMG-B | 2,728 | 2,739/2,739 |
+| DMG-C | 848 | 859/859 |
+| CGB-0 | 3,936 | 3,951/3,951 |
+| CGB-A | 3,936 | 3,951/3,951 |
+| CGB-B | 3,936 | 3,951/3,951 |
+| CGB-C | 3,953 | 3,968/3,968 |
+| CGB-D | 3,953 | 3,968/3,968 |
+| CGB-E | 3,953 | 3,968/3,968 |
+| **Total** | **27,875** | **28,009/28,009** |
+
+The mode and suite coverage and hardware-reference denominators are the
+same as the pinned 1.1.0 audit below. All endpoint fingerprints and the
+full ordered independent reference reports matched exactly, including
+recorded mismatches. Rescoring overlaps the endpoint corpus; these counts
+must not be added together as individual passing tests. The Gambatte
+numeric/image/audio reference scores are unchanged; other recorded
+reference selections are retained with their original interpretation.
+
+#### Release-infrastructure fixtures
+
+The separate [release-infrastructure branch](https://github.com/oppernerd/GoodBoy/tree/release-infrastructure)
+contains a pinned redistributable ROM subset and regression runner. The
+1.3.0 candidate was tested locally against this subset using the headless
+harness:
+
+| Suite | Passed | Known failures | Unexpected | Unexpected passes |
+| --- | ---: | ---: | ---: | ---: |
+| AGE | 57 | 0 | 0 | 0 |
+| GBMicrotest | 960 | 4 | 0 | 0 |
+| Mooneye | 651 | 0 | 0 | 0 |
+| SameSuite | 320 | 0 | 0 | 0 |
+| **Total** | **1,988** | **4** | **0** | **0** |
+
+The two documented GBMicrotest discrepancies (`halt_op_dupe_delay` and
+`stat_write_glitch_l154_d`) on DMG-B and DMG-C retain their expected
+failure bytes. The release workflow runs these same 1,992 cases on Windows
+x86, Windows x64 and Linux amd64 before packaging the selected source tag.
+This local result is not an assertion that the final tag's CI jobs have
+already run. The subset is not a substitute for the full local audit.
+
+#### 1.3.0 focused integration checks
+
+| Test | Result |
+| --- | --- |
+| Game Boy Printer protocol/PNG, frontend lifecycle and RTC preservation | **8/8 groups** (14 process runs) |
+| Network infrared timing/mixed models, ROM pulses, bidirectional pause and link/RTC isolation | **8/8 groups** (18 process runs) |
+| MBC3/HuC3 RTC with printer attached on DMG-B, CGB-B and CGB-E | **6/6 exact hardware-state comparisons** |
+| MBC3/HuC3 RTC offline versus connected IR peer | **2/2 exact hardware-state comparisons** |
+| PPU/APU quiet paths at 1× and 16× (22 model/mode combinations, diagnostics opened/closed) | **176/176** |
+| Instrumented PPU and raw APU quiet-path activity after diagnostics close (DMG-B and CGB-E, including double speed) | **PASS** |
+| Local BGB 1.4 protocol peer: connect before ROM load, both pause directions, Preferences, offline-tool and printer/IR exclusion | **PASS** |
+| Windows native full reference replay and rescoring, printer and infrared | **PASS** — maintainer verified |
+
+The printer and IR RTC comparisons are included in their respective
+group counts, not additional groups. The maintainer also exercised
+printer output and a game high-score exchange over infrared on Windows.
+The maintainer previously verified native Windows and Linux builds,
+including the CPU and memory debuggers on both, the SDL_GPU path on
+Windows and the Linux compatibility path. Linux MIME icons were
+verified in WSL. The full local regression itself is headless. Neither the
+new protocol-peer test nor the fixture runner is a fresh live test with the
+BGB application. See [recorded serial network verification](#recorded-serial-network-verification)
+for the last live BGB date. Final tagged packages and physical-hardware
+behavior require separate verification.
+
 ### 1.1.0 release regression — 28 December 2026
 
 The final 1.1.0 source was compared with the tagged 1.0.0 release in a
@@ -119,7 +210,7 @@ retain their original denominators.
 | Strikethrough | **10/10** | Exact images |
 | BullyGB | 5/6 | CGB-0 launch DIV expectation |
 
-### Current per-model matrix (reproduced 28 December 2026)
+### Current per-model matrix (reproduced 29 December 2026)
 
 | Model | Gambatte numeric | Gambatte images | Gambatte audio | SameSuite APU, raw | SameSuite APU, eligible |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -133,8 +224,10 @@ retain their original denominators.
 | **Total** | **19,703/19,789** | **1,253/1,321** | **788/875** | **314/420** | **310/386** |
 
 The complete 19,789-case v7 numeric selection retains the prior actual
-values and verdicts: 6,945 paired comparisons and 12,844 additional
-patched-source runs. The 875 audio and 1,321 image results are unchanged.
+values and verdicts, including the earlier 6,945 paired comparisons and
+12,844 additional patched-source runs. The 875 audio and 1,321 image
+results are unchanged in the 1.3.0 rescoring; the recorded SameSuite
+scores retain their historical denominators with fresh endpoint replay.
 All 95 former short-budget timeouts complete within 32,000,000 base dots;
 the separate provisional D/E Wilbertpol selection is not added to the
 original raw selection.
@@ -186,11 +279,15 @@ and the arrow keys for the D-pad. Use disposable copies of cartridge ROMs
 and their saves for persistence or mapper tests. For ordinary test ROMs,
 omit `-bgb-listen` and `-bgb-connect` to disable the BGB link.
 
-The repository is source-only: test ROMs, reference outputs and automated
-regression harnesses are not bundled. Obtain inputs from the upstream
-projects listed below. The desktop executable has no general headless
-test-runner switch. Automated checks require an external harness or core
-instrumentation. The procedures and result conventions below apply
+The production source is source-only: test ROMs, reference outputs and
+harnesses are not bundled on `master` or in its release archives. Obtain
+full-audit inputs from the upstream projects listed below. The desktop
+executable has no general headless test-runner switch. Automated checks
+require an external harness or core instrumentation. The isolated
+[release-infrastructure branch](https://github.com/oppernerd/GoodBoy/tree/release-infrastructure)
+provides the smaller CMake/CTest fixture runner; see its
+[regression instructions](https://github.com/oppernerd/GoodBoy/blob/release-infrastructure/tests/README.md).
+The full local release-audit kit is separate from those fixtures. The procedures and result conventions below apply
 also to manual checks where the suite exposes a visible result. Do not
 assume that a desktop run and a headless run exercise the same host audio,
 pacing or persistence paths.
@@ -590,11 +687,12 @@ your own test ROM for the example below. On Linux, for example:
 ```
 
 Check that help exits without opening a window, that a direct ROM path
-opens the correct game, and that launching without a ROM opens a native
-file chooser. Test selection of a file whose name contains spaces and
-non-ASCII characters, cancellation, and a missing ROM path. Confirm that
-the program exits normally when cancelling the picker, reports invalid ROM
-paths instead of starting the worker, and loads valid ROMs only once.
+opens the correct game, and that launching without a ROM opens the empty
+frontend. Select **Open ROM...** to open the native file chooser. Test
+selection of a file whose name contains spaces and non-ASCII characters,
+cancellation, and a missing ROM path. Confirm that cancelling leaves the
+current session unchanged, invalid ROM paths do not replace a loaded
+ROM, and valid ROMs load only once.
 
 Exercise normal window presentation, input and audio on a real desktop.
 Verify keyboard and gamepad bindings, including the Linux XDG user
@@ -615,6 +713,39 @@ disposable ROM copy. If testing an installation on Linux, also run the
 installed executable from a directory unrelated to the build or source
 tree. Test both a build using an existing SDL3 installation and the pinned
 automatic dependency path when changing the build system.
+
+For 1.3.0, also verify the following on the native desktop:
+
+- Check **Help → About** for renderer/driver, exercise the default GPU
+  path and repeat with `--sdl-renderer`. Verify startup fallback on a
+  platform without supported GPU/viewports (including Wayland). Open
+  all four diagnostic windows independently, the printer preview and
+  the Preferences/About/network dialogs. Check that menus and debugger
+  controls do not leak input to the guest.
+- Move and resize the main window, maximize it, restart, then restore
+  it to normal size. Inspect `[options]` (`WindowX`, `WindowY`,
+  `WindowMaximized`, normal dimensions) and `[debug_windows]` (`PPU`,
+  `APU`, `CPU`, `Memory`) in the configuration. Move each viewer, close
+  it and reopen after restarting. Check a secondary monitor with
+  negative coordinates and a removed display. Wayland placement belongs
+  to the compositor; invalid/off-screen positions must not strand windows.
+- Enable a short `RewindSeconds` history, use the F7 hotkey and menu at
+  2× and 16×, and verify muted output, stopping at the oldest frame,
+  continuation from the restored state, pause behavior, memory edits,
+  link exclusion and the RTC restore option. Test address breakpoints,
+  instruction stepping and bank-selectable memory read/write watchpoints
+  without affecting ordinary resume or frame advance.
+- Attach the printer and test paper browsing/export. Connect two loaded
+  IR-capable games and exchange data; check pause/resume and mutual
+  exclusion with BGB and offline controls. For live BGB, use the steps
+  in [serial and BGB link](#serial-and-bgb-link).
+- Install the final Linux `.deb` on a compatible desktop and open `.gb`
+  and `.gbc` from the file manager. Verify the application icon, both
+  MIME icon families, license files, runtime library discovery and the
+  fallback path. The package script checks the 12 ROM icon PNGs and MIME
+  metadata against the selected source. A Vulkan loader is recommended,
+  not mandatory. On Windows check both x86/x64 packages, their executable
+  version, SDL runtime/license files and file associations.
 
 The unified configuration update was exercised with SDL 3.4.0 on Linux.
 The existing virtual-controller host-input harnesses passed 79 mapping
@@ -851,8 +982,9 @@ be silently substituted for the original test suite.
 
 ## Latest integrated regression
 
-See [the 1.1.0 release regression](#110-release-regression--28-december-2026)
-for the final candidate audit.
+See [the 1.3.0 release regression](#130-release-regression--29-december-2026)
+for the current candidate audit. The following section retains the earlier
+integrated RTC/mapper results as historical evidence.
 
 **Historical integrated regression — 27 December 2026, shared RTC
 persistence, rejection diagnostics and shutdown timestamp correction.** This includes the preceding HuC1/HuC3,
@@ -2656,8 +2788,11 @@ control flags and timestamps. They are not a full BGB conformance suite.
 | GoodBoy ↔ BGB connected before ROM load (DMG-B, Tetris) | **PASS** — verified in the Windows GUI; connection retained after ROM load. |
 | GoodBoy ↔ BGB on Windows, release 1.1.0 candidate | **PASS** — maintainer verified. |
 | GoodBoy ↔ BGB-compatible localhost wire peer | **PASS** — link pause/resume and fast-forward exclusion. |
+| GoodBoy ↔ BGB 1.4 local protocol peer (1.3.0 candidate) | **PASS** — 29 December 2026; connection before ROM load, bidirectional pause, Preferences, IR/printer and offline-tool exclusion. |
 
-**Last tested with BGB:** 28 December 2026.
+**Last tested with the BGB application:** 28 December 2026.
+The 29 December 2026 check exercised an independent TCP protocol peer,
+not the BGB executable.
 
 The successful live BGB slave sessions included a spaced four-mode
 sweep, three normal-speed fast-serial gaps, and double-fast transfers
@@ -2810,9 +2945,12 @@ controller verification is claimed for this headless test.
 5. Run the affected suite, then the full eligible matrix against the same
    emulated clock budgets. Compare registers, flags, memory, framebuffer,
    audio and serial results, not just aggregate pass counts.
-6. Compile the relevant debug renderer configurations. Run targeted
-   integration tests whenever RTC, serial, audio, pacing, persistence
-   or frontend behavior is affected.
+6. Build both native render backends (always included) and exercise the
+   default SDL_GPU and forced `--sdl-renderer` paths. Run targeted
+   integration tests whenever RTC, serial, audio, pacing, persistence,
+   debugger or frontend behavior is affected. For a release, run the
+   full pinned local audit and the isolated release-infrastructure gate;
+   verify the final packages on the intended platforms.
 7. Record newly passing tests and any lost pass, output change, new timeout
    or crash. Do not knowingly accept an unexplained regression. If a
    previously accepted result is shown to be wrong for DMG-B or a

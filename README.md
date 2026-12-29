@@ -1,13 +1,12 @@
 # GoodBoy
 
-> **Development documentation:** You are reading the documentation for the `master` branch. For released versions, see the corresponding README: [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
-
 GoodBoy is a Game Boy and Game Boy Color emulator with an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
-use save states, fast-forward, rewind, the CPU debugger and runtime diagnostics, and connect a link
-cable or infrared over the network, or attach a virtual Game Boy Printer — no command-line options
-are required for ordinary gameplay.
+use save states, fast-forward, rewind, CPU and memory debugging, and runtime
+diagnostics, connect a link cable or infrared over the network, or attach a
+virtual Game Boy Printer — no command-line options are required for ordinary
+gameplay.
 
 GoodBoy is written in C++20 and maintained by oppernerd, building on
 [GoodBoy by TheDrudgerist](https://github.com/TheDrudgerist/GoodBoy).
@@ -24,8 +23,14 @@ just match another emulator.
 
 ### Running a game
 
-1. Launch the GoodBoy application without arguments. If you have not
-   built it yet, see [Building with CMake](#building-with-cmake).
+Download the appropriate package from [Releases](https://github.com/oppernerd/GoodBoy/releases).
+On Windows, extract the complete x86 (32-bit) or x64 (64-bit) archive to
+one directory and run `GoodBoy.exe`; keep the included SDL3 DLL beside it.
+On Ubuntu 24.04 or a compatible amd64 distribution, use the `.deb` package (see
+[Installing on Linux](#installing-on-linux)), or build for your distribution
+using [CMake](#building-with-cmake).
+
+1. Launch the GoodBoy application without arguments.
 2. Select **File → Open ROM...** (Ctrl+O), or the opening screen's
    **Open ROM...** button, to choose a Game Boy cartridge. You can also
    drag a single ROM onto the main window or open it with GoodBoy from
@@ -148,11 +153,21 @@ Warm amber or Cool blue on physical DMG models. Native CGB and CGB compatibility
 colors are not changed by this preference. Use the **Audio** menu to
 adjust volume or mute the entire output. Window and output preferences
 persist; exact windowed dimensions can also be set in Preferences.
+GoodBoy also remembers the last normal desktop position and maximized
+state of the main window on exit. Fullscreen and maximized dimensions
+do not replace the remembered normal window rectangle. On Wayland,
+window placement is controlled by the compositor.
+
+SDL_GPU is used by default, with SDL_Renderer as a compatibility fallback
+when GPU initialization or the required platform viewport support is
+unavailable. On Wayland, GoodBoy uses the compatibility path. The current
+renderer and driver are shown in **Help → About GoodBoy...**. If necessary,
+launch with `--sdl-renderer` to choose the fallback explicitly.
 
 ### Preferences and live input configuration
 
 Open **Settings → Preferences...**. If a game is loaded, GoodBoy first
-requests a pause (including notifying a connected BGB-compatible peer).
+requests a pause (including notifying a connected BGB or infrared peer).
 The settings are locked until the worker acknowledges that pause.
 Choose a tab, make changes and press **Save** to apply and persist them;
 **Cancel** discards the draft. Closing the dialog removes only its own
@@ -189,8 +204,8 @@ defaults. For manual file editing and legacy migration, see
   peer; a peer can also pause GoodBoy. Resume on the side that
   requested the pause if the other emulator is still waiting.
 - **Emulation → Frame advance** (F6) runs one completed frame while
-  manually paused, then remains paused. Disconnect the link and
-  cancel pending listen/reconnect operations first. The APU proceeds
+  manually paused, then remains paused. Disconnect BGB, infrared or the
+  printer and cancel pending listen/reconnect operations first. The APU proceeds
   normally in guest time but the step is not played through speakers.
 - **Emulation → Fast-forward** (hold Tab by default) accelerates
   ordinary offline gameplay while muting audio. Set **Fast-forward / rewind
@@ -204,8 +219,9 @@ defaults. For manual file editing and legacy migration, see
   Preferences → Emulation (0 disables capture, up to 30 seconds).
   History is held only in RAM, with a 128 MiB snapshot-buffer limit;
   large cartridges may retain less than the requested duration.
-  Rewind uses the same 2×–16× speed as fast-forward, restoring one
-  older snapshot per nominal Game Boy frame interval. Release the hotkey
+  Rewind uses the same 2×–16× speed as fast-forward: each nominal
+  Game Boy frame interval restores a snapshot that many frames earlier
+  (or the oldest available frame). Release the hotkey
   to continue from that point, or toggle Rewind in the menu. Rewinding
   from a manual pause leaves the emulator paused.
   Holding rewind at the oldest frame never runs the game forward.
@@ -213,7 +229,8 @@ defaults. For manual file editing and legacy migration, see
   run concurrently with rewind. Capturing history continues during
   offline fast-forward, but stop fast-forward before rewinding. Rewind
   also works while manually paused. History is discarded on reset, ROM
-  replacement, state load, or a link-session attempt. Rewinding can
+  replacement, state load, a link-session attempt, a changed RAM byte in
+  the memory viewer or a partial-frame debugger stop/step. Rewinding can
   restore older in-game SRAM/EEPROM, just like loading a save state.
 
 **Maximum host catch-up overspeed** is different from intentional
@@ -248,8 +265,9 @@ The guest latch is restored in either case.
 
 ### Save and load states
 
-1. Ensure the ROM is running or paused and the link is completely
-   disconnected (including any pending listener or reconnect).
+1. Ensure the ROM is running or paused and all link devices are completely
+   disconnected (including the printer, infrared and any pending BGB
+   listener or reconnect).
 2. Choose **Emulation → Save states → Slot 1–9**, or Ctrl+1–9.
    The current slot is shown in the status bar; **Next slot** and
    **Previous slot** can also be assigned hotkeys.
@@ -289,7 +307,7 @@ notifications** in Preferences → Display. This does not suppress errors.
 ### CPU debugger
 
 Open **View → CPU debugger** to inspect PC, SP, AF, BC, DE, HL,
-flags, IME, IF/IE and CPU execution state in a separate SDL window.
+flags, IME, IF/IE and CPU execution state in an independent debugger window.
 The viewer updates at safe scheduler boundaries. Enter a 16-bit hexadecimal CPU address and click
 **Add**, or use **Add PC** to set a breakpoint at the displayed address.
 Up to 64 breakpoints can be removed individually or cleared together;
@@ -391,6 +409,15 @@ rewind history; no breakpoint data is stored in save states.
 Open **View → PPU diagnostics** and/or **View → APU diagnostics** to
 inspect rendering and sound in separate windows. Both can be visible
 at the same time and can be closed independently.
+
+The PPU, APU, CPU and memory windows use compact ImGui layouts. With
+SDL_GPU they are independent floating windows sharing the main ImGui
+context, with ImGui title bars. The SDL_Renderer fallback uses separate
+native SDL windows with the same widget layouts; their decorations are
+controlled by the window manager. Window positions are remembered across
+sessions (where desktop placement is supported), but the viewers are not
+reopened automatically. Preferences, About, network dialogs and the
+printer preview do not have saved positions.
 
 - **PPU:** the BG map includes a yellow viewport outline; the VRAM
   atlas shows tiles and representative game palettes on CGB hardware.
@@ -526,7 +553,8 @@ Printer preview**.
   overwriting existing files. **Clear** discards the preview history;
   previously exported files are not changed.
 - Disconnect the printer via **Link → Disconnect printer** to use BGB
-  networking, save states, rewind, fast-forward or debugger stepping.
+  or infrared networking, save states, rewind, fast-forward, frame advance
+  or debugger execution controls.
   Ordinary pause/resume and the configured RTC pause policy still work.
 
 Paper history is kept in memory, even after disconnecting or changing ROMs,
@@ -571,9 +599,9 @@ requirements.
 
 | Subsystem | Support |
 | --- | --- |
-| Desktop frontend | Native ROM picker, drag-and-drop, persistent recent ROMs, fullscreen, aspect-preserving scaling, DMG palettes, auto-hide chrome/cursor, notifications, About, Windows ROM file associations and Linux desktop integration |
+| Desktop frontend | SDL_GPU by default with SDL_Renderer fallback, independent ImGui diagnostic windows, native ROM picker, drag-and-drop, persistent recent ROMs and window placement, fullscreen, aspect-preserving scaling, DMG palettes, auto-hide chrome/cursor, notifications, About, Windows ROM file associations and Linux desktop/MIME icons |
 | Playback controls | Linked pause/resume, offline frame advance, muted 2×–16× fast-forward, bounded in-memory 2×–16× rewind, screenshot capture, nine save-state slots and configurable RTC pause/restore/fast-forward policy |
-| Diagnostics | CPU register inspection, address breakpoints and instruction stepping; independently toggled PPU and APU windows, CGB VRAM bank selection, game palettes and highlighted FIFO sources, per-channel audio mute |
+| Diagnostics | CPU register inspection, disassembly, address breakpoints and instruction stepping; bank-selectable hex/ASCII memory viewer, paused RAM editing and read/write watchpoints; independent PPU/APU viewers with CGB VRAM bank selection, game palettes, highlighted FIFO sources and per-channel audio monitor mute |
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export |
 | Hardware | DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
@@ -625,8 +653,9 @@ GoodBoy uses a single CMake build for Windows and Linux, also intended for
 macOS. The hardware core is shared across platforms; SDL3 handles desktop
 windows, native file selection, audio and gamepads. The repository contains
 source code and documentation rather than prebuilt binaries, generated IDE
-projects or a bundled SDL SDK. For prebuilt Windows binaries and stable source code,
-see [Releases](https://github.com/oppernerd/GoodBoy/releases)
+projects or a bundled SDL SDK. For prebuilt Windows x86/x64 packages,
+Linux amd64 Debian packages and stable source code, see
+[Releases](https://github.com/oppernerd/GoodBoy/releases).
 
 Requirements:
 
@@ -652,13 +681,15 @@ obtained copy of the exact docking release, use
 `-DFETCHCONTENT_SOURCE_DIR_IMGUI=/path/to/imgui-1.92.5-docking`.
 
 SDL_GPU is the default renderer and uses a shared ImGui context for
-floating diagnostic windows. If the graphics device or platform does not
-support that path, GoodBoy automatically uses SDL_Renderer instead.
-The compatibility diagnostic windows use the same compact ImGui layouts
-with native window title bars, including on Wayland.
-To explicitly select the compatibility renderer for one launch, use
-`--sdl-renderer`. **Help → About GoodBoy** reports the active renderer
-and graphics driver.
+floating diagnostic windows. Both backends are always built; there is no
+compile-time renderer selection. If GPU or viewport initialization fails,
+GoodBoy automatically starts with SDL_Renderer instead. Wayland also uses
+the compatibility path because independent ImGui platform viewports are
+not supported there by this frontend. The compatibility diagnostic
+windows use the same compact ImGui layouts with native window title bars.
+If GPU presentation fails after startup, restart with `--sdl-renderer`
+to explicitly use the compatibility renderer. **Help → About GoodBoy...**
+reports the active renderer and graphics driver.
 
 #### Windows
 
@@ -807,8 +838,21 @@ desktop gameplay.
 
 #### Installing on Linux
 
-After building, install GoodBoy to the default CMake prefix (`/usr/local`
-by default on Linux):
+For the amd64 Debian package downloaded from Releases, run from its
+download directory:
+
+```sh
+sudo apt install ./goodboy_1.3.0_amd64.deb
+GoodBoy
+```
+
+The package includes the SDL3 runtime and dependency licenses. It
+recommends `libvulkan1` (the Vulkan loader) along with the usual desktop
+libraries. A working GPU driver is still needed for GPU rendering;
+SDL_Renderer remains available when this is not possible.
+
+For a source build, install GoodBoy to the default CMake prefix
+(`/usr/local` by default on Linux):
 
 ```sh
 sudo cmake --install build
@@ -892,8 +936,9 @@ these Linux verification runs.
 ### Configuration file
 
 GoodBoy uses one INI-style configuration for preferences, recent ROMs,
-keyboard/gamepad bindings, emulator hotkeys, rumble, motion axes and custom
-SDL gamepad mappings. Settings saved in the GUI persist across launches.
+keyboard/gamepad bindings, emulator hotkeys, rumble, motion axes, saved
+window positions and custom SDL gamepad mappings. Settings saved in the
+GUI persist across launches; no separate `imgui.ini` is used.
 
 Create the file in the following location:
 
@@ -914,8 +959,8 @@ available, GoodBoy starts with its built-in defaults.
 #### Format
 
 Use the section names `[keyboard]`, `[joypad]`, `[gamecontrollerdb]`,
-`[options]`, `[hotkeys.keyboard]` and `[hotkeys.gamepad]`. Section and
-action names are case-insensitive.
+`[options]`, `[debug_windows]`, `[hotkeys.keyboard]` and
+`[hotkeys.gamepad]`. Section and action names are case-insensitive.
 Blank lines and full-line comments beginning with `#` or `;` are ignored.
 Values are not stripped at an inline comment marker, so put comments on
 their own lines. UTF-8 BOM, LF and CRLF files are supported.
@@ -958,12 +1003,56 @@ hotkey syntax. Preferences writes display, audio, RTC and host timing
 choices in `[options]`, and the two hotkey sections are independent from
 `[keyboard]` and `[joypad]`. For emulator shortcuts, `None` disables an action,
 and repeat entries add aliases (e.g. `Pause = F5` and `Pause = Ctrl+P`).
-`FastForwardSpeed` selects the shared fast-forward and rewind speed (2–16,
-default 2); `RewindSeconds` sets the recording duration (0–30, default 0).
-`RTCStateRestore` controls whether state load and rewind restore the live
-RTC, separately from `RTCWhilePaused` and `FastForwardRTC`.
 The GUI also maintains up to eight `RecentROM` paths. Prefer the
 Preferences UI when changing options so they take effect without restarting.
+
+#### Playback and window placement settings
+
+The new rewind and window placement keys are optional; existing unified
+configuration files remain compatible. The playback options are in
+`[options]`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `FastForwardSpeed` | `2` | Shared fast-forward/rewind speed, 2–16× |
+| `RewindSeconds` | `0` | In-memory history duration, 0–30 seconds (128 MiB cap; 0 disables) |
+| `RTCStateRestore` | `0` | Restore the saved live RTC when loading or rewinding (`1`), or preserve the live RTC (`0`) |
+| `RTCWhilePaused` | `0` | Offline-style RTC catch-up while idle-paused |
+| `FastForwardRTC` | `1` | RTC follows fast-forward guest speed; `0` uses normal elapsed time |
+| `WindowWidth`, `WindowHeight` | `WindowScale` preset if omitted | Last normal window dimensions |
+| `WindowScale` | `6` | Last selected 2–6× window preset |
+| `WindowX`, `WindowY` | Unset | Both coordinates of the last normal main-window position |
+| `WindowMaximized` | `0` | Restore the main window maximized (`1`) |
+| `Fullscreen` | `0` | Restore fullscreen independently of the saved normal placement |
+
+Rewind has its own `Rewind` action in `[hotkeys.keyboard]` (default F7)
+and `[hotkeys.gamepad]` (unbound by default).
+
+GoodBoy maintains window positions on normal exit. For example:
+
+```ini
+[options]
+WindowX = 100
+WindowY = 100
+WindowMaximized = 0
+RewindSeconds = 10
+FastForwardSpeed = 4
+
+[debug_windows]
+PPU = 100,100
+APU = 160,160
+CPU = 220,220
+Memory = 280,280
+```
+
+The coordinates are desktop positions, not guest or LCD coordinates.
+Negative values are valid for monitors left of or above the primary one.
+Invalid or off-screen positions are ignored; on Wayland GoodBoy leaves
+placement to the compositor. The four debugger positions are restored
+only when the corresponding windows are opened. No preferences, About,
+network or printer window position is saved. The existing file's input
+bindings, mapping imports, other settings and unknown entries are retained.
+See [goodboy.conf.example](goodboy.conf.example) for the complete template.
 
 #### Migrating obsolete configuration files
 
@@ -1031,17 +1120,49 @@ hardware behavior from assumptions made by a test or another emulator.
 
 See [TESTING.md](TESTING.md) for suite sources, test procedures, expected
 results and hardware-revision caveats. Obtain the test ROMs and their
-references separately from the linked upstream projects; GoodBoy does not
-bundle ROMs or an automated regression harness. In particular, rebuild
-GBMicrotest from source: some of the distributed compiled ROMs are stale or
-defective.
+references separately from the linked upstream projects. The production
+source and binary packages do not bundle the ROMs or regression harnesses.
+The separate [release-infrastructure branch](https://github.com/oppernerd/GoodBoy/tree/release-infrastructure)
+contains a licensed, pinned automated fixture subset and runner, used for
+Windows x86/x64 and Linux amd64 release builds. The full local audit uses a
+separate corpus and reference runner. In particular, rebuild GBMicrotest
+from source: some of the distributed compiled ROMs are stale or defective.
 
 ### Test suite results
 
-**27 December 2026 — supplied v7 hardware-reference baseline.**
+#### 1.3.0 release regression (29 December 2026)
+
+| Local audit comparison | Exact matches |
+| --- | ---: |
+| ROM/model endpoints (all ten DMG/CGB revisions) | **28,009/28,009** |
+| Numeric reference scores | **19,789/19,789** |
+| Audio/video reference scores | **2,305/2,305** |
+| Register selection | **167/167** |
+| AGE images | **24/24** |
+| Quiet-path checks (1× and 16×, diagnostics opened/closed) | **176/176** |
+| Game Boy Printer / network infrared | **8/8** groups each |
+| Local BGB protocol peer, both pause directions and link-device exclusion | **PASS** |
+
+The full local audit and rescoring, including printer and infrared, passed
+on Linux (headless GCC) and native Windows (maintainer verified). The
+endpoint replay uses 27,875 ROM/model configurations plus 134 extended-budget
+repeats from the 1.1.0 audit. All independently re-scored reference rows
+matched their pinned values, including the previously documented failures.
+They are not additional unique ROM cases or an accuracy percentage.
+
+The separate release-infrastructure fixture run on the 1.3.0 candidate
+produced **1,988 passes, four known GBMicrotest failures and zero unexpected
+results** out of 1,992 cases. No reference changes were needed. Native GUI,
+physical hardware and final packaged-binary checks remain distinct from the
+headless tests. See [TESTING.md](TESTING.md#current-release-test-matrix) for
+per-model results and the exact scope.
+
+#### Historical hardware-reference results (27 December 2026)
+
 Raw nonmatching outcomes are retained, and alternative model selections
-are reported separately. See the 1.1.0 release regression below for
-freshly reproduced results and comparison coverage.
+are reported separately. The following hardware-reference counts retain
+their original denominators; the 1.3.0 audit reproduced the recorded
+endpoint/reference selections.
 
 | Supplied v7 selection | Matching / exercised | Notes |
 | --- | ---: | --- |
@@ -1310,6 +1431,12 @@ corrections; not rerun as part of the final headless regression):
   illumination. 60,000 randomized lazy/scalar comparisons and eight
   edge/long-gap checks passed. These are deterministic model checks,
   not optical measurements on each physical CGB revision.
+
+The 1.3.0 audit additionally passed the local BGB protocol handshake/pause
+checks and the eight network infrared groups, including DMG/CGB mixed
+endpoints and RTC preservation. The maintainer verified game infrared
+communication and printer output on Windows. The local protocol peer is
+not a fresh live BGB application or physical optical test.
 
 See [TESTING.md](TESTING.md) for pinned inputs, completion conditions,
 known discrepancies, integration checks and the distinction between
@@ -1904,6 +2031,14 @@ audio delivery and network synchronization. Production `.cpp` and `.h` files
 in `src/` are discovered automatically by CMake. Adding or removing files
 there updates the generated project; keep standalone test programs outside
 `src/`. Build and dependency artifacts belong in a separate build directory.
+Source formatting is LF line endings and tab indentation in C/C++ sources
+as specified by [`.gitattributes`](.gitattributes) and [`.editorconfig`](.editorconfig).
+
+Release automation, packaging scripts and redistributable fixtures remain
+isolated on the [release-infrastructure branch](https://github.com/oppernerd/GoodBoy/tree/release-infrastructure).
+The workflow builds an explicitly requested source tag in a separate checkout;
+do not merge the infrastructure branch into `master`. See its
+[regression and release instructions](https://github.com/oppernerd/GoodBoy/blob/release-infrastructure/tests/README.md).
 
 | Source | Responsibility |
 | --- | --- |

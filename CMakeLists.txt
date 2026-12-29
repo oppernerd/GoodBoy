@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # Keep this version equal to the intended release tag.
-project(GoodBoy VERSION 1.2.0 LANGUAGES CXX)
+project(GoodBoy VERSION 1.3.0 LANGUAGES CXX)
 
 # Enable solution folders even with older CMake releases.
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)

@@ -15,8 +15,9 @@ complete transistor-level netlist on each clock.
 
 For building, options and feature support see [README.md](README.md).
 For hardware-reference results, regression methodology and remaining
-uncertainties see [TESTING.md](TESTING.md). The network protocol is
-described separately in [BGB-protocol.md](BGB-protocol.md).
+uncertainties see [TESTING.md](TESTING.md). The two network protocols are
+described separately in [BGB-protocol.md](BGB-protocol.md) and
+[LINK-IR.md](LINK-IR.md).
 
 ## 1. The main execution path
 
@@ -74,23 +75,33 @@ once, even when several devices observe the same edge.
 | Timer, interrupt arbitration and serial | [timer.cpp](src/timer.cpp), [interrupts.cpp](src/interrupts.cpp), [serial.cpp](src/serial.cpp) |
 | Video and audio hardware | [ppu.cpp](src/ppu.cpp), [apu.cpp](src/apu.cpp), [apu_clock.h](src/apu_clock.h) |
 | Cartridge, mapper and persistent RTC | [cart.cpp](src/cart.cpp), mapper files under [src](src/), [rtc.cpp](src/rtc.cpp) |
-| Save-state schema and archive | [`save_state.h`](src/save_state.h), [`state_storage.cpp`](src/state_storage.cpp), subsystem state functions, [`emulator_core.cpp`](src/emulator_core.cpp) |
-| Host configuration, input and shortcuts | [`frontend_preferences.h`](src/frontend_preferences.h), [`frontend_settings_ui.h`](src/frontend_settings_ui.h), [`host_config.h`](src/host_config.h), [`host_hotkeys.h`](src/host_hotkeys.h) |
-| Host display, diagnostic presentation and screenshots | [`host_display.h`](src/host_display.h), [`frontend_chrome.h`](src/frontend_chrome.h), [`gfx.cpp`](src/gfx.cpp), [`host_screenshot.cpp`](src/host_screenshot.cpp) |
-| Host timing, audio delivery and networking | [host_pacing.h](src/host_pacing.h), [host_audio_pacing.h](src/host_audio_pacing.h), [host_audio_stretch.h](src/host_audio_stretch.h), [link_bgb.cpp](src/link_bgb.cpp) |
+| Save-state schema, archive and rewind | [`save_state.h`](src/save_state.h), [`state_storage.cpp`](src/state_storage.cpp), [`rewind_history.h`](src/rewind_history.h), subsystem state functions, [`emulator_core.cpp`](src/emulator_core.cpp) |
+| CPU/memory breakpoints and inspection | [`cpu_debugger.h`](src/cpu_debugger.h), [`cpu_disassembly.h`](src/cpu_disassembly.h), [`memory_debugger.h`](src/memory_debugger.h), [`frontend_session.cpp`](src/frontend_session.cpp) |
+| Host configuration, input, window positions and shortcuts | [`frontend_preferences.h`](src/frontend_preferences.h), [`frontend_settings_ui.h`](src/frontend_settings_ui.h), [`host_config.h`](src/host_config.h), [`host_debug_positions.h`](src/host_debug_positions.h), [`host_hotkeys.h`](src/host_hotkeys.h) |
+| Host display, GPU/compatibility presentation and screenshots | [`host_display.h`](src/host_display.h), [`frontend_chrome.h`](src/frontend_chrome.h), [`frontend_sdl_gpu.h`](src/frontend_sdl_gpu.h), [`gfx.cpp`](src/gfx.cpp), [`gfx_gpu_viewers.h`](src/gfx_gpu_viewers.h), [`host_screenshot.cpp`](src/host_screenshot.cpp) |
+| Host timing and audio delivery | [host_pacing.h](src/host_pacing.h), [host_audio_pacing.h](src/host_audio_pacing.h), [host_audio_stretch.h](src/host_audio_stretch.h) |
+| External link devices and network transports | [`link_bgb.cpp`](src/link_bgb.cpp), [`gb_printer.cpp`](src/gb_printer.cpp), [`link_ir.cpp`](src/link_ir.cpp), [`frontend_session.cpp`](src/frontend_session.cpp) |
 
 ### Desktop frontend and session boundaries
 
-The SDL main thread owns the SDL_GPU device and shared Dear ImGui
-context, including independent floating diagnostic viewports. Both
-renderers are built unconditionally. If GPU initialization or the
-platform is unsupported, the existing SDL_Renderer path remains
-available automatically or through `--sdl-renderer`. The latter
-uses separate SDL diagnostic windows with the same ImGui widget layouts.
-Each compatibility viewer has its own local ImGui context and SDL_Renderer;
-window decorations remain compositor-owned. No GPU device or multi-viewport
-support is required. The raw SDL canvas is retained if an auxiliary ImGui
-backend cannot initialize.
+The SDL main thread owns the rendering backend and Dear ImGui context.
+Both renderers are built unconditionally. The default path is SDL_GPU
+with the pinned ImGui docking branch's platform viewports. Independent
+floating diagnostic and printer windows share the main ImGui context and
+GPU device; their title bars and widgets are rendered by ImGui rather
+than embedding a second application renderer in each window.
+
+At startup the existing SDL_Renderer window is kept until the candidate
+GPU window, device and both ImGui backends are initialized successfully.
+GPU/platform-viewport initialization failures (including Wayland) leave
+the compatibility window in use. `--sdl-renderer` skips the GPU attempt.
+That path creates separate SDL diagnostic/preview windows with the same
+compact ImGui widget layouts; each has its own local ImGui context and
+SDL_Renderer. The native window decorations are compositor-owned. The
+raw SDL canvas remains available if an auxiliary ImGui backend cannot
+initialize. A GPU presentation error after startup is reported rather
+than silently switching resources while rendering; restart with the
+compatibility flag. Neither backend changes guest execution.
 The UI is a consumer, never a guest clock source. It reads a snapshot of
 the active session, including model, compatibility, CPU speed and link
 state, and draws the latest LCD texture from the existing presentation
@@ -100,8 +111,8 @@ entry point; emulated PPU fetch, FIFO and shifter work is unchanged.
 Menu commands cross a host-only command mailbox to the emulation worker
 ([`frontend_session.cpp`](src/frontend_session.cpp)). The worker owns guest
 hardware and the link transport. It executes lifecycle commands between
-scheduler slices; independent pause, diagnostic and fast-forward requests
-are synchronized at safe boundaries. The main thread receives a status
+scheduler slices; independent pause, diagnostic, fast-forward and rewind
+requests are synchronized at safe boundaries. The main thread receives a status
 snapshot and presentation mailboxes, not mutable CPU, cartridge, RTC or
 socket structures. SDL events received on other threads are copied for
 delivery on the UI thread. Keyboard input consumed by the GUI does not
@@ -155,6 +166,27 @@ Game Boy inputs. Keyboard chords match modifiers exactly; gamepad
 hotkeys cannot claim the same controls assigned to Game Boy actions.
 Windows file-association registration is an immediate per-user host
 operation, independent of the draft's Save/Cancel operation.
+
+The configuration is also the single store for host window placement;
+ImGui INI persistence is disabled. `WindowWidth`, `WindowHeight`,
+`WindowScale`, `WindowX`, `WindowY`, `WindowMaximized` and `Fullscreen`
+under `[options]` record the last normal/main-window geometry and mode.
+`[debug_windows]` records `PPU`, `APU`, `CPU` and `Memory` desktop
+coordinate pairs. [`host_debug_positions.h`](src/host_debug_positions.h)
+contains the host-only position types, and `gfx.cpp` validates positions
+against the usable bounds of connected displays. Negative coordinates
+are valid; stale off-screen locations are not restored. Wayland leaves
+placement to the compositor and does not replace saved global positions.
+
+The main UI restores its normal position and size before maximizing or
+entering fullscreen; minimized, fullscreen and maximized dimensions do
+not overwrite the normal rectangle. Both GPU viewport and SDL_Renderer
+viewers report their positions through the same configuration path.
+Positions are saved through the normal exit/configuration writer; they
+do not serialize guest debugger data or automatically reopen windows.
+Preferences, About, network dialogs and the printer preview are excluded.
+Unknown configuration entries and existing input/database definitions
+are preserved.
 
 #### Display, screenshot and notification boundaries
 
@@ -1697,7 +1729,8 @@ SRAM/EEPROM and the GBR RTC file. The worker's `core_save_state()` in
 [`emulator_core.cpp`](src/emulator_core.cpp) is the owner of the operation;
 the UI sends a slot number and a load/save request. Both operations
 require a loaded cartridge and a fully disconnected link (including
-no listener, reconnect or live peer pause); they stop fast-forward.
+no printer, infrared session, listener, reconnect or live peer pause);
+they stop fast-forward.
 Capture requires a completed scheduler frame boundary, including the
 usual final instruction overshoot, or the initial frame-zero boundary.
 An early return from a serial hold is not a completed frame. Loading
@@ -1781,6 +1814,45 @@ rather than promising compatibility with future hardware-state schemas.
 Optimize or redesign caches without changing the state format; if the
 serialized hardware fields change, update the payload schema deliberately.
 
+### In-memory rewind
+
+Rewind reuses the same checked hardware-field serializer and restore
+path as disk save states, without a disk archive or separate schema.
+[`rewind_history.h`](src/rewind_history.h) holds a worker-owned deque of
+completed-frame hardware payloads. The configured retention is
+`RewindSeconds` (0 disables capture, maximum 30); it retains at most
+60 snapshots per requested second plus the present snapshot, with a
+128 MiB payload allocation cap. The oldest entries are discarded as
+needed, so the actual duration can be shorter for cartridges with
+large RAM. Failed capture disables history for that session rather than
+interrupting guest execution or retaining a discontinuous ring.
+
+The worker captures only at a completed frame, including frames run
+while fast-forwarding. While rewinding, it waits on a host deadline
+and validates/restores the snapshot selected by `FastForwardSpeed`
+(2–16 frames earlier at each nominal frame interval). Intermediate
+snapshots are skipped, not executed or individually restored. Only after
+a successful restore does it discard the newer entries. At the oldest
+entry it holds position without running the guest. Release resumes from
+the restored state; a manual pause remains in effect. Audio is suppressed
+and host pacing/input/diagnostic publication are re-established by the
+shared restore path. Rewind never executes the CPU or dispatches backward
+peripheral clocks.
+
+The default RTC policy preserves the live calendar and divider while
+restoring the saved guest latch. At rewind exit, the existing offline
+RTC catch-up settles the elapsed wall interval once if the guest was
+running or opted into idle-pause catch-up. With `RTCStateRestore` enabled,
+the restored RTC calendar/divider are historical too. No additional
+RTC clock path or imported host timestamp is needed.
+
+History is cleared on ROM/reset transitions, state load, link attempts,
+changed RAM edits and partial-frame debugger stops/steps. The session
+worker excludes live/reconnecting BGB, printer and infrared devices;
+rewind and fast-forward cannot run together. Only hardware payloads
+are retained: no derived cache, quiet-path certificate, dialog, socket,
+input binding or host deadline becomes rewind format state.
+
 ## 9. The host boundary: frame pacing, audio and serial networking
 
 The emulation worker advances the guest frame counter by the
@@ -1818,6 +1890,7 @@ not alternate emulation implementations.
 | Frame advance | One ordinary completed frame per accepted request, remaining paused | Suppressed for the step | Fully disconnected only |
 | CPU step | One atomic CPU dispatch per accepted request, remaining paused | Suppressed for the step | Fully disconnected only |
 | Fast-forward | Ordinary frames with shorter host deadlines (2–16×) | Muted | Fully disconnected only |
+| Rewind | Restore an older completed-frame payload (2–16×); no guest clock dispatch | Muted | Fully disconnected only |
 
 Manual pause, Preferences and peer pause are independent reasons.
 No pause interval is converted into CPU, PPU or APU clock debt.
@@ -1964,7 +2037,7 @@ not drive the CPU, PPU, APU, serial or other cartridge devices.
 | --- | --- | --- |
 | Keep RTC running while paused | Off | If enabled, apply idle-paused elapsed time via the existing offline catch-up arithmetic. Otherwise freeze between executed frames. |
 | RTC follows fast-forward speed | On | If enabled, advance by the guest dots executed. Otherwise advance the same RTC divider by normal elapsed monotonic time. |
-| Rewind RTC with save states | Off | If enabled, restore live calendar and divider; otherwise retain current live state and restore the guest latch/hardware. |
+| Restore RTC when loading or rewinding | Off | If enabled, restore live calendar and divider; otherwise retain current live state and restore the guest latch/hardware. |
 
 Pause catch-up is settled at synchronization boundaries (for example
 before frame advance, CPU step, state capture/restore, policy change, resume or
@@ -2230,12 +2303,19 @@ particular:
   instrumentation. Debug rendering and tracing can disable some
   optimized paths.
 - Keep hardware-reference accuracy distinct from differential
-  stability. The 28 December 2026 release regression matched all
-  27,875 paired core endpoint configurations against 1.0.0, alongside
-  focused state replay, speed, RTC, instrumentation and link checks.
-  This is evidence of no new differential regressions across the
-  selected matrix, not a claim of hardware perfection. See [TESTING.md](TESTING.md#current-release-test-matrix)
+  stability. The 29 December 2026 release regression matched all
+  28,009 endpoint comparisons (27,875 ROM/model configurations plus
+  extended-budget repeats) and every independent reference score against
+  the pinned audit. Printer, IR, quiet paths and BGB protocol checks
+  passed separately. This is evidence of no new differential regressions,
+  not a claim of hardware perfection. See [TESTING.md](TESTING.md#current-release-test-matrix)
   for the release matrix, reference results and focused tests.
+- Keep release automation and redistributable fixtures isolated on the
+  [release-infrastructure branch](https://github.com/oppernerd/GoodBoy/tree/release-infrastructure).
+  Its workflow checks out the selected production source tag separately,
+  builds Windows x86/x64 and Linux amd64, and tests the fixture selection
+  before attaching packages to a draft release. Do not copy test fixtures,
+  workflow scripts or test-only instrumentation into the production tree.
 
 The phase model, local quiet intervals and specialized fast paths
 are complementary. A detailed boundary makes it possible to prove
