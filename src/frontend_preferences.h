@@ -2,6 +2,7 @@
 
 #include "host_config.h"
 #include "host_display.h"
+#include "host_debug_positions.h"
 #include "host_input.h"
 #include "host_hotkeys.h"
 #include "host_motion.h"
@@ -162,6 +163,7 @@ namespace frontend_preferences
 		bool fast_forward_toggle = false, fast_forward_rtc = true;
 		int rewind_seconds = rewind_history::default_seconds;
 		std::vector<std::string> recent;
+		debug_window_positions debug_positions;
 	};
 
 	inline settings read(const host_config::document& doc)
@@ -203,6 +205,23 @@ namespace frontend_preferences
 						std::find(result.recent.begin(), result.recent.end(), *path) == result.recent.end())
 						result.recent.push_back(*path);
 				}
+			}
+		if (const auto* entries = doc.find("debug_windows"))
+			for (const auto& line : *entries)
+			{
+				std::string key, value;
+				if (!host_config::assignment(line.text, key, value)) continue;
+				key = host_config::section_name(key);
+				const auto comma = value.find(',');
+				if (comma == std::string::npos) continue;
+				const auto x = integer(host_config::trim(value.substr(0, comma)),
+					-debug_position_limit, debug_position_limit);
+				const auto y = integer(host_config::trim(value.substr(comma + 1)),
+					-debug_position_limit, debug_position_limit);
+				if (!x || !y) continue;
+				for (size_t i = 0; i < debug_window_keys.size(); ++i)
+					if (key == host_config::section_name(debug_window_keys[i]))
+						result.debug_positions[i] = debug_window_position{*x, *y};
 			}
 		result.window = scaled_window(scale);
 		result.window.fullscreen = fullscreen;
@@ -372,6 +391,7 @@ namespace frontend_preferences
 	struct changes
 	{
 		std::optional<window_settings> window;
+		debug_window_positions debug_positions;
 		std::optional<output_settings> output;
 		std::optional<bool> auto_hide_bars;
 		std::optional<bool> toast_notifications;
@@ -546,6 +566,16 @@ namespace frontend_preferences
 				saved.rewind_seconds = seconds;
 				replace(text, "options", {"rewindseconds"}, {"RewindSeconds = " + std::to_string(seconds)});
 			}
+			// Update only windows that this instance has repositioned. Leave
+			// the other positions, including concurrent edits, untouched.
+			for (size_t i = 0; i < debug_window_keys.size(); ++i)
+				if (const auto position = change.debug_positions[i])
+				{
+					saved.debug_positions[i] = position;
+					const std::string key = debug_window_keys[i];
+					replace(text, "debug_windows", {host_config::section_name(key)},
+						{key + " = " + std::to_string(position->x) + "," + std::to_string(position->y)});
+				}
 			if (change.clear_recent || change.recent_rom)
 			{
 				if (change.clear_recent) saved.recent.clear();

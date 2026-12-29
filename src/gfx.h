@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SDL3/SDL.h>
+#include "host_debug_positions.h"
 #include <cstdio>
 #include <vector>
 #ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
@@ -26,6 +27,7 @@ struct gfx_context
 	SDL_WindowFlags last_wrong_state;
 	unsigned size_correction_attempts;
 	Uint64 next_size_correction;
+	debug_window_kind debug_kind;
 };
 
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle);
@@ -50,7 +52,11 @@ bool gfx_upload_gpu_viewer(gfx_context* context, const uint8_t* rgba, unsigned w
 #endif
 // Shared diagnostic operations. The native renderer remains the fallback.
 gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
-	unsigned texture_width, unsigned texture_height);
+	unsigned texture_width, unsigned texture_height, debug_window_kind kind = debug_window_kind::none);
+// Presentation-thread only: positions of the four diagnostic windows.
+void gfx_set_debug_positions(const debug_window_positions& positions);
+debug_window_positions gfx_get_debug_positions();
+void gfx_debug_window_moved(SDL_WindowID id);
 SDL_Window* gfx_viewer_window(const gfx_context* context);
 SDL_WindowID gfx_window_id(const gfx_context* context);
 bool gfx_set_logical_presentation(gfx_context* context, int width, int height);

@@ -29,8 +29,13 @@ public:
 		if (show)
 		{
 			if (context_) return false; // a reentrant close is still unwinding
-			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - CPU debugger", 1, 1);
+			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - CPU debugger", 1, 1, debug_window_kind::cpu);
 			if (!context) return false;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+			// Native widgets no longer need the legacy 1.5x SDL canvas.
+			if (gfx_is_gpu_viewer(context))
+			{ context->fixed_width = 800; context->fixed_height = 370; }
+#endif
 			// A fixed-size viewer can still be resized by some Linux WMs.
 			// Use a single logical coordinate space for drawing and input.
 			if (!gfx_set_logical_presentation(context, width, height))
@@ -468,8 +473,8 @@ private:
 		if (ImGui::BeginTable("instructions", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
 		{
 			ImGui::TableSetupColumn("BP", ImGuiTableColumnFlags_WidthFixed, 24);
-			ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 64);
-			ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 84);
+			ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 56);
+			ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 68);
 			ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch);
 			ImGui::TableHeadersRow();
 			if (debug.available)
@@ -511,6 +516,7 @@ private:
 
 	void draw_imgui(const view_state& view, frontend_status& status, frontend_session& session)
 	{
+		const debug_imgui::compact_layout compact;
 		const auto& debug = view.debug;
 		// Include the ROM generation in IDs so a release from the old ROM
 		// cannot activate a row or input belonging to the next ROM.
@@ -518,6 +524,10 @@ private:
 		ImGui::PushID(int(view.generation));
 		if (ImGui::BeginTable("cpu layout", 2))
 		{
+			// Keep enough width for all breakpoint controls, and give the
+			// remainder to disassembly (including the longest mnemonics).
+			ImGui::TableSetupColumn("Controls", ImGuiTableColumnFlags_WidthFixed, 332);
+			ImGui::TableSetupColumn("Disassembly", ImGuiTableColumnFlags_WidthStretch);
 			ImGui::TableNextRow();
 			ImGui::TableSetColumnIndex(0);
 			if (view.reason) ImGui::TextWrapped("%s", view.reason);
@@ -571,11 +581,14 @@ private:
 			for (unsigned i = 0; i < page_size && page_ * page_size + i < debug.count; ++i)
 			{
 				const auto pc = debug.breakpoints[page_ * page_size + i];
+				if (i & 1u) ImGui::SameLine(0, 12);
+				ImGui::BeginGroup();
 				ImGui::PushID(int(pc));
 				debug_imgui::text(debug.hit == pc ? amber_ : white_, "$%04X", unsigned(pc));
 				ImGui::SameLine();
 				if (debug_imgui::button("Remove", view.ready && !status.busy)) submit(session, status, frontend_action::breakpoint_remove, pc);
 				ImGui::PopID();
+				ImGui::EndGroup();
 			}
 			const float bp_scroll = debug_imgui::wheel_over(bp_start, ImVec2(bp_start.x + bp_width, ImGui::GetCursorScreenPos().y));
 			if (bp_scroll > 0 && view.ready && page_) --page_;

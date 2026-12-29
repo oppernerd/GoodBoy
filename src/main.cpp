@@ -95,6 +95,7 @@ namespace
 	frontend_printer_window printer_window;
 	std::vector<std::string> recent_roms;
 	std::string config_path;
+	debug_window_positions saved_debug_positions;
 	bool settings_ready = false;
 	std::string ui_error, ui_file_errors;
 	std::string shown_worker_error;
@@ -1449,6 +1450,8 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		fast_forward_rtc = settings.fast_forward_rtc;
 		rewind_seconds = settings.rewind_seconds;
 		recent_roms = settings.recent;
+		saved_debug_positions = settings.debug_positions;
+		gfx_set_debug_positions(saved_debug_positions);
 	}
 	// CLI takes precedence for this launch only; a preference edit can
 	// still replace it live and persist the new value.
@@ -1666,6 +1669,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 	// only stops that viewer. Guest input is confined to the main window;
 	// global events (such as gamepads) retain their normal routing.
 	const SDL_WindowID main_id = gfx_render_ctx ? SDL_GetWindowID(gfx_render_ctx->window) : 0;
+	if (event->type == SDL_EVENT_WINDOW_MOVED) gfx_debug_window_moved(event->window.windowID);
 	if (handle_rom_drop(*event, main_id)) return SDL_APP_CONTINUE;
 	if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
 	{
@@ -1874,10 +1878,15 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 	if (settings_ready)
 	{
 		read_window_size();
+		frontend_preferences::changes change;
+		const auto positions = gfx_get_debug_positions();
+		for (size_t i = 0; i < positions.size(); ++i)
+			if (positions[i] != saved_debug_positions[i]) change.debug_positions[i] = positions[i];
+		const bool positions_changed = std::any_of(change.debug_positions.begin(), change.debug_positions.end(),
+			[](const auto& position) { return position.has_value(); });
 		if (window_settings != saved_window || output_settings != saved_output ||
-			auto_hide_bars != saved_auto_hide_bars)
+			auto_hide_bars != saved_auto_hide_bars || positions_changed)
 		{
-			frontend_preferences::changes change;
 			if (window_settings != saved_window) change.window = window_settings;
 			if (output_settings != saved_output) change.output = output_settings;
 			if (auto_hide_bars != saved_auto_hide_bars) change.auto_hide_bars = auto_hide_bars;

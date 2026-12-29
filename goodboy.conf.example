@@ -69,6 +69,15 @@
 # RecentROM entries are maintained by GoodBoy, newest first (up to 8).
 # RecentROM = "C:\\Games\\Tetris.gb"
 
+# Last desktop positions of diagnostic windows, maintained automatically.
+# Windows are not reopened automatically; negative coordinates are valid.
+# Wayland placement is managed by the compositor.
+[debug_windows]
+# PPU = 100,100
+# APU = 160,160
+# CPU = 220,220
+# Memory = 280,280
+
 # Emulator shortcuts are separate from Game Boy controls.
 # Omitted actions retain defaults; repeat an action for aliases.
 # None disables an action. Keyboard modifiers match exactly.

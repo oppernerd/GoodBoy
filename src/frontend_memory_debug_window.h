@@ -24,8 +24,13 @@ public:
 		if (show)
 		{
 			if (context_) return false;
-			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - Memory viewer", 1, 1);
+			auto* context = gfx_init_viewer(window_width, window_height, "GoodBoy - Memory viewer", 1, 1, debug_window_kind::memory);
 			if (!context) return false;
+#ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
+			// Native widgets no longer need the legacy 1.5x SDL canvas.
+			if (gfx_is_gpu_viewer(context))
+			{ context->fixed_width = 740; context->fixed_height = 410; }
+#endif
 			if (!gfx_set_logical_presentation(context, width, height))
 			{
 				gfx_destroy(context);
@@ -502,6 +507,7 @@ private:
 #ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	void draw_imgui(const view_state& view, frontend_status& status, frontend_session& session)
 	{
+		const debug_imgui::compact_layout compact;
 		const auto& debug = view.debug;
 		const bool enabled = ready(view);
 		// Revisions and generations protect both editable fields and the hex
@@ -551,7 +557,7 @@ private:
 		const float grid_width = ImGui::GetContentRegionAvail().x;
 		if (ImGui::BeginTable("hex dump", 18, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
 		{
-			ImGui::TableSetupColumn("ADDR", ImGuiTableColumnFlags_WidthFixed, 52);
+			ImGui::TableSetupColumn("ADDR", ImGuiTableColumnFlags_WidthFixed, 40);
 			for (unsigned col = 0; col < 16; ++col)
 			{
 				char title[4]; std::snprintf(title, sizeof(title), "%02X", col);
@@ -618,6 +624,7 @@ private:
 		{
 			const auto p = debug.permissions[selected_ & 0xFF];
 			ImGui::Text("$%04X | %s", unsigned(selected_), p == memory_debug_snapshot::writable ? "RAM" : p == memory_debug_snapshot::read_only ? "Read-only" : "Unavailable");
+			ImGui::SameLine();
 		}
 		const bool edit = grid_enabled && !navigation_pending_ && !status.busy && writable(view);
 		ImGui::TextUnformatted("Value"); ImGui::SameLine();

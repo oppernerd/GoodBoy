@@ -27,6 +27,7 @@ struct gfx_gpu_viewer
 	SDL_WindowID window_id = 0;
 	bool texture_valid = false;
 	bool close_requested = false;
+	bool first_draw = true;
 	std::function<void()> draw;
 	enum class diagnostic { none, ppu, apu } diagnostic_type = diagnostic::none;
 	std::vector<debug_presentation_frame::label> labels;
@@ -265,7 +266,17 @@ static void draw_gpu_viewer(gfx_context* ctx, bool controls_allowed)
 	ImGui::SetNextWindowClass(&window_class);
 	const auto* main = ImGui::GetMainViewport();
 	const float cascade = 28.f * float(std::find(gpu_viewers.begin(), gpu_viewers.end(), ctx) - gpu_viewers.begin());
-	ImGui::SetNextWindowPos(ImVec2(main->Pos.x + 40.f + cascade, main->Pos.y + 40.f + cascade), ImGuiCond_FirstUseEver);
+	if (ctx->debug_kind == debug_window_kind::none)
+		ImGui::SetNextWindowPos(ImVec2(main->Pos.x + 40.f + cascade, main->Pos.y + 40.f + cascade), ImGuiCond_FirstUseEver);
+	else if (viewer.first_draw)
+	{
+		// Explicitly seed each newly opened diagnostic. ImGui retains
+		// its own in-memory window object even after a viewer is closed.
+		const auto position = restored_debug_position(ctx->debug_kind);
+		ImGui::SetNextWindowPos(position ? ImVec2(float(position->x), float(position->y)) :
+			ImVec2(main->Pos.x + 40.f + cascade, main->Pos.y + 40.f + cascade), ImGuiCond_Always);
+	}
+	viewer.first_draw = false;
 	ImGui::SetNextWindowSize(ImVec2(float(ctx->fixed_width), float(ctx->fixed_height) + ImGui::GetFrameHeight()), ImGuiCond_Always);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
 	bool open = !viewer.close_requested;

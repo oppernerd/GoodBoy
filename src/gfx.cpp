@@ -4,11 +4,81 @@
 #include "host_window_icon_data.h"
 #include "presentation.h"
 #include "apu.h"
-#include "gfx_gpu_viewers.h"
 #include <cstring>
+#include <array>
 #include <initializer_list>
 #include <stdlib.h>
 #include <stdio.h>
+
+// Only the four explicitly identified diagnostic windows participate.
+static debug_window_positions debug_positions;
+static std::array<gfx_context*, debug_window_keys.size()> positioned_viewers{};
+
+static size_t debug_index(debug_window_kind kind) { return size_t(kind) - 1; }
+
+static bool desktop_positions_supported()
+{
+	// Wayland deliberately has no application-controlled global placement.
+	const char* driver = SDL_GetCurrentVideoDriver();
+	return driver && std::strcmp(driver, "wayland") != 0;
+}
+
+static bool visible_debug_position(debug_window_position position)
+{
+	if (position.x < -debug_position_limit || position.x > debug_position_limit ||
+		position.y < -debug_position_limit || position.y > debug_position_limit) return false;
+	int count = 0;
+	auto* displays = SDL_GetDisplays(&count);
+	bool visible = false;
+	for (int i = 0; displays && i < count; ++i)
+	{
+		SDL_Rect bounds{};
+		if (!SDL_GetDisplayUsableBounds(displays[i], &bounds)) continue;
+		// The left part of the title bar must remain reachable. Negative
+		// desktop coordinates are valid on monitors left/above the primary.
+		if (position.x >= bounds.x && position.y >= bounds.y &&
+			int64_t(position.x) + 64 <= int64_t(bounds.x) + bounds.w &&
+			int64_t(position.y) + 24 <= int64_t(bounds.y) + bounds.h)
+		{ visible = true; break; }
+	}
+	SDL_free(displays);
+	return visible;
+}
+
+static std::optional<debug_window_position> restored_debug_position(debug_window_kind kind)
+{
+	if (kind == debug_window_kind::none || !desktop_positions_supported()) return {};
+	const auto position = debug_positions[debug_index(kind)];
+	return position && visible_debug_position(*position) ? position : std::nullopt;
+}
+
+static void record_debug_position(gfx_context* ctx)
+{
+	if (!ctx || ctx->debug_kind == debug_window_kind::none || !desktop_positions_supported()) return;
+	auto* window = gfx_viewer_window(ctx);
+	if (!window || (SDL_GetWindowFlags(window) &
+		(SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))) return;
+	debug_window_position position{};
+	if (SDL_GetWindowPosition(window, &position.x, &position.y) && visible_debug_position(position))
+		debug_positions[debug_index(ctx->debug_kind)] = position;
+}
+
+void gfx_set_debug_positions(const debug_window_positions& positions) { debug_positions = positions; }
+
+debug_window_positions gfx_get_debug_positions()
+{
+	for (auto* ctx : positioned_viewers) record_debug_position(ctx);
+	return debug_positions;
+}
+
+void gfx_debug_window_moved(SDL_WindowID id)
+{
+	if (!id) return;
+	for (auto* ctx : positioned_viewers)
+		if (ctx && gfx_window_id(ctx) == id) { record_debug_position(ctx); break; }
+}
+
+#include "gfx_gpu_viewers.h"
 
 // Keep the opaque texture's four-byte, eight-bit RGB representation. In
 // particular, do not choose a 565, indexed, YUV or HDR texture format.
@@ -102,6 +172,9 @@ gfx_context* gfx_init_gpu_window(int width, int height, const char* title)
 }
 #endif
 
+static gfx_context* gfx_init_impl(unsigned int width, unsigned int height, const char* windowTitle,
+	unsigned int texture_width, unsigned int texture_height, bool opaque, bool fixed_size, debug_window_kind kind);
+
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle)
 {
 	return gfx_init(width, height, windowTitle, width, height, false);
@@ -109,6 +182,13 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 
 gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windowTitle,
 	unsigned int texture_width, unsigned int texture_height, bool opaque, bool fixed_size)
+{
+	return gfx_init_impl(width, height, windowTitle, texture_width, texture_height, opaque, fixed_size,
+		debug_window_kind::none);
+}
+
+static gfx_context* gfx_init_impl(unsigned int width, unsigned int height, const char* windowTitle,
+	unsigned int texture_width, unsigned int texture_height, bool opaque, bool fixed_size, debug_window_kind kind)
 {
 	gfx_context* ctx = (gfx_context*)calloc(1, sizeof(gfx_context));
 
@@ -163,6 +243,8 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 		errorprintf("GFX Unable to disable texture blending: %s\n", SDL_GetError());
 	//SDL_SetRenderVSync(ctx->renderer, 1);
 
+	if (const auto position = restored_debug_position(kind))
+		SDL_SetWindowPosition(ctx->window, position->x, position->y);
 	if (fixed_size && !SDL_ShowWindow(ctx->window))
 	{
 		errorprintf("GFX Unable to show diagnostic window: %s\n", SDL_GetError());
@@ -175,12 +257,13 @@ gfx_context* gfx_init(unsigned int width, unsigned int height, const char* windo
 // Viewer creation is explicit: gfx_init() always retains its SDL_Renderer
 // contract, so other fixed-size windows cannot accidentally get a GPU canvas.
 gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
-	unsigned texture_width, unsigned texture_height)
+	unsigned texture_width, unsigned texture_height, debug_window_kind kind)
 {
+	gfx_context* ctx = nullptr;
 #ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (viewer_device)
 	{
-		auto* ctx = static_cast<gfx_context*>(calloc(1, sizeof(gfx_context)));
+		ctx = static_cast<gfx_context*>(calloc(1, sizeof(gfx_context)));
 		if (!ctx) return nullptr;
 		ctx->fixed_width = int(width);
 		ctx->fixed_height = int(height);
@@ -197,10 +280,17 @@ gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 			return nullptr;
 		}
 		gpu_viewers.push_back(ctx);
-		return ctx;
 	}
+	else
 #endif
-	return gfx_init(width, height, title, texture_width, texture_height, true, true);
+		ctx = gfx_init_impl(width, height, title, texture_width, texture_height, true, true, kind);
+	if (ctx && kind != debug_window_kind::none)
+	{
+		ctx->debug_kind = kind;
+		positioned_viewers[debug_index(kind)] = ctx;
+		record_debug_position(ctx);
+	}
+	return ctx;
 }
 
 // X11/Wayland window managers can ignore fixed-size hints (especially
@@ -311,6 +401,11 @@ void gfx_update(gfx_context* ctx)
 void gfx_destroy(gfx_context* ctx)
 {
 	if (!ctx) return;
+	if (ctx->debug_kind != debug_window_kind::none)
+	{
+		record_debug_position(ctx);
+		positioned_viewers[debug_index(ctx->debug_kind)] = nullptr;
+	}
 #ifdef GOODBOY_EXPERIMENTAL_SDL_GPU
 	if (auto* viewer = ctx->gpu_viewer)
 	{
@@ -469,6 +564,7 @@ void gfx_sync_gpu_viewers()
 			SDL_SetWindowMinimumSize(window, width, height);
 			SDL_SetWindowMaximumSize(window, width, height);
 			SDL_SetWindowResizable(window, false);
+			record_debug_position(ctx);
 			// Do not add a separate vblank wait per diagnostic when the
 			// driver supports immediate presentation on that swapchain.
 			if (SDL_WindowSupportsGPUPresentMode(viewer_device, window, SDL_GPU_PRESENTMODE_IMMEDIATE))

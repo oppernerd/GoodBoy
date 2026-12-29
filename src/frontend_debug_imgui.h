@@ -8,6 +8,19 @@
 
 namespace debug_imgui
 {
+	// Let native tables and controls pack more tightly without changing the
+	// font or widget heights. Restore the shared style after each viewer.
+	struct compact_layout
+	{
+		compact_layout()
+		{
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 2));
+			ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(3, 1));
+		}
+		~compact_layout() { ImGui::PopStyleVar(2); }
+		compact_layout(const compact_layout&) = delete;
+		compact_layout& operator=(const compact_layout&) = delete;
+	};
 	inline ImVec4 color(SDL_Color c) { return ImVec4(c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f); }
 	template<typename... Args>
 	void text(SDL_Color c, const char* format, Args... args)
