@@ -3,7 +3,7 @@
 GoodBoy is a Game Boy and Game Boy Color emulator with an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
-use save states, fast-forward and runtime diagnostics, and connect a link
+use save states, fast-forward, rewind and runtime diagnostics, and connect a link
 cable over the network — no command-line options
 are required for ordinary gameplay.
 
@@ -43,7 +43,7 @@ the animated boot sequence.
 | Menu | Controls |
 | --- | --- |
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
-| Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
+| Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
 | Link | Listen, connect, disconnect, cancel listen and cancel reconnect; may establish the link before loading a ROM |
 | View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, independent PPU/APU diagnostics |
 | Audio | Volume and mute |
@@ -160,7 +160,7 @@ pause reason: a manually paused game or a peer's pause stays paused.
 | --- | --- |
 | Display | Window size preset, custom windowed width/height, fullscreen, auto-hide bars, DMG palette and **Show toast notifications** |
 | Audio | Volume (0–100%) and mute |
-| Emulation | Catch-up overspeed, RTC pause/restore policy, fast-forward speed, hold/toggle mode and fast-forward RTC policy |
+| Emulation | Catch-up overspeed, RTC pause/restore policy, shared fast-forward/rewind speed, rewind history, hold/toggle mode and fast-forward RTC policy |
 | Keyboard | Game Boy keyboard bindings |
 | Gamepad | Game Boy controller bindings, rumble strength and MBC7 motion axes |
 | Hotkeys | Separate keyboard chords and gamepad controls for emulator actions |
@@ -180,7 +180,7 @@ keyboard hotkeys** and **Clear gamepad hotkeys** restore the corresponding
 defaults. For manual file editing and legacy migration, see
 [Configuration](#configuration).
 
-### Pause, frame advance and fast-forward
+### Pause, frame advance, fast-forward and rewind
 
 - **Emulation → Pause / Resume** (F5) pauses or resumes gameplay.
   An established link synchronizes the local pause reason with the
@@ -191,12 +191,28 @@ defaults. For manual file editing and legacy migration, see
   cancel pending listen/reconnect operations first. The APU proceeds
   normally in guest time but the step is not played through speakers.
 - **Emulation → Fast-forward** (hold Tab by default) accelerates
-  ordinary offline gameplay while muting audio. Set **Fast-forward
+  ordinary offline gameplay while muting audio. Set **Fast-forward / rewind
   speed** (2×–16×) under Preferences → Emulation, or enable
   **Toggle fast-forward instead of holding** to press the shortcut
   once to start and again to stop. The menu can also toggle it.
   A running ROM and fully disconnected link are required.
   Pause, focus loss and session/transport changes stop acceleration.
+- **Emulation → Rewind** (hold F7 by default) restores earlier
+  completed frames. First set **Rewind history (seconds)** under
+  Preferences → Emulation (0 disables capture, up to 30 seconds).
+  History is held only in RAM, with a 128 MiB snapshot-buffer limit;
+  large cartridges may retain less than the requested duration.
+  Rewind uses the same 2×–16× speed as fast-forward, restoring one
+  older snapshot per nominal Game Boy frame interval. Release the hotkey
+  to continue from that point, or toggle Rewind in the menu. Rewinding
+  from a manual pause leaves the emulator paused.
+  Holding rewind at the oldest frame never runs the game forward.
+  Audio is muted during rewind. Link sessions and fast-forward cannot
+  run concurrently with rewind. Capturing history continues during
+  offline fast-forward, but stop fast-forward before rewinding. Rewind
+  also works while manually paused. History is discarded on reset, ROM
+  replacement, state load, or a link-session attempt. Rewinding can
+  restore older in-game SRAM/EEPROM, just like loading a save state.
 
 **Maximum host catch-up overspeed** is different from intentional
 fast-forward. It permits temporary recovery after a late host frame:
@@ -214,13 +230,19 @@ cartridge's battery clock behaves:
 | --- | --- | --- |
 | Keep RTC running while paused | Off | Enable to keep a clock-based game synchronized through idle pauses, using offline-style catch-up. Leave off for deterministic stepping. |
 | RTC follows fast-forward speed | On | Disable if you want the RTC to advance at normal real-time speed while the game runs faster. |
-| Rewind RTC with save states | Off | Enable if loading a snapshot should restore the saved live calendar and divider instead of keeping the current battery clock. |
+| Restore RTC when loading or rewinding | Off | Enable if state load or rewind should restore the saved live calendar and divider instead of keeping the current battery clock. |
 
 With the default pause policy, idle time does not advance the RTC,
 but executed frames do. When paused catch-up is enabled, elapsed idle
 time is settled at resume and other clock synchronization boundaries.
 Normal battery-backed RTC load/save and offline progression remain in
 use whichever settings are chosen.
+
+By default, rewind retains the live RTC and uses the existing offline
+catch-up for time spent rewinding during gameplay. When rewinding from
+a manual pause, the configured pause policy still applies. Opt in to
+restoring the RTC if you explicitly want historical battery-clock time.
+The guest latch is restored in either case.
 
 ### Save and load states
 
@@ -305,6 +327,11 @@ Once associated, double-click a ROM in Explorer. The application and
 associated ROM file types have separate icons. The executable's version
 metadata and **Help → About GoodBoy...** identify the installed release.
 
+On Linux, installing GoodBoy using CMake adds a native application launcher
+and the Game Boy ROM file associations. Use **Open With → GoodBoy** in
+your file manager, or choose GoodBoy as the default handler in your desktop
+settings. See [Installing on Linux](#installing-on-linux).
+
 ### Controls
 
 | Game Boy input | Keyboard | Gamepad |
@@ -325,6 +352,7 @@ signed axis directions.
 | Open ROM | Ctrl+O |
 | Pause / resume | F5 |
 | Frame advance | F6 |
+| Rewind (hold) | F7 |
 | Reset | F8 |
 | Fullscreen | F11 |
 | Screenshot | F12 |
@@ -375,16 +403,16 @@ the other application's connect option with the same address and port.
 Wait for the connected status before starting in-game multiplayer.
 Either side can request pause/resume; if one side still requests a pause,
 the other must wait. GoodBoy also supports establishing the connection
-before loading a cartridge. Frame advance, save states and fast-forward
-require complete disconnection. See [Link setup and diagnostics](#link-setup-and-diagnostics) for optional
+before loading a cartridge. Frame advance, save states, fast-forward and
+rewind require complete disconnection. See [Link setup and diagnostics](#link-setup-and-diagnostics) for optional
 command-line setup and advanced controls.
 
 ## Features
 
 | Subsystem | Support |
 | --- | --- |
-| Desktop frontend | Native ROM picker, drag-and-drop, persistent recent ROMs, fullscreen, aspect-preserving scaling, DMG palettes, auto-hide chrome/cursor, notifications, About and Windows ROM file associations |
-| Playback controls | Linked pause/resume, offline frame advance, muted 2×–16× fast-forward, screenshot capture, nine save-state slots and configurable RTC pause/restore/fast-forward policy |
+| Desktop frontend | Native ROM picker, drag-and-drop, persistent recent ROMs, fullscreen, aspect-preserving scaling, DMG palettes, auto-hide chrome/cursor, notifications, About, Windows ROM file associations and Linux desktop integration |
+| Playback controls | Linked pause/resume, offline frame advance, muted 2×–16× fast-forward, bounded in-memory 2×–16× rewind, screenshot capture, nine save-state slots and configurable RTC pause/restore/fast-forward policy |
 | Diagnostics | Independently toggled PPU and APU windows, CGB VRAM bank selection, game palettes and highlighted FIFO sources, per-channel audio mute |
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol |
@@ -630,9 +658,30 @@ cmake --install build --prefix "$HOME/.local"
 "$HOME/.local/bin/GoodBoy"
 ```
 
-If needed, add `$HOME/.local/bin` to your shell's `PATH`. You can also set
-`-DCMAKE_INSTALL_PREFIX=...` when configuring CMake. For a multi-configuration
-build, add `--config Release` to the install command.
+If needed, add `$HOME/.local/bin` to your login session's `PATH` (you may
+need to log out and back in so the desktop launcher sees it). You can also
+set `-DCMAKE_INSTALL_PREFIX=...` when configuring CMake. For a
+multi-configuration build, add `--config Release` to the install command.
+
+The Linux install also adds **GoodBoy** to the desktop application menu,
+with icons in the standard hicolor theme and a matching SDL application ID
+(`io.github.oppernerd.goodboy`). Open a Game Boy or Game Boy Color ROM
+from the file manager via **Open With → GoodBoy**. Installation registers
+the existing Game Boy ROM MIME types but does not choose a default
+emulator on your behalf. If desired, choose GoodBoy as the default in
+your desktop's file association settings. No additional launcher package
+or administrator privileges are required for a user-local install.
+
+Both the executable directory and the installation's data directory
+must be discoverable by your desktop: standard `/usr`, `/usr/local` and
+`$HOME/.local` prefixes are intended. For a custom prefix, make its bin
+directory available on `PATH` and its data directory available in
+`XDG_DATA_DIRS` (or install the desktop entry/icons under your configured
+`XDG_DATA_HOME`). The install refreshes the desktop application cache if
+`update-desktop-database` is available; staged packages perform their
+own cache updates. Window decorations, including title-bar icons and
+non-resizable window behavior, are still subject to the compositor/window
+manager.
 
 When CMake built its own shared SDL3, installation includes the required
 SDL3 runtime and license in the installation prefix. The SDL3 library lives in
@@ -739,6 +788,10 @@ hotkey syntax. Preferences writes display, audio, RTC and host timing
 choices in `[options]`, and the two hotkey sections are independent from
 `[keyboard]` and `[joypad]`. For emulator shortcuts, `None` disables an action,
 and repeat entries add aliases (e.g. `Pause = F5` and `Pause = Ctrl+P`).
+`FastForwardSpeed` selects the shared fast-forward and rewind speed (2–16,
+default 2); `RewindSeconds` sets the recording duration (0–30, default 0).
+`RTCStateRestore` controls whether state load and rewind restore the live
+RTC, separately from `RTCWhilePaused` and `FastForwardRTC`.
 The GUI also maintains up to eight `RecentROM` paths. Prefer the
 Preferences UI when changing options so they take effect without restarting.
 
