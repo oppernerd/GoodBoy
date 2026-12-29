@@ -294,6 +294,22 @@ Up to 64 breakpoints can be removed individually or cleared together;
 use **Prev** / **Next** or the mouse wheel to browse them.
 Addresses refer to the current CPU address space (all mapped banks).
 
+The disassembly on the right follows the PC by default and shows
+instruction addresses, raw bytes and decoded operands. Click an
+instruction row to toggle its address breakpoint. The green marker
+identifies the current PC; the red **B** marks an armed breakpoint.
+Enter a hexadecimal address in the existing address field and click
+**Go to input** to inspect another location. Use **Next** / **Prev**
+or scroll over the disassembly to browse previously visited pages;
+**Follow PC** returns to the current execution location.
+
+Disassembly reads the currently mapped backing storage without guest
+bus accesses. Dynamic I/O, cartridge-device registers and unmapped
+memory are displayed as unknown bytes (`??`); transient DMA/PPU
+access restrictions and prefetched opcodes are not simulated by the
+linear disassembler. Breakpoints still match CPU addresses across
+all banks.
+
 A breakpoint pauses before its next CPU dispatch. **Resume** permits
 that stopped boundary to execute once; **Step instruction** executes
 one CPU dispatch while remaining manually paused and silencing host

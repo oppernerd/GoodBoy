@@ -449,6 +449,41 @@ void memory_bus_close_cpu_read(uint16_t addr)
 		apu_close_wave_cpu_read();
 }
 
+bool memory_bus_debug_peek(uint16_t addr, uint8_t& value)
+{
+	// Use precisely the same *decoded mapping* as the normal bus. Do not
+	// call memory_bus_read: DMA, RTC, wave RAM, IR and cartridge devices
+	// have observations or side effects that inspection must not create.
+	if (addr <= 0x7FFF)
+	{
+		const auto* window = rom_windows[addr >> 14];
+		if (!window) return false;
+		value = window[addr & 0x3FFF];
+	}
+	else if (addr <= 0x9FFF)
+		value = cpu_vram_window[addr & 0x1FFF];
+	else if (addr <= 0xBFFF)
+	{
+		const uint16_t offset = addr & eram_window.mask;
+		if (eram_window.device_register || offset >= eram_window.limit) return false;
+		value = eram_window.base[offset] | eram_window.force_high;
+	}
+	else if (addr <= 0xFDFF)
+		value = wram_windows[(addr >> 12) & 1][addr & 0xFFF];
+	else if (addr <= 0xFE9F)
+		value = memory[addr]; // physical OAM, without a CPU access aperture
+	else if (addr <= 0xFEFF)
+	{
+		if (!hardware_is_cgb()) return false;
+		value = cgb_aux_oam_read(addr);
+	}
+	else if (addr < 0xFF80)
+		return false; // live I/O, never substitute a stale backing latch
+	else
+		value = memory[addr]; // HRAM and IE
+	return true;
+}
+
 uint8_t memory_bus_read(
 	const uint16_t addr,
 	const bool dma_access)

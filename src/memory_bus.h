@@ -53,6 +53,11 @@ void memory_bus_reset_rumble();
 // direct restoration of cartridge/MBC state. Not a clocked event.
 void memory_bus_refresh_cartridge_mapping();
 
+// Worker-only inspection of decoded backing storage. No CPU bus
+// arbitration, device reads, register side effects or clock dispatch.
+// Returns false for unmapped and dynamic/device-only locations.
+bool memory_bus_debug_peek(uint16_t addr, uint8_t& value);
+
 uint8_t memory_bus_read(const uint16_t addr,
 	const bool dma_access = false);
 

@@ -1330,6 +1330,13 @@ void core_cpu_debug_snapshot(cpu_debug_snapshot& out)
 	// Read the backing latches, never issue a guest memory bus access.
 	out.interrupt_flags = memory[ADDR_IO_IF] & INTERRUPT_REQUEST_MASK;
 	out.interrupt_enable = memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK;
+	uint16_t address = out.disassembly_address.value_or(out.pc);
+	for (auto& line : out.disassembly)
+	{
+		line = cpu_disassemble(address, memory_bus_debug_peek);
+		address = uint16_t(address + line.length);
+	}
+	out.disassembly_next = address;
 }
 
 static void core_finish_paused_step()

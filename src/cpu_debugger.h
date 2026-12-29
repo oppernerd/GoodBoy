@@ -1,4 +1,5 @@
 #pragma once
+#include "cpu_disassembly.h"
 #include <array>
 #include <bitset>
 #include <optional>
@@ -14,6 +15,11 @@ struct cpu_debug_snapshot
 	std::array<uint16_t, 64> breakpoints{};
 	unsigned count = 0;
 	std::optional<uint16_t> hit;
+	// Null request follows the PC. Store only a small, immutable window
+	// of decoded rows, not a snapshot of the entire address space.
+	std::optional<uint16_t> disassembly_address;
+	std::array<cpu_disassembly_line, cpu_disassembly_lines> disassembly{};
+	uint16_t disassembly_next = 0;
 	bool operator==(const cpu_debug_snapshot&) const = default;
 };
 

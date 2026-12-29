@@ -115,6 +115,7 @@ public:
 	void notify_host_change();
 	void set_preferences_open(bool open);
 	void set_cpu_debugger_visible(bool visible);
+	bool set_cpu_disassembly_address(std::optional<uint16_t> address);
 	void set_rtc_while_paused(bool enabled);
 	bool set_fast_forward(unsigned speed, bool rtc_follows_speed);
 	void set_rewind_seconds(int seconds);
@@ -147,6 +148,7 @@ private:
 	std::atomic<bool> rtc_pause_requested_{false};
 	bool rtc_pause_applied_ = false;
 	bool cpu_debugger_requested_ = false; // mutex protected
+	std::optional<uint16_t> cpu_disassembly_requested_; // mutex protected
 	cpu_debug_breakpoints cpu_breakpoints_; // worker only
 	// Protected by mutex_; guest_.fast_forward_speed is worker-owned.
 	unsigned fast_forward_requested_ = 1;

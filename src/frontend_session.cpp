@@ -116,8 +116,21 @@ void frontend_session::set_preferences_open(bool open)
 void frontend_session::set_cpu_debugger_visible(bool visible)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
+	if (cpu_debugger_requested_ != visible) cpu_disassembly_requested_.reset();
 	cpu_debugger_requested_ = visible;
 	changed_.notify_one();
+}
+
+bool frontend_session::set_cpu_disassembly_address(std::optional<uint16_t> address)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (!cpu_debugger_requested_ || snapshot_.busy || pending_ ||
+		!frontend_can_cpu_debug(snapshot_) || preferences_requested_ || rewind_requested_ ||
+		fast_forward_requested_ > 1 || core_quitting())
+		return false;
+	cpu_disassembly_requested_ = address;
+	changed_.notify_one();
+	return true;
 }
 
 void frontend_session::set_rtc_while_paused(bool enabled)
@@ -334,6 +347,7 @@ void frontend_session::publish(bool instruction_boundary)
 	guest_.cpu_debug.visible = cpu_debugger_requested_;
 	guest_.cpu_debug.available = guest_.loaded && guest_.cpu_debug.visible &&
 		instruction_boundary && frontend_link_offline(guest_);
+	guest_.cpu_debug.disassembly_address = cpu_disassembly_requested_;
 	if (guest_.cpu_debug.available) core_cpu_debug_snapshot(guest_.cpu_debug);
 	cpu_breakpoints_.publish(guest_.cpu_debug);
 	snapshot_ = guest_;
@@ -343,6 +357,10 @@ void frontend_session::close(bool command_line)
 {
 	if (!guest_.loaded) return;
 	cpu_breakpoints_.clear();
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		cpu_disassembly_requested_.reset();
+	}
 	core_rewind_end();
 	core_rewind_clear();
 	guest_.rewinding = false;
@@ -609,7 +627,8 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 			{
 				auto wake = [&]{ return pending_.has_value() || pause_changed() || rewind_changed() ||
 					core_quitting() || ppu_debug_request_pending() || apu_debug_request_pending() ||
-					guest_.cpu_debug.visible != cpu_debugger_requested_; };
+					guest_.cpu_debug.visible != cpu_debugger_requested_ ||
+					guest_.cpu_debug.disassembly_address != cpu_disassembly_requested_; };
 				if (guest_.rewinding)
 					changed_.wait_until(lock, rewind_deadline, wake);
 				else if (link_bgb_get_state() != link_bgb_state::disconnected)

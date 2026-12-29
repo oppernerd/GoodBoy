@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // The CPU viewer has the same native SDL ownership model as the PPU/APU
 // viewers. All drawing, text editing and hit testing are main-thread only;
@@ -14,7 +15,7 @@
 class frontend_cpu_debug_window
 {
 public:
-	static constexpr int width = 344, height = 366;
+	static constexpr int width = 696, height = 366;
 	static constexpr int window_width = width * 3 / 2, window_height = height * 3 / 2;
 	static constexpr unsigned page_size = 8;
 
@@ -38,6 +39,9 @@ public:
 			}
 			context_ = context;
 			page_ = 0;
+			disassembly_history_.clear();
+			navigation_pending_ = false;
+			navigation_generation_ = UINT64_MAX;
 			dirty_ = true;
 		}
 		else
@@ -73,6 +77,7 @@ public:
 		if (!visible() || presenting_) return;
 		presenting_ = true;
 		const bool correcting = gfx_enforce_fixed_size(context_);
+		sync_navigation(status);
 		const auto view = make_view(status, controls_allowed);
 		if (!view.ready) stop_editing();
 		clamp_page(view.debug.count);
@@ -93,6 +98,7 @@ public:
 	void event(const SDL_Event& event, frontend_status& status, bool controls_allowed, frontend_session& session)
 	{
 		if (!visible()) return;
+		sync_navigation(status);
 		const auto view = make_view(status, controls_allowed);
 		clamp_page(view.debug.count);
 		if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST)
@@ -105,6 +111,14 @@ public:
 		{
 			float scroll = event.wheel.y;
 			if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) scroll = -scroll;
+			float x, y;
+			if (SDL_RenderCoordinatesFromWindow(context_->renderer, event.wheel.mouse_x, event.wheel.mouse_y, &x, &y) &&
+				x >= disassembly_x)
+			{
+				if (scroll > 0) disassembly_previous(view, session);
+				else if (scroll < 0) disassembly_next(view, session);
+				return;
+			}
 			if (scroll > 0 && page_) { --page_; dirty_ = true; }
 			else if (scroll < 0 && page_ + 1 < pages(view.debug.count)) { ++page_; dirty_ = true; }
 			return;
@@ -130,6 +144,39 @@ public:
 			if (!view.ready) return;
 			uint16_t address = 0;
 			const bool room = view.debug.count < view.debug.breakpoints.size();
+			if (x >= disassembly_x)
+			{
+				if (inside(follow_button, x, y))
+				{
+					if (navigation_ready(view) && last_view_.debug.disassembly_address &&
+						navigate(session, std::nullopt))
+						disassembly_history_.clear();
+				}
+				else if (inside(goto_button, x, y) && navigation_ready(view) && parse_address(address_, address))
+				{
+					if (navigate(session, address))
+						disassembly_history_.clear();
+				}
+				else if (inside(disassembly_prev_button, x, y)) disassembly_previous(view, session);
+				else if (inside(disassembly_next_button, x, y)) disassembly_next(view, session);
+				else if (last_view_.ready && last_view_.debug.available &&
+					last_view_.generation == view.generation)
+				{
+					// Hit-test the rows that were actually painted, not the
+					// latest worker PC. Running code may cross a frame between
+					// painting and receipt of this queued mouse event.
+					for (unsigned i = 0; i < cpu_disassembly_lines; ++i)
+						if (inside(disassembly_row(i), x, y))
+						{
+							const auto pc = last_view_.debug.disassembly[i].address;
+							const bool marked = has_breakpoint(last_view_.debug, pc);
+							if (marked || room)
+								submit(session, status, marked ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, pc);
+							break;
+						}
+				}
+				return;
+			}
 			if (inside(pause_button, x, y)) submit(session, status, view.manual_paused ? frontend_action::debug_resume : frontend_action::debug_pause);
 			else if (inside(step_button, x, y) && view.step) submit(session, status, frontend_action::debug_step);
 			else if (inside(add_button, x, y) && room && parse_address(address_, address)) submit(session, status, frontend_action::breakpoint_add, address);
@@ -208,15 +255,19 @@ private:
 	struct view_state
 	{
 		cpu_debug_snapshot debug;
+		uint64_t generation = 0;
+		bool navigation_pending = false;
 		bool ready = false, step = false, paused = false, manual_paused = false;
 		const char* reason = nullptr;
 		bool operator==(const view_state&) const = default;
 	};
 
-	static view_state make_view(const frontend_status& status, bool controls_allowed)
+	view_state make_view(const frontend_status& status, bool controls_allowed) const
 	{
 		view_state view;
 		view.debug = status.cpu_debug;
+		view.generation = status.generation;
+		view.navigation_pending = navigation_pending_;
 		view.paused = status.paused;
 		view.manual_paused = status.manual_paused;
 		view.ready = controls_allowed && !status.busy && frontend_can_cpu_debug(status);
@@ -281,12 +332,70 @@ private:
 		if (session.submit(std::move(command))) status.busy = true;
 	}
 
+	// Merely changing the view address is a host request, not a CPU
+	// execution command. The worker wakes even if it is paused.
+	void sync_navigation(const frontend_status& status)
+	{
+		if (navigation_generation_ != status.generation)
+		{
+			navigation_generation_ = status.generation;
+			navigation_pending_ = false;
+			disassembly_history_.clear();
+			dirty_ = true;
+		}
+		if (navigation_pending_ && status.cpu_debug.disassembly_address == navigation_target_)
+		{
+			navigation_pending_ = false;
+			dirty_ = true;
+		}
+	}
+
+	bool navigation_ready(const view_state& view) const
+	{
+		return view.ready && !navigation_pending_ && last_view_.ready && last_view_.debug.available &&
+			last_view_.generation == view.generation;
+	}
+
+	bool navigate(frontend_session& session, std::optional<uint16_t> address)
+	{
+		if (!session.set_cpu_disassembly_address(address)) return false;
+		navigation_target_ = address;
+		navigation_pending_ = address != last_view_.debug.disassembly_address;
+		dirty_ = true;
+		return true;
+	}
+
+	void disassembly_next(const view_state& view, frontend_session& session)
+	{
+		if (!navigation_ready(view) || !navigate(session, last_view_.debug.disassembly_next)) return;
+		// SM83 instructions vary in length; reverse disassembly has no
+		// unique alignment. Remember exact page starts instead of guessing.
+		if (disassembly_history_.size() == 64) disassembly_history_.erase(disassembly_history_.begin());
+		disassembly_history_.push_back(last_view_.debug.disassembly.front().address);
+	}
+
+	void disassembly_previous(const view_state& view, frontend_session& session)
+	{
+		if (!navigation_ready(view) || disassembly_history_.empty()) return;
+		if (navigate(session, disassembly_history_.back())) disassembly_history_.pop_back();
+	}
+
+	static bool has_breakpoint(const cpu_debug_snapshot& debug, uint16_t pc)
+	{
+		const auto end = debug.breakpoints.begin() + debug.count;
+		return std::find(debug.breakpoints.begin(), end, pc) != end;
+	}
+
 	static unsigned pages(unsigned count) { return (std::max)(1u, (count + page_size - 1) / page_size); }
 	void clamp_page(unsigned count)
 	{
 		if (page_ >= pages(count)) { page_ = pages(count) - 1; dirty_ = true; }
 	}
 
+	static constexpr float disassembly_x = 344;
+	static constexpr SDL_FRect follow_button{356, 28, 88, 22}, goto_button{452, 28, 96, 22},
+		disassembly_prev_button{556, 28, 60, 22}, disassembly_next_button{624, 28, 60, 22};
+	static constexpr SDL_FRect disassembly_row(unsigned row) { return {356, 68.f + row * 15, 328, 14}; }
 	static constexpr SDL_FRect pause_button{12, 114, 116, 22}, step_button{136, 114, 196, 22};
 	static constexpr SDL_FRect address_box{12, 160, 92, 22}, add_button{112, 160, 48, 22},
 		pc_button{168, 160, 72, 22}, clear_button{248, 160, 84, 22};
@@ -316,6 +425,50 @@ private:
 		fill(rect, enabled ? SDL_Color{51, 102, 160, 255} : SDL_Color{44, 44, 48, 255});
 		text(rect.x + (rect.w - 8.f * std::strlen(label)) / 2, rect.y + (rect.h - 8) / 2,
 			enabled ? white_ : muted_, label);
+	}
+
+	void draw_disassembly(const view_state& view)
+	{
+		const auto& debug = view.debug;
+		fill({disassembly_x, 0, 1, height}, {54, 54, 60, 255});
+		text(356, 10, white_, "Disassembly");
+		if (view.navigation_pending) text(476, 10, muted_, "Updating...");
+		else if (debug.available)
+		{
+			if (debug.disassembly_address) text(476, 10, muted_, "From $%04X", unsigned(*debug.disassembly_address));
+			else text(476, 10, green_, "Following PC");
+		}
+		uint16_t address = 0;
+		const bool nav = view.ready && !view.navigation_pending;
+		button(follow_button, "Follow PC", nav && debug.disassembly_address.has_value());
+		button(goto_button, "Go to input", nav && parse_address(address_, address));
+		button(disassembly_prev_button, "Prev", nav && !disassembly_history_.empty());
+		button(disassembly_next_button, "Next", nav);
+		text(356, 56, muted_, "BP ADDR    BYTES     INSTRUCTION");
+		if (debug.available)
+		{
+			for (unsigned i = 0; i < cpu_disassembly_lines; ++i)
+			{
+				const auto& line = debug.disassembly[i];
+				const auto rect = disassembly_row(i);
+				const bool pc = line.address == debug.pc;
+				const bool marked = has_breakpoint(debug, line.address);
+				if (pc) fill(rect, {34, 69, 96, 255});
+				else if (marked) fill(rect, {70, 40, 40, 255});
+				else if (i & 1) fill(rect, {26, 26, 30, 255});
+				text(rect.x + 2, rect.y + 3, marked ? breakpoint_color_ : muted_, marked ? "B" : ".");
+				if (pc) text(rect.x + 10, rect.y + 3, green_, ">");
+				text(378, rect.y + 3, pc ? green_ : white_, "$%04X", unsigned(line.address));
+				char bytes[3][3]{};
+				for (unsigned j = 0; j < line.length; ++j)
+					cpu_disassembly_byte(bytes[j], line.bytes[j], (line.valid & (1u << j)) != 0);
+				text(432, rect.y + 3, muted_, "%s %s %s", bytes[0], bytes[1], bytes[2]);
+				text(510, rect.y + 3, line.valid & 1 ? white_ : muted_, line.mnemonic.data());
+			}
+		}
+		else text(356, 76, muted_, "Waiting for CPU snapshot");
+		text(356, 342, muted_, "Click instruction to toggle breakpoint.");
+		text(356, 354, muted_, "Go to uses the address field at left.");
 	}
 
 	void draw(const view_state& view)
@@ -375,6 +528,7 @@ private:
 		text(128, 319, muted_, "Page %u/%u", page_ + 1, pages(debug.count));
 		text(12, 342, muted_, "Breakpoints active only with this");
 		text(12, 354, muted_, "window open; frame advance ignores them.");
+		draw_disassembly(view);
 		gfx_update(context_);
 	}
 
@@ -384,7 +538,11 @@ private:
 	std::string address_;
 	size_t caret_ = 0;
 	unsigned page_ = 0;
+	uint64_t navigation_generation_ = UINT64_MAX;
+	bool navigation_pending_ = false;
+	std::optional<uint16_t> navigation_target_;
+	std::vector<uint16_t> disassembly_history_;
 	view_state last_view_{};
 	static constexpr SDL_Color white_{230, 230, 230, 255}, muted_{152, 152, 160, 255},
-		amber_{255, 195, 106, 255}, green_{140, 230, 160, 255};
+		amber_{255, 195, 106, 255}, green_{140, 230, 160, 255}, breakpoint_color_{255, 112, 112, 255};
 };

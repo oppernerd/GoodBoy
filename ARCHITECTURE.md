@@ -1841,6 +1841,20 @@ The independent SDL viewer sits alongside the PPU/APU viewers and
 uses the existing copied CPU snapshot. Its keyboard and mouse events
 are isolated from the main ImGui context and guest input.
 
+The worker additionally decodes a bounded 18-instruction window at
+the PC or a host-requested address, using [`cpu_disassembly.h`](src/cpu_disassembly.h)
+and the existing SM83 opcode tables. [`memory_bus_debug_peek()`](src/memory_bus.cpp)
+reads only the already-decoded ROM, VRAM, SRAM, WRAM/echo, OAM and
+HRAM backing storage (and IE). A mapped device or live I/O read is
+unavailable rather than invoking a guest bus operation. Thus peeking
+neither materializes quiet intervals nor observes RTC, IR or other
+cartridge-device registers. Decoding is static, not a reconstruction
+of an in-flight bus or opcode prefetch. Address changes wake the
+paused worker without dispatching guest clocks. Clicks use the
+last rendered disassembly rows rather than a potentially newer PC
+snapshot. No disassembly work occurs when the viewer is closed or
+the link is active.
+
 When the debugger window is visible, at normal speed and fully disconnected, the
 worker may select a specialization of the ordinary frame loop that
 checks the current PC before a dispatch. With no armed breakpoints the
