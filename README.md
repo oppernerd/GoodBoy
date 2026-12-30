@@ -57,7 +57,7 @@ the animated boot sequence.
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
 | Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset; Game Genie / GameShark cheats |
 | Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared; configure or attach a Mobile Adapter GB to a replacement server |
-| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, Super Game Boy border toggle, CPU debugger, memory viewer, independent PPU/APU diagnostics, Game Boy Camera input when a camera cartridge is loaded |
+| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, Super Game Boy border toggle, CPU debugger, memory viewer, independent PPU/APU diagnostics, Game Boy Camera input when a camera cartridge is loaded; Game Boy Camera album (including standalone saves) |
 | Audio | Volume and mute |
 | Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
 | Help | About GoodBoy, version and credits |
@@ -836,6 +836,39 @@ camera. Loading or rewinding an in-progress capture restores its original
 latched picture and timing; a subsequent capture uses the current source.
 The camera is independent of the link cable and RTC.
 
+#### Export saved photographs
+
+Choose **View → Game Boy Camera album**. This separate, read-only viewer
+does not change your selected test card, image file or webcam.
+
+- With a Camera ROM loaded, take and save a photo in the game and choose
+  **Read current album** (normal speed, no attached link device). This
+  reads a worker-owned copy of current SRAM, including photos not yet
+  flushed to disk. Pause first if the game is still saving/editing a photo.
+  Read again after taking or deleting photos. Cartridge replacement/reset,
+  state loading and entering rewind invalidate the current-cartridge view.
+- Alternatively, choose **Open save...** and select a raw 128 KiB Camera
+  or Pocket Camera SRAM dump. No ROM needs to be loaded. This reads the
+  file without changing it or importing it into a running cartridge.
+- Select a photo from the album-ordered list. **Export selected PNG**
+  saves the native 128 × 112 four-shade image, without LCD palette,
+  bezel, scaling, owner information or other save metadata.
+  **Export contact sheet** saves every active photo in album order,
+  five per row at most, with white spacing and no interpolation.
+- PNG files appear beside the source save, e.g.
+  `Camera.sav.photo-01-0001.png` or
+  `Camera.sav.photo-sheet-0001.png`. Existing files are never
+  overwritten; repeat export picks a new suffix.
+
+The viewer supports the retail 30-slot album layout, verifies the two
+album index copies and uses the valid backup if the primary is invalid.
+An invalid/unsupported save produces an error; if both valid copies
+disagree, the primary is used with a warning. A valid empty album displays
+zero photographs. Deleted/unused slots, the capture buffer, ROM-resident
+demo photos, Game Face and custom homebrew layouts are not exported.
+The viewer does not repair saves or recover deleted photos. No new
+dependencies or guest save-state fields are introduced.
+
 ### Infrared communication
 
 Load IR-capable games in two GoodBoy instances: native CGB mode for
@@ -888,7 +921,7 @@ requirements.
 | CPU | SM83 instruction set, interrupts, HALT and STOP, intra-cycle bus timing, CGB KEY1 speed switching and held CPU states |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
-| Camera | Cartridge camera registers, 128 × 112 photos, test card, image file and optional connected camera input; game-controlled capture and album storage |
+| Camera | Cartridge camera registers, 128 × 112 photos, test card, image file and optional connected camera input; game-controlled capture and album storage; read-only album viewer, native PNG and contact sheet export |
 | Super Game Boy | SGB1/SGB2 palettes, screen attributes, downloaded 256 × 224 borders, screen masks, four local controllers, optional twelve-button mapping, save states and rewind |
 | Cheats | Six-/nine-digit Game Genie, supported eight-digit GameShark RAM freezes, per-ROM lists and offline-only activation |
 | Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared; networked GoodBoy-to-GoodBoy optical communication |
@@ -2449,6 +2482,7 @@ do not merge the infrastructure branch into `master`. See its
 | [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h), [src/mmm01.h](src/mmm01.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
 | [src/sgb.cpp](src/sgb.cpp), [src/sgb.h](src/sgb.h) | SGB1/SGB2 command receiver, palettes, attributes, border transfer/composition, masks and controller selection |
 | [src/gb_camera.cpp](src/gb_camera.cpp), [src/gb_camera.h](src/gb_camera.h), [src/frontend_camera_ui.h](src/frontend_camera_ui.h) | Camera cartridge timing, sensor approximation, photo tiles and host input |
+| [src/camera_album.cpp](src/camera_album.cpp), [src/camera_album.h](src/camera_album.h), [src/frontend_camera_album_ui.h](src/frontend_camera_album_ui.h) | Read-only Camera album format, slot ordering, preview and host PNG export |
 | [src/mbc6.cpp](src/mbc6.cpp), [src/mbc6.h](src/mbc6.h) | MBC6 banking and shared flash adapter |
 | [src/macronix_flash.cpp](src/macronix_flash.cpp), [src/macronix_flash.h](src/macronix_flash.h) | Shared Macronix flash command device, guest timing, state and persistence |
 | [src/gb_memory.cpp](src/gb_memory.cpp), [src/gb_memory.h](src/gb_memory.h) | Nintendo Power G-MMC1 mapping and banking, MMC registers and game selection |

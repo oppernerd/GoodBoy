@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "camera_album.h"
 
 // Host file writer, independent of SDL, the frame mailbox and guest state.
 namespace host_screenshot
@@ -21,4 +22,9 @@ namespace host_screenshot
 	// Export a native 160-pixel-wide printer paper image (no LCD palette
 	// or window scaling), beside its originating ROM.
 	result save_print(const std::string& rom_path, const std::vector<uint8_t>& grayscale);
+
+	// Export an immutable Camera photo (or all active photos as a contact
+	// sheet). Same exclusive numbered PNG writer; no guest/palette access.
+	result save_camera_photo(const camera_album::album& album, size_t index);
+	result save_camera_sheet(const camera_album::album& album);
 }

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <vector>
 #include <string>
+#include <span>
 
 constexpr size_t MAX_CART_SIZE = 8 * 1024 * 1024;
 extern uint8_t cartridge_data[MAX_CART_SIZE];
@@ -52,6 +53,10 @@ bool cart_has_battery();
 void cart_save_sram(std::string* errors = nullptr);
 void cart_load_sram(std::string* errors = nullptr);
 void cart_close();
+
+// Worker-only immutable copy for the host Camera album viewer. Does not
+// use banked reads, settle capture clocks, or flush the battery save.
+bool cart_copy_camera_sram(std::span<uint8_t> destination);
 
 // Host lifecycle: read and validate before replacing the running cartridge.
 struct prepared_cartridge

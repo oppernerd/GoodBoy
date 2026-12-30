@@ -38,6 +38,15 @@ bool frontend_session::submit(frontend_command command)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if (snapshot_.busy || pending_ || core_quitting()) return false;
+	if (command.action == frontend_action::camera_album_snapshot)
+	{
+		if (!frontend_can_read_camera_album(snapshot_) || preferences_requested_ ||
+			fast_forward_requested_ > 1 || rewind_requested_) return false;
+		pending_ = std::move(command);
+		snapshot_.busy = true;
+		changed_.notify_one();
+		return true;
+	}
 	if (frontend_is_cpu_debug_action(command.action) &&
 		(!cpu_debugger_requested_ || !frontend_can_cpu_debug(snapshot_) || preferences_requested_ ||
 		 rewind_requested_ || fast_forward_requested_ > 1 ||
@@ -302,6 +311,7 @@ void frontend_session::sync_rewind()
 	{
 		if (frontend_can_rewind(guest_) && core_rewind_begin(rewind_restore_rtc_requested_))
 		{
+			guest_.camera_snapshot.reset();
 			guest_.rewinding = true;
 			guest_.rewind_speed = rewind_speed_requested_;
 		}
@@ -502,6 +512,7 @@ void frontend_session::close(bool command_line)
 	core_shutdown(command_line ? nullptr : &errors);
 	cheat_storage_.close();
 	guest_.cheat_config.reset();
+	guest_.camera_snapshot.reset();
 	// EEPROM is physical adapter data, not cartridge state. Flush only
 	// after the core's existing RTC/shutdown checkpoint has completed.
 	std::string mobile_error;
@@ -614,10 +625,44 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 
 void frontend_session::execute(frontend_command command)
 {
+	if (command.action == frontend_action::camera_album_snapshot)
+	{
+		// At a worker/frame boundary, SRAM is owned by this thread.
+		// Do not synchronize Camera or call cart_save_sram: the album
+		// excludes the sensor exchange buffer, and this is observation only.
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		if (!frontend_can_read_camera_album(guest_) || preferences_requested_)
+		{
+			guest_.error = "Reading current Camera photos requires a Camera ROM at normal speed with no attached link device.";
+			return;
+		}
+		try
+		{
+			auto snapshot = std::make_shared<camera_album::snapshot>();
+			auto path = cart_rom_path();
+			path.replace_extension(".sav");
+			snapshot->path = host_path_to_utf8(path);
+			if (!cart_copy_camera_sram(snapshot->bytes))
+			{
+				guest_.error = "No current Camera SRAM is available.";
+				return;
+			}
+			guest_.camera_snapshot = std::move(snapshot);
+		}
+		catch (const std::exception& error)
+		{
+			guest_.error = std::string("Could not read Camera album: ") + error.what();
+		}
+		return;
+	}
 	guest_.error.clear();
 	guest_.notice.clear();
 	switch (command.action)
 	{
+	case frontend_action::camera_album_snapshot:
+		break; // handled above without changing guest notices or input
 	case frontend_action::load:
 	case frontend_action::reset:
 	{
@@ -690,7 +735,7 @@ void frontend_session::execute(frontend_command command)
 			const bool load = command.action == frontend_action::load_state;
 			if (core_save_state(unsigned(command.value[0] - '0'), load, command.restore_rtc, guest_.error))
 			{
-				if (load) { cpu_breakpoints_.reset_stop(); memory_watches_.reset_stop(); }
+				if (load) { cpu_breakpoints_.reset_stop(); memory_watches_.reset_stop(); guest_.camera_snapshot.reset(); }
 				guest_.notice = std::string(load ? "Loaded state " : "Saved state ") + command.value;
 				++guest_.notice_serial;
 			}

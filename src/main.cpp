@@ -31,6 +31,7 @@
 #include "frontend_memory_debug_window.h"
 #include "frontend_printer_window.h"
 #include "frontend_camera_ui.h"
+#include "frontend_camera_album_ui.h"
 #include "frontend_cheats_ui.h"
 #ifdef GOODBOY_LINUX_APP_ID
 #include "goodboy_version.h"
@@ -95,6 +96,7 @@ namespace
 	frontend_memory_debug_window memory_viewer;
 	frontend_printer_window printer_window;
 	frontend_camera_ui camera_ui;
+	frontend_camera_album_ui camera_album_ui;
 	frontend_cheats_ui cheat_ui;
 	std::string camera_rom;
 	std::vector<std::string> recent_roms;
@@ -123,7 +125,7 @@ namespace
 	std::mutex dialog_mutex;
 	enum class selection { pending, selected, cancelled, failed };
 	selection dialog_result = selection::pending;
-	bool dialog_open = false, camera_dialog = false;
+	bool dialog_open = false, camera_dialog = false, camera_save_dialog = false;
 	std::string dialog_path, dialog_error;
 	constexpr SDL_DialogFileFilter camera_filters[] = {
 #if SDL_VERSION_ATLEAST(3, 4, 0)
@@ -132,6 +134,7 @@ namespace
 		{"Bitmap images", "bmp"},
 #endif
 	};
+	constexpr SDL_DialogFileFilter camera_save_filters[] = {{"Camera saves", "sav;ram;srm"}, {"All files", "*"}};
 	constexpr SDL_DialogFileFilter filters[] = {
 		{"Game Boy ROMs", "gb;gbc"}, {"All files", "*"}
 	};
@@ -421,6 +424,13 @@ namespace
 			dialog_result = selection::pending;
 		}
 		dialog_open = false;
+		if (camera_save_dialog)
+		{
+			camera_save_dialog = false;
+			if (result == selection::selected && camera_album_ui.visible) camera_album_ui.open_file(path);
+			else if (result == selection::failed) ui_error = "Camera save selection failed: " + error;
+			return;
+		}
 		if (camera_dialog)
 		{
 			camera_dialog = false;
@@ -991,6 +1001,8 @@ namespace
 				if (camera_ui.visible) camera_ui.close();
 				else camera_ui.visible = true;
 			}
+			if (ImGui::MenuItem("Game Boy Camera album", nullptr, camera_album_ui.visible, !dialog_open))
+				camera_album_ui.visible = !camera_album_ui.visible;
 			if (ImGui::MenuItem("CPU debugger", nullptr, cpu_debugger.visible()))
 			{
 				if (!cpu_debugger.set_visible(!cpu_debugger.visible(), session) && host_console::stderr_available())
@@ -1691,6 +1703,8 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		camera_rom = desired_camera_rom;
 	}
 	camera_ui.tick();
+	camera_album_ui.observe(latest);
+	if (const auto error = camera_album_ui.finish_export(); !error.empty()) append_file_error(ui_file_errors, error);
 	toasts.expire(SDL_GetTicks());
 	toast_observer.update(latest, toasts, SDL_GetTicks());
 	finish_screenshot();
@@ -1751,7 +1765,17 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	const bool controls = debug_controls_allowed();
 	bool choose_camera_file = false;
 	camera_ui.draw(controls, latest.loaded && latest.camera && !latest.busy, choose_camera_file);
-	cheat_ui.draw(latest, controls, session);
+	bool choose_camera_save = false, read_camera_album = false;
+	camera_album_ui.draw(latest, controls && !choose_camera_file, choose_camera_save, read_camera_album);
+	if (read_camera_album && session.submit({frontend_action::camera_album_snapshot}))
+		latest.busy = true; // do not release guest input or change playback
+	if (choose_camera_save && !dialog_open && !choose_camera_file)
+	{
+		camera_save_dialog = dialog_open = true;
+		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window,
+			camera_save_filters, int(sizeof(camera_save_filters) / sizeof(camera_save_filters[0])), nullptr, false);
+	}
+	cheat_ui.draw(latest, controls && !dialog_open, session);
 	if (choose_camera_file && !dialog_open)
 	{
 		camera_dialog = dialog_open = true;
@@ -2067,6 +2091,7 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 	session.stop();
 	finish_screenshot(true); // complete a pending host write before exit
 	finish_print_export(true);
+	if (const auto error = camera_album_ui.finish_export(true); !error.empty()) append_file_error(ui_file_errors, error);
 	const auto file_errors = session.take_file_errors();
 	if (!file_errors.empty()) append_file_error(ui_file_errors, file_errors);
 	if (settings_ready)

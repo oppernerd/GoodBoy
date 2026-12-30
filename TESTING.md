@@ -3421,3 +3421,40 @@ Game Genie/GameShark probes pass. The previous MGB audit also passes
 the separate BGB pause/resume and device-exclusion probe passes.
 Native Windows builds, GUI behavior
 and physical audio output still require the maintainer's validation.
+
+### 1.5.0 development — Camera album export
+
+The Camera export patch is based on the SGB1 snapshot accepted on Windows.
+It changes host album reading/export and the explicit worker copy only;
+the guest scheduling, RTC, capture, serial/link and state archive schemas
+are unchanged.
+
+GCC headless audit against the patched sources:
+- Full pinned fixture suite: 1,992 cases, 1,988 passed, four established
+  GBMicrotest expected failures, no unexpected or XPASS results.
+- Pinned endpoint comparison: 28,009/28,009 exact outputs.
+- 30 instrumented quiet-path comparison cases, across DMG-B, native CGB-C,
+  SGB2, MGB and SGB1, with diagnostics toggles and passive trace settings:
+  exact counts and state/PCM/LCD/diagnostic hashes versus the accepted SGB1
+  tree. No quiet-path optimization was changed.
+- MGB: 66/66 hardware reference cases, synthetic core/frontend and five
+  BGB transfers. SGB1: 65/66 references, the existing documented
+  `boot_div2-S` startup DIV phase discrepancy, all synthetic checks passed.
+  Existing SGB2 and extended controller, Camera capture (DMG, compatibility,
+  native CGB and double speed), printer, infrared, Mobile Adapter EEPROM,
+  mail and packet, Game Genie/GameShark checks passed. Synthetic real-peer
+  BGB 1.4 connection before ROM load, bidirectional pause, Preferences,
+  device exclusion and printer after disconnect passed.
+- New synthetic Camera album cases verify ordered slot selection,
+  independent checksums, blank/corrupt/truncated inputs, final slot reads,
+  exact grayscale pixels and contact-sheet layout (PNG CRC, zlib and
+  pixel validation implemented independently in Python), non-overwriting
+  names, unchanged battery bytes, active capture/state invariance, worker
+  pause/state identity, printer exclusion, rewind/fast-forward exclusion
+  and state-load/rewind/reset invalidation.
+
+The host album UI compiled in syntax checks with the existing SDL/ImGui
+headless declarations. Native Windows compilation and the visual
+smoke test with a real Camera/Pocket Camera save are still required.
+The add-on integrates as `--camera-album` in the local audit kit; it
+uses exclusively synthetic cartridge and SRAM data, not the user's save.

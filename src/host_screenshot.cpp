@@ -228,4 +228,45 @@ result save_print(const std::string& rom_path, const std::vector<uint8_t>& grays
 	const auto height = uint32_t(grayscale.size() / width);
 	return save_numbered(rom_path, rgb, width, height, width, height, "print");
 }
+
+result save_camera_photo(const camera_album::album& album, size_t index)
+{
+	if (album.path.empty() || !album.error.empty() || index >= album.photos.size() ||
+		index >= camera_album::slots)
+		return {{}, "No selected Camera photo is available."};
+	std::vector<uint8_t> rgb;
+	rgb.reserve(gb_camera_width * gb_camera_height * 3);
+	for (uint8_t pixel : album.photos[index].pixels) rgb.insert(rgb.end(), {pixel, pixel, pixel});
+	char kind[16];
+	std::snprintf(kind, sizeof(kind), "photo-%02u", unsigned(index + 1));
+	return save_numbered(album.path, rgb, gb_camera_width, gb_camera_height,
+		gb_camera_width, gb_camera_height, kind);
+}
+
+result save_camera_sheet(const camera_album::album& album)
+{
+	if (album.path.empty() || !album.error.empty() || album.photos.empty() ||
+		album.photos.size() > camera_album::slots)
+		return {{}, "No Camera photos are available."};
+	constexpr unsigned gap = 4;
+	const unsigned count = unsigned(album.photos.size());
+	const unsigned columns = (std::min)(5u, count), rows = (count + columns - 1) / columns;
+	const unsigned width = columns * gb_camera_width + (columns + 1) * gap;
+	const unsigned height = rows * gb_camera_height + (rows + 1) * gap;
+	std::vector<uint8_t> rgb(size_t(width) * height * 3, 255);
+	for (unsigned i = 0; i < count; ++i)
+	{
+		const unsigned left = gap + (i % columns) * (gb_camera_width + gap);
+		const unsigned top = gap + (i / columns) * (gb_camera_height + gap);
+		for (unsigned y = 0; y < gb_camera_height; ++y)
+			for (unsigned x = 0; x < gb_camera_width; ++x)
+			{
+				const uint8_t pixel = album.photos[i].pixels[y * gb_camera_width + x];
+				const size_t dst = (size_t(top + y) * width + left + x) * 3;
+				rgb[dst] = rgb[dst + 1] = rgb[dst + 2] = pixel;
+			}
+	}
+	return save_numbered(album.path, rgb, width, height, width, height, "photo-sheet");
+}
+
 }

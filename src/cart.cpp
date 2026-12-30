@@ -233,6 +233,15 @@ void cart_save_sram(std::string* errors)
 		static_cast<unsigned>(cartridge_ram_size));
 }
 
+bool cart_copy_camera_sram(std::span<uint8_t> destination)
+{
+	if (!cartridge_loaded || cartridge_gb_memory || cartridge_header->cartridge_type != 0xFC ||
+		cartridge_ram_size != 0x20000 || destination.size() != cartridge_ram_size)
+		return false;
+	std::memcpy(destination.data(), eram, cartridge_ram_size);
+	return true;
+}
+
 bool cart_has_rtc()
 {
 	if (!cartridge_loaded || cartridge_gb_memory)

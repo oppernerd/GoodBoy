@@ -5,6 +5,7 @@
 #include "gb_printer.h"
 #include "gb_mobile.h"
 #include "cheats.h"
+#include "camera_album.h"
 #include "cpu_debugger.h"
 #include "memory_debugger.h"
 #include <condition_variable>
@@ -16,7 +17,7 @@
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
-	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update };
+	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot };
 struct frontend_command
 {
 	frontend_action action;
@@ -50,6 +51,7 @@ struct frontend_status
 	gb_mobile_info mobile;
 	gb_mobile_profile mobile_profile;
 	std::shared_ptr<const cheats::configuration> cheat_config;
+	std::shared_ptr<const camera_album::snapshot> camera_snapshot;
 	uint8_t printer_status = 0;
 	std::shared_ptr<const gb_printer_paper> printer_paper;
 	cpu_debug_snapshot cpu_debug;
@@ -79,6 +81,15 @@ inline bool frontend_link_offline(const frontend_status& status)
 {
 	return !status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
+}
+
+// A live snapshot is an explicit offline operation, never a mapped
+// memory read or a request to stop playback/change RTC policy.
+inline bool frontend_can_read_camera_album(const frontend_status& status)
+{
+	return status.loaded && status.camera && !status.preferences_open &&
+		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
+		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
 }
 
 inline bool frontend_cheats_active(const frontend_status& status)

@@ -1906,6 +1906,37 @@ tile data are serialized, while the lazy time origin is rebound on
 restore. Other cartridge payload layouts are unchanged. Rewind uses
 the same state fields; completed photos live in normal battery SRAM.
 
+#### Read-only photo album export
+
+The album reader ([`camera_album.cpp`](src/camera_album.cpp)) interprets
+128 KiB raw SRAM in host storage, not a memory-mapped camera register
+window. The two 30-entry index copies at `0x11B2` and `0x11D7`
+are checked for signature, modulo-256 sum, XOR and unique contiguous
+display ranks. A value of FF marks an unused/deleted slot; each active
+slot's 2bpp tiles start at `0x2000 + slot * 0x1000`. The tiles decode
+in 16 × 14 tile order with low/high bitplanes and the four native
+grayscale intensities. See [documented Camera save format and
+checksums](https://github.com/Raphael-Boichot/Inject-pictures-in-your-Game-Boy-Camera-saves)
+and [physical slot research](https://www.insidegadgets.com/2017/07/11/learning-about-gameboy-camera-saves-and-converting-stored-images-to-bitmap/).
+
+A frontend request is admitted only offline at normal speed (including
+manual pause), with no pending rewind or preferences. The worker checks
+eligibility again at its existing frame/instruction boundary and makes
+a bounded copy through `cart_copy_camera_sram`. This directly copies
+physical SRAM, without bank selection, mapped reads, time synchronization,
+capture advancement or a battery write. The frontend owns the immutable
+copy; decoding and drawing never access live SRAM. The host can also
+decode an exact-size standalone save file without a running cartridge.
+Reset/close, state restore and entering rewind invalidate the current
+snapshot; imported file albums remain independent of emulation.
+
+PNG export captures only the selected immutable decoded album, and runs
+on a host async task using the existing exclusive numbered PNG writer.
+No additional guest clock hooks, write paths, RTC phases or model/state
+identities exist. The image data are native shades, unrelated to the
+screen palette, printer paper or camera input source.
+
+
 ### One shared RTC implementation
 
 [`rtc.cpp`](src/rtc.cpp) owns the live time, divider remainder,
