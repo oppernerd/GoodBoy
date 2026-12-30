@@ -56,6 +56,8 @@ class frontend_settings_ui
 	void bindings_table(bool pad, bool can_capture)
 	{
 		auto& bindings = pad ? draft_input.gamepad : draft_input.keyboard;
+		ImGui::Checkbox("Extended SGB controller", &draft_input.sgb_extended);
+		ImGui::TextWrapped("SGBX/Y/L/R use player 2 in SGB2 mode. A connected second gamepad takes priority.");
 		if (ImGui::BeginTable(pad ? "##pad" : "##keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
 		{
 			ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 64);
@@ -70,12 +72,13 @@ class frontend_settings_ui
 				ImGui::TextUnformatted(frontend_preferences::actions[i]);
 				ImGui::TableSetColumnIndex(1);
 				auto& row = bindings[i];
+				if (row.empty()) ImGui::TextDisabled("Unbound");
 				for (size_t j = 0; j < row.size();)
 				{
 					ImGui::PushID(static_cast<int>(j));
 					ImGui::TextUnformatted(row[j].c_str());
 					bool remove = false;
-					if (row.size() > 1)
+					if (row.size() > 1 || i >= core_gb_action_count)
 					{
 						ImGui::SameLine();
 						remove = ImGui::SmallButton("Remove");
@@ -94,6 +97,17 @@ class frontend_settings_ui
 			}
 			ImGui::EndTable();
 		}
+		ImGui::BeginDisabled(!can_capture || capture.has_value());
+		if (ImGui::Button(pad ? "Assign SNES extra buttons" : "Assign SGB extra keys"))
+		{
+			const char* pad_names[] = {"north", "west", "leftshoulder", "rightshoulder"};
+			const char* key_names[] = {"Q", "W", "E", "R"};
+			for (unsigned i = core_gb_action_count; i < bindings.size(); ++i)
+				bindings[i] = {pad ? pad_names[i - core_gb_action_count] : key_names[i - core_gb_action_count]};
+			draft_input.sgb_extended = true;
+			error.clear();
+		}
+		ImGui::EndDisabled();
 		if (can_capture) ImGui::TextWrapped("Set replaces an action's bindings; Add keeps the existing ones.");
 		if (ImGui::Button(pad ? "Default gamepad bindings" : "Default keyboard bindings"))
 		{

@@ -9,6 +9,8 @@
 
 // Host-only physical controls. The worker exclusively owns the pressed
 // state and the active map; SDL/UI events cross the existing input queue.
+inline constexpr unsigned core_gb_action_count = 8;
+inline constexpr unsigned core_input_action_count = 12;
 inline constexpr unsigned core_pad_button_count = SDL_GAMEPAD_BUTTON_COUNT;
 inline constexpr unsigned core_pad_control_count = core_pad_button_count + 2 * SDL_GAMEPAD_AXIS_COUNT;
 inline constexpr unsigned core_pad_axis_control(unsigned axis, bool positive)
@@ -48,6 +50,7 @@ struct host_input_maps
 {
 	std::array<uint8_t, SDL_SCANCODE_COUNT> keys{};
 	std::array<uint8_t, core_pad_control_count> pad{};
+	bool sgb_extended = false;
 	bool operator==(const host_input_maps&) const = default;
 };
 
@@ -69,7 +72,7 @@ class host_input_state
 	};
 	host_input_maps maps_;
 	std::array<bool, SDL_SCANCODE_COUNT> keys_{};
-	std::array<unsigned, 8> counts_{};
+	std::array<unsigned, core_input_action_count> counts_{};
 	std::vector<pad_input> pads_;
 
 	template<typename Notify>
@@ -91,15 +94,25 @@ public:
 
 	// SGB controller order follows attachment order. The keyboard and
 	// first gamepad share player 1; each later gamepad gets its own port.
+	// An opt-in extended controller routes X/Y/L/R to player 2's
+	// A/B/Left/Right lines. A real second pad always takes priority.
 	std::array<uint8_t, 4> sgb_players() const
 	{
 		std::array<uint8_t, 4> result{};
+		const bool extended = maps_.sgb_extended && pads_.size() <= 1;
+		constexpr uint8_t extra_bits[] = {1, 2, 32, 16};
+		auto append = [&](std::size_t port, unsigned action) {
+			if (!action) return;
+			if (action <= core_gb_action_count)
+				result[port] |= uint8_t(1u << (action - 1));
+			else if (extended && port == 0)
+				result[1] |= extra_bits[action - core_gb_action_count - 1];
+		};
 		for (std::size_t i = 0; i < keys_.size(); ++i)
-			if (keys_[i] && maps_.keys[i]) result[0] |= uint8_t(1u << (maps_.keys[i] - 1));
+			if (keys_[i]) append(0, maps_.keys[i]);
 		for (std::size_t p = 0; p < pads_.size() && p < result.size(); ++p)
 			for (std::size_t i = 0; i < pads_[p].held.size(); ++i)
-				if (pads_[p].held[i] && maps_.pad[i])
-					result[p] |= uint8_t(1u << (maps_.pad[i] - 1));
+				if (pads_[p].held[i]) append(p, maps_.pad[i]);
 		return result;
 	}
 
@@ -120,13 +133,17 @@ public:
 		// without reinterpreting a stale held key/button as a new press.
 		// On resume the existing gamepad snapshot supplies actual state.
 		for (std::size_t i = 0; i < keys_.size(); ++i)
-			if (maps_.keys[i] != maps.keys[i]) keys_[i] = false;
+			if (maps_.keys[i] != maps.keys[i] ||
+				(maps_.sgb_extended != maps.sgb_extended && maps_.keys[i] > core_gb_action_count))
+				keys_[i] = false;
 		for (auto& pad : pads_)
 			for (std::size_t i = 0; i < pad.held.size(); ++i)
-				if (maps_.pad[i] != maps.pad[i]) pad.held[i] = false;
+				if (maps_.pad[i] != maps.pad[i] ||
+					(maps_.sgb_extended != maps.sgb_extended && maps_.pad[i] > core_gb_action_count))
+					pad.held[i] = false;
 		maps_ = maps;
 
-		std::array<unsigned, 8> next{};
+		std::array<unsigned, core_input_action_count> next{};
 		for (std::size_t i = 0; i < keys_.size(); ++i)
 			if (keys_[i] && maps_.keys[i]) ++next[maps_.keys[i] - 1];
 		for (const auto& pad : pads_)

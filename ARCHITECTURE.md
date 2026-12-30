@@ -1656,6 +1656,15 @@ bounded to seven packets. ROM header flags control command reception.
 The receiver is separate from the CPU, timer, serial and RTC clocks.
 Controller selection uses the JOYP multiplayer identification nibble;
 host mappings retain their original aggregate behavior outside SGB2.
+The optional extended mapping is a host preference carried on the
+existing ordered input-map queue, not a new SGB command or emulated
+register. The host tracks twelve logical actions, with the original
+eight feeding the existing Game Boy buttons. When enabled with at most
+one physical gamepad, the SGB snapshot forwards X/Y/L/R to the second
+virtual controller's A/B/Left/Right lines. Real additional gamepads
+always take precedence. The guest still selects the controller using
+MLT_REQ and JOYP; DMG/CGB callbacks ignore the extra actions. The
+existing save-state payload and timing paths are unchanged.
 
 The SGB display receives the completed, unmasked DMG shade raster.
 For a transfer command it skips the partial frame and reconstructs

@@ -89,7 +89,7 @@ struct core_key_binding
 	void (*set_pressed)(bool);
 };
 
-static constexpr std::array<core_key_binding, 8> core_default_keys = {{
+static constexpr std::array<core_key_binding, core_gb_action_count> core_default_keys = {{
 	{"A",      SDL_SCANCODE_A,      on_joypad_button_a},
 	{"B",      SDL_SCANCODE_S,      on_joypad_button_b},
 	{"Select", SDL_SCANCODE_SPACE,  on_joypad_button_select},
@@ -313,13 +313,14 @@ template<size_t N, typename Resolver>
 static bool core_apply_bindings(const std::string& path, const char* kind,
 	const host_config::section& entries, std::array<uint8_t, N>& bindings,
 	Resolver resolve, unsigned* rumble = nullptr, host_motion_axes* motion = nullptr,
-	std::string* validation_error = nullptr)
+	std::string* validation_error = nullptr, bool* sgb_extended = nullptr)
 {
 	std::array<uint8_t, N> explicit_bindings{};
 	unsigned seen = 0, line_number = 0;
 	unsigned strength = rumble ? *rumble : 0;
 	host_motion_axes axes{};
 	unsigned motion_seen = 0;
+	bool extended = sgb_extended && *sgb_extended, extended_seen = false;
 	auto invalid = [&](const char* reason) {
 		if (validation_error) *validation_error = std::string(kind) + ": " + reason;
 		else errorprintf("[Input] %s:%u: %s; using default %s.\n",
@@ -333,6 +334,14 @@ static bool core_apply_bindings(const std::string& path, const char* kind,
 		if (!host_config::assignment(entry.text, action, name))
 		{
 			return invalid("expected Action = input name");
+		}
+		if (sgb_extended && !SDL_strcasecmp(action.c_str(), "SGBExtendedControls"))
+		{
+			if (extended_seen || (name != "0" && name != "1"))
+				return invalid("SGBExtendedControls must be 0 or 1 and occur only once");
+			extended = name == "1";
+			extended_seen = true;
+			continue;
 		}
 		if (rumble && !SDL_strcasecmp(action.c_str(), "Rumble"))
 		{
@@ -362,9 +371,9 @@ static bool core_apply_bindings(const std::string& path, const char* kind,
 			}
 		}
 		size_t i = 0;
-		while (i < core_default_keys.size() &&
-			SDL_strcasecmp(core_default_keys[i].name, action.c_str()) != 0) ++i;
-		if (i == core_default_keys.size()) { return invalid("unknown joypad button"); }
+		while (i < frontend_preferences::actions.size() &&
+			SDL_strcasecmp(frontend_preferences::actions[i], action.c_str()) != 0) ++i;
+		if (i == frontend_preferences::actions.size()) { return invalid("unknown joypad button"); }
 		const int control = resolve(name);
 		if (control < 0 || static_cast<size_t>(control) >= N)
 		{
@@ -388,6 +397,7 @@ static bool core_apply_bindings(const std::string& path, const char* kind,
 	bindings = explicit_bindings;
 	if (rumble) *rumble = strength;
 	if (motion) *motion = axes;
+	if (sgb_extended) *sgb_extended = extended;
 	if (!validation_error) dbgprintf("[Input] Loaded %s [%s]\n", path.c_str(), kind);
 	return true;
 }
@@ -448,6 +458,7 @@ frontend_preferences::input_settings core_get_input_settings(bool defaults)
 	for (unsigned i = 0; i < pad.size(); ++i)
 		if (pad[i]) result.gamepad[pad[i] - 1].push_back(core_gamepad_name(i));
 	result.rumble = defaults ? 50 : static_cast<int>(core_rumble_percent);
+	result.sgb_extended = !defaults && core_configured_maps.sgb_extended;
 	if (!defaults && core_motion_axes.configured())
 	{
 		result.motion_x = core_gamepad_axis_name(core_motion_axes.x, !core_motion_axes.invert_x);
@@ -466,15 +477,15 @@ bool core_prepare_input_settings(const frontend_preferences::input_settings& inp
 			entries.push_back({static_cast<unsigned>(entries.size() + 1), std::move(line)});
 		return entries;
 	};
-	for (size_t i = 0; i < input.keyboard.size(); ++i)
+	for (size_t i = 0; i < core_gb_action_count; ++i)
 		if (input.keyboard[i].empty() || input.gamepad[i].empty())
 		{
-			error = "Each action needs at least one keyboard and one gamepad binding.";
+			error = "Each standard Game Boy action needs at least one keyboard and one gamepad binding.";
 			return false;
 		}
 	prepared_input_settings next{core_default_input_maps, 50, {}};
 	if (!core_apply_bindings("", "Keyboard", section(false), next.maps.keys, core_resolve_key, nullptr, nullptr, &error) ||
-		!core_apply_bindings("", "Gamepad", section(true), next.maps.pad, core_resolve_pad, &next.rumble, &next.motion, &error))
+		!core_apply_bindings("", "Gamepad", section(true), next.maps.pad, core_resolve_pad, &next.rumble, &next.motion, &error, &next.maps.sgb_extended))
 		return false;
 	prepared = next;
 	return true;
@@ -742,7 +753,7 @@ int core_init()
 			core_apply_bindings(config_path, "keyboard", *keys, core_configured_maps.keys, core_resolve_key);
 		if (const auto* pad = config.find("joypad"))
 			core_apply_bindings(config_path, "joypad", *pad, core_configured_maps.pad,
-				core_resolve_pad, &core_rumble_percent, &core_motion_axes);
+				core_resolve_pad, &core_rumble_percent, &core_motion_axes, nullptr, &core_configured_maps.sgb_extended);
 	}
 	else if (status == host_config::load_result::missing)
 	{
@@ -1104,12 +1115,12 @@ static void core_apply_input()
 		return;
 	}
 	core_frame_input.apply(core_active_input, [](unsigned action, bool down) {
-		core_default_keys[action - 1].set_pressed(down);
+		if (action <= core_gb_action_count) core_default_keys[action - 1].set_pressed(down);
 	});
 	core_frame_input.clear();
 	if (core_state_input_resync)
 	{
-		for (unsigned action = 1; action <= 8; ++action)
+		for (unsigned action = 1; action <= core_gb_action_count; ++action)
 			core_default_keys[action - 1].set_pressed(core_active_input.pressed(action));
 		core_state_input_resync = false;
 	}

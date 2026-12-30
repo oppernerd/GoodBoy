@@ -639,7 +639,7 @@ namespace
 		const bool keyboard_changed = input.keyboard != configured_input.keyboard;
 		const bool pad_changed = input.gamepad != configured_input.gamepad ||
 			input.rumble != configured_input.rumble || input.motion_x != configured_input.motion_x ||
-			input.motion_y != configured_input.motion_y;
+			input.motion_y != configured_input.motion_y || input.sgb_extended != configured_input.sgb_extended;
 		std::optional<prepared_input_settings> prepared_input;
 		if (keyboard_changed || pad_changed)
 		{

@@ -181,8 +181,8 @@ pause reason: a manually paused game or a peer's pause stays paused.
 | Display | Window size preset, custom windowed width/height, fullscreen, auto-hide bars, DMG palette and **Show toast notifications** |
 | Audio | Volume (0–100%) and mute |
 | Emulation | Catch-up overspeed, RTC pause/restore policy, shared fast-forward/rewind speed, rewind history, hold/toggle mode and fast-forward RTC policy |
-| Keyboard | Game Boy keyboard bindings |
-| Gamepad | Game Boy controller bindings, rumble strength and MBC7 motion axes |
+| Keyboard | Game Boy and optional extended SGB keyboard bindings |
+| Gamepad | Game Boy controller bindings, optional extended SGB controller, rumble strength and MBC7 motion axes |
 | Hotkeys | Separate keyboard chords and gamepad controls for emulator actions |
 | File associations (Windows) | Register or remove GoodBoy as a handler of Game Boy ROMs, or open Windows default apps |
 
@@ -598,6 +598,29 @@ and `014B = 33`) to enable the SGB command receiver.
   attribute/border memory, screen mask and retained LCD image. Use the
   same SGB2 model when loading an SGB2 state. Neither sockets nor
   host controller identities are serialized.
+- Optional extended SGB controller support lets compatible ROMs (such as
+  [Super Awakening](https://github.com/cphartman/super-awakening)) read
+  X, Y, L and R as player 2's A, B, Left and Right, respectively.
+
+#### Extended SGB controls
+
+In **Settings → Preferences → Gamepad**, choose **Assign SNES extra buttons**
+to bind X/Y/L/R to the north/west face buttons and left/right shoulders.
+The **Extended SGB controller** checkbox on either input tab enables the mapping.
+In the **Keyboard** tab, **Assign SGB extra keys** binds Q/W/E/R.
+Each optional binding can be changed or removed; the extra bindings are
+unassigned and the mode is disabled by default, preserving existing keymaps
+and shortcuts. Assigned inputs cannot also be assigned to gamepad hotkeys;
+resolve any existing conflicts before saving.
+
+The extended mapping applies only in SGB2 mode and uses the existing
+guest multiplayer protocol (the ROM must request player 2). It is intended
+for games that expect these extra inputs, not as a replacement for multiplayer.
+If two or more physical gamepads are connected, their ordinary port assignments
+take priority; unplug the additional controllers to use extended controls again.
+There is no change to the original Game Boy A/B assignments. DMG/CGB modes
+ignore the four extended actions. The SGB BIOS menu and arbitrary SNES
+controller-remapping code are still not emulated.
 
 This is command-level SGB2 support, not full SNES emulation. No SNES
 or SGB BIOS is required. The original SGB's faster clock, SNES-side
@@ -691,7 +714,7 @@ requirements.
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
 | Camera | Cartridge camera registers, 128 × 112 photos, test card, image file and optional connected camera input; game-controlled capture and album storage |
-| Super Game Boy | SGB2 palettes, screen attributes, downloaded 256 × 224 borders, screen masks, four local controllers, save states and rewind |
+| Super Game Boy | SGB2 palettes, screen attributes, downloaded 256 × 224 borders, screen masks, four local controllers, optional twelve-button mapping, save states and rewind |
 | Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared; networked GoodBoy-to-GoodBoy optical communication |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
@@ -1064,8 +1087,11 @@ MotionY = righty
 ```
 
 The supported action names are A, B, Start, Select, Up, Down, Left and
-Right. Use SDL input names for the corresponding keys and controller
-controls. Controller axes use a `+` or `-` suffix (for example, `leftx+`).
+Right, plus optional SGBX, SGBY, SGBL and SGBR for
+[extended SGB controls](#extended-sgb-controls). Set
+`SGBExtendedControls = 1` in `[joypad]` to enable the extra input mapping;
+the extra actions are unbound unless configured. Use SDL input names for
+the corresponding keys and controller controls. Controller axes use a `+` or `-` suffix (for example, `leftx+`).
 Repeat an action to assign multiple distinct physical controls to it.
 Unspecified actions retain their defaults, while explicitly assigning
 an action replaces that action's default bindings. Rumble strength is an

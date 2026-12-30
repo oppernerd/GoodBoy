@@ -25,8 +25,9 @@ namespace frontend_preferences
 {
 	inline constexpr int min_width = 480, min_height = 360, max_size = 8192;
 	inline constexpr size_t recent_limit = 8;
-	inline constexpr std::array<const char*, 8> actions{
-		"A", "B", "Select", "Start", "Right", "Left", "Up", "Down"
+	inline constexpr std::array<const char*, core_input_action_count> actions{
+		"A", "B", "Select", "Start", "Right", "Left", "Up", "Down",
+		"SGBX", "SGBY", "SGBL", "SGBR"
 	};
 
 	struct window_settings
@@ -49,6 +50,7 @@ namespace frontend_preferences
 		std::array<std::vector<std::string>, actions.size()> keyboard, gamepad;
 		int rumble = 50;
 		std::string motion_x, motion_y;
+		bool sgb_extended = false;
 		bool operator==(const input_settings&) const = default;
 	};
 
@@ -62,6 +64,7 @@ namespace frontend_preferences
 		if (pad)
 		{
 			result.push_back("Rumble = " + std::to_string(input.rumble));
+			result.push_back(input.sgb_extended ? "SGBExtendedControls = 1" : "SGBExtendedControls = 0");
 			if (!input.motion_x.empty() || !input.motion_y.empty())
 			{
 				result.push_back("MotionX = " + input.motion_x);

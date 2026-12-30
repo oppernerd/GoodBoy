@@ -14,6 +14,11 @@
 # Left = Left
 # Up = Up
 # Down = Down
+# Optional extended SGB2 controls (unbound by default).
+# SGBX = Q
+# SGBY = W
+# SGBL = E
+# SGBR = R
 
 [joypad]
 # A = south
@@ -29,6 +34,12 @@
 # Down = dpdown
 # Down = lefty+
 # Rumble = 50
+# Extended SGB controls are opt-in. A real second gamepad takes priority.
+# SGBExtendedControls = 0
+# SGBX = north
+# SGBY = west
+# SGBL = leftshoulder
+# SGBR = rightshoulder
 
 # To configure MBC7 stick tilt, set both axes.
 # MotionX = rightx
