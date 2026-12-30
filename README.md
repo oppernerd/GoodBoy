@@ -133,9 +133,9 @@ GBR v3 format. The original 31-byte clock record holds mapper-specific
 clock registers and the original timestamp/fractional fields. HuC3 additionally
 stores its actual RTC alarm registers; TAMA5 stores the remaining TC8521
 register pages. No derived registers or transient MCU state are saved. The cartridge `.sav` file
-remains a raw SRAM or EEPROM dump, with no RTC data appended. MBC6 also
-stores its writable flash in a separate `.flash` sidecar (e.g.
-`game.gb.flash`).
+remains a raw SRAM or EEPROM dump, with no RTC data appended. MBC6 and Nintendo Power GB Memory also
+store their writable flash in a separate `.flash` sidecar (e.g.
+`game.gb.flash`, or `.flash.inferred` for generated GB Memory maps).
 Use separate ROM directories for simultaneous emulator instances
 if cartridges save persistent data, to avoid competing writes.
 
@@ -706,7 +706,7 @@ requirements.
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export |
 | Hardware | SGB2 command-level mode; DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
-| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC6, MBC7, MMM01, HuC1, HuC3, TAMA5 and Game Boy Camera (type 0xFC) |
+| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC6, MBC7, MMM01, HuC1, HuC3, TAMA5, Nintendo Power GB Memory (G-MMC1), and Game Boy Camera (type 0xFC) |
 | Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30, HuC3 and TAMA5), ROM-specific nine-slot save-state archive with hardware-model validation |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | PPU | 160 × 144 LCD, background/window/sprites, pixel FIFO, variable mode lengths, STAT/LY/LYC phases; CGB 15-bit RGB, 8 BG + 8 OBJ palettes, automatic boot-ROM compatibility colorization, tile attributes, priority, flips and VRAM banking |
@@ -772,6 +772,54 @@ The flash protocol and nominal operation timing are implemented from
 published hardware documentation; physical-cartridge timing and the
 commercial game have not yet been validated. Mobile adapter emulation
 is not included.
+
+Nintendo Power **GB Memory** cartridges use the G-MMC1 mapper and a
+1 MiB writable flash chip. To load a complete cartridge dump, place the
+128- or 256-byte hidden-sector mapping dump next to the ROM, with the
+same stem and the extension `.map` (for example `collection.gb` and
+`collection.map`). Open the ROM using the usual file chooser, drag-and-drop
+or command line; a genuine map is always preferred. An unreadable or
+wrong-sized map is an error, not a reason to synthesize a replacement.
+
+If there is no map, GoodBoy can reconstruct one in memory:
+
+- Standalone releases identified by `(NP)`, `(Nintendo Power)` or
+  `(GB Memory)` in the filename (case-insensitive) use their cartridge
+  header to infer the mapper and ROM/SRAM sizes. A complete smaller game
+  image is padded to the physical 1 MiB flash capacity with erased bytes.
+  Rename an otherwise unmarked standalone dump to, for example,
+  `Super Mario Bros. Deluxe (Japan) (NP).gbc` to opt in.
+- Full 1 MiB multicart dumps with a recognized official GB Memory menu
+  header use its game table and the embedded cartridge headers to
+  reconstruct each slot's ROM and SRAM allocation, even without an NP
+  filename tag. Inconsistent, overlapping or unsupported allocations
+  require the genuine map; no scan-and-guess fallback is used.
+
+Ordinary unmarked ROMs retain their normal mapper. G-MMC1 cannot emulate
+a cartridge's separate RTC, rumble motor or other special devices.
+The inferred map contains only functional mapping entries, not the
+original kiosk metadata, and is not written to a new `.map` file.
+Entry zero is selected on power-up; use the cartridge's own game menu to
+select other games. Both reset and non-reset mapping commands are supported.
+
+The physical 128 KiB SRAM is saved in `collection.sav`; the main flash,
+hidden map and protection flag are stored together in
+`collection.gb.flash`, in the same format as MBC6. When the initial map
+is inferred, the writable flash instead uses `collection.gb.flash.inferred`.
+This keeps inferred flash changes separate: adding a genuine map later
+uses the genuine seed and its own flash sidecar automatically. The SRAM
+file is shared; back it up before switching to a map with different SRAM
+offsets. The original ROM and map are never rewritten. To restore the
+original flash and map, close the emulator and move the applicable flash
+sidecar away (this discards flash changes when next opened, not SRAM).
+Save states and rewind retain the selected game,
+mapper latches, flash, SRAM and unfinished flash work. The rewind memory
+cap limits history for these larger snapshots. The G-MMC1 MBC3 mapping
+has no RTC and does not create an RTC file. The menu's reset-select
+command reboots the guest using the selected game's boot header; an
+active network link is disconnected for that explicit reset. Exact MMC
+bus contention, reset pulse timing and commercial/physical cartridge
+compatibility still need verification.
 
 TAMA5 cartridges (type `0xFD`), used by *Game de Hakken!! Tamagotchi —
 Osutchi to Mesutchi*, can be loaded normally. The 32-byte battery RAM
@@ -2197,7 +2245,9 @@ do not merge the infrastructure branch into `master`. See its
 | [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h), [src/mmm01.h](src/mmm01.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
 | [src/sgb.cpp](src/sgb.cpp), [src/sgb.h](src/sgb.h) | SGB2 command receiver, palettes, attributes, border transfer/composition, masks and controller selection |
 | [src/gb_camera.cpp](src/gb_camera.cpp), [src/gb_camera.h](src/gb_camera.h), [src/frontend_camera_ui.h](src/frontend_camera_ui.h) | Camera cartridge timing, sensor approximation, photo tiles and host input |
-| [src/mbc6.cpp](src/mbc6.cpp), [src/mbc6.h](src/mbc6.h) | MBC6 banking, flash command device and persistence |
+| [src/mbc6.cpp](src/mbc6.cpp), [src/mbc6.h](src/mbc6.h) | MBC6 banking and shared flash adapter |
+| [src/macronix_flash.cpp](src/macronix_flash.cpp), [src/macronix_flash.h](src/macronix_flash.h) | Shared Macronix flash command device, guest timing, state and persistence |
+| [src/gb_memory.cpp](src/gb_memory.cpp), [src/gb_memory.h](src/gb_memory.h) | Nintendo Power G-MMC1 mapping and banking, MMC registers and game selection |
 | [src/tama5.cpp](src/tama5.cpp), [src/tama5.h](src/tama5.h) | TAMA5 banking, battery RAM mailbox and MCU command decoding |
 | [src/mbc7.cpp](src/mbc7.cpp), [src/mbc7.h](src/mbc7.h) | MBC7 serial EEPROM and accelerometer register device |
 | [src/huc1.h](src/huc1.h), [src/huc3.cpp](src/huc3.cpp), [src/huc3.h](src/huc3.h) | Hudson cartridge banking, SRAM/IR selection, HuC3 MCU and alarms |

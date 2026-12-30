@@ -28,13 +28,18 @@ static bool serial_console_output = true;
 static serial_control_callback serial_control = nullptr;
 static void* serial_control_context = nullptr;
 
-void serial_init()
+void serial_reset_guest()
 {
 	serial_transfer_active = false;
 	serial_cgb_period = cgb_clock.native_mode && (memory[serial_sc] & 2) ? 8 : 256;
 	serial_bits_remaining = serial_byte_bits;
 	// Reconstruct the post-boot serial clock latch.
 	serial_clock.sample(true);
+}
+
+void serial_init()
+{
+	serial_reset_guest();
 	serial_exchange = nullptr;
 	serial_exchange_context = nullptr;
 	serial_console_output = true;

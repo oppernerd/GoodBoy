@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 void serial_init();
+void serial_reset_guest(); // reset hardware, retaining attached host device callbacks
 void serial_advance_clocks();
 // Free-running serial divider: even an idle or externally clocked port
 // retains the toggled physical clock latch. Ordinary T-clock windows may

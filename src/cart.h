@@ -37,6 +37,7 @@ struct cart_header_struct
 extern cart_header_struct* cartridge_header;
 extern bool cartridge_mbc1_multicart;
 extern bool cartridge_mbc30;
+extern bool cartridge_gb_memory;
 const std::filesystem::path& cart_rom_path();
 void cart_print_info();
 bool cart_load(const char* filename, hardware_request request = hardware_request::automatic,
@@ -58,6 +59,8 @@ struct prepared_cartridge
 	std::filesystem::path path;
 	std::string filename;
 	std::vector<uint8_t> bytes;
+	std::vector<uint8_t> gb_memory_map; // normalized hidden flash image, empty for ordinary ROMs
+	bool gb_memory_map_inferred = false;
 	hardware_request model = hardware_request::automatic;
 	compatibility_request compatibility = compatibility_request::automatic;
 };

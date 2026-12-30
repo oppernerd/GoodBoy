@@ -1672,7 +1672,8 @@ still need physical-cartridge validation.
 ### MBC6 flash cartridges
 
 [`mbc6.cpp`](src/mbc6.cpp) owns the two upper 8 KiB bank selectors,
-the two 4 KiB SRAM selectors and the Macronix flash command device.
+and the two 4 KiB SRAM selectors. The Macronix flash device lives in
+[`macronix_flash.cpp`](src/macronix_flash.cpp), shared with G-MMC1.
 A mapped ROM window uses the normal cached pointer; only a mapped
 flash window calls the flash device. The ordinary 16 KiB ROM and 8 KiB
 RAM mapping is unchanged for other cartridge types. The memory
@@ -1702,8 +1703,72 @@ mappings and absolute host/guest clock anchors are rebuilt on load.
 Snapshots continue to be captured only at frame boundaries. The
 per-slot payload limit is 2 MiB to accommodate the flash; existing
 mapper schemas and the archive layout are unchanged. Rewind retains
-the existing 128 MiB allocation cap, limiting MBC6 history to fewer
+the existing 128 MiB allocation cap, limiting flash-cartridge history to fewer
 frames than ordinary cartridges.
+
+### Nintendo Power GB Memory (G-MMC1)
+
+[`gb_memory.cpp`](src/gb_memory.cpp) implements the MMC independently
+of the flash device. The cartridge loader prefers a complete 1 MiB
+flash dump accompanied by a 128- or 256-byte `.map` sidecar. The short
+map is padded with erased bytes; an invalid sidecar cannot fall through
+to inference. Without a sidecar, `cart_prepare` recognizes explicit
+Nintendo Power filename tags for single games or official menu titles
+for full multicart dumps. Standalone inference derives the mapping from
+the validated cartridge header and pads shorter complete ROMs with
+`0xFF`. Multicart inference reads the eight little-endian records
+beginning at physical offset `0x1C000`, using the final/prototype menu
+record strides of `0x200`/`0x800`. It validates each slot, embedded
+header, flash extent and backup allocation, and encodes the physical
+offsets directly. It refuses incompatible mappers and overlapping or
+inconsistent allocations. The menu gets a 128 KiB MBC5 mapping with no
+SRAM. Unused entries and unknown metadata remain erased; the marker
+at `0x7F` is zero. No map file is synthesized on disk. Untagged ordinary
+games continue through the usual mapper selection.
+
+The normalized input ROM and map form the save-state identity; a battery
+flash image is mutable and does not change that identity. Entry zero seeds
+the initial mapping, including when a persisted flash image contains an
+updated map. The inferred-map session uses a separate `.flash.inferred`
+sidecar; genuine maps and MBC6 retain `.flash` and the existing file
+format. Consequently a newly supplied map is not masked by previous
+inferred flash contents. SRAM remains shared. Map provenance only
+selects a host persistence path and is not guest hardware state.
+Map fields follow [hardware documentation](https://iceboy.a-singer.de/doc/np_gb_memory.html);
+the menu table layout is documented by [FlashGBX](https://github.com/Lesserkuma/FlashGBX/blob/master/FlashGBX/GBMemory.py).
+
+G-MMC1 implements the six mapping types, per-game ROM and SRAM
+offsets/sizes and physical address wrapping. MBC2 drives the full SRAM
+byte, MBC1 retains a fixed lower ROM window and the MBC3 mapping has
+no clock. MMC register access, protection unlocking, backup/restore
+of MBC latches and flash bypass are modeled. Flash command decoding,
+device timing, persistence and state fields are shared with MBC6; the
+device ID and initial flash contents differ. Existing MBC6 archive
+field order is retained. Physical debugger ROM banks represent the
+64 writable 16 KiB flash banks; SRAM exposes 16 physical 8 KiB banks.
+The CPU/DMA and mapped debugger access the same selected mapping;
+debugger reads are non-mutating.
+
+A reset-select requests a guest reboot at the next CPU dispatch boundary.
+The selected physical header supplies the normal post-boot register and
+palette initialization, including CGB compatibility mode; the original
+ROM identity and physical model are retained. The host frame phase,
+pacing settings, paused/fast-forward policy and cartridge contents are
+not restarted. Ongoing flash work is settled and reanchored around the
+guest clock reset. Network transport closes on this explicit guest
+reset rather than carrying stale serial/IR timing across it. Ordinary
+mapping commands do not change the link. The existing guest serial
+reset is separated from host endpoint initialization so a locally
+attached printer's callbacks remain registered. The MMC reset pulse
+and short mapping/flash-bypass bus-contention intervals are functional
+approximations rather than cycle-exact electrical simulation.
+
+The MMC latches (including backed-up registers and partial commands),
+shared flash hardware payload and full SRAM are stored in the same
+state/rewind machinery as other cartridges. No RTC registers are
+exposed and no separate host timer is used. Neither shared RTC
+coordination nor CPU/PPU/APU quiet scheduling is modified. See the
+[measured G-MMC1 and Macronix behavior](https://iceboy.a-singer.de/doc/np_gb_memory.html).
 
 ### TAMA5 mailbox and calendar
 

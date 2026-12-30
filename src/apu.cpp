@@ -1634,7 +1634,7 @@ void apu_on_frame_end()
 		else
 		{
 			const float* host_pcm = apu_out_samples;
-			if (cartridge_loaded && cartridge_header->cartridge_type == 0xFE)
+			if (cartridge_loaded && !cartridge_gb_memory && cartridge_header->cartridge_type == 0xFE)
 			{
 				static float cartridge_pcm[APU_OUT_SAMPLES_PER_FRAME * 2];
 				if (huc3_mix_audio(apu_out_samples, cartridge_pcm, frames, APU_SAMPLE_RATE))

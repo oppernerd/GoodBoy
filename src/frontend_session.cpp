@@ -398,7 +398,10 @@ void frontend_session::stop()
 void frontend_session::publish(bool instruction_boundary)
 {
 	if (guest_.loaded)
+	{
 		guest_.double_speed = cgb_clock.native_mode && cgb_clock.double_speed;
+		guest_.native_cgb = cgb_clock.native_mode;
+	}
 	guest_.link = link_bgb_get_info();
 	guest_.ir = link_ir_get_info();
 	guest_.ir_supported = guest_.loaded && link_ir_supported();
@@ -537,9 +540,9 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line)
 	guest_.path = std::move(path);
 	if (guest_.printer_connected) attach_printer(); // serial_init has completed
 	guest_.model = current_hardware_model;
-	guest_.native_cgb = hardware_native_cgb(cartridge_header->cgb_flag);
-	guest_.mbc7 = cartridge_header->cartridge_type == 0x22;
-	guest_.camera = cartridge_header->cartridge_type == 0xFC;
+	guest_.native_cgb = cgb_clock.native_mode;
+	guest_.mbc7 = !cartridge_gb_memory && cartridge_header->cartridge_type == 0x22;
+	guest_.camera = !cartridge_gb_memory && cartridge_header->cartridge_type == 0xFC;
 	++guest_.generation;
 #ifdef DEBUG
 	const bool report_hardware = true;

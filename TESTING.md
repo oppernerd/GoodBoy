@@ -2308,6 +2308,53 @@ passed. These tests are not physical-cartridge measurements; the
 full 28,009-case release audit and native Windows/commercial TAMA5
 verification remain separate checks.
 
+### Nintendo Power GB Memory (development)
+
+The optional local GB Memory audit (`--gb-memory`) uses original
+synthetic ROM and map images. It covers eight scenario groups:
+
+- All six mapper configurations, invalid-entry fallback, MMC unlock
+  and register reads, mapping disable/restore, physical ROM/SRAM
+  wrapping, full-byte MBC2 RAM, DMA and debugger reads/writes.
+- Macronix ID, hidden map reads/programming, gated and bypass writes,
+  sector-zero protection, buffered programming, busy time, persistent
+  flash and SRAM; original ROM/map files remain untouched.
+- Save states and rewind on DMG-B and CGB-C at normal and double
+  CPU speed, including in-progress flash programming.
+- Guest-executed CGB menu reset-select into a DMG-compatible game,
+  and state-load restoration of the selected mapping and CGB mode.
+- Short map loading, normal ROM detection without a map, malformed
+  map rejection and preservation of malformed persistent flash.
+- Inferred single-game and menu-table mappings, mapper/header validation,
+  padded flash, explicit ROM/SRAM offsets and isolated save partitions,
+  overlap rejection, normal mapper selection for unmarked images, and
+  genuine sidecar precedence even after inferred flash has been saved.
+
+Two additional real-pacing loopback groups compare complete guest
+hardware state (including programmed flash) after the same frame
+count offline and with BGB and IR peers, including peer delays,
+pause, and exclusion of fast-forward and save states while linked.
+
+Development Linux headless results: all seven direct scenarios and
+both link groups passed. All 1,992 pinned ROM/model results are
+identical to the TAMA5 baseline (1,988 passes, four known failures),
+and all 18 instrumented quiet-path comparisons are exact. The previous
+MBC6 audit passed; its three saved-state archives are byte-identical
+to the pre-refactor archives. The MMM01, TAMA5 (including its two RTC
+link comparisons), SGB, extended SGB input, camera, printer and
+infrared audits passed. The full 28,009-case release audit, native
+Windows/Linux builds and physical/commercial G-MMC1 validation remain
+separate checks. The precise MMC reset pulse and bus-contention timing
+are not verified or simulated cycle-for-cycle.
+
+Automatic-map follow-up: all eight scenario groups and both BGB/IR
+loopback groups passed on Linux headless. The 1,992 pinned ROM/model
+results were byte-identical to the preceding G-MMC1 snapshot (zero
+unexpected results), as were all 18 instrumented quiet-path comparisons.
+All six MBC6 scenarios passed and the three MBC6 state files were
+byte-identical to the preceding snapshot. The full 28,009-case release
+audit and native/commercial tests have not been repeated for this change.
+
 ### MBC30 cartridge banking
 
 MBC30 uses the MBC3 cartridge type codes; it is inferred when an

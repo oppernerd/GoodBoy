@@ -11,6 +11,8 @@
 #include "mbc3.h"
 #include "mbc7.h"
 #include "mbc6.h"
+#include "macronix_flash.h"
+#include "gb_memory.h"
 #include "tama5.h"
 #include "mmm01.h"
 #include "gb_camera.h"
@@ -31,6 +33,7 @@ uint8_t cartridge_data[MAX_CART_SIZE] = {};
 bool cartridge_loaded = false;
 bool cartridge_mbc1_multicart = false;
 bool cartridge_mbc30 = false;
+bool cartridge_gb_memory = false;
 
 size_t cartridge_rom_size = 0;
 uint16_t cartridge_rom_bank_count = 0;
@@ -76,6 +79,7 @@ uint16_t cart_get_rom_bank_count()
 
 uint16_t cart_get_ram_bank_count()
 {
+	if (cartridge_loaded && cartridge_gb_memory) return 16;
 	if (!cartridge_loaded || cartridge_header->cartridge_type == 0x22 || cartridge_header->cartridge_type == 0xFD)
 		return 0; // MBC7 EEPROM and TAMA5 mailbox RAM are not banked SRAM.
 
@@ -98,6 +102,7 @@ uint16_t cart_get_ram_bank_count()
 bool cart_has_battery()
 {
 	if (!cartridge_loaded) return false;
+	if (cartridge_gb_memory) return true;
 	uint8_t t = cartridge_header->cartridge_type;
 	return t == 0x03 || t == 0x06 || t == 0x09 || t == 0x0D ||
 		t == 0x0F || t == 0x10 || t == 0x13 || t == 0x1B ||
@@ -107,10 +112,11 @@ bool cart_has_battery()
 
 void cart_load_sram(std::string* errors)
 {
-	if (cartridge_header->cartridge_type == 0x20 && !current_rom.empty())
+	if ((cartridge_gb_memory || cartridge_header->cartridge_type == 0x20) && !current_rom.empty())
 	{
-		mbc6_load_flash(current_rom, errors);
-		if (mbc6_flash_alias(current_rom)) return;
+		macronix_load_flash(current_rom, errors);
+		if (cartridge_gb_memory) gb_memory_power_mapping();
+		if (macronix_flash_alias(current_rom)) return;
 	}
 	if (cartridge_ram_size == 0 ||
 		cartridge_ram_size > ERAM_SIZE  ||
@@ -121,9 +127,11 @@ void cart_load_sram(std::string* errors)
 
 	auto sav_path = current_rom;
 	sav_path.replace_extension(".sav");
-	if (host_paths_alias(current_rom, sav_path))
+	auto map = current_rom; map.replace_extension(".map");
+	if (host_paths_alias(current_rom, sav_path) || (cartridge_gb_memory && host_paths_alias(map, sav_path)))
 	{
-		report_file_error(errors, "SRAM path points to the ROM file: " + host_path_to_utf8(sav_path));
+		report_file_error(errors, std::string(cartridge_gb_memory ? "SRAM path points to the ROM or GB Memory map file: " :
+			"SRAM path points to the ROM file: ") + host_path_to_utf8(sav_path));
 		return;
 	}
 
@@ -174,13 +182,13 @@ void cart_load_sram(std::string* errors)
 void cart_save_sram(std::string* errors)
 {
 	// Settle elapsed cartridge work before saving battery-backed storage.
-	if (cartridge_header->cartridge_type == 0x22) mbc7_synchronize();
-	if (cartridge_header->cartridge_type == 0x20 && !current_rom.empty())
+	if (!cartridge_gb_memory && cartridge_header->cartridge_type == 0x22) mbc7_synchronize();
+	if ((cartridge_gb_memory || cartridge_header->cartridge_type == 0x20) && !current_rom.empty())
 	{
-		mbc6_save_flash(current_rom, errors);
-		if (mbc6_flash_alias(current_rom)) return;
+		macronix_save_flash(current_rom, errors);
+		if (macronix_flash_alias(current_rom)) return;
 	}
-	if (cartridge_header->cartridge_type == 0xFC) gb_camera_synchronize();
+	if (!cartridge_gb_memory && cartridge_header->cartridge_type == 0xFC) gb_camera_synchronize();
 
 	if (cartridge_ram_size == 0 ||
 		cartridge_ram_size > ERAM_SIZE ||
@@ -189,9 +197,11 @@ void cart_save_sram(std::string* errors)
 
 	auto sav_path = current_rom;
 	sav_path.replace_extension(".sav");
-	if (host_paths_alias(current_rom, sav_path))
+	auto map = current_rom; map.replace_extension(".map");
+	if (host_paths_alias(current_rom, sav_path) || (cartridge_gb_memory && host_paths_alias(map, sav_path)))
 	{
-		report_file_error(errors, "SRAM path points to the ROM file: " + host_path_to_utf8(sav_path));
+		report_file_error(errors, std::string(cartridge_gb_memory ? "SRAM path points to the ROM or GB Memory map file: " :
+			"SRAM path points to the ROM file: ") + host_path_to_utf8(sav_path));
 		return;
 	}
 	dbgprintf("Saving persistent SRAM: %s.\n", host_path_to_utf8(sav_path).c_str());
@@ -225,7 +235,7 @@ void cart_save_sram(std::string* errors)
 
 bool cart_has_rtc()
 {
-	if (!cartridge_loaded)
+	if (!cartridge_loaded || cartridge_gb_memory)
 		return false;
 
 	const uint8_t type = cartridge_header->cartridge_type;
@@ -267,7 +277,7 @@ void cart_print_info()
 		cartridge_header->cartridge_type,
 		cart_type_data[
 			cartridge_header->cartridge_type
-		].readable_name, cartridge_mbc30 ? "; MBC30" : "");
+		].readable_name, cartridge_gb_memory ? "; Nintendo Power GB Memory" : cartridge_mbc30 ? "; MBC30" : "");
 
 	dbgprintf("ROM Size: %.2X\n",
 		cartridge_header->rom_size);
@@ -316,7 +326,7 @@ static bool cartridge_save_filename(const std::filesystem::path& path)
 		if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
 	while (!name.empty() && (name.back() == '.' || name.back() == ' '))
 		name.pop_back();
-	for (const char* suffix : {".sav", ".srm", ".sram", ".eep", ".eeprom", ".rtc", ".state", ".gbst", ".flash"})
+	for (const char* suffix : {".sav", ".srm", ".sram", ".eep", ".eeprom", ".rtc", ".state", ".gbst", ".flash", ".flash.inferred", ".map"})
 		if (name.ends_with(suffix)) return true;
 	// Older numbered save-state files are not cartridges either.
 	const auto state = name.rfind(".state");
@@ -338,7 +348,10 @@ static bool cartridge_sidecar_alias(const std::filesystem::path& candidate,
 	auto rtc = rom;
 	rtc += ".rtc";
 	auto flash = rom; flash += ".flash";
-	return host_paths_alias(candidate, save) || host_paths_alias(candidate, rtc) || host_paths_alias(candidate, flash);
+	auto inferred = rom; inferred += ".flash.inferred";
+	auto map = rom; map.replace_extension(".map");
+	return host_paths_alias(candidate, save) || host_paths_alias(candidate, rtc) || host_paths_alias(candidate, flash) ||
+		host_paths_alias(candidate, map) || host_paths_alias(candidate, inferred);
 }
 
 static bool cartridge_header_fields_valid(const uint8_t* bytes)
@@ -365,6 +378,152 @@ static bool cartridge_header_plausible(const uint8_t* bytes)
 	// Homebrew may use a custom logo. Its header must otherwise look like
 	// a cartridge. Never require the declared ROM size to match the file.
 	return cartridge_header_fields_valid(bytes);
+}
+
+// A standalone NP release has an ordinary Game Boy header, so its name
+// must explicitly identify it as Nintendo Power. A known menu title is
+// independent evidence and also works for renamed physical dumps.
+static bool gb_memory_filename_hint(const std::filesystem::path& path)
+{
+	auto name = host_path_to_utf8(path.stem());
+	for (char& c : name)
+		if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+	return name.find("(np)") != std::string::npos ||
+		name.find("(nintendo power)") != std::string::npos ||
+		name.find("(gb memory)") != std::string::npos;
+}
+
+static size_t gb_memory_menu_stride(const uint8_t* rom)
+{
+	// Official final and prototype menu headers; table starts in bank 7.
+	if (std::memcmp(rom + 0x134, "NP M-MENU MENU", 14) == 0) return 0x200;
+	if (std::memcmp(rom + 0x134, "DMG MULTI MENU ", 15) == 0) return 0x800;
+	return 0;
+}
+
+// Derive the three hardware fields from a checked game header. Clock,
+// motion, camera and other special devices cannot be inferred as G-MMC1.
+static bool gb_memory_game_fields(const uint8_t* rom, unsigned& mbc,
+	unsigned& rom_code, unsigned& ram_code)
+{
+	if (!cartridge_header_fields_valid(rom) || rom[0x148] > 5) return false;
+	rom_code = rom[0x148];
+	constexpr unsigned ram_codes[] = {0, 1, 2, 3, 5, 4};
+	ram_code = ram_codes[rom[0x149]];
+	const auto type = rom[0x147];
+	switch (type)
+	{
+	case 0x00: case 0x08: case 0x09: mbc = 0; break;
+	case 0x01: case 0x02: case 0x03: mbc = 1; break;
+	case 0x05: case 0x06:
+		mbc = 2;
+		if (ram_code || rom_code > 3) return false;
+		ram_code = 1;
+		return true;
+	case 0x11: case 0x12: case 0x13: mbc = 3; break;
+	case 0x19: case 0x1A: case 0x1B:
+	case 0x1C: case 0x1D: case 0x1E: mbc = 5; break;
+	default: return false;
+	}
+	const bool has_ram = type != 0x00 && type != 0x01 && type != 0x11 &&
+		type != 0x19 && type != 0x1C;
+	if (has_ram != (ram_code != 0)) return false;
+	if (mbc == 0 && (rom_code || ram_code > 2)) return false;
+	if ((mbc == 1 || mbc == 3) && ram_code > 3) return false;
+	if (type >= 0x1C && type <= 0x1E && ram_code > 4) return false;
+	return true;
+}
+
+static void gb_memory_encode_entry(uint8_t* entry, unsigned mbc,
+	unsigned rom_code, unsigned ram_code, size_t rom_offset, size_t ram_offset)
+{
+	entry[0] = uint8_t((mbc << 5) | (rom_code << 2) | (ram_code >> 1));
+	entry[1] = uint8_t((rom_offset / 0x8000) | ((ram_code & 1) << 7));
+	entry[2] = uint8_t(ram_offset / 0x800);
+}
+
+static bool gb_memory_generate_map(prepared_cartridge& next, size_t stride)
+{
+	const auto& rom = next.bytes;
+	std::vector<uint8_t> map(macronix_hidden_size, 0xFF);
+	map[0x7F] = 0;
+	if (!stride)
+	{
+		unsigned mbc, rom_code, ram_code;
+		if (!gb_memory_game_fields(rom.data(), mbc, rom_code, ram_code)) return false;
+		const size_t declared = size_t(0x8000) << rom_code;
+		// Accept a complete game image or its erased, full-chip padding.
+		// Never silently reinterpret additional game data as padding.
+		if (rom.size() < declared || (rom.size() != declared && rom.size() != macronix_flash_size))
+			return false;
+		for (size_t i = declared; i < rom.size(); ++i)
+			if (rom[i] != 0xFF) return false;
+		gb_memory_encode_entry(map.data(), mbc, rom_code, ram_code, 0, 0);
+	}
+	else
+	{
+		// Menu record layout: slot, flash offset (128 KiB blocks), backup
+		// offset (8 KiB blocks), flash blocks LE16, backup capacity LE16
+		// (kilobits). Use the actual offsets, not a sequential packing guess.
+		// See FlashGBX GBMemory.py and iceboy's NP cartridge documentation.
+		constexpr size_t block = 0x20000, backup_block = 0x2000;
+		constexpr unsigned ram_bytes[] = {0, 0x800, 0x2000, 0x8000, 0x10000, 0x20000};
+		if (rom.size() != macronix_flash_size || !cartridge_header_fields_valid(rom.data()))
+			return false;
+		unsigned used_flash = 1, used_backup = 0;
+		gb_memory_encode_entry(map.data(), 5, 2, 0, 0, 0);
+		for (unsigned slot = 0; slot < 8; ++slot)
+		{
+			const auto* record = rom.data() + 0x1C000 + slot * stride;
+			if (record[0] == 0xFF)
+			{
+				if (!slot) return false;
+				continue;
+			}
+			const unsigned offset = record[1], backup = record[2];
+			const unsigned blocks = unsigned(record[3]) | (unsigned(record[4]) << 8);
+			const unsigned capacity = unsigned(record[5]) | (unsigned(record[6]) << 8);
+			if (record[0] != slot) return false;
+			if (!slot)
+			{
+				if (offset || blocks != 1 || capacity) return false;
+				continue;
+			}
+			if (!offset || offset >= 8 || (blocks != 1 && blocks != 2 && blocks != 4) ||
+				blocks > 8 - offset) return false;
+			const unsigned flash_mask = ((1u << blocks) - 1) << offset;
+			if (used_flash & flash_mask) return false;
+			used_flash |= flash_mask;
+			unsigned mbc, rom_code, ram_code;
+			if (!gb_memory_game_fields(rom.data() + offset * block, mbc, rom_code, ram_code) ||
+				(size_t(0x8000) << rom_code) > blocks * block) return false;
+			unsigned backup_blocks;
+			switch (capacity)
+			{
+			case 0: backup_blocks = 0; break;
+			case 1: case 64: backup_blocks = 1; break;
+			case 256: backup_blocks = 4; break;
+			case 512: backup_blocks = 8; break;
+			case 1024: backup_blocks = 16; break;
+			default: return false;
+			}
+			const unsigned required = (ram_bytes[ram_code] + backup_block - 1) / backup_block;
+			if (required > backup_blocks || (backup_blocks && (backup >= 16 || backup_blocks > 16 - backup)))
+				return false;
+			if (backup_blocks)
+			{
+				const unsigned mask = ((1u << backup_blocks) - 1) << backup;
+				if (used_backup & mask) return false;
+				used_backup |= mask;
+			}
+			gb_memory_encode_entry(map.data() + 3 * slot, mbc, blocks == 1 ? 2 : blocks == 2 ? 3 : 4,
+				ram_code, offset * block, ram_code ? backup * backup_block : 0);
+		}
+	}
+	next.gb_memory_map = std::move(map);
+	next.gb_memory_map_inferred = true;
+	next.bytes.resize(macronix_flash_size, 0xFF);
+	return true;
 }
 
 static bool mmm01_type(uint8_t type)
@@ -486,8 +645,62 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 		report_file_error(errors, std::string("This is a GoodBoy save state, not a Game Boy ROM: ") + filename);
 		return false;
 	}
-	const size_t menu_base = mmm01_menu_base(next.bytes);
-	if (mmm01_type(next.bytes[menu_base + 0x147]) && !mmm01_rom_size_valid(size))
+	// Real hidden-sector dumps always take precedence over inference.
+	const auto stride = gb_memory_menu_stride(next.bytes.data());
+	const bool np_hint = gb_memory_filename_hint(rom_path) || stride != 0;
+	if (size == macronix_flash_size || np_hint)
+	{
+		auto map_path = rom_path;
+		map_path.replace_extension(".map");
+		std::error_code map_error;
+		const auto status = std::filesystem::symlink_status(map_path, map_error);
+		if (status.type() != std::filesystem::file_type::not_found ||
+			(map_error && map_error != std::errc::no_such_file_or_directory))
+		{
+			if (size != macronix_flash_size)
+			{
+				report_file_error(errors, "A genuine GB Memory map requires a complete 1 MiB flash dump.");
+				return false;
+			}
+			auto save = rom_path; save.replace_extension(".sav");
+			auto flash = rom_path; flash += ".flash";
+			auto inferred = rom_path; inferred += ".flash.inferred";
+			auto rtc = rom_path; rtc += ".rtc";
+			auto states = rom_path; states += ".state";
+			if (host_paths_alias(map_path, rom_path) || host_paths_alias(map_path, save) ||
+				host_paths_alias(map_path, flash) || host_paths_alias(map_path, inferred) || host_paths_alias(map_path, rtc) || host_paths_alias(map_path, states))
+			{
+				report_file_error(errors, "GB Memory map aliases another cartridge file.");
+				return false;
+			}
+			std::ifstream map(map_path, std::ios::binary | std::ios::ate);
+			const auto length = map ? map.tellg() : std::streampos(-1);
+			if (length != 128 && length != macronix_hidden_size)
+			{
+				report_file_error(errors, "GB Memory map must contain 128 or 256 bytes: " + host_path_to_utf8(map_path));
+				return false;
+			}
+			next.gb_memory_map.assign(macronix_hidden_size, 0xFF);
+			map.seekg(0);
+			if (!map.read(reinterpret_cast<char*>(next.gb_memory_map.data()), std::streamsize(length)))
+			{
+				report_file_error(errors, "Could not read GB Memory map: " + host_path_to_utf8(map_path));
+				return false;
+			}
+		}
+	}
+	if (next.gb_memory_map.empty() && np_hint)
+	{
+		if (!gb_memory_generate_map(next, stride))
+		{
+			report_file_error(errors, std::string("Cannot infer GB Memory mapping (unsupported header or inconsistent layout): ") +
+				filename + ". Supply a complete flash dump and its genuine .map file.");
+			return false;
+		}
+		dbgprintf("GB Memory mapping generated from %s.\n", stride ? "menu table" : "game header");
+	}
+	const size_t menu_base = next.gb_memory_map.empty() ? mmm01_menu_base(next.bytes) : gb_memory_boot_offset(next.gb_memory_map.data());
+	if (next.gb_memory_map.empty() && mmm01_type(next.bytes[menu_base + 0x147]) && !mmm01_rom_size_valid(size))
 	{
 		report_file_error(errors, std::string("Invalid MMM01 ROM size: ") + filename +
 			" (expected a power of two, at least 32 KiB).");
@@ -523,8 +736,14 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 		report_file_error(errors, "Invalid prepared ROM: " + next.filename);
 		return false;
 	}
-	const size_t menu_base = mmm01_menu_base(next.bytes);
-	const bool is_mmm01 = mmm01_type(next.bytes[menu_base + 0x147]);
+	const bool is_gb_memory = !next.gb_memory_map.empty();
+	if (is_gb_memory && (size != macronix_flash_size || next.gb_memory_map.size() != macronix_hidden_size))
+	{
+		report_file_error(errors, "Invalid prepared GB Memory cartridge.");
+		return false;
+	}
+	const size_t menu_base = is_gb_memory ? gb_memory_boot_offset(next.gb_memory_map.data()) : mmm01_menu_base(next.bytes);
+	const bool is_mmm01 = !is_gb_memory && mmm01_type(next.bytes[menu_base + 0x147]);
 	if (is_mmm01 && !mmm01_rom_size_valid(size))
 	{
 		report_file_error(errors, "Invalid MMM01 ROM size: " + next.filename);
@@ -538,6 +757,7 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	memory_bus_reset_rumble();
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
+	cartridge_gb_memory = is_gb_memory;
 	mbc7_detach();
 	mbc6_detach();
 	gb_camera_detach();
@@ -552,7 +772,9 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	else
 		memcpy(cartridge_data, next.bytes.data(), size);
 	cartridge_header = reinterpret_cast<cart_header_struct*>(
-		cartridge_data + (is_mmm01 ? size - 0x8000 : 0) + 0x100);
+		cartridge_data + (is_mmm01 ? size - 0x8000 : is_gb_memory ? menu_base : 0) + 0x100);
+	if (is_gb_memory)
+		memcpy(cartridge_data + size, next.gb_memory_map.data(), macronix_hidden_size);
 	mmm01 = {};
 	memset(eram, 0, ERAM_SIZE);
 	rom_bank_number = 1;
@@ -572,7 +794,7 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	const uint16_t declared_banks = rom_banks_from_size_code(cartridge_header->rom_size);
 	const size_t declared_size = static_cast<size_t>(declared_banks) * 0x4000;
 
-	if (declared_size != cartridge_rom_size)
+	if (!is_gb_memory && declared_size != cartridge_rom_size)
 	{
 		if (declared_banks == 0)
 			dbgprintf("Warning: unknown ROM size header %.2X; file has %zu bytes. Using %u banks.\n",
@@ -600,7 +822,8 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	const cart_type_info& cart_info =
 		cart_type_data[cartridge_header->cartridge_type];
 
-	if (cart_info.type == CART_TYPE::MBC2)
+	if (is_gb_memory) cartridge_ram_size = gb_memory_sram_size;
+	else if (cart_info.type == CART_TYPE::MBC2)
 	{
 		// 512 individually addressable 4-bit RAM cells.
 		cartridge_ram_size = mbc2_ram_size;
@@ -652,26 +875,33 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 
 	// MBC30 shares MBC3 header types but exposes an eighth ROM-bank bit
 	// and a third RAM-bank bit. Infer its wiring once from the capacity.
-	cartridge_mbc30 = cart_info.type == CART_TYPE::MBC3 &&
+	cartridge_mbc30 = !is_gb_memory && cart_info.type == CART_TYPE::MBC3 &&
 		(cartridge_rom_bank_count > 128 || cartridge_ram_bank_count > 4);
 
-	if (cart_info.type == CART_TYPE::MBC7) mbc7_reset(eram);
-	if (cart_info.type == CART_TYPE::MBC6) mbc6_reset();
-	if (cart_info.type == CART_TYPE::BANDAI_TAMA5) tama5_reset();
-	if (cart_info.type == CART_TYPE::POCKET_CAMERA) gb_camera_reset(eram);
-	if (cart_info.type == CART_TYPE::HUC1 || cart_info.type == CART_TYPE::HUC3) cartridge_ir_attach();
-	if (cart_info.type == CART_TYPE::HUC3) huc3_reset();
-
-	// Detect MBC1M multicart ROM layout.
-	if (cart_info.type == CART_TYPE::MBC1 &&
-		cartridge_rom_size >= 0x44000)
+	if (is_gb_memory)
 	{
-		cartridge_mbc1_multicart =
-			memcmp(cartridge_data + 0x0104,
-				cartridge_data + 0x40104,
-				0x30) == 0;
+		gb_memory_reset(cartridge_data, next.gb_memory_map.data());
+		macronix_set_inferred_map(next.gb_memory_map_inferred);
 	}
+	else
+	{
+		if (cart_info.type == CART_TYPE::MBC7) mbc7_reset(eram);
+		if (cart_info.type == CART_TYPE::MBC6) mbc6_reset();
+		if (cart_info.type == CART_TYPE::BANDAI_TAMA5) tama5_reset();
+		if (cart_info.type == CART_TYPE::POCKET_CAMERA) gb_camera_reset(eram);
+		if (cart_info.type == CART_TYPE::HUC1 || cart_info.type == CART_TYPE::HUC3) cartridge_ir_attach();
+		if (cart_info.type == CART_TYPE::HUC3) huc3_reset();
 
+		// Detect MBC1M multicart ROM layout.
+		if (cart_info.type == CART_TYPE::MBC1 &&
+			cartridge_rom_size >= 0x44000)
+		{
+			cartridge_mbc1_multicart =
+				memcmp(cartridge_data + 0x0104,
+					cartridge_data + 0x40104,
+					0x30) == 0;
+		}
+	}
 	memory_bus_refresh_cartridge_mapping();
 
 	dbgprintf(
@@ -689,6 +919,7 @@ void cart_close()
 	memory_bus_reset_rumble();
 	current_rom.clear();
 	cartridge_loaded = false;
+	cartridge_gb_memory = false;
 	cartridge_header = reinterpret_cast<cart_header_struct*>(cartridge_data + 0x100);
 	mmm01 = {};
 	cartridge_rom_size = cartridge_ram_size = 0;

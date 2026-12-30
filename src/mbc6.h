@@ -2,9 +2,10 @@
 #include <stdint.h>
 #include <filesystem>
 #include <string>
+#include "macronix_flash.h"
 
-constexpr unsigned mbc6_flash_size = 1024 * 1024;
-constexpr unsigned mbc6_hidden_size = 256;
+constexpr unsigned mbc6_flash_size = macronix_flash_size;
+constexpr unsigned mbc6_hidden_size = macronix_hidden_size;
 constexpr unsigned mbc6_sram_size = 32 * 1024;
 
 void mbc6_reset();

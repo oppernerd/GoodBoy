@@ -13,6 +13,8 @@
 #include "rtc.h"
 #include "mbc7.h"
 #include "mbc6.h"
+#include "gb_memory.h"
+#include "macronix_flash.h"
 #include "gb_camera.h"
 #include "cartridge_infrared.h"
 #include "host_motion.h"
@@ -710,6 +712,7 @@ static bool core_previous_linked = false;
 static bool core_cartridge_has_rtc = false;
 static bool core_cartridge_has_mbc7 = false;
 static bool core_cartridge_has_mbc6 = false;
+static bool core_cartridge_has_flash = false;
 static bool core_cartridge_has_camera = false;
 static bool core_cartridge_has_ir = false;
 static bool core_cartridge_has_rumble = false;
@@ -849,7 +852,7 @@ void core_prepare_cartridge_input(bool mbc7)
 
 void core_prepare_cartridge_input()
 {
-	core_prepare_cartridge_input(cartridge_header->cartridge_type == 0x22);
+	core_prepare_cartridge_input(!cartridge_gb_memory && cartridge_header->cartridge_type == 0x22);
 }
 
 void core_frontend_input_release()
@@ -1157,6 +1160,25 @@ void core_prepare_new_session()
 	lcd.publish();
 }
 
+// Boot from the selected game's physical header without changing the
+// immutable cartridge identity. Restore the original pointer on unwind.
+class core_gb_memory_boot_scope
+{
+	cart_header_struct* original = cartridge_header;
+	cart_header_struct header{};
+public:
+	core_gb_memory_boot_scope()
+	{
+		if (!cartridge_gb_memory) return;
+		auto* bytes = reinterpret_cast<uint8_t*>(&header);
+		for (unsigned i = 0; i < sizeof(header); ++i)
+			bytes[i] = macronix_physical(gb_memory_rom_address(uint16_t(0x100 + i)));
+		cartridge_header = &header;
+	}
+	~core_gb_memory_boot_scope() { restore(); }
+	void restore() { if (original) { cartridge_header = original; original = nullptr; } }
+};
+
 void core_start(bool startup_link, std::string* errors)
 {
 	frame_clock_counter = 0;
@@ -1178,6 +1200,7 @@ void core_start(bool startup_link, std::string* errors)
 			static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
 	if (cart_has_battery()) cart_load_sram(errors);
 	cart_print_info();
+	core_gb_memory_boot_scope boot;
 	memset(memory, 0, MEMORY_SIZE);
 	memory_bus_init_wram();
 	// Track host motor duty even at 0% so enabling rumble later does
@@ -1197,6 +1220,7 @@ void core_start(bool startup_link, std::string* errors)
 	ppu_debug_session_started();
 	apu_reset();
 	apu_debug_session_started();
+	boot.restore();
 	link_bgb_set_host_frame_pacing(true);
 	link_bgb_set_local_running(true);
 	if (startup_link) link_bgb_open_from_options();
@@ -1206,11 +1230,12 @@ void core_start(bool startup_link, std::string* errors)
 	link_ir_take_host_wait();
 	// Load the RTC at the emulation boundary, after host initialization.
 	core_cartridge_has_rtc = cart_has_rtc();
-	core_cartridge_has_mbc7 = cartridge_header->cartridge_type == 0x22;
+	core_cartridge_has_mbc7 = !cartridge_gb_memory && cartridge_header->cartridge_type == 0x22;
 	if (core_cartridge_has_mbc7) mbc7_bind_frame_clock(frame_clock_counter);
-	core_cartridge_has_mbc6 = cartridge_header->cartridge_type == 0x20;
-	if (core_cartridge_has_mbc6) mbc6_bind_frame_clock(frame_clock_counter);
-	core_cartridge_has_camera = cartridge_header->cartridge_type == 0xFC;
+	core_cartridge_has_mbc6 = !cartridge_gb_memory && cartridge_header->cartridge_type == 0x20;
+	core_cartridge_has_flash = cartridge_gb_memory || core_cartridge_has_mbc6;
+	if (core_cartridge_has_flash) macronix_bind_frame_clock(frame_clock_counter);
+	core_cartridge_has_camera = !cartridge_gb_memory && cartridge_header->cartridge_type == 0xFC;
 	if (core_cartridge_has_camera) gb_camera_bind_frame_clock(frame_clock_counter);
 	core_cartridge_has_ir = cartridge_ir_attached();
 	if (core_cartridge_has_ir) cartridge_ir_bind_frame_clock(frame_clock_counter);
@@ -1306,6 +1331,35 @@ void core_set_paused(bool paused)
 	apu_host_set_paused(false);
 }
 
+// Only G-MMC1's reset-select command requests a guest reboot. Keep the
+// cartridge, flash work and host frame phase. Do not run a second clock
+// scheduler, re-open audio, or reload a battery file from inside a write.
+static void core_gb_memory_reset_if_requested()
+{
+	if (!cartridge_gb_memory || !gb_memory_take_reset()) return;
+	macronix_synchronize();
+	// A real reset interrupts serial/IR traffic. Close a live network
+	// epoch rather than retain stale protocol timestamps or partial bytes.
+	if (link_bgb_get_state() != link_bgb_state::disconnected) link_bgb_close();
+	if (link_ir_get_info().state != link_ir_state::disconnected) link_ir_close();
+	core_gb_memory_boot_scope boot;
+	memset(memory, 0, MEMORY_SIZE);
+	memory_bus_init_wram();
+	memory[ADDR_IO_IF] = 0x01;
+	cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
+	joypad_init();
+	serial_reset_guest();
+	dma_init();
+	ppu_init();
+	timer_init();
+	cpu_reset();
+	ppu_reset();
+	apu_reset();
+	boot.restore();
+	macronix_rebase_clock();
+	core_apply_input();
+}
+
 // One frame or one bounded serial-reply service slice. The worker is
 // independent of SDL's iteration cadence. Keep the existing precise
 // instruction boundary and mandatory BGB waits.
@@ -1352,6 +1406,7 @@ static bool core_iterate_impl(cpu_debug_breakpoints* debugger, memory_watchpoint
 		}
 		if constexpr (Watch) watches->dispatch_pc = cpu_registers.pc;
 		cpu_tick(uint32_t(host_frame_pacer::clocks_per_frame - frame_clock_counter));
+		core_gb_memory_reset_if_requested();
 		if constexpr (Watch)
 		{
 			// A watchpoint never interrupts a bus cycle or instruction.
@@ -1484,6 +1539,7 @@ bool core_cpu_debug_step(bool& retired)
 	// PPU/APU/timer quiet paths still use their ordinary clock scheduler.
 	cpu_tick(0);
 	retired = cpu_instruction_counter != before;
+	core_gb_memory_reset_if_requested();
 	core_finish_paused_step();
 	return !core_quitting();
 }
@@ -1555,7 +1611,7 @@ void core_shutdown(std::string* errors)
 	cart_close(); // zeroes current_rom
 	core_cartridge_has_rtc = false;
 	core_cartridge_has_mbc7 = false;
-	core_cartridge_has_mbc6 = false;
+	core_cartridge_has_mbc6 = core_cartridge_has_flash = false;
 	core_cartridge_has_camera = false;
 	core_cartridge_has_ir = false;
 	core_cartridge_has_rumble = false;
@@ -1683,7 +1739,7 @@ void core_on_frame()
 static GOODBOY_NOINLINE void core_account_frame_boundary()
 {
 	if (core_cartridge_has_mbc7) mbc7_frame_boundary(host_frame_pacer::clocks_per_frame);
-	if (core_cartridge_has_mbc6) mbc6_frame_boundary(host_frame_pacer::clocks_per_frame);
+	if (core_cartridge_has_flash) macronix_frame_boundary(host_frame_pacer::clocks_per_frame);
 	if (core_cartridge_has_camera) gb_camera_frame_boundary(host_frame_pacer::clocks_per_frame);
 	if (core_cartridge_has_ir) cartridge_ir_frame_boundary(host_frame_pacer::clocks_per_frame);
 	frame_clock_counter -= host_frame_pacer::clocks_per_frame;
@@ -1804,7 +1860,7 @@ static void core_state_fields(state_archive& ar, bool restore_rtc)
 	dma_state(ar);
 	if (core_cartridge_has_mbc7) mbc7_state_fields(ar);
 	if (core_cartridge_has_camera) gb_camera_state_fields(ar);
-	if (cartridge_header->cartridge_type == 0xFE) huc3_state_fields(ar);
+	if (!cartridge_gb_memory && cartridge_header->cartridge_type == 0xFE) huc3_state_fields(ar);
 	if (core_cartridge_has_ir) cartridge_ir_state(ar);
 	memory_bus_state(ar);
 	timer_state(ar);
@@ -1968,7 +2024,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 	try
 	{
 		const state_storage::rom_identity identity = {uint32_t(cartridge_rom_size),
-			state_storage::hash(cartridge_data, cartridge_rom_size)};
+			state_storage::hash(cartridge_data, cartridge_rom_size + (cartridge_gb_memory ? macronix_hidden_size : 0))};
 		state_storage::slot_record record;
 		if (!load)
 		{
@@ -1976,7 +2032,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 			record.schema_version = state_version;
 			record.model = uint8_t(current_hardware_model);
 			record.compatibility = uint8_t(current_compatibility_request);
-			record.payload.reserve(core_cartridge_has_mbc6 ? state_storage::max_payload_size : state_storage::legacy_max_payload_size);
+			record.payload.reserve(core_cartridge_has_flash ? state_storage::max_payload_size : state_storage::legacy_max_payload_size);
 			state_archive capture(state_archive::mode::write, record.payload);
 			core_state_fields(capture, false);
 			if (!capture.complete() || record.payload.size() > state_storage::max_payload_size)
