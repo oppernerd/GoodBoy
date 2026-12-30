@@ -124,16 +124,18 @@ diagnostic ROMs, the command-line option `-allow-invalid-header` bypasses
 this header check, but not the save-file protections.
 
 When applicable, GoodBoy stores battery-backed RAM or MBC7 EEPROM in a `.sav` file and
-MBC3/MBC30 or HuC3 clock state in a `.rtc` file alongside the ROM.
+MBC3/MBC30, HuC3 or TAMA5 clock state in a `.rtc` file alongside the ROM.
 The SRAM/EEPROM filename replaces the ROM extension (e.g. `game.sav`);
 RTC filenames retain the full ROM filename (e.g. `game.gb.rtc` or
 `game.gbc.rtc`).
 All RTCs read and write this filename exclusively and use the shared
-GBR v3 format. The original 31-byte clock record holds live/latched
-state and the original timestamp/fractional fields. HuC3 additionally
-stores its actual RTC alarm registers in the same record; no derived
-registers or transient MCU state are saved. The cartridge `.sav` file
-remains a raw SRAM or EEPROM dump, with no RTC data appended.
+GBR v3 format. The original 31-byte clock record holds mapper-specific
+clock registers and the original timestamp/fractional fields. HuC3 additionally
+stores its actual RTC alarm registers; TAMA5 stores the remaining TC8521
+register pages. No derived registers or transient MCU state are saved. The cartridge `.sav` file
+remains a raw SRAM or EEPROM dump, with no RTC data appended. MBC6 also
+stores its writable flash in a separate `.flash` sidecar (e.g.
+`game.gb.flash`).
 Use separate ROM directories for simultaneous emulator instances
 if cartridges save persistent data, to avoid competing writes.
 
@@ -704,8 +706,8 @@ requirements.
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export |
 | Hardware | SGB2 command-level mode; DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
-| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC7, MMM01, HuC1, HuC3 and Game Boy Camera (type 0xFC) |
-| Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30 and HuC3), ROM-specific nine-slot save-state archive with hardware-model validation |
+| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC6, MBC7, MMM01, HuC1, HuC3, TAMA5 and Game Boy Camera (type 0xFC) |
+| Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30, HuC3 and TAMA5), ROM-specific nine-slot save-state archive with hardware-model validation |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | PPU | 160 × 144 LCD, background/window/sprites, pixel FIFO, variable mode lengths, STAT/LY/LYC phases; CGB 15-bit RGB, 8 BG + 8 OBJ palettes, automatic boot-ROM compatibility colorization, tile attributes, priority, flips and VRAM banking |
 | APU | Two pulse channels, wave and noise, frame sequencer, sweep, envelopes, wave RAM, stereo mixing and filtering; CGB PCM12/PCM34, speed-domain timing and revision-dependent channel behavior |
@@ -738,8 +740,7 @@ requirements.
   Hudson optical behavior, HuC3 MCU service latency and buzzer output
   have not been comprehensively measured. Custom HuC3 tone playback
   and extended calendar alarms are not implemented.
-- Cartridge controllers beyond the supported list (including MBC6
-  and TAMA5) are not implemented. GBA hardware/timing is not a
+- Cartridge controllers beyond the supported list are not implemented. GBA hardware/timing is not a
   supported target. See [Super Game Boy](#super-game-boy) for SGB2
   support and limitations.
 
@@ -756,6 +757,33 @@ The mapper supports up to 8 MiB ROM and 128 KiB SRAM, including battery-backed
 SRAM where indicated by the menu header. Reset returns to the menu;
 save states and rewind retain the selected game and mapper registers.
 Unusual mapper configurations still need verification on physical hardware.
+
+MBC6 cartridges (type `0x20`) provide two independently banked 8 KiB
+ROM/flash windows and two 4 KiB SRAM windows. Load the ROM normally.
+The 32 KiB battery-backed SRAM is stored in the usual `.sav` file.
+The separate 1 MiB flash array starts erased on a new cartridge;
+its contents, 256-byte hidden area and persistent protection flag are
+stored in `<ROM filename>.flash` (1,048,833 bytes). Back up both files
+to keep the cartridge's persistent data. The original ROM is never
+rewritten. Save states and rewind include the writable flash and any
+in-progress flash command; the existing 128 MiB rewind limit means
+MBC6 retains a shorter history than smaller cartridges.
+The flash protocol and nominal operation timing are implemented from
+published hardware documentation; physical-cartridge timing and the
+commercial game have not yet been validated. Mobile adapter emulation
+is not included.
+
+TAMA5 cartridges (type `0xFD`), used by *Game de Hakken!! Tamagotchi —
+Osutchi to Mesutchi*, can be loaded normally. The 32-byte battery RAM
+is saved in the usual `.sav` file and the TC8521 clock registers in the
+52-byte GBR v3 `.rtc` sidecar. Back up both files. The initial calendar
+is deterministic (00:00:00 on 1 January, year 00); set the desired time
+in the game. The existing RTC pause, fast-forward, save-state, rewind
+and offline catch-up policies apply without a separate host clock.
+Calendar, hour mode, leap counter and alarm/auxiliary registers are
+supported. Command completion and readiness are immediate approximations;
+undocumented MCU commands, possible firmware caching and audible alarm
+output are not fully modeled. Physical-cartridge validation is pending.
 
 ## Building from source
 
@@ -1680,11 +1708,12 @@ be polled on every CPU clock, and double speed does not alter its timing.
 All cartridge controllers feed the same cached memory-bus mapping.
 Peripheral registers, including the RTC, EEPROM, tilt sensor and
 cartridge infrared, are accessed through the decoded cartridge
-window. MBC3/MBC30 and HuC3 reuse the original emulated-time RTC
+window. MBC3/MBC30, HuC3 and TAMA5 reuse the original emulated-time RTC
 divider and explicit emulated-clock advancement; only `rtc.cpp` owns the calendar,
 offline progression, wall timestamps and RTC file serialization.
-HuC3 consumes calendar outputs and submits timestamp writes without
-maintaining its own clock. See [ARCHITECTURE.md](ARCHITECTURE.md) and
+HuC3 consumes calendar outputs and submits timestamp writes; TAMA5
+translates its MCU mailbox commands to RTC register operations. Neither
+maintains its own clock. See [ARCHITECTURE.md](ARCHITECTURE.md) and
 [RTC validation](TESTING.md#shared-rtc-implementation-and-persistence).
 
 ### Host pacing and audio
@@ -2168,6 +2197,8 @@ do not merge the infrastructure branch into `master`. See its
 | [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h), [src/mmm01.h](src/mmm01.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
 | [src/sgb.cpp](src/sgb.cpp), [src/sgb.h](src/sgb.h) | SGB2 command receiver, palettes, attributes, border transfer/composition, masks and controller selection |
 | [src/gb_camera.cpp](src/gb_camera.cpp), [src/gb_camera.h](src/gb_camera.h), [src/frontend_camera_ui.h](src/frontend_camera_ui.h) | Camera cartridge timing, sensor approximation, photo tiles and host input |
+| [src/mbc6.cpp](src/mbc6.cpp), [src/mbc6.h](src/mbc6.h) | MBC6 banking, flash command device and persistence |
+| [src/tama5.cpp](src/tama5.cpp), [src/tama5.h](src/tama5.h) | TAMA5 banking, battery RAM mailbox and MCU command decoding |
 | [src/mbc7.cpp](src/mbc7.cpp), [src/mbc7.h](src/mbc7.h) | MBC7 serial EEPROM and accelerometer register device |
 | [src/huc1.h](src/huc1.h), [src/huc3.cpp](src/huc3.cpp), [src/huc3.h](src/huc3.h) | Hudson cartridge banking, SRAM/IR selection, HuC3 MCU and alarms |
 | [src/cartridge_infrared.cpp](src/cartridge_infrared.cpp), [src/cartridge_infrared.h](src/cartridge_infrared.h) | Shared cartridge optical endpoint, independent of CGB RP |

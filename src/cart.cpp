@@ -10,6 +10,8 @@
 #include "mbc2.h"
 #include "mbc3.h"
 #include "mbc7.h"
+#include "mbc6.h"
+#include "tama5.h"
 #include "mmm01.h"
 #include "gb_camera.h"
 #include "huc1.h"
@@ -74,10 +76,11 @@ uint16_t cart_get_rom_bank_count()
 
 uint16_t cart_get_ram_bank_count()
 {
-	if (!cartridge_loaded || cartridge_header->cartridge_type == 0x22)
-		return 0; // MBC7 has EEPROM, not banked SRAM.
+	if (!cartridge_loaded || cartridge_header->cartridge_type == 0x22 || cartridge_header->cartridge_type == 0xFD)
+		return 0; // MBC7 EEPROM and TAMA5 mailbox RAM are not banked SRAM.
 
 	if (cartridge_header->cartridge_type == 0xFC) return 16;
+	if (cartridge_header->cartridge_type == 0x20) return 4; // 32 KiB, decoded as eight 4 KiB banks
 	if (cartridge_header->cartridge_type == 0x0B) return 0;
 
 	switch (cartridge_header->ram_size)
@@ -98,12 +101,17 @@ bool cart_has_battery()
 	uint8_t t = cartridge_header->cartridge_type;
 	return t == 0x03 || t == 0x06 || t == 0x09 || t == 0x0D ||
 		t == 0x0F || t == 0x10 || t == 0x13 || t == 0x1B ||
-		t == 0x1E || t == 0x1C || t == 0x1D || t == 0x22 ||
-		t == 0xFC || t == 0xFE || t == 0xFF;
+		t == 0x1E || t == 0x1C || t == 0x1D || t == 0x22 || t == 0x20 ||
+		t == 0xFC || t == 0xFD || t == 0xFE || t == 0xFF;
 }
 
 void cart_load_sram(std::string* errors)
 {
+	if (cartridge_header->cartridge_type == 0x20 && !current_rom.empty())
+	{
+		mbc6_load_flash(current_rom, errors);
+		if (mbc6_flash_alias(current_rom)) return;
+	}
 	if (cartridge_ram_size == 0 ||
 		cartridge_ram_size > ERAM_SIZE  ||
 		current_rom.empty())
@@ -167,6 +175,11 @@ void cart_save_sram(std::string* errors)
 {
 	// Settle elapsed cartridge work before saving battery-backed storage.
 	if (cartridge_header->cartridge_type == 0x22) mbc7_synchronize();
+	if (cartridge_header->cartridge_type == 0x20 && !current_rom.empty())
+	{
+		mbc6_save_flash(current_rom, errors);
+		if (mbc6_flash_alias(current_rom)) return;
+	}
 	if (cartridge_header->cartridge_type == 0xFC) gb_camera_synchronize();
 
 	if (cartridge_ram_size == 0 ||
@@ -217,7 +230,7 @@ bool cart_has_rtc()
 
 	const uint8_t type = cartridge_header->cartridge_type;
 
-	return type == 0x0F || type == 0x10 || type == 0xFE;
+	return type == 0x0F || type == 0x10 || type == 0xFD || type == 0xFE;
 }
 
 // --------------------------------------------------
@@ -303,7 +316,7 @@ static bool cartridge_save_filename(const std::filesystem::path& path)
 		if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
 	while (!name.empty() && (name.back() == '.' || name.back() == ' '))
 		name.pop_back();
-	for (const char* suffix : {".sav", ".srm", ".sram", ".eep", ".eeprom", ".rtc", ".state", ".gbst"})
+	for (const char* suffix : {".sav", ".srm", ".sram", ".eep", ".eeprom", ".rtc", ".state", ".gbst", ".flash"})
 		if (name.ends_with(suffix)) return true;
 	// Older numbered save-state files are not cartridges either.
 	const auto state = name.rfind(".state");
@@ -324,7 +337,8 @@ static bool cartridge_sidecar_alias(const std::filesystem::path& candidate,
 	save.replace_extension(".sav");
 	auto rtc = rom;
 	rtc += ".rtc";
-	return host_paths_alias(candidate, save) || host_paths_alias(candidate, rtc);
+	auto flash = rom; flash += ".flash";
+	return host_paths_alias(candidate, save) || host_paths_alias(candidate, rtc) || host_paths_alias(candidate, flash);
 }
 
 static bool cartridge_header_fields_valid(const uint8_t* bytes)
@@ -525,6 +539,7 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
 	mbc7_detach();
+	mbc6_detach();
 	gb_camera_detach();
 	memset(cartridge_data, 0, MAX_CART_SIZE);
 	// Normalize old menu-first dumps to physical bank order. The source
@@ -590,6 +605,10 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 		// 512 individually addressable 4-bit RAM cells.
 		cartridge_ram_size = mbc2_ram_size;
 	}
+	else if (cart_info.type == CART_TYPE::MBC6)
+		cartridge_ram_size = mbc6_sram_size;
+	else if (cart_info.type == CART_TYPE::BANDAI_TAMA5)
+		cartridge_ram_size = tama5_ram_size;
 	else if (cart_info.type == CART_TYPE::MBC7)
 	{
 		// 128 words, independent of the legacy SRAM-size header.
@@ -637,6 +656,8 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 		(cartridge_rom_bank_count > 128 || cartridge_ram_bank_count > 4);
 
 	if (cart_info.type == CART_TYPE::MBC7) mbc7_reset(eram);
+	if (cart_info.type == CART_TYPE::MBC6) mbc6_reset();
+	if (cart_info.type == CART_TYPE::BANDAI_TAMA5) tama5_reset();
 	if (cart_info.type == CART_TYPE::POCKET_CAMERA) gb_camera_reset(eram);
 	if (cart_info.type == CART_TYPE::HUC1 || cart_info.type == CART_TYPE::HUC3) cartridge_ir_attach();
 	if (cart_info.type == CART_TYPE::HUC3) huc3_reset();
@@ -678,6 +699,7 @@ void cart_close()
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
 	mbc7_detach();
+	mbc6_detach();
 	gb_camera_detach();
 	memory_bus_refresh_cartridge_mapping();
 }

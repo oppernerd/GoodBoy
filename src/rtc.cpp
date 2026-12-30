@@ -220,8 +220,148 @@ static void rtc_advance_huc3_seconds(uint64_t elapsed, uint64_t first_tick, bool
 			powered, realtime);
 }
 
+// TC8521 calendar registers are held by the shared RTC, not the mapper.
+// Keep writable digits verbatim (including invalid BCD); only the
+// calendar carry logic interprets them. Page 1 includes hour mode and
+// an independent modulo-four leap-year counter.
+static bool rtc_is_tama5 = false;
+static uint8_t tama_pages[4][13]{};
+static uint8_t tama_control = 8;
+constexpr uint8_t tama_masks[2][13] = {
+	{15, 7, 15, 7, 15, 3, 7, 15, 3, 15, 1, 15, 15},
+	{0, 0, 15, 7, 15, 3, 7, 15, 3, 0, 1, 3, 0}
+};
+static uint8_t tama_mask(unsigned page, unsigned reg)
+{
+	return page < 2 ? tama_masks[page][reg] : uint8_t(15);
+}
+static unsigned tama_number(unsigned reg)
+{
+	return tama_pages[0][reg] + 10u * tama_pages[0][reg + 1];
+}
+static void tama_set_number(unsigned reg, unsigned n)
+{
+	tama_pages[0][reg] = uint8_t(n % 10);
+	tama_pages[0][reg + 1] = uint8_t(n / 10);
+}
+static bool tama_valid_bcd(unsigned reg)
+{
+	return tama_pages[0][reg] <= 9 && tama_pages[0][reg + 1] <= 9;
+}
+
+// Invalid digits can be written on hardware. Measurements show that
+// invalid odd units digits carry to a valid even digit; the precise
+// behavior of all invalid dates is not known.
+static bool tama_decimal_step(uint8_t& digit)
+{
+	if (digit >= 9 && (digit & 1))
+	{
+		digit = uint8_t((9 - int(digit)) & 7);
+		return true;
+	}
+	digit = uint8_t((digit + 1) & 15);
+	return false;
+}
+static uint64_t tama_advance_minutes_or_seconds(unsigned reg, uint64_t elapsed)
+{
+	uint64_t carry = 0;
+	auto& low = tama_pages[0][reg];
+	auto& high = tama_pages[0][reg + 1];
+	// Resolve invalid BCD through bounded digit carries before using
+	// arithmetic on the ordinary 00..59 counter.
+	while (elapsed && (low > 9 || high > 5))
+	{
+		--elapsed;
+		if (tama_decimal_step(low))
+		{
+			if ((high & 1) && high >= 5)
+			{
+				high = uint8_t((5 - int(high)) & 3);
+				++carry;
+			}
+			else high = uint8_t((high + 1) & 7);
+		}
+	}
+	if (!elapsed) return carry;
+	uint8_t n = uint8_t(tama_number(reg));
+	carry += advance_counter(n, elapsed, 60);
+	tama_set_number(reg, n);
+	return carry;
+}
+
+static unsigned tama_hour()
+{
+	if (tama_pages[1][10]) return tama_number(4);
+	const unsigned high = tama_pages[0][5];
+	return tama_pages[0][4] + 10 * (high & 1) + 12 * (high >> 1);
+}
+
+static void tama_set_hour(unsigned hour)
+{
+	if (tama_pages[1][10]) tama_set_number(4, hour);
+	else
+	{
+		tama_set_number(4, hour % 12);
+		tama_pages[0][5] |= uint8_t((hour / 12) << 1);
+	}
+}
+
+static unsigned tama_month_length(unsigned month)
+{
+	constexpr unsigned lengths[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	return lengths[month - 1] + unsigned(month == 2 && tama_pages[1][11] == 0);
+}
+
+static void tama_advance_days(uint64_t days)
+{
+	if (!days) return;
+	auto& weekday = tama_pages[0][6];
+	weekday = uint8_t((weekday + days % 7) % 7);
+	unsigned month = tama_number(9), day = tama_number(7);
+	// The chip accepts impossible dates, but their carry behavior is
+	// not fully characterized. Normalize only when a day carry occurs.
+	if (!month || month > 12 || !tama_valid_bcd(9)) month = 1;
+	if (!day || day > tama_month_length(month) || !tama_valid_bcd(7)) day = 1;
+	while (days)
+	{
+		// Calendar and leap counter repeat every 100 years. Weekday
+		// has already advanced above. Large offline gaps stay bounded.
+		if (tama_valid_bcd(11)) days %= 36525;
+		if (!days) break;
+		const unsigned span = tama_month_length(month) - day + 1;
+		if (days < span) { day += unsigned(days); break; }
+		days -= span;
+		day = 1;
+		if (++month == 13)
+		{
+			month = 1;
+			if (tama_decimal_step(tama_pages[0][11]))
+				tama_decimal_step(tama_pages[0][12]);
+			tama_pages[1][11] = uint8_t((tama_pages[1][11] + 1) & 3);
+		}
+	}
+	tama_set_number(7, day);
+	tama_set_number(9, month);
+}
+
+static void rtc_advance_tama_seconds(uint64_t elapsed)
+{
+	if (!elapsed) return;
+	elapsed = tama_advance_minutes_or_seconds(0, elapsed);
+	if (!elapsed) return;
+	elapsed = tama_advance_minutes_or_seconds(2, elapsed);
+	if (!elapsed) return;
+	// In 12-hour mode D1 of the tens digit is AM/PM. Invalid hours
+	// retain their raw digits until an hour carry normalizes them.
+	uint8_t hour = uint8_t(tama_hour() % 24);
+	const auto days = advance_counter(hour, elapsed, 24);
+	tama_set_hour(hour);
+	tama_advance_days(days);
+}
+
 static bool rtc_halted()
 {
+	if (rtc_is_tama5) return !(tama_control & 8);
 	return !rtc_is_huc3 && (live[4] & 0x40);
 }
 
@@ -238,6 +378,8 @@ static uint32_t rtc_apply_offline_elapsed(uint32_t phase, rtc_wall_time stamp, r
 		const uint64_t whole_seconds = elapsed.seconds + total_phase / phase_scale;
 		if (rtc_is_huc3)
 			rtc_advance_huc3_seconds(whole_seconds, 0, false);
+		else if (rtc_is_tama5)
+			rtc_advance_tama_seconds(whole_seconds);
 		else
 			advance(whole_seconds);
 	}
@@ -260,6 +402,11 @@ void rtc_init()
 	rtc_fast_forward_realtime = false;
 	rtc_realtime_remainder = 0;
 	rtc_is_huc3 = cartridge_loaded && cartridge_header->cartridge_type == 0xFE;
+	rtc_is_tama5 = cartridge_loaded && cartridge_header->cartridge_type == 0xFD;
+	std::memset(tama_pages, 0, sizeof tama_pages);
+	tama_pages[0][7] = tama_pages[0][9] = 1; // deterministic new calendar: 01/01/00
+	tama_pages[1][10] = 1; // 24-hour mode
+	tama_control = 8;
 	cartridge_calendar = {};
 	huc3_seconds = 0;
 	std::memset(live, 0, sizeof(live));
@@ -371,6 +518,8 @@ static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at
 			rtc_advance_huc3_seconds(elapsed, realtime ? at : (at >= back ? at - back : 0), true, realtime);
 		}
 	}
+	else if (rtc_is_tama5)
+		rtc_advance_tama_seconds(total / clocks_per_second);
 	else
 		advance(total / clocks_per_second);
 	rtc_stamp_pending = true;
@@ -440,20 +589,107 @@ void rtc_latch(uint8_t value)
 	previous_latch = value;
 }
 
+// TAMA6 commands use the already-settled guest RTC. Only the optional
+// real-time fast-forward feeder needs sampling here, just as on MBC3.
+uint8_t rtc_tama_read(uint8_t page, uint8_t reg)
+{
+	if (rtc_fast_forward_realtime) rtc_checkpoint();
+	tama_control = uint8_t((tama_control & 12) | (page & 3));
+	if (reg < 13) return tama_pages[page & 3][reg];
+	return reg == 13 ? tama_control : 0;
+}
+
+void rtc_tama_write(uint8_t page, uint8_t reg, uint8_t value)
+{
+	if (rtc_fast_forward_realtime) rtc_checkpoint();
+	page &= 3;
+	tama_control = uint8_t((tama_control & 12) | page);
+	// TAMA6 filters writes to shared PAGE/TEST/RESET registers.
+	if (reg >= 13) return;
+	tama_pages[page][reg] = value & tama_mask(page, reg);
+	if (page == 0 || (page == 1 && (reg == 10 || reg == 11)))
+	{
+		rtc_stamp_pending = true;
+		rtc_checkpoint();
+	}
+}
+
+void rtc_tama_set_running(bool running)
+{
+	if (rtc_fast_forward_realtime) rtc_checkpoint();
+	if (running)
+	{
+		tama_control |= 8;
+		tama_set_number(0, 0);
+		fractional_clocks = 0;
+		rtc_realtime_remainder = 0;
+	}
+	else tama_control &= 7;
+	rtc_stamp_pending = true;
+	rtc_checkpoint();
+}
+
+void rtc_tama_set_alarm(bool enabled)
+{
+	if (rtc_fast_forward_realtime) rtc_checkpoint();
+	if (enabled) tama_control |= 4;
+	else tama_control &= 11;
+}
+
+uint8_t rtc_tama_read_pair(unsigned reg)
+{
+	if (rtc_fast_forward_realtime) rtc_checkpoint();
+	return uint8_t(tama_pages[0][reg] | (tama_pages[0][reg + 1] << 4));
+}
+
+void rtc_tama_write_pair(unsigned reg, uint8_t value)
+{
+	if (rtc_fast_forward_realtime) rtc_checkpoint();
+	tama_pages[0][reg] = value & 15;
+	tama_pages[0][reg + 1] = (value >> 4) & tama_mask(0, reg + 1);
+	rtc_stamp_pending = true;
+	rtc_checkpoint();
+}
+
 // GBR v3: the original 31-byte v2 clock record, followed by any
 // additional actual RTC register bytes belonging to the attached
-// hardware. MBC3 has no extension; HuC3 has its RTC alarm registers.
+// hardware. MBC3 has no extension; HuC3 has its RTC alarm registers,
+// and TAMA5 has its remaining TC8521 register pages.
 // The ROM header supplies the register count; no mapper ID, size tag,
 // duplicate calendar, derived caches or execution state is serialized.
-// Both variants share the same header, offsets and I/O functions.
+// All variants share the same header, timestamp/phase offsets and I/O.
 constexpr unsigned rtc_v1_size = 23;
 constexpr unsigned rtc_v2_size = 31;
 constexpr unsigned rtc_v3_base_size = rtc_v2_size;
 constexpr unsigned rtc_v3_max_size = rtc_v3_base_size + huc3_rtc_register_bytes;
+// TAMA5 uses the common base clock slots for its 13 packed timer
+// digits and PAGE control. Alarm and the two free pages append seven
+// packed bytes apiece. No duplicate calendar or MCU register data.
+constexpr unsigned tama_page_bytes = 7;
+constexpr unsigned tama_rtc_register_bytes = 3 * tama_page_bytes;
+static_assert(tama_rtc_register_bytes <= huc3_rtc_register_bytes);
+static void tama_pack_page(uint8_t* out, const uint8_t (&page)[13])
+{
+	for (unsigned i = 0; i < 13; ++i)
+		out[i / 2] |= uint8_t(page[i] << (4 * (i & 1)));
+}
+
+static bool tama_unpack_page(uint8_t (&out)[13], const uint8_t* in, unsigned page)
+{
+	if (in[6] & 0xF0) return false;
+	for (unsigned i = 0; i < 13; ++i)
+	{
+		out[i] = uint8_t((in[i / 2] >> (4 * (i & 1))) & 15);
+		if (out[i] & ~tama_mask(page, i)) return false;
+	}
+	return true;
+}
+
 
 static unsigned rtc_v3_size()
 {
-	return rtc_v3_base_size + (rtc_is_huc3 ? huc3_rtc_register_bytes : 0);
+	return rtc_v3_base_size + (rtc_is_huc3 ? huc3_rtc_register_bytes :
+		rtc_is_tama5 ? tama_rtc_register_bytes : 0);
 }
 
 static void write_le(uint8_t* out, uint64_t value, unsigned bytes)
@@ -490,7 +726,14 @@ bool rtc_save(std::string* errors)
 	const uint32_t phase = static_cast<uint32_t>(uint64_t(fractional_clocks) * phase_units_per_clock);
 
 	uint8_t data[rtc_v3_max_size] = { 'G','B','R',3 };
-	if (!rtc_is_huc3)
+	if (rtc_is_tama5)
+	{
+		tama_pack_page(data + 4, tama_pages[0]);
+		data[11] = tama_control;
+		for (unsigned i = 1; i < 4; ++i)
+			tama_pack_page(data + rtc_v3_base_size + (i - 1) * tama_page_bytes, tama_pages[i]);
+	}
+	else if (!rtc_is_huc3)
 	{
 		memcpy(data + 4, live, 5);
 		memcpy(data + 9, latched, 5);
@@ -603,6 +846,7 @@ bool rtc_load(std::string* errors)
 	file.close();
 
 	if (rtc_is_huc3 && version != 3) return reject("GBR version does not contain HuC3 RTC registers");
+	if (rtc_is_tama5 && version != 3) return reject("GBR version does not contain TAMA5 RTC registers");
 	uint8_t restored_live[5]{}, restored_latched[5]{};
 	uint8_t restored_latch = 0xFF;
 	rtc_calendar calendar{};
@@ -610,6 +854,8 @@ bool rtc_load(std::string* errors)
 	uint32_t phase = 0;
 	rtc_wall_time stamp{};
 
+	uint8_t restored_tama_pages[4][13]{};
+	uint8_t restored_tama_control = 0;
 	rtc_calendar clock_latch{};
 	// The original GBR offsets and numeric units are unchanged.
 	phase = version >= 2 ? uint32_t(read_le(data + 23, 4)) : 0;
@@ -618,7 +864,18 @@ bool rtc_load(std::string* errors)
 	if (stamp.nanoseconds >= nanoseconds_per_second)
 		return reject("invalid timestamp nanoseconds: " + std::to_string(stamp.nanoseconds));
 
-	if (!rtc_is_huc3)
+	if (rtc_is_tama5)
+	{
+		if (!tama_unpack_page(restored_tama_pages[0], data + 4, 0) ||
+			data[11] > 15 || data[12] || data[13] || data[14])
+			return reject("invalid TAMA5 timer/PAGE register bytes");
+		restored_tama_control = data[11];
+		for (unsigned i = 1; i < 4; ++i)
+			if (!tama_unpack_page(restored_tama_pages[i],
+				data + rtc_v3_base_size + (i - 1) * tama_page_bytes, i))
+				return reject("invalid TAMA5 RTC register page " + std::to_string(i));
+	}
+	else if (!rtc_is_huc3)
 	{
 		constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
 		for (unsigned i = 0; i < 5; ++i)
@@ -660,6 +917,11 @@ bool rtc_load(std::string* errors)
 	cartridge_calendar = calendar;
 	huc3_seconds = seconds;
 	if (rtc_is_huc3) huc3_write_clock_latch(clock_latch);
+	if (rtc_is_tama5)
+	{
+		std::memcpy(tama_pages, restored_tama_pages, sizeof tama_pages);
+		tama_control = restored_tama_control;
+	}
 	fractional_clocks = 0;
 
 	// Original offline calculation: one wall interval, one Q32 phase
@@ -678,6 +940,41 @@ bool rtc_load(std::string* errors)
 
 void rtc_state(state_archive& ar, bool restore_live)
 {
+	if (rtc_is_tama5)
+	{
+		// Calendar, hour mode, leap counter and timer-enable are live
+		// battery-clock state. Other page registers and the page/alarm
+		// selection are guest hardware and restore under either policy.
+		uint8_t pages[4][13];
+		std::memcpy(pages, tama_pages, sizeof pages);
+		auto control = tama_control;
+		auto phase = fractional_clocks;
+		for (unsigned p = 0; p < 4; ++p)
+			for (unsigned i = 0; i < 13; ++i)
+				ar.checked(pages[p][i], [p, i](uint8_t v) { return !(v & ~tama_mask(p, i)); });
+		ar.bounded(control, uint8_t(15));
+		ar.bounded(phase, clocks_per_second - 1);
+		if (ar.loading() && ar.good())
+		{
+			if (restore_live)
+			{
+				std::memcpy(tama_pages, pages, sizeof tama_pages);
+				tama_control = control;
+				fractional_clocks = phase;
+			}
+			else
+			{
+				const uint8_t hour_mode = tama_pages[1][10], leap = tama_pages[1][11];
+				for (unsigned p = 1; p < 4; ++p)
+					std::memcpy(tama_pages[p], pages[p], sizeof pages[p]);
+				tama_pages[1][10] = hour_mode;
+				tama_pages[1][11] = leap;
+				tama_control = uint8_t((tama_control & 8) | (control & 7));
+			}
+		}
+		return;
+	}
+
 	uint8_t saved_live[5];
 	std::memcpy(saved_live, live, sizeof live);
 	auto phase = fractional_clocks;

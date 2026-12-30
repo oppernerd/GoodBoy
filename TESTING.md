@@ -2249,6 +2249,65 @@ These are synthetic/host regression results, not physical-cartridge
 validation; a fresh native Windows build and the full release audit
 remain separate release checks.
 
+### MBC6 flash cartridges (development)
+
+The optional local MBC6 audit constructs its own ROMs and flash
+images; no commercial ROMs or external assets are needed. It checks:
+
+- Independent 8 KiB ROM/flash selection, fixed ROM windows, CPU/DMA
+  mapping, independent 4 KiB SRAM banks, RAM enable, debugger access
+  and battery persistence/reload.
+- Flash identification, unlock cycles, buffered programming, 1-to-0
+  transitions, guest-clock busy status, write protection, sector/chip
+  erase, hidden-sector commands and persistence.
+- State decoding rejects misaligned pending addresses and truncated
+  payloads without changing live contents. Invalid flash images are
+  reported and preserved instead of being silently overwritten.
+- Frame-boundary state and rewind restoration of flash contents,
+  partial commands and in-flight work on DMG-B and CGB-C, including
+  CGB double-speed operation.
+
+The development Linux headless audit passed these checks. Against the
+MMM01 baseline, all 1,992 ROM/model cases matched exactly (1,988 passes
+and four existing known failures), as did all 18 instrumented
+quiet-path comparisons of hardware state, timing counters, PCM, LCD
+and diagnostic output. Existing MMM01, SGB, extended-controller,
+camera, printer and infrared audits passed; a synthetic BGB protocol
+peer test passed as well. These are development results; the full
+28,009-case audit, native Windows build and commercial/physical MBC6
+validation remain separate checks.
+
+### TAMA5 cartridge and shared RTC (development)
+
+The optional local TAMA5 audit generates its own ROMs and clock files.
+Its nine direct scenario groups cover:
+
+- Nibble mailbox, ready handshake, ROM banks, 32-byte battery RAM,
+  register-page reads/writes and non-mutating debugger access.
+- Calendar carries, leap day, year rollover, 12/24-hour mode,
+  timer control, raw digit masks and large offline intervals.
+- SRAM and 52-byte GBR v3 RTC persistence, reload, malformed-file
+  rejection and fractional offline catch-up.
+- Frame-boundary save states and rewind, including both live-RTC
+  policies, on DMG-B and CGB-C at normal and double speed.
+- Guest-clock progression on DMG and double-speed CGB, and actual
+  guest instructions using the bank-selection mailbox.
+
+Two additional loopback integration groups compare complete hardware
+state after equal guest frame counts offline and with two connected
+TAMA5 peers, for both infrared and BGB link transport. They exercise
+peer delays, pause and existing link exclusion for offline tools.
+
+Development Linux headless results: nine direct groups and both
+link comparisons passed. All 1,992 ROM/model cases match the MBC6
+baseline exactly (1,988 passes and four existing known failures),
+as do all 18 instrumented quiet-path comparisons and 18 existing
+peripheral RTC hardware-state comparisons. The MBC6, MMM01, SGB,
+extended SGB controller, camera, printer and infrared audits also
+passed. These tests are not physical-cartridge measurements; the
+full 28,009-case release audit and native Windows/commercial TAMA5
+verification remain separate checks.
+
 ### MBC30 cartridge banking
 
 MBC30 uses the MBC3 cartridge type codes; it is inferred when an
@@ -2578,7 +2637,7 @@ Host shutdown and restart receive the separate tests below.
 | --- | ---: | --- |
 | MBC3/MBC30 GBR v1 | 23 bytes | Read; upgraded to v3 on save |
 | MBC3/MBC30 GBR v2 | 31 bytes | Read; upgraded to v3 on save |
-| Shared GBR v3 | 31-byte clock record plus actual RTC register bytes (HuC3: 116 additional bytes) | One reader/writer; unchanged clock-field offsets, no mapper ID or separate header |
+| Shared GBR v3 | 31-byte clock record plus actual RTC register bytes (HuC3: 116 additional bytes; TAMA5: 21 additional bytes) | One reader/writer; unchanged clock-field offsets, no mapper ID or separate header |
 
 The current format preserves two different fractional values from the
 original clock record: the unsigned Q0.32 guest divider remainder at

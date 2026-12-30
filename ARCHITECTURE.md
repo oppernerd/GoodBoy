@@ -1619,14 +1619,16 @@ readouts and the console filter state remain unchanged.
 
 The memory bus owns address decoding and access rights; individual
 mapper implementations own their control registers and mapped
-device semantics. MBC1/MBC1M, MBC2, MBC3/MBC30, MBC5, MBC7, MMM01,
-HuC1, HuC3 and Game Boy Camera share this pattern. Register writes that change
+device semantics. MBC1/MBC1M, MBC2, MBC3/MBC30, MBC5, MBC6, MBC7, MMM01,
+HuC1, HuC3, TAMA5 and Game Boy Camera share this pattern. Register writes that change
 mapping refresh derived windows; ordinary ROM reads can index
-the already mapped 16 KiB region rather than decoding cartridge
-type and bank selection repeatedly.
+the already mapped 8 KiB region rather than decoding cartridge
+type and bank selection repeatedly. For the other mappers, the two halves
+of every 16 KiB bank point to adjacent regions.
 
-The external cartridge window retains its selected base, offset
-mask, read/write limits or selected device register. RTC register
+The external cartridge decoder retains a mapping for each 4 KiB half,
+with a selected base, offset mask, read/write limits or selected device
+register. Other mappers share their existing 8 KiB mapping across both halves. RTC register
 values themselves are not cached as RAM. SRAM, EEPROM, sensor and
 optical or MCU register devices can therefore share the bus mapping
 structure without sharing unrelated semantics. CPU and DMA decode
@@ -1666,6 +1668,70 @@ the linked hardware investigation. Unmapped ROM windows remain fixed;
 RAM enable is honored before mapping, and a write setting the mapping
 latch also commits its RAM mask. These edge cases and multiplex mode
 still need physical-cartridge validation.
+
+### MBC6 flash cartridges
+
+[`mbc6.cpp`](src/mbc6.cpp) owns the two upper 8 KiB bank selectors,
+the two 4 KiB SRAM selectors and the Macronix flash command device.
+A mapped ROM window uses the normal cached pointer; only a mapped
+flash window calls the flash device. The ordinary 16 KiB ROM and 8 KiB
+RAM mapping is unchanged for other cartridge types. The memory
+debugger identifies actual 8 KiB ROM banks followed by 128 flash
+banks; SRAM banks are 4 KiB. Physical flash inspection is read-only
+and mapped inspection never clocks the command device.
+
+The flash command model implements physical-address unlock cycles,
+128-byte buffered one-way programming, status and ID reads, sector
+and chip erase, the hidden 256-byte area and sector-zero protection.
+It follows [Pan Docs](https://gbdev.io/pandocs/MBC6.html) and the
+[measured Macronix behavior](https://iceboy.a-singer.de/doc/np_gb_memory.html).
+The nominal 1 ms programming and 6 ms erasure intervals use guest
+master-oscillator ticks, following the lazy synchronization approach
+of the MBC7 EEPROM. Flash work is settled at actual device access
+or frame boundaries, not in the CPU, PPU or APU quiet-interval loops.
+The CGB master clock is independent of CPU speed. Neither RTC nor
+serial/link scheduling is modified. Exact busy timings and unmapped
+bank-select behavior still need physical-cartridge validation.
+
+The flash sidecar stores 1 MiB of main array, 256 hidden bytes and
+one protection byte. It is separate from the regular SRAM sidecar;
+the ROM remains immutable. Invalid existing flash images are reported
+and not overwritten. The archive stores mapper latches, flash bytes,
+command decoder, page buffer and remaining guest work; derived
+mappings and absolute host/guest clock anchors are rebuilt on load.
+Snapshots continue to be captured only at frame boundaries. The
+per-slot payload limit is 2 MiB to accommodate the flash; existing
+mapper schemas and the archive layout are unchanged. Rewind retains
+the existing 128 MiB allocation cap, limiting MBC6 history to fewer
+frames than ordinary cartridges.
+
+### TAMA5 mailbox and calendar
+
+Like HuC3, TAMA5 separates the cartridge command device from the RTC.
+[`tama5.cpp`](src/tama5.cpp) owns the five-bit ROM selector, command
+selector, input/address/output latches and ready handshake. Its 32-byte
+battery RAM uses the existing ERAM storage. The odd/even external
+aperture implements the nibble mailbox; mapped debugger inspection is
+non-mutating and there is no directly addressable physical SRAM window.
+Only a bank-change command refreshes cached ROM pointers. The mailbox
+is serialized as hardware state, not as part of the RTC battery file.
+
+The MCU translates documented commands into operations on the TC8521
+registers in `rtc.cpp`: timer stop/start, minute/hour pairs, alarm
+control and direct access to four pages. RTC logic alone owns the four
+pages, page/control register, digit carries, hour mode, leap phase and
+shared divider. A new clock has a deterministic January 1, year 00
+calendar, in 24-hour mode. Calendar writes preserve clock phase except
+for the documented start/reset-seconds operation. Large offline gaps
+are advanced by bounded calendar arithmetic. No new scheduler hook,
+per-dot polling, link timing or quiet-interval restriction is introduced.
+
+The command decoder follows the [TAMA5 hardware investigation](https://gbdev.gg8.se/forums/viewtopic.php?id=469)
+and the TC8521 register layout. Command readiness/completion timing,
+possible MCU-side cached readings, invalid calendar digit behavior and
+undocumented commands are not fully characterized; the buzzer/alarm
+output itself is not emulated. Register storage does not imply full
+alarm output emulation. Native cartridge validation remains necessary.
 
 ### Super Game Boy command-level mode
 
@@ -1769,10 +1835,10 @@ Core completed guest dots (4,194,304 Hz)
             rtc_advance_clocks / fractional seconds
                        |
               generalized counter carry
-                  /             \
-         MBC3/MBC30          HuC3 calendar
-         register outputs   -> MCU calendar outputs / alarm events
-                             <- accepted timestamp-write request
+             /           |           \
+       MBC3/MBC30    HuC3 calendar    TC8521 calendar
+       registers     <-> HuC3 MCU     <-> TAMA5 MCU
+                     / alarm events      register commands
 
            RTC checkpoint -> persistence timestamp
            RTC load       -> offline wall-time progression
@@ -1790,7 +1856,10 @@ For HuC3 the shared rollover logic produces minutes and 12-bit
 day carries. The MCU can submit a timestamp write; its own master
 timestamps order command/alarm
 events within an already-accounted interval. The MCU neither
-accumulates RTC clocks nor holds a duplicate live calendar.
+accumulates RTC clocks nor holds a duplicate live calendar. TAMA5
+uses the same divider and elapsed-seconds dispatch for the TC8521
+calendar, including month lengths, leap years and 12/24-hour mode.
+Its MCU only reads and writes RTC-owned registers.
 
 During ordinary running, host-clock sampling records a persistence
 anchor, not additional guest calendar advancement. Offline elapsed time
@@ -1817,12 +1886,15 @@ nanoseconds are not added independently as guest time. The
 [shutdown timestamp path](#rtc-shutdown-checkpoint-and-frame-pacing)
 ensures that this wall anchor describes the same completed guest
 clocks as the divider and calendar.
-Both variants write one GBR v3 format through one save function.
-The common 31-byte clock record contains live/latched clock data,
-the original latch-edge state, wall timestamp and fractional phase.
+All variants write one GBR v3 format through one save function.
+The common 31-byte clock record contains mapper-specific clock data,
+wall timestamp and fractional phase.
 Additional actual RTC register data belongs to the same record
-(HuC3 alarm programming and latched status), not the external SRAM
-dump. Derived aliases, caches, mailbox and transient MCU execution
+(HuC3 alarm programming and latched status, or TAMA5 register pages),
+not the external SRAM dump. TAMA5 packs page 0 into bytes 4–10,
+PAGE/control at byte 11, and appends three seven-byte register pages
+after the base record (52 bytes total). Existing MBC3/MBC30 and HuC3
+records retain their exact layouts. TAMA5 accepts GBR v3 only. Derived aliases, caches, mailbox and transient MCU execution
 state are not serialized. The original GBR v2 timing offsets and
 units are preserved. One loader accepts only GBR headers (versions
 1, 2 and 3).
@@ -1860,12 +1932,16 @@ owns its own field sequence. The payload includes:
 - CPU, interrupt, timer and DMA state; CGB clock domains, speed-switch
   stage, half-dot phase and frame position.
 - Memory contents, mapper banking/registers, SRAM/EEPROM, applicable
-  MBC7, HuC3, camera capture and cartridge infrared state; joypad and serial hardware.
+  MBC7, HuC3, TAMA5, camera capture and cartridge infrared state; joypad and serial hardware.
 - PPU timing, fetcher, FIFO, pixel/output latches and LCD images.
 - APU hardware, native sample phase and high-pass filter capacitor
   state, so restoring does not arbitrarily discharge the filter.
 - Applicable RTC live and latched registers, divider phase, calendar
-  and RTC-related hardware state.
+  and RTC-related hardware state. When keeping the live RTC on a TAMA5
+  restore, the live calendar, hour mode, leap phase, timer enable and
+  divider remain current; alarm/auxiliary registers, page selection,
+  alarm enable and MCU latches are restored. Restoring the saved RTC
+  instead restores all clock registers and the divider.
 
 Before capture, any elapsed lazy hardware work that belongs to the
 serialized state is materialized without ticking an oscillator again.
@@ -1886,7 +1962,7 @@ untrusted data.
 | Magic, archive version, ROM byte count and hash | 20 bytes |
 | Nine ordered slot entries, each with schema version, model, compatibility request, payload length and checksum | 162 bytes |
 | Directory checksum | 8 bytes |
-| Nonempty payloads, concatenated in slot order | At most 1 MiB per slot |
+| Nonempty payloads, concatenated in slot order | At most 2 MiB per slot |
 
 The archive directory and selected slot are validated before loading;
 a corrupt unrelated payload need not prevent reading a healthy slot.

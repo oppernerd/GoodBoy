@@ -11,7 +11,10 @@
 namespace state_storage
 {
 	inline constexpr unsigned slot_count = 9;
-	inline constexpr std::size_t max_payload_size = 1024 * 1024;
+	inline constexpr std::size_t legacy_max_payload_size = 1024 * 1024;
+	// MBC6 has 1 MiB of nonvolatile flash in addition to guest RAM.
+	// The archive directory and existing payload schemas are unchanged.
+	inline constexpr std::size_t max_payload_size = 2 * 1024 * 1024;
 
 	struct rom_identity
 	{

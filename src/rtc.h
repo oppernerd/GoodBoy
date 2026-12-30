@@ -25,3 +25,11 @@ void rtc_latch(uint8_t value);
 // Persist next to the ROM as <rom filename>.rtc.
 bool rtc_load(std::string* errors = nullptr);
 bool rtc_save(std::string* errors = nullptr);
+
+// TAMA6 command interface to the shared TC8521 calendar/register bank.
+uint8_t rtc_tama_read(uint8_t page, uint8_t reg);
+void rtc_tama_write(uint8_t page, uint8_t reg, uint8_t value);
+void rtc_tama_set_running(bool running);
+void rtc_tama_set_alarm(bool enabled);
+uint8_t rtc_tama_read_pair(unsigned reg);
+void rtc_tama_write_pair(unsigned reg, uint8_t value);

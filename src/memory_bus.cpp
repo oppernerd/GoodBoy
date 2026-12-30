@@ -10,6 +10,8 @@
 #include "mbc3.h"
 #include "mbc5.h"
 #include "mbc7.h"
+#include "mbc6.h"
+#include "tama5.h"
 #include "mmm01.h"
 #include "gb_camera.h"
 #include "huc1.h"
@@ -152,28 +154,53 @@ uint32_t sram_write_count[8] = {};
 
 // Derived ROM address decoder outputs, not additional MBC register state.
 // A null window is undriven. The cartridge buffer has a stable address.
-static const uint8_t* rom_windows[2] = {
-	cartridge_data, cartridge_data + 0x4000
+static const uint8_t* rom_windows[4] = {
+	cartridge_data, cartridge_data + 0x2000, cartridge_data + 0x4000, cartridge_data + 0x6000
 };
+static bool rom_flash_windows[4] = {};
+static uint16_t mbc6_rom_bank_count()
+{
+	const size_t banks = (cartridge_rom_size + 0x1FFF) / 0x2000;
+	return uint16_t(banks < 128 ? banks : 128);
+}
+static void map_rom_pair(unsigned first, const uint8_t* base)
+{
+	rom_windows[first] = base;
+	rom_windows[first + 1] = base ? base + 0x2000 : nullptr;
+}
 
 static void memory_bus_refresh_rom_mapping()
 {
 	const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
-	// Preserve unbanked and unsupported-controller mappings even when
-	// no cartridge is loaded, just like the original decoder.
-	rom_windows[0] = cartridge_data;
-	rom_windows[1] = type == CART_TYPE::NO_MBC
-		? cartridge_data + 0x4000 : nullptr;
+	// Normal 16 KiB windows are split into adjacent 8 KiB decoder
+	// outputs. MBC6 can independently select each upper half.
+	map_rom_pair(0, cartridge_data);
+	map_rom_pair(2, type == CART_TYPE::NO_MBC ? cartridge_data + 0x4000 : nullptr);
+	rom_flash_windows[2] = rom_flash_windows[3] = false;
 
+	if (type == CART_TYPE::MBC6)
+	{
+		const auto count = mbc6_rom_bank_count();
+		if (!cartridge_loaded || !count) { map_rom_pair(0, nullptr); return; }
+		for (unsigned i = 0; i < 2; ++i)
+		{
+			const auto bank = mbc6_rom_bank(i);
+			if (mbc6_flash_selected(i))
+				rom_flash_windows[i + 2] = mbc6_flash_mapped(i);
+			else if (!(bank & 0x80))
+				rom_windows[i + 2] = cartridge_data + 0x2000u * (bank % count);
+		}
+		return;
+	}
 	if (type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
 		type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::MBC7 &&
-		type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && type != CART_TYPE::POCKET_CAMERA && type != CART_TYPE::MMM01)
+		type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && type != CART_TYPE::POCKET_CAMERA && type != CART_TYPE::MMM01 && type != CART_TYPE::BANDAI_TAMA5)
 		return;
 
 	const uint16_t num_banks = cart_get_rom_bank_count();
 	if (!num_banks)
 	{
-		rom_windows[0] = nullptr;
+		map_rom_pair(0, nullptr);
 		return;
 	}
 
@@ -189,8 +216,10 @@ static void memory_bus_refresh_rom_mapping()
 		upper = huc1_rom_bank;
 	else if (type == CART_TYPE::HUC3)
 		upper = huc3_rom_bank();
-	rom_windows[0] = cartridge_data + 0x4000u * (lower % num_banks);
-	rom_windows[1] = cartridge_data + 0x4000u * (upper % num_banks);
+	else if (type == CART_TYPE::BANDAI_TAMA5)
+		upper = tama5_rom_bank();
+	map_rom_pair(0, cartridge_data + 0x4000u * (lower % num_banks));
+	map_rom_pair(2, cartridge_data + 0x4000u * (upper % num_banks));
 }
 
 void memory_bus_init_wram()
@@ -277,15 +306,21 @@ struct eram_window_mapping
 	uint16_t limit = 0;
 	uint16_t write_limit = 0;
 	uint8_t force_high = 0;
-	// 0: memory/undriven, 08-0C: RTC, FB/FC: camera SRAM/registers, FD: HuC3, FE: HuC1 IR, FF: MBC7.
+	// 0: memory/undriven, 08-0C: RTC, FA: TAMA5, FB/FC: camera SRAM/registers, FD: HuC3, FE: HuC1 IR, FF: MBC7.
 	uint8_t device_register = 0;
 };
-static eram_window_mapping eram_window;
+static eram_window_mapping eram_windows[2];
 
-static void memory_bus_refresh_eram_mapping()
+static void memory_bus_refresh_eram_window(eram_window_mapping& eram_window)
 {
 	eram_window = {};
 	const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
+
+	if (type == CART_TYPE::BANDAI_TAMA5)
+	{
+		if (cartridge_loaded) eram_window.device_register = tama5_register_window;
+		return;
+	}
 
 	if (type == CART_TYPE::POCKET_CAMERA)
 	{
@@ -398,6 +433,27 @@ static void memory_bus_refresh_eram_mapping()
 		eram_window.write_counter = &sram_write_count[ram_bank_number];
 }
 
+static void memory_bus_refresh_eram_mapping()
+{
+	if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC6)
+	{
+		for (unsigned i = 0; i < 2; ++i)
+		{
+			auto& window = eram_windows[i];
+			window = {};
+			if (cartridge_loaded && mbc6_ram_enabled())
+			{
+				window.base = eram + mbc6_ram_bank(i) * 0x1000u;
+				window.mask = 0x0FFF;
+				window.limit = window.write_limit = 0x1000;
+			}
+		}
+		return;
+	}
+	memory_bus_refresh_eram_window(eram_windows[0]);
+	eram_windows[1] = eram_windows[0];
+}
+
 void memory_bus_refresh_cartridge_mapping()
 {
 	memory_bus_refresh_rom_mapping();
@@ -488,15 +544,19 @@ bool memory_bus_debug_peek(uint16_t addr, uint8_t& value)
 	// have observations or side effects that inspection must not create.
 	if (addr <= 0x7FFF)
 	{
-		const auto* window = rom_windows[addr >> 14];
-		if (!window) return false;
-		value = window[addr & 0x3FFF];
+		const unsigned slot = addr >> 13;
+		const auto* window = rom_windows[slot];
+		if (window) value = window[addr & 0x1FFF];
+		else if (rom_flash_windows[slot]) value = mbc6_peek_flash(slot - 2, addr);
+		else return false;
 	}
 	else if (addr <= 0x9FFF)
 		value = cpu_vram_window[addr & 0x1FFF];
 	else if (addr <= 0xBFFF)
 	{
+		const auto& eram_window = eram_windows[(addr >> 12) & 1];
 		const uint16_t offset = addr & eram_window.mask;
+		if (eram_window.device_register == tama5_register_window) { value = tama5_read_register(addr); return true; }
 		if (eram_window.device_register == gb_camera_ram_window && gb_camera_busy()) { value = 0; return true; }
 		if ((eram_window.device_register && eram_window.device_register != gb_camera_ram_window) || offset >= eram_window.limit) return false;
 		value = eram_window.base[offset] | eram_window.force_high;
@@ -524,7 +584,15 @@ memory_debug_banks memory_bus_debug_banks(uint16_t addr)
 	case memory_debug_region::rom_lower:
 	case memory_debug_region::rom_upper:
 	{
-		const auto* window = rom_windows[addr >> 14];
+		const unsigned slot = addr >> 13;
+		const auto* window = rom_windows[slot];
+		if (cartridge_loaded && cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC6)
+		{
+			const uint16_t rom_count = mbc6_rom_bank_count();
+			const uint16_t mapped = rom_flash_windows[slot] ? uint16_t(rom_count + (mbc6_rom_bank(slot - 2) & 0x7F)) :
+				window ? uint16_t((window - cartridge_data) / 0x2000) : memory_debug_mapped_bank;
+			return {0, uint16_t(rom_count + 128), mapped};
+		}
 		const auto count = cart_get_rom_bank_count();
 		const auto mapped = window ? uint16_t((window - cartridge_data) / 0x4000) : memory_debug_mapped_bank;
 		return {0, count, mapped < count ? mapped : memory_debug_mapped_bank};
@@ -534,6 +602,9 @@ memory_debug_banks memory_bus_debug_banks(uint16_t addr)
 	case memory_debug_region::sram:
 	{
 		const auto type = cart_type_data[cartridge_header->cartridge_type].type;
+		const auto& eram_window = eram_windows[(addr >> 12) & 1];
+		if (type == CART_TYPE::MBC6)
+			return cartridge_loaded ? memory_debug_banks{0, 8, eram_window.base ? uint16_t((eram_window.base - eram) / 0x1000) : memory_debug_mapped_bank} : memory_debug_banks{};
 		// MBC7 EEPROM and unimplemented device types are not byte-addressed SRAM.
 		if (type != CART_TYPE::NO_MBC && type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
 			type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && type != CART_TYPE::POCKET_CAMERA && type != CART_TYPE::MMM01)
@@ -563,7 +634,9 @@ static uint8_t* memory_bus_debug_physical_ram(uint16_t addr, uint16_t bank)
 		// Explicit bank mode inspects real SRAM even if the CPU has
 		// disabled it or mapped a peripheral instead. No device is read.
 		unsigned offset = unsigned(bank) * 0x2000 + (addr & 0x1FFF);
-		if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC2)
+		if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC6)
+			offset = unsigned(bank) * 0x1000 + (addr & 0xFFF);
+		else if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC2)
 			offset = addr & mbc2_ram_mask;
 		else if (cartridge_header->ram_size == 0x01 && cartridge_header->cartridge_type != 0xFC)
 			offset = addr & 0x07FF;
@@ -583,6 +656,7 @@ static uint8_t* memory_bus_debug_ram_cell(uint16_t addr, uint16_t bank)
 	if (addr <= 0x9FFF) return cpu_vram_window + (addr & 0x1FFF);
 	if (addr <= 0xBFFF)
 	{
+		const auto& eram_window = eram_windows[(addr >> 12) & 1];
 		const uint16_t offset = addr & eram_window.mask;
 		if (eram_window.device_register == gb_camera_ram_window && gb_camera_busy()) return nullptr;
 		if ((eram_window.device_register && eram_window.device_register != gb_camera_ram_window) || offset >= eram_window.write_limit) return nullptr;
@@ -600,7 +674,7 @@ static uint8_t* memory_bus_debug_ram_cell(uint16_t addr, uint16_t bank)
 static uint8_t memory_bus_debug_ram_high(uint16_t addr, uint16_t bank)
 {
 	if (addr < 0xA000 || addr >= 0xC000) return 0;
-	return bank == memory_debug_mapped_bank ? eram_window.force_high :
+	return bank == memory_debug_mapped_bank ? eram_windows[(addr >> 12) & 1].force_high :
 		cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC2 ? mbc2_force_high : 0;
 }
 
@@ -610,7 +684,13 @@ bool memory_bus_debug_peek_bank(uint16_t addr, uint16_t bank, uint8_t& value)
 	if (addr < 0x8000)
 	{
 		if (!memory_bus_debug_banks(addr).contains(bank)) return false;
-		value = cartridge_data[unsigned(bank) * 0x4000 + (addr & 0x3FFF)];
+		if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC6)
+		{
+			const auto count = mbc6_rom_bank_count();
+			value = bank < count ? cartridge_data[unsigned(bank) * 0x2000 + (addr & 0x1FFF)] :
+				mbc6_peek_physical_flash(uint32_t(bank - count) * 0x2000 + (addr & 0x1FFF));
+		}
+		else value = cartridge_data[unsigned(bank) * 0x4000 + (addr & 0x3FFF)];
 		return true;
 	}
 	const auto* cell = memory_bus_debug_physical_ram(addr, bank);
@@ -652,8 +732,10 @@ uint8_t memory_bus_read(
 	{
 		// Both CPU and DMA sample the current decoded window, after
 		// normal bus arbitration. No bank arithmetic on the read path.
-		const uint8_t* window = rom_windows[addr >> 14];
-		return window ? window[addr & 0x3FFF] : 0xFF;
+		const unsigned slot = addr >> 13;
+		const uint8_t* window = rom_windows[slot];
+		if (window) return window[addr & 0x1FFF];
+		return rom_flash_windows[slot] ? mbc6_read_flash(slot - 2, addr) : 0xFF;
 	}
 
 	if (addr <= 0x9FFF) // VRAM
@@ -664,8 +746,10 @@ uint8_t memory_bus_read(
 
 	if (addr <= 0xBFFF) // External RAM / RTC
 	{
+		const auto& eram_window = eram_windows[(addr >> 12) & 1];
 		if (eram_window.device_register)
 		{
+			if (eram_window.device_register == tama5_register_window) return tama5_read_register(addr);
 			if (eram_window.device_register == gb_camera_register_window) return gb_camera_read_register(addr);
 			if (eram_window.device_register == gb_camera_ram_window) return gb_camera_read_ram(eram_window.base + (addr & 0x1FFF));
 			if (eram_window.device_register == mbc7_register_window) return mbc7_read_register(addr);
@@ -801,6 +885,15 @@ void memory_bus_write(uint16_t addr,
 			else if (addr < 0x4000) { rom_bank_number = value & 0x3F; memory_bus_refresh_rom_mapping(); }
 			else if (addr < 0x6000) { ram_bank_number = value & 0x1F; memory_bus_refresh_eram_mapping(); }
 			break;
+		case CART_TYPE::MBC6:
+			if (addr >= 0x4000) mbc6_write_flash((addr >> 13) - 2, addr, value);
+			else switch (mbc6_write_control(addr, value))
+			{
+			case mbc6_mapping_change::rom: memory_bus_refresh_rom_mapping(); break;
+			case mbc6_mapping_change::ram: memory_bus_refresh_eram_mapping(); break;
+			default: break;
+			}
+			break;
 		case CART_TYPE::MBC7:
 			switch (mbc7_write_control(addr, value))
 			{
@@ -820,9 +913,14 @@ void memory_bus_write(uint16_t addr,
 	}
 	if (addr <= 0xBFFF) // External RAM / RTC
 	{
+		const auto& eram_window = eram_windows[(addr >> 12) & 1];
 		if (eram_window.device_register)
 		{
-			if (eram_window.device_register == gb_camera_register_window)
+			if (eram_window.device_register == tama5_register_window)
+			{
+				if (tama5_write_register(addr, value)) memory_bus_refresh_rom_mapping();
+			}
+			else if (eram_window.device_register == gb_camera_register_window)
 				gb_camera_write_register(addr, value);
 			else if (eram_window.device_register == gb_camera_ram_window)
 				gb_camera_write_ram(eram_window.write_limit ? eram_window.base + (addr & 0x1FFF) : nullptr, value);
@@ -972,6 +1070,10 @@ void memory_bus_state(state_archive& ar)
 {
 	if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MMM01)
 		ar(mmm01);
+	else if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC6)
+		mbc6_state_fields(ar);
+	else if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::BANDAI_TAMA5)
+		tama5_state_fields(ar);
 	else
 		ar(rom_bank_number, mbc1_bank_high, ram_bank_number, ram_enabled, rom_ram_mode_select);
 	// ROM and echo windows are decoded aliases, not additional RAM.
