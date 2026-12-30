@@ -3,6 +3,7 @@
 #include "debug_log.h"
 #include "frontend_session.h"
 #include "emulator_core.h"
+#include "state_storage.h"
 #include "ppu.h"
 #include "apu.h"
 #include "cgb_clock.h"
@@ -53,6 +54,12 @@ bool frontend_session::submit(frontend_command command)
 		 (command.action == frontend_action::memory_watch_toggle &&
 		  command.memory_value != memory_watch_read && command.memory_value != memory_watch_write)))
 		return false;
+	if (command.action == frontend_action::cheat_update &&
+		(!command.cheat_config || !frontend_can_edit_cheats(snapshot_) || command.cheat_base != snapshot_.cheat_config ||
+		 preferences_requested_ || fast_forward_requested_ > 1 || rewind_requested_)) return false;
+	if (frontend_cheats_active(snapshot_) && (frontend_is_link_start(command.action) ||
+		command.action == frontend_action::ir_listen || command.action == frontend_action::ir_connect ||
+		command.action == frontend_action::printer_connect || command.action == frontend_action::mobile_connect)) return false;
 	if (frontend_is_link_start(command.action) &&
 		(snapshot_.printer_connected || snapshot_.mobile.attached || snapshot_.ir.state != link_ir_state::disconnected || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
 		 rewind_requested_ || snapshot_.rewinding)) return false;
@@ -491,6 +498,8 @@ void frontend_session::close(bool command_line)
 	link_ir_close();
 	if (guest_.printer_connected) detach_printer();
 	core_shutdown(command_line ? nullptr : &errors);
+	cheat_storage_.close();
+	guest_.cheat_config.reset();
 	// EEPROM is physical adapter data, not cartridge state. Flush only
 	// after the core's existing RTC/shutdown checkpoint has completed.
 	std::string mobile_error;
@@ -522,6 +531,14 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 		queue_file_errors(errors);
 		return;
 	}
+	// Load host policy before the RTC/frame-pacer epoch starts. Codes
+	// remain disabled, including when a command-line link is requested.
+	cheats::configuration cheat_config;
+	std::string cheat_error;
+	if (!cheat_storage_.open(cart_rom_path(), uint32_t(cartridge_rom_size),
+		state_storage::hash(cartridge_data, cartridge_rom_size), cheat_config, cheat_error))
+		append_file_error(errors, cheat_error);
+	guest_.cheat_config = std::make_shared<const cheats::configuration>(std::move(cheat_config));
 	core_prepare_new_session();
 	core_start(startup_link_, sink);
 	queue_file_errors(errors);
@@ -671,6 +688,35 @@ void frontend_session::execute(frontend_command command)
 		}
 		break;
 	}
+	case frontend_action::cheat_update:
+	{
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		if (!command.cheat_config || command.cheat_base != guest_.cheat_config ||
+			!frontend_can_edit_cheats(guest_) || preferences_requested_)
+		{
+			guest_.error = "Cheat changes require a current ROM at normal speed and no attached link device.";
+			break;
+		}
+		auto next = std::move(*command.cheat_config);
+		if (!cheats::validate(next, guest_.error)) break;
+		if (next == *guest_.cheat_config) break;
+		// Master enable is deliberately not stored. Persist edits before
+		// publishing or changing the effective rules; never overwrite a
+		// malformed or stale sidecar or partially apply an invalid list.
+		if (next.entries != guest_.cheat_config->entries && !cheat_storage_.save(next, guest_.error)) break;
+		if (cheats::install(next))
+		{
+			core_rewind_clear();
+			cpu_breakpoints_.reset_stop();
+			memory_watches_.reset_stop();
+		}
+		guest_.cheat_config = std::make_shared<const cheats::configuration>(std::move(next));
+		guest_.notice = "Cheats updated";
+		++guest_.notice_serial;
+		break;
+	}
 	case frontend_action::memory_write:
 	case frontend_action::memory_watch_toggle:
 	case frontend_action::memory_watch_clear:
@@ -755,7 +801,7 @@ void frontend_session::execute(frontend_command command)
 	{
 		guest_.link = link_bgb_get_info();
 		guest_.ir = link_ir_get_info();
-		if (!frontend_link_offline(guest_) || guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_)
+		if (cheats::active || !frontend_link_offline(guest_) || guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_)
 		{
 			guest_.error = "Disconnect the BGB link and stop fast-forward or rewind before connecting the printer.";
 			break;
@@ -806,7 +852,7 @@ void frontend_session::execute(frontend_command command)
 		guest_.link = link_bgb_get_info();
 		guest_.ir = link_ir_get_info();
 		guest_.mobile = gb_mobile_get_info();
-		if (!guest_.loaded || !guest_.native_cgb || !frontend_link_offline(guest_) ||
+		if (cheats::active || !guest_.loaded || !guest_.native_cgb || !frontend_link_offline(guest_) ||
 			guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_)
 		{
 			guest_.error = "Disconnect the other link devices and load a native CGB ROM before connecting.";
@@ -846,7 +892,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
-		if (guest_.printer_connected || gb_mobile_attached() || link_ir_get_info().state != link_ir_state::disconnected ||
+		if (cheats::active || guest_.printer_connected || gb_mobile_attached() || link_ir_get_info().state != link_ir_state::disconnected ||
 			guest_.paused || guest_.fast_forward_speed > 1 || guest_.rewinding) break;
 		// Even a failed connection attempt must not bridge link epochs.
 		core_rewind_clear();
@@ -869,7 +915,7 @@ void frontend_session::execute(frontend_command command)
 	{
 		guest_.link = link_bgb_get_info();
 		guest_.ir = link_ir_get_info();
-		if (!guest_.loaded || !link_ir_supported() || !frontend_link_offline(guest_) || guest_.paused ||
+		if (cheats::active || !guest_.loaded || !link_ir_supported() || !frontend_link_offline(guest_) || guest_.paused ||
 			guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_) break;
 		core_rewind_clear();
 		cpu_breakpoints_.reset_stop();

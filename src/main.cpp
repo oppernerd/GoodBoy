@@ -31,6 +31,7 @@
 #include "frontend_memory_debug_window.h"
 #include "frontend_printer_window.h"
 #include "frontend_camera_ui.h"
+#include "frontend_cheats_ui.h"
 #ifdef GOODBOY_LINUX_APP_ID
 #include "goodboy_version.h"
 #endif
@@ -94,6 +95,7 @@ namespace
 	frontend_memory_debug_window memory_viewer;
 	frontend_printer_window printer_window;
 	frontend_camera_ui camera_ui;
+	frontend_cheats_ui cheat_ui;
 	std::string camera_rom;
 	std::vector<std::string> recent_roms;
 	std::string config_path;
@@ -855,6 +857,7 @@ namespace
 				if (ImGui::MenuItem("Previous slot", hotkey_hint(hotkey::previous_slot).c_str())) dispatch_hotkey(hotkey::previous_slot, true);
 				ImGui::EndMenu();
 			}
+			if (ImGui::MenuItem("Cheats...", nullptr, cheat_ui.visible, free && latest.loaded)) cheat_ui.visible = !cheat_ui.visible;
 			if (ImGui::MenuItem("Reset / power cycle", hotkey_hint(hotkey::reset).c_str(), false, replace_rom && latest.loaded))
 				send(frontend_action::reset);
 			ImGui::Separator();
@@ -891,8 +894,9 @@ namespace
 		}
 		if (ImGui::BeginMenu("Link"))
 		{
-			const bool ready = free && !latest.paused && !fast_forward_engaged() && !rewind_engaged() &&
+			const bool ready = free && !frontend_cheats_active(latest) && !latest.paused && !fast_forward_engaged() && !rewind_engaged() &&
 				!latest.printer_connected && !latest.mobile.attached && latest.ir.state == link_ir_state::disconnected;
+			if (frontend_cheats_active(latest)) ImGui::TextUnformatted("Disable cheats before attaching a link device.");
 			if (latest.printer_connected) ImGui::TextUnformatted("Disconnect the printer to use BGB.");
 			if (latest.mobile.attached) ImGui::TextUnformatted("Disconnect Mobile Adapter to use BGB.");
 			if (fast_forward_engaged()) ImGui::TextUnformatted("Stop fast-forward to use the link.");
@@ -914,7 +918,7 @@ namespace
 			if (ImGui::MenuItem("Cancel reconnect", nullptr, false, free && latest.link.reconnecting))
 				send(frontend_action::disconnect);
 			ImGui::Separator();
-			if (ImGui::MenuItem("Connect Game Boy Printer", nullptr, false, free &&
+			if (ImGui::MenuItem("Connect Game Boy Printer", nullptr, false, free && !frontend_cheats_active(latest) &&
 				frontend_link_offline(latest) && !fast_forward_engaged() && !rewind_engaged()))
 			{
 				send(frontend_action::printer_connect);
@@ -935,7 +939,7 @@ namespace
 					endpoint_action = frontend_action::mobile_configure;
 					request_endpoint = true;
 				}
-				if (ImGui::MenuItem("Connect...", nullptr, false, free && latest.loaded && latest.native_cgb &&
+				if (ImGui::MenuItem("Connect...", nullptr, false, free && !frontend_cheats_active(latest) && latest.loaded && latest.native_cgb &&
 					frontend_link_offline(latest) && !fast_forward_engaged() && !rewind_engaged()))
 				{
 					endpoint_action = frontend_action::mobile_connect;
@@ -1745,6 +1749,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	const bool controls = debug_controls_allowed();
 	bool choose_camera_file = false;
 	camera_ui.draw(controls, latest.loaded && latest.camera && !latest.busy, choose_camera_file);
+	cheat_ui.draw(latest, controls, session);
 	if (choose_camera_file && !dialog_open)
 	{
 		camera_dialog = dialog_open = true;

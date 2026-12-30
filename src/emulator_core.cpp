@@ -1,6 +1,7 @@
 #include "host_console.h"
 #include "debug_log.h"
 #include "save_state.h"
+#include "cheats.h"
 #include "state_storage.h"
 #include "rewind_history.h"
 #include <fstream>
@@ -1144,6 +1145,7 @@ static bool core_link_wait_events(void*)
 // Worker thread: all device initialization, guest clocks and persistence.
 void core_prepare_new_session()
 {
+	cheats::clear();
 	gb_mobile_detach(); // never carry host sockets across cartridge sessions
 	ppu_debug_clear_presentation();
 	apu_debug_clear_presentation();
@@ -1564,6 +1566,7 @@ bool core_advance_frame()
 
 void core_shutdown(std::string* errors)
 {
+	cheats::clear();
 	core_rewind_end();
 	core_rewind.clear();
 	core_set_fast_forward(1, true);
@@ -1623,6 +1626,10 @@ void core_shutdown(std::string* errors)
 
 void core_on_frame()
 {
+	// Host cheat policy: one unclocked RAM application per existing
+	// guest frame, also during frame step and fast-forward. Never during
+	// pause, state restoration, rewind or idle transport servicing.
+	if (cheats::ram_enabled) cheats::apply_frame();
 	core_recovery_setting.apply(core_frame_pacer);
 	if (core_cartridge_has_rumble)
 		memory_bus_rumble_frame_boundary(host_frame_pacer::clocks_per_frame);
@@ -1927,10 +1934,10 @@ static bool core_rewind_offline()
 bool core_mobile_connect(const std::string& server, std::string& error)
 {
 	error.clear();
-	if (!cartridge_loaded || !cgb_clock.native_mode || core_quitting() ||
+	if (!cartridge_loaded || !cgb_clock.native_mode || core_quitting() || cheats::active ||
 		core_fast_forward_speed != 1 || core_rewinding || !core_rewind_offline())
 	{
-		error = "Mobile Adapter requires a native CGB ROM and a disconnected link at normal speed.";
+		error = "Mobile Adapter requires a native CGB ROM, disconnected link, normal speed and disabled cheats.";
 		return false;
 	}
 	gb_mobile_server target;

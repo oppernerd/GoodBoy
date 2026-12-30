@@ -3,6 +3,7 @@
 #include "boot_ram.h"
 #include "cgb_infrared.h"
 #include "memory_bus.h"
+#include "cheats.h"
 #include "cart.h"
 #include "cart_type.h"
 #include "mbc1.h"
@@ -753,6 +754,30 @@ memory_debug_write_result memory_bus_debug_write(uint16_t addr, uint8_t value, u
 	return memory_debug_write_result::changed;
 }
 
+bool memory_bus_cheat_write(uint16_t addr, uint8_t value, cheat_ram_target target, uint8_t bank)
+{
+	if (!cartridge_loaded) return false;
+	if (target == cheat_ram_target::wram_bank)
+	{
+		if (!cgb_clock.native_mode || addr < 0xD000 || addr > 0xDFFF || bank < 1 || bank > 7) return false;
+		return memory_bus_debug_write(addr, value, bank) != memory_debug_write_result::rejected;
+	}
+	if (addr >= 0xA000 && addr <= 0xBFFF)
+	{
+		// Only ordinary RAM. In particular do not touch RTC, IR, camera,
+		// EEPROM, flash mapper or TAMA5 device windows through a cheat.
+		if (cartridge_gb_memory) return false;
+		const auto type = cart_type_data[cartridge_header->cartridge_type].type;
+		if (type == CART_TYPE::POCKET_CAMERA || type == CART_TYPE::MBC6 || type == CART_TYPE::MBC7 || type == CART_TYPE::BANDAI_TAMA5) return false;
+		if (target == cheat_ram_target::sram_bank)
+			return memory_bus_debug_write(addr, value, bank) != memory_debug_write_result::rejected;
+		if (target != cheat_ram_target::mapped || eram_windows[(addr >> 12) & 1].device_register) return false;
+		return memory_bus_debug_write(addr, value) != memory_debug_write_result::rejected;
+	}
+	if (target != cheat_ram_target::mapped || !((addr >= 0xC000 && addr <= 0xFDFF) || (addr >= 0xFF80 && addr <= 0xFFFE))) return false;
+	return memory_bus_debug_write(addr, value) != memory_debug_write_result::rejected;
+}
+
 uint8_t memory_bus_read(
 	const uint16_t addr,
 	const bool dma_access)
@@ -769,7 +794,11 @@ uint8_t memory_bus_read(
 		// normal bus arbitration. No bank arithmetic on the read path.
 		const unsigned slot = addr >> 13;
 		const uint8_t* window = rom_windows[slot];
-		if (window) return window[addr & 0x1FFF];
+		if (window)
+		{
+			const auto original = window[addr & 0x1FFF];
+			return cheats::rom_enabled ? cheats::substitute(addr, original) : original;
+		}
 		return rom_flash_windows[slot] ? (cartridge_gb_memory ? gb_memory_read(addr) : mbc6_read_flash(slot - 2, addr)) : 0xFF;
 	}
 

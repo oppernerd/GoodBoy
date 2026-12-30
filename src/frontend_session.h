@@ -4,6 +4,7 @@
 #include "link_ir.h"
 #include "gb_printer.h"
 #include "gb_mobile.h"
+#include "cheats.h"
 #include "cpu_debugger.h"
 #include "memory_debugger.h"
 #include <condition_variable>
@@ -15,7 +16,7 @@
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
-	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure };
+	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update };
 struct frontend_command
 {
 	frontend_action action;
@@ -28,6 +29,8 @@ struct frontend_command
 	uint64_t memory_revision = 0;
 	std::optional<gb_mobile_profile> mobile_profile;
 	bool mobile_restore_defaults = false;
+	std::shared_ptr<const cheats::configuration> cheat_base;
+	std::optional<cheats::configuration> cheat_config;
 };
 struct frontend_status
 {
@@ -46,6 +49,7 @@ struct frontend_status
 	bool printer_connected = false;
 	gb_mobile_info mobile;
 	gb_mobile_profile mobile_profile;
+	std::shared_ptr<const cheats::configuration> cheat_config;
 	uint8_t printer_status = 0;
 	std::shared_ptr<const gb_printer_paper> printer_paper;
 	cpu_debug_snapshot cpu_debug;
@@ -75,6 +79,18 @@ inline bool frontend_link_offline(const frontend_status& status)
 {
 	return !status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
+}
+
+inline bool frontend_cheats_active(const frontend_status& status)
+{
+	return status.cheat_config && status.cheat_config->active;
+}
+
+inline bool frontend_can_edit_cheats(const frontend_status& status)
+{
+	return status.loaded && status.cheat_config && !status.preferences_open &&
+		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
+		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
 }
 
 inline bool frontend_can_clear_printer(const frontend_status& status)
@@ -190,6 +206,7 @@ private:
 	std::thread worker_;
 	frontend_status snapshot_, guest_;
 	gb_printer printer_; // worker only; paper snapshots are immutable
+	cheats::storage cheat_storage_; // worker only; published lists are immutable
 	std::string file_errors_;
 	bool command_line_cartridge_ = false;
 	bool startup_link_ = true;

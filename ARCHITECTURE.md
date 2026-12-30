@@ -2664,3 +2664,16 @@ The phase model, local quiet intervals and specialized fast paths
 are complementary. A detailed boundary makes it possible to prove
 where work is necessary — and where ordinary execution can safely
 avoid it.
+
+
+## Offline cheat policy
+
+Cheat rules are host-owned immutable frontend snapshots, installed by the
+emulation worker. Game Genie substitutions are applied after normal ROM bus
+arbitration, against the original mapped bytes; debugger reads and writable
+flash paths remain raw. GameShark freezes use a restricted storage-only
+write path at the existing completed-frame boundary, before the state/rewind
+capture, without advancing guest clocks, accessing RTC registers or producing
+serial events. The master switch defaults off on load/reset. Sidecar data
+is independent of the save-state schema, and effective rule changes discard
+rewind history. Link attachment and cheat activation are mutually exclusive.

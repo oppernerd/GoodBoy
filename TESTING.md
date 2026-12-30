@@ -3265,3 +3265,13 @@ and 1366 distinct targeted numeric configurations found no new applicable
 regression. The CGB D/E runs of three DMG-labelled GPU ROMs now fail
 as expected for the wrong model, with the exact SameBoy readbacks;
 the corresponding DMG runs remain unchanged.
+
+
+### Offline cheat audit
+
+The optional local audit add-on exposes `--cheats` in the existing local
+runner. Its synthetic ROM probes cover code decoding and comparison, mapped
+and explicit RAM bank freezes, RTC register isolation, unclocked writes,
+state and rewind behavior, sidecar validation and persistence, reset policy,
+and mutual exclusion with link devices. Run the existing full regression
+with cheats disabled as well.

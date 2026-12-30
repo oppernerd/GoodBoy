@@ -54,7 +54,7 @@ the animated boot sequence.
 | Menu | Controls |
 | --- | --- |
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
-| Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
+| Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset; Game Genie / GameShark cheats |
 | Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared; configure or attach a Mobile Adapter GB to a replacement server |
 | View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, Super Game Boy border toggle, CPU debugger, memory viewer, independent PPU/APU diagnostics, Game Boy Camera input when a camera cartridge is loaded |
 | Audio | Volume and mute |
@@ -245,6 +245,44 @@ fast-forward. It permits temporary recovery after a late host frame:
 The quick slider covers 0–100; enter a larger nonnegative whole number
 in **Overspeed (%)** if desired. Audio and link synchronization limits
 still apply.
+
+### Cheats
+
+Open **Emulation → Cheats...** after loading a ROM. Enter a code (and optionally
+a description), add it to the list, and select **Enable cheats for this session**.
+Individual codes can be enabled, edited or removed. Up to 128 codes are stored
+in a ROM-specific sidecar (for example, `game.gb.cheats`); the ROM itself is
+never modified. Descriptions and individual enable flags persist, but the
+master switch is always off after loading or resetting a cartridge.
+
+- **Game Genie:** six or nine hexadecimal digits (with or without the usual
+  hyphens). Six-digit codes substitute a ROM read; nine-digit codes also
+  compare the original mapped ROM byte. The last matching enabled code wins.
+  CPU and DMA ROM reads see substitutions; the memory debugger shows the
+  original bytes. Writable flash-backed ROM windows are not patched.
+- **GameShark:** eight hexadecimal digits. Type `01` freezes a byte in ordinary
+  mapped cartridge RAM, WRAM (including its echo) or HRAM. Types `80`–`8F`
+  select a physical ordinary cartridge RAM bank; types `90`–`97` select
+  native CGB WRAM banks (bank zero aliases bank one). Writes to unavailable
+  banks, RTC/device registers, flash, camera registers, VRAM, OAM and I/O are
+  not supported. Special cartridge RAM devices (including MBC6, MBC7,
+  TAMA5 and GB Memory) are not eligible for cartridge RAM freezes.
+  Enabled freezes are applied once per completed emulated frame, including
+  frame advance and fast-forward, without injecting bus cycles.
+
+Cheat configuration is a host setting, not part of save states or rewind
+snapshots. Loading a state or rewinding restores the original saved guest
+state; freezes resume on the next completed forward frame. Changing the
+effective cheat rules clears rewind history to avoid mixing incompatible
+timelines. Editing cheats requires normal speed, no rewind and a completely
+disconnected link; disable the master switch before attaching any link
+device (including infrared, printer or Mobile Adapter) or starting a link
+session. With cheats disabled, normal emulation and timing are unchanged.
+
+Cheats may alter guest battery-backed RAM and influence game logic, so
+back up important saves. Disabling a code does not undo its previous writes.
+These supported formats are documented in [Pan Docs](https://gbdev.io/pandocs/Shark_Cheats.html)
+and the [Game Boy EnHacklopedia](https://doc.kodewerx.org/hacking_gb.html).
 
 ### Battery RTC and save-state behavior
 
