@@ -12,6 +12,7 @@
 #include "host_wait.h"
 #include "rtc.h"
 #include "mbc7.h"
+#include "gb_camera.h"
 #include "cartridge_infrared.h"
 #include "host_motion.h"
 #include "host_config.h"
@@ -695,6 +696,7 @@ static bool core_previous_linked = false;
 // Cartridge hardware is fixed for the duration of a run.
 static bool core_cartridge_has_rtc = false;
 static bool core_cartridge_has_mbc7 = false;
+static bool core_cartridge_has_camera = false;
 static bool core_cartridge_has_ir = false;
 static bool core_cartridge_has_rumble = false;
 // Already counts the cartridge oscillator's T-clocks, independent of CPU
@@ -1182,6 +1184,8 @@ void core_start(bool startup_link, std::string* errors)
 	core_cartridge_has_rtc = cart_has_rtc();
 	core_cartridge_has_mbc7 = cartridge_header->cartridge_type == 0x22;
 	if (core_cartridge_has_mbc7) mbc7_bind_frame_clock(frame_clock_counter);
+	core_cartridge_has_camera = cartridge_header->cartridge_type == 0xFC;
+	if (core_cartridge_has_camera) gb_camera_bind_frame_clock(frame_clock_counter);
 	core_cartridge_has_ir = cartridge_ir_attached();
 	if (core_cartridge_has_ir) cartridge_ir_bind_frame_clock(frame_clock_counter);
 	if (core_cartridge_has_rtc)
@@ -1525,6 +1529,7 @@ void core_shutdown(std::string* errors)
 	cart_close(); // zeroes current_rom
 	core_cartridge_has_rtc = false;
 	core_cartridge_has_mbc7 = false;
+	core_cartridge_has_camera = false;
 	core_cartridge_has_ir = false;
 	core_cartridge_has_rumble = false;
 }
@@ -1648,6 +1653,7 @@ void core_on_frame()
 static GOODBOY_NOINLINE void core_account_frame_boundary()
 {
 	if (core_cartridge_has_mbc7) mbc7_frame_boundary(host_frame_pacer::clocks_per_frame);
+	if (core_cartridge_has_camera) gb_camera_frame_boundary(host_frame_pacer::clocks_per_frame);
 	if (core_cartridge_has_ir) cartridge_ir_frame_boundary(host_frame_pacer::clocks_per_frame);
 	frame_clock_counter -= host_frame_pacer::clocks_per_frame;
 	core_on_frame();
@@ -1766,6 +1772,7 @@ static void core_state_fields(state_archive& ar, bool restore_rtc)
 	interrupts_state(ar);
 	dma_state(ar);
 	if (core_cartridge_has_mbc7) mbc7_state_fields(ar);
+	if (core_cartridge_has_camera) gb_camera_state_fields(ar);
 	if (cartridge_header->cartridge_type == 0xFE) huc3_state_fields(ar);
 	if (core_cartridge_has_ir) cartridge_ir_state(ar);
 	memory_bus_state(ar);

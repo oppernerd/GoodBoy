@@ -10,6 +10,7 @@
 #include "mbc2.h"
 #include "mbc3.h"
 #include "mbc7.h"
+#include "gb_camera.h"
 #include "huc1.h"
 #include "huc3.h"
 
@@ -75,6 +76,8 @@ uint16_t cart_get_ram_bank_count()
 	if (!cartridge_loaded || cartridge_header->cartridge_type == 0x22)
 		return 0; // MBC7 has EEPROM, not banked SRAM.
 
+	if (cartridge_header->cartridge_type == 0xFC) return 16;
+
 	switch (cartridge_header->ram_size)
 	{
 	case 0x01: return 1;  // Legacy 2 KiB
@@ -94,7 +97,7 @@ bool cart_has_battery()
 	return t == 0x03 || t == 0x06 || t == 0x09 || t == 0x0D ||
 		t == 0x0F || t == 0x10 || t == 0x13 || t == 0x1B ||
 		t == 0x1E || t == 0x1C || t == 0x1D || t == 0x22 ||
-		t == 0xFE || t == 0xFF;
+		t == 0xFC || t == 0xFE || t == 0xFF;
 }
 
 void cart_load_sram(std::string* errors)
@@ -160,8 +163,9 @@ void cart_load_sram(std::string* errors)
 }
 void cart_save_sram(std::string* errors)
 {
-	// Commit any completed programming cycle before saving the EEPROM.
+	// Settle elapsed cartridge work before saving battery-backed storage.
 	if (cartridge_header->cartridge_type == 0x22) mbc7_synchronize();
+	if (cartridge_header->cartridge_type == 0xFC) gb_camera_synchronize();
 
 	if (cartridge_ram_size == 0 ||
 		cartridge_ram_size > ERAM_SIZE ||
@@ -479,6 +483,7 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
 	mbc7_detach();
+	gb_camera_detach();
 	memset(cartridge_data, 0, MAX_CART_SIZE);
 	memcpy(cartridge_data, next.bytes.data(), size);
 	memset(eram, 0, ERAM_SIZE);
@@ -537,6 +542,8 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 		// 128 words, independent of the legacy SRAM-size header.
 		cartridge_ram_size = mbc7_eeprom_size;
 	}
+	else if (cart_info.type == CART_TYPE::POCKET_CAMERA)
+		cartridge_ram_size = 16 * 0x2000u;
 	else if (cartridge_header->ram_size == 0x01)
 	{
 		// Legacy 2 KiB SRAM.
@@ -575,6 +582,7 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 		(cartridge_rom_bank_count > 128 || cartridge_ram_bank_count > 4);
 
 	if (cart_info.type == CART_TYPE::MBC7) mbc7_reset(eram);
+	if (cart_info.type == CART_TYPE::POCKET_CAMERA) gb_camera_reset(eram);
 	if (cart_info.type == CART_TYPE::HUC1 || cart_info.type == CART_TYPE::HUC3) cartridge_ir_attach();
 	if (cart_info.type == CART_TYPE::HUC3) huc3_reset();
 
@@ -613,5 +621,6 @@ void cart_close()
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
 	mbc7_detach();
+	gb_camera_detach();
 	memory_bus_refresh_cartridge_mapping();
 }

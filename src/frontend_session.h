@@ -28,7 +28,7 @@ struct frontend_command
 };
 struct frontend_status
 {
-	bool loaded = false, paused = false, busy = false, mbc7 = false;
+	bool loaded = false, paused = false, busy = false, mbc7 = false, camera = false;
 	bool manual_paused = false, preferences_open = false;
 	bool native_cgb = false, double_speed = false;
 	unsigned fast_forward_speed = 1;

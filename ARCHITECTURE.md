@@ -1620,7 +1620,7 @@ readouts and the console filter state remain unchanged.
 The memory bus owns address decoding and access rights; individual
 mapper implementations own their control registers and mapped
 device semantics. MBC1/MBC1M, MBC2, MBC3/MBC30, MBC5, MBC7,
-HuC1 and HuC3 share this pattern. Register writes that change
+HuC1, HuC3 and Game Boy Camera share this pattern. Register writes that change
 mapping refresh derived windows; ordinary ROM reads can index
 the already mapped 16 KiB region rather than decoding cartridge
 type and bank selection repeatedly.
@@ -1640,6 +1640,38 @@ The cartridge endpoint is advanced by the guest coordinate and
 not by the host sampling rate; it provides digital light input
 and timestamped LED output. It does not imply a physical/network
 IR transport.
+
+### Game Boy Camera cartridge
+
+[`gb_camera.cpp`](src/gb_camera.cpp) implements cartridge type `FC`
+using the existing ROM decoder (six bank bits, including bank zero),
+sixteen 8 KiB SRAM banks and the register aperture selected by RAM bank
+bit 4. RAM reads and register accesses remain available with SRAM writes
+disabled; an active capture blocks guest SRAM reads and writes. The
+trigger register can suspend and resume the same capture. The 4 × 4
+threshold matrix produces 128 × 112 pixels in ordinary Game Boy 2bpp
+tile order at SRAM bank zero offset `0100`.
+
+The camera consumes elapsed cartridge PHI clocks lazily. Physical DMG
+borrows the wrapped frame coordinate; CGB uses the existing CPU-edge
+counter, including double speed. No new per-dot scheduler callback,
+quiet-path invalidation, RTC clock or serial transport is required.
+Register/RAM accesses, frame boundaries, state capture and SRAM
+persistence settle elapsed work. The nominal duration follows the
+[Pan Docs camera timing](https://eldred.fr/pandocs/Gameboy_Camera.html);
+pixel transfer during readout is modeled progressively, with an
+approximate crop and analog exposure/edge response.
+
+[`frontend_camera_ui.h`](src/frontend_camera_ui.h) owns camera
+enumeration, permissions, SDL frame acquisition and image decoding.
+The host supplies an immutable, cropped luminance frame through an
+atomic shared pointer. The guest latches the processed tile data when
+it starts a capture; no worker thread calls SDL camera functions.
+The selected source and UI preview are host-only. A camera state's
+registers, remaining guest clocks, transfer position and unfinished
+tile data are serialized, while the lazy time origin is rebound on
+restore. Other cartridge payload layouts are unchanged. Rewind uses
+the same state fields; completed photos live in normal battery SRAM.
 
 ### One shared RTC implementation
 
@@ -1746,7 +1778,7 @@ owns its own field sequence. The payload includes:
 - CPU, interrupt, timer and DMA state; CGB clock domains, speed-switch
   stage, half-dot phase and frame position.
 - Memory contents, mapper banking/registers, SRAM/EEPROM, applicable
-  MBC7, HuC3 and cartridge infrared state; joypad and serial hardware.
+  MBC7, HuC3, camera capture and cartridge infrared state; joypad and serial hardware.
 - PPU timing, fetcher, FIFO, pixel/output latches and LCD images.
 - APU hardware, native sample phase and high-pass filter capacitor
   state, so restoring does not arbitrarily discharge the filter.

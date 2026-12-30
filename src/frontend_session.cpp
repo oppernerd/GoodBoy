@@ -481,7 +481,7 @@ void frontend_session::close(bool command_line)
 	queue_file_errors(errors);
 	command_line_cartridge_ = false;
 	manual_requested_ = false;
-	guest_.loaded = guest_.paused = guest_.manual_paused = guest_.mbc7 = false;
+	guest_.loaded = guest_.paused = guest_.manual_paused = guest_.mbc7 = guest_.camera = false;
 	guest_.native_cgb = guest_.double_speed = false;
 	guest_.path.clear();
 	guest_.notice.clear();
@@ -539,6 +539,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line)
 	guest_.model = current_hardware_model;
 	guest_.native_cgb = hardware_native_cgb(cartridge_header->cgb_flag);
 	guest_.mbc7 = cartridge_header->cartridge_type == 0x22;
+	guest_.camera = cartridge_header->cartridge_type == 0xFC;
 	++guest_.generation;
 #ifdef DEBUG
 	const bool report_hardware = true;

@@ -30,6 +30,7 @@
 #include "frontend_cpu_debug_window.h"
 #include "frontend_memory_debug_window.h"
 #include "frontend_printer_window.h"
+#include "frontend_camera_ui.h"
 #ifdef GOODBOY_LINUX_APP_ID
 #include "goodboy_version.h"
 #endif
@@ -91,6 +92,8 @@ namespace
 	frontend_cpu_debug_window cpu_debugger;
 	frontend_memory_debug_window memory_viewer;
 	frontend_printer_window printer_window;
+	frontend_camera_ui camera_ui;
+	std::string camera_rom;
 	std::vector<std::string> recent_roms;
 	std::string config_path;
 	debug_window_positions saved_debug_positions;
@@ -117,8 +120,15 @@ namespace
 	std::mutex dialog_mutex;
 	enum class selection { pending, selected, cancelled, failed };
 	selection dialog_result = selection::pending;
-	bool dialog_open = false;
+	bool dialog_open = false, camera_dialog = false;
 	std::string dialog_path, dialog_error;
+	constexpr SDL_DialogFileFilter camera_filters[] = {
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+		{"Images", "bmp;png"},
+#else
+		{"Bitmap images", "bmp"},
+#endif
+	};
 	constexpr SDL_DialogFileFilter filters[] = {
 		{"Game Boy ROMs", "gb;gbc"}, {"All files", "*"}
 	};
@@ -395,6 +405,15 @@ namespace
 			dialog_result = selection::pending;
 		}
 		dialog_open = false;
+		if (camera_dialog)
+		{
+			camera_dialog = false;
+			if (result == selection::selected && latest.loaded && latest.camera &&
+				camera_ui.visible && !camera_ui.load(path, error))
+				ui_error = "Camera image could not be loaded: " + error;
+			else if (result == selection::failed) ui_error = "Camera image selection failed: " + error;
+			return;
+		}
 		if (result == selection::selected) send(frontend_action::load, std::move(path));
 		if (result == selection::failed) ui_error = "ROM selection failed: " + error;
 	}
@@ -917,6 +936,11 @@ namespace
 				toggle_fullscreen();
 			if (ImGui::MenuItem("Auto-hide menu and status bars", nullptr, auto_hide_bars))
 				auto_hide_bars = !auto_hide_bars;
+			if (ImGui::MenuItem("Game Boy Camera input", nullptr, camera_ui.visible, latest.loaded && latest.camera && !dialog_open && !latest.busy))
+			{
+				if (camera_ui.visible) camera_ui.close();
+				else camera_ui.visible = true;
+			}
 			if (ImGui::MenuItem("CPU debugger", nullptr, cpu_debugger.visible()))
 			{
 				if (!cpu_debugger.set_visible(!cpu_debugger.visible(), session) && host_console::stderr_available())
@@ -1544,6 +1568,13 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		if (core_quitting()) return SDL_APP_SUCCESS;
 	}
 	latest = session.status();
+	const auto desired_camera_rom = latest.loaded && latest.camera ? latest.path : std::string{};
+	if (camera_rom != desired_camera_rom)
+	{
+		camera_ui.reset();
+		camera_rom = desired_camera_rom;
+	}
+	camera_ui.tick();
 	toasts.expire(SDL_GetTicks());
 	toast_observer.update(latest, toasts, SDL_GetTicks());
 	finish_screenshot();
@@ -1602,6 +1633,15 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	draw_toasts();
 	dialogs();
 	const bool controls = debug_controls_allowed();
+	bool choose_camera_file = false;
+	camera_ui.draw(controls, latest.loaded && latest.camera && !latest.busy, choose_camera_file);
+	if (choose_camera_file && !dialog_open)
+	{
+		camera_dialog = dialog_open = true;
+		core_frontend_input_release();
+		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window,
+			camera_filters, int(sizeof(camera_filters) / sizeof(camera_filters[0])), nullptr, false);
+	}
 	cpu_debugger.prepare_imgui(latest, controls, session);
 	memory_viewer.prepare_imgui(latest, controls, session);
 	printer_window.prepare_imgui(latest, printer_write.valid(), controls, session,
@@ -1681,6 +1721,11 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		}
 		std::lock_guard<std::mutex> lock(event_mutex);
 		deferred_events.push_back(std::move(copy));
+		return SDL_APP_CONTINUE;
+	}
+	if (event->type == SDL_EVENT_CAMERA_DEVICE_REMOVED)
+	{
+		camera_ui.device_removed(event->cdevice.which);
 		return SDL_APP_CONTINUE;
 	}
 	// A diagnostic window is not the application window. Its close button
@@ -1901,6 +1946,7 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 	cpu_debugger.set_visible(false, session);
 	memory_viewer.set_visible(false, session);
 	printer_window.set_visible(false);
+	camera_ui.reset();
 	session.stop();
 	finish_screenshot(true); // complete a pending host write before exit
 	finish_print_export(true);

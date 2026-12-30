@@ -1,12 +1,14 @@
 # GoodBoy
 
+> **Development documentation:** You are reading the documentation for the `master` branch. For released versions, see the corresponding README: [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
+
 GoodBoy is a Game Boy and Game Boy Color emulator with an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
 use save states, fast-forward, rewind, CPU and memory debugging, and runtime
 diagnostics, connect a link cable or infrared over the network, or attach a
-virtual Game Boy Printer — no command-line options are required for ordinary
-gameplay.
+virtual Game Boy Printer, or take photos using a Game Boy Camera cartridge —
+no command-line options are required for ordinary gameplay.
 
 GoodBoy is written in C++20 and maintained by oppernerd, building on
 [GoodBoy by TheDrudgerist](https://github.com/TheDrudgerist/GoodBoy).
@@ -52,7 +54,7 @@ the animated boot sequence.
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
 | Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
 | Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared |
-| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, CPU debugger, memory viewer, independent PPU/APU diagnostics |
+| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, CPU debugger, memory viewer, independent PPU/APU diagnostics, Game Boy Camera input when a camera cartridge is loaded |
 | Audio | Volume and mute |
 | Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
 | Help | About GoodBoy, version and credits |
@@ -562,6 +564,36 @@ until cleared or GoodBoy exits. Export anything you want to keep. Thermal
 density and paper movement time are approximations, not a physical printer
 simulation.
 
+### Game Boy Camera
+
+Load your own Game Boy Camera or Pocket Camera ROM as usual. The camera
+cartridge uses 128 KiB of battery-backed SRAM for its photo album; GoodBoy
+writes it to the ordinary ROM-specific `.sav` file.
+
+1. Choose **View → Game Boy Camera input** while the camera ROM is loaded.
+   The built-in test card works without any camera hardware.
+2. Choose **Load image...** to use a BMP (or PNG with SDL 3.4 or newer).
+   GoodBoy center-crops the image to the camera's aspect ratio and converts
+   it to grayscale.
+3. For live input, choose **Find webcams**, then select a device. Approve
+   any operating-system camera permission request. The preview shows the
+   current source, before the cartridge's exposure, edges and dithering.
+4. Take a picture and save it from inside the camera game as on hardware.
+   To print a photo, connect the virtual printer using the Link menu and
+   use the in-game printing feature.
+
+A webcam is never opened automatically. Closing the camera input window
+stops live capture and returns to the test card. An imported image stays
+selected until replaced, the ROM changes or the session ends. Sources
+are not stored in the configuration or save states.
+
+The camera's digital banking, registers, cartridge-clock capture delay,
+threshold matrix and 2bpp output are emulated. Analog sensor response
+and edge filtering are approximations, not calibrated against a physical
+camera. Loading or rewinding an in-progress capture restores its original
+latched picture and timing; a subsequent capture uses the current source.
+The camera is independent of the link cable and RTC.
+
 ### Infrared communication
 
 Load IR-capable games in two GoodBoy instances: native CGB mode for
@@ -605,7 +637,7 @@ requirements.
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export |
 | Hardware | DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
-| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC7, HuC1 and HuC3 |
+| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC7, HuC1, HuC3 and Game Boy Camera (type 0xFC) |
 | Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30 and HuC3), ROM-specific nine-slot save-state archive with hardware-model validation |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | PPU | 160 × 144 LCD, background/window/sprites, pixel FIFO, variable mode lengths, STAT/LY/LYC phases; CGB 15-bit RGB, 8 BG + 8 OBJ palettes, automatic boot-ROM compatibility colorization, tile attributes, priority, flips and VRAM banking |
@@ -614,6 +646,7 @@ requirements.
 | CPU | SM83 instruction set, interrupts, HALT and STOP, intra-cycle bus timing, CGB KEY1 speed switching and held CPU states |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
+| Camera | Cartridge camera registers, 128 × 112 photos, test card, image file and optional SDL webcam input; game-controlled capture and album storage |
 | Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared; networked GoodBoy-to-GoodBoy optical communication |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
@@ -2049,6 +2082,7 @@ do not merge the infrastructure branch into `master`. See its
 | [src/apu.cpp](src/apu.cpp), [src/apu_clock.h](src/apu_clock.h) | Audio channels, timing, mixing and PCM output |
 | [src/memory_bus.cpp](src/memory_bus.cpp), [src/cart.cpp](src/cart.cpp) | Memory map, cached cartridge windows and battery persistence |
 | [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
+| [src/gb_camera.cpp](src/gb_camera.cpp), [src/gb_camera.h](src/gb_camera.h), [src/frontend_camera_ui.h](src/frontend_camera_ui.h) | Camera cartridge timing, sensor approximation, photo tiles and host input |
 | [src/mbc7.cpp](src/mbc7.cpp), [src/mbc7.h](src/mbc7.h) | MBC7 serial EEPROM and accelerometer register device |
 | [src/huc1.h](src/huc1.h), [src/huc3.cpp](src/huc3.cpp), [src/huc3.h](src/huc3.h) | Hudson cartridge banking, SRAM/IR selection, HuC3 MCU and alarms |
 | [src/cartridge_infrared.cpp](src/cartridge_infrared.cpp), [src/cartridge_infrared.h](src/cartridge_infrared.h) | Shared cartridge optical endpoint, independent of CGB RP |

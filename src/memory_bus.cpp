@@ -10,6 +10,7 @@
 #include "mbc3.h"
 #include "mbc5.h"
 #include "mbc7.h"
+#include "gb_camera.h"
 #include "huc1.h"
 #include "huc3.h"
 #include "timer.h"
@@ -165,7 +166,7 @@ static void memory_bus_refresh_rom_mapping()
 
 	if (type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
 		type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::MBC7 &&
-		type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3)
+		type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && type != CART_TYPE::POCKET_CAMERA)
 		return;
 
 	const uint16_t num_banks = cart_get_rom_bank_count();
@@ -273,7 +274,7 @@ struct eram_window_mapping
 	uint16_t limit = 0;
 	uint16_t write_limit = 0;
 	uint8_t force_high = 0;
-	// 0: memory/undriven, 08-0C: RTC, FD: HuC3, FE: HuC1 IR, FF: MBC7.
+	// 0: memory/undriven, 08-0C: RTC, FB/FC: camera SRAM/registers, FD: HuC3, FE: HuC1 IR, FF: MBC7.
 	uint8_t device_register = 0;
 };
 static eram_window_mapping eram_window;
@@ -282,6 +283,19 @@ static void memory_bus_refresh_eram_mapping()
 {
 	eram_window = {};
 	const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
+
+	if (type == CART_TYPE::POCKET_CAMERA)
+	{
+		if (ram_bank_number & 0x10) eram_window.device_register = gb_camera_register_window;
+		else
+		{
+			eram_window.device_register = gb_camera_ram_window;
+			eram_window.base = eram + (ram_bank_number & 15) * 0x2000u;
+			eram_window.limit = 0x2000;
+			eram_window.write_limit = ram_enabled ? 0x2000 : 0;
+		}
+		return;
+	}
 
 	// MBC7 has a peripheral register window rather than byte-addressed RAM.
 	if (type == CART_TYPE::MBC7)
@@ -476,7 +490,8 @@ bool memory_bus_debug_peek(uint16_t addr, uint8_t& value)
 	else if (addr <= 0xBFFF)
 	{
 		const uint16_t offset = addr & eram_window.mask;
-		if (eram_window.device_register || offset >= eram_window.limit) return false;
+		if (eram_window.device_register == gb_camera_ram_window && gb_camera_busy()) { value = 0; return true; }
+		if ((eram_window.device_register && eram_window.device_register != gb_camera_ram_window) || offset >= eram_window.limit) return false;
 		value = eram_window.base[offset] | eram_window.force_high;
 	}
 	else if (addr <= 0xFDFF)
@@ -514,11 +529,11 @@ memory_debug_banks memory_bus_debug_banks(uint16_t addr)
 		const auto type = cart_type_data[cartridge_header->cartridge_type].type;
 		// MBC7 EEPROM and unimplemented device types are not byte-addressed SRAM.
 		if (type != CART_TYPE::NO_MBC && type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
-			type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3)
+			type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && type != CART_TYPE::POCKET_CAMERA)
 			return {};
 		if (!cartridge_ram_size || cartridge_ram_size > ERAM_SIZE) return {};
 		const uint16_t count = uint16_t((cartridge_ram_size + 0x1FFF) / 0x2000);
-		const uint16_t mapped = eram_window.base && eram_window.limit && !eram_window.device_register ?
+		const uint16_t mapped = eram_window.base && eram_window.limit && (!eram_window.device_register || eram_window.device_register == gb_camera_ram_window) ?
 			uint16_t((eram_window.base - eram) / 0x2000) : memory_debug_mapped_bank;
 		return {0, count, mapped};
 	}
@@ -543,7 +558,7 @@ static uint8_t* memory_bus_debug_physical_ram(uint16_t addr, uint16_t bank)
 		unsigned offset = unsigned(bank) * 0x2000 + (addr & 0x1FFF);
 		if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC2)
 			offset = addr & mbc2_ram_mask;
-		else if (cartridge_header->ram_size == 0x01)
+		else if (cartridge_header->ram_size == 0x01 && cartridge_header->cartridge_type != 0xFC)
 			offset = addr & 0x07FF;
 		return offset < cartridge_ram_size ? eram + offset : nullptr;
 	}
@@ -562,7 +577,8 @@ static uint8_t* memory_bus_debug_ram_cell(uint16_t addr, uint16_t bank)
 	if (addr <= 0xBFFF)
 	{
 		const uint16_t offset = addr & eram_window.mask;
-		if (eram_window.device_register || offset >= eram_window.write_limit) return nullptr;
+		if (eram_window.device_register == gb_camera_ram_window && gb_camera_busy()) return nullptr;
+		if ((eram_window.device_register && eram_window.device_register != gb_camera_ram_window) || offset >= eram_window.write_limit) return nullptr;
 		return eram_window.base + offset;
 	}
 	if (addr <= 0xFDFF) return wram_windows[(addr >> 12) & 1] + (addr & 0xFFF);
@@ -643,6 +659,8 @@ uint8_t memory_bus_read(
 	{
 		if (eram_window.device_register)
 		{
+			if (eram_window.device_register == gb_camera_register_window) return gb_camera_read_register(addr);
+			if (eram_window.device_register == gb_camera_ram_window) return gb_camera_read_ram(eram_window.base + (addr & 0x1FFF));
 			if (eram_window.device_register == mbc7_register_window) return mbc7_read_register(addr);
 			if (eram_window.device_register == huc1_ir_window) return huc1_read_ir();
 			if (eram_window.device_register == huc3_register_window) return huc3_read_register();
@@ -768,6 +786,11 @@ void memory_bus_write(uint16_t addr,
 			default: break;
 			}
 			break;
+		case CART_TYPE::POCKET_CAMERA:
+			if (addr < 0x2000) { ram_enabled = (value & 15) == 10; memory_bus_refresh_eram_mapping(); }
+			else if (addr < 0x4000) { rom_bank_number = value & 0x3F; memory_bus_refresh_rom_mapping(); }
+			else if (addr < 0x6000) { ram_bank_number = value & 0x1F; memory_bus_refresh_eram_mapping(); }
+			break;
 		case CART_TYPE::MBC7:
 			switch (mbc7_write_control(addr, value))
 			{
@@ -789,7 +812,11 @@ void memory_bus_write(uint16_t addr,
 	{
 		if (eram_window.device_register)
 		{
-			if (eram_window.device_register == mbc7_register_window)
+			if (eram_window.device_register == gb_camera_register_window)
+				gb_camera_write_register(addr, value);
+			else if (eram_window.device_register == gb_camera_ram_window)
+				gb_camera_write_ram(eram_window.write_limit ? eram_window.base + (addr & 0x1FFF) : nullptr, value);
+			else if (eram_window.device_register == mbc7_register_window)
 				mbc7_write_register(addr, value);
 			else if (eram_window.device_register == huc1_ir_window)
 				huc1_write_ir(value);
