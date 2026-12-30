@@ -145,4 +145,5 @@ bool ppu_upload_frame(bool redraw);
 using ppu_host_upload = bool (*)(const uint8_t* rgba, std::size_t bytes);
 void ppu_set_host_upload(ppu_host_upload upload);
 // SDL thread: copy the last uploaded LCD in display-order RGB888 bytes.
-bool ppu_capture_presented_rgb(std::vector<uint8_t>& rgb);
+bool ppu_presented_is_sgb();
+bool ppu_capture_presented_rgb(std::vector<uint8_t>& rgb, bool border = true);

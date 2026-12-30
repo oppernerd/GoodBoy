@@ -1641,6 +1641,53 @@ not by the host sampling rate; it provides digital light input
 and timestamped LED output. It does not imply a physical/network
 IR transport.
 
+### Super Game Boy command-level mode
+
+SGB2 is an explicit model with an appended stable hardware ID. It uses
+the DMG scheduler and nominal 4,194,304 Hz clock, with the SGB2 CPU
+handoff registers. No automatic ROM selection rule changes. CGB
+compatibility overrides cannot select SGB2. The remainder of the
+boot projection and internal hardware timing still use the DMG core.
+
+[`sgb.cpp`](src/sgb.cpp) receives the two JOYP selection lines on
+ordinary bus writes and processes complete 16-byte packets with a start
+pulse, 128 LSB-first bits and a zero stop bit. Multi-packet commands are
+bounded to seven packets. ROM header flags control command reception.
+The receiver is separate from the CPU, timer, serial and RTC clocks.
+Controller selection uses the JOYP multiplayer identification nibble;
+host mappings retain their original aggregate behavior outside SGB2.
+
+The SGB display receives the completed, unmasked DMG shade raster.
+For a transfer command it skips the partial frame and reconstructs
+4 KiB from the next full image in 2bpp tile order. This approximates the
+real SNES firmware's multi-frame transfer, without reading VRAM behind
+the PPU, observing every dot or invalidating quiet spans. Active
+palettes, 20 × 18 attributes, downloaded palette/attribute memory, 4bpp
+border tiles, map and RGB555 colors are separate SGB hardware state.
+The retained LCD codes remain available when the LCD is disabled or
+the guest requests a frozen screen.
+
+The worker composes a 256 × 224 RGB555 raster into the presentation
+mailbox, with the LCD at (48,40), and border nonzero pixels overlaying
+the LCD. SDL_GPU and SDL_Renderer allocate a texture large enough for
+either native raster and sample only the appropriate image region.
+The GUI border toggle and screenshot crop are host-only. A handheld
+frame still publishes the original 160 × 144 shades/colors, and follows
+the original rendering conversion.
+
+The state archive conditionally includes SGB2 protocol, display
+memory and controller latch state. It contains neither the derived
+composited RGB image nor host input identities, and does not change
+the payload schema of DMG/CGB states. The raster is recomposed on
+restore; existing quiet-path rebuilding, RTC policies and link
+restrictions remain in force. No new per-clock hooks or scheduler
+deadlines have been introduced.
+
+SGB2 command support is based on
+[Pan Docs' SGB command descriptions](https://eldred.fr/pandocs/SGB_Command_Packet.html).
+Full SNES CPU/APU,
+BIOS menu and SGB1 timing emulation are outside this implementation.
+
 ### Game Boy Camera cartridge
 
 [`gb_camera.cpp`](src/gb_camera.cpp) implements cartridge type `FC`

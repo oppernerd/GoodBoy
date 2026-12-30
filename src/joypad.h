@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <array>
 
 const uint16_t JOYPAD_REGISTER_ADDRESS = 0xFF00;
 
@@ -15,3 +16,5 @@ void on_joypad_dpad_right(bool pressed);
 void on_joypad_dpad_left(bool pressed);
 void on_joypad_dpad_up(bool pressed);
 void on_joypad_dpad_down(bool pressed);
+// Separate controller snapshots for SGB2 (pressed bits in A/B/Select/Start/Right/Left/Up/Down order).
+void joypad_sgb_inputs(const std::array<uint8_t, 4>& players);

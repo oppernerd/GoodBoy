@@ -2,7 +2,8 @@
 
 > **Development documentation:** You are reading the documentation for the `master` branch. For released versions, see the corresponding README: [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
 
-GoodBoy is a Game Boy and Game Boy Color emulator with an SDL3 and Dear
+GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
+enhancement support and an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
 use save states, fast-forward, rewind, CPU and memory debugging, and runtime
@@ -54,7 +55,7 @@ the animated boot sequence.
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
 | Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
 | Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared |
-| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, CPU debugger, memory viewer, independent PPU/APU diagnostics, Game Boy Camera input when a camera cartridge is loaded |
+| View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, Super Game Boy border toggle, CPU debugger, memory viewer, independent PPU/APU diagnostics, Game Boy Camera input when a camera cartridge is loaded |
 | Audio | Volume and mute |
 | Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
 | Help | About GoodBoy, version and credits |
@@ -87,7 +88,7 @@ CGB-C mode; a DMG cartridge starts on DMG-B hardware. The extension
 `.gb` or `.gbc` does not determine the model.
 
 Use **Emulation → Hardware for next load/reset** to select Automatic,
-DMG-0/A/B/C or CGB-0/A/B/C/D/E. Use **Compatibility for next load/reset**
+DMG-0/A/B/C, CGB-0/A/B/C/D/E or SGB2. Use **Compatibility for next load/reset**
 to choose **Automatic**, **Force CGB compatibility**, or **Force DMG
 identity**. Load a ROM or select **Reset / power cycle** to apply the
 selection.
@@ -564,6 +565,48 @@ until cleared or GoodBoy exits. Export anything you want to keep. Thermal
 density and paper movement time are approximations, not a physical printer
 simulation.
 
+### Super Game Boy
+
+Select **Emulation → Hardware for next load/reset → SGB2** and open an
+SGB-enhanced ROM, or reset the currently loaded cartridge. From the
+command line, use:
+
+```sh
+GoodBoy -rom "game.gb" -model sgb2
+```
+
+GoodBoy uses the monochrome timing core and Super Game Boy 2 cartridge
+entry register values at the normal Game Boy clock rate. Automatic
+hardware selection is unchanged: choose SGB2 explicitly even for a
+dual-mode CGB/SGB game. CGB-only cartridges are not supported in this mode.
+The cartridge must advertise SGB support (header bytes `0146 = 03`
+and `014B = 33`) to enable the SGB command receiver.
+
+- Game-controlled RGB555 palettes and 8 × 8 screen-region attributes,
+  as well as downloaded palettes and attribute files, are supported.
+- Games can send custom 256 × 224 borders, including flipped 4bpp
+  tiles, and can freeze or mask the Game Boy screen during transfers.
+  **View → Super Game Boy border** toggles the border area for the
+  current session. Window presets and screenshots use the visible
+  image's aspect ratio and size; hiding the border crops to 160 × 144.
+- Local multiplayer supports up to four SDL gamepads, assigned in
+  connection order. The keyboard and first gamepad share player 1;
+  subsequent gamepads control players 2–4 when the game requests them.
+  Disconnecting a gamepad compacts that order. Existing input mappings
+  are shared by all players.
+- Save states and rewind retain the SGB command receiver, palettes,
+  attribute/border memory, screen mask and retained LCD image. Use the
+  same SGB2 model when loading an SGB2 state. Neither sockets nor
+  host controller identities are serialized.
+
+This is command-level SGB2 support, not full SNES emulation. No SNES
+or SGB BIOS is required. The original SGB's faster clock, SNES-side
+audio and executable code, BIOS menus, built-in border art, SNES OBJ
+commands and exact ICD pulse, SNES transfer and boot timing are not
+implemented.
+The existing RTC policy and SGB2-compatible serial link behavior
+remain unchanged.
+
 ### Game Boy Camera
 
 Load your own Game Boy Camera or Pocket Camera ROM as usual. The camera
@@ -637,7 +680,7 @@ requirements.
 | Diagnostics | CPU register inspection, disassembly, address breakpoints and instruction stepping; bank-selectable hex/ASCII memory viewer, paused RAM editing and read/write watchpoints; independent PPU/APU viewers with CGB VRAM bank selection, game palettes, highlighted FIFO sources and per-channel audio monitor mute |
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export |
-| Hardware | DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
+| Hardware | SGB2 command-level mode; DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
 | Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC7, HuC1, HuC3 and Game Boy Camera (type 0xFC) |
 | Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30 and HuC3), ROM-specific nine-slot save-state archive with hardware-model validation |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
@@ -647,7 +690,8 @@ requirements.
 | CPU | SM83 instruction set, interrupts, HALT and STOP, intra-cycle bus timing, CGB KEY1 speed switching and held CPU states |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
-| Camera | Cartridge camera registers, 128 × 112 photos, test card, image file and optional SDL camera input; game-controlled capture and album storage |
+| Camera | Cartridge camera registers, 128 × 112 photos, test card, image file and optional connected camera input; game-controlled capture and album storage |
+| Super Game Boy | SGB2 palettes, screen attributes, downloaded 256 × 224 borders, screen masks, four local controllers, save states and rewind |
 | Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared; networked GoodBoy-to-GoodBoy optical communication |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
@@ -672,8 +716,9 @@ requirements.
   have not been comprehensively measured. Custom HuC3 tone playback
   and extended calendar alarms are not implemented.
 - Cartridge controllers beyond the supported list (including MBC6,
-  MMM01, Pocket Camera and TAMA5) are not implemented. SGB enhancements
-  and GBA hardware/timing are not supported targets.
+  MMM01 and TAMA5) are not implemented. GBA hardware/timing is not a
+  supported target. See [Super Game Boy](#super-game-boy) for SGB2
+  support and limitations.
 
 For cartridge-specific behavior, validation and known limitations, see
 [the integration tests](TESTING.md#integration-tests). The same
@@ -1842,7 +1887,7 @@ No environment configuration is needed for normal use.
 | --- | --- | --- |
 | `-rom PATH` or positional `PATH` | Desktop frontend | Open one ROM directly, quoting paths with spaces. |
 | `-allow-invalid-header` | Diagnostic | Permit intentionally malformed cartridge headers (not save files). |
-| `-model MODEL` | `auto` | Physical hardware: `auto`, `dmg` (alias of `dmg-b`), `dmg-0`, `dmg-a`, `dmg-b`, `dmg-c`, `cgb` (alias of `cgb-c`), `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d`, `cgb-e`. |
+| `-model MODEL` | `auto` | Physical hardware: `auto`, `dmg` (alias of `dmg-b`), `dmg-0`, `dmg-a`, `dmg-b`, `dmg-c`, `cgb` (alias of `cgb-c`), `cgb-0`, `cgb-a`, `cgb-b`, `cgb-c`, `cgb-d`, `cgb-e`, `sgb2` (alias `sgb`). |
 | `-compat MODE` | `auto` | CGB mode selection: `auto`, `force` (A=11h), `dmg` (A=01h). |
 | `-motion MODE` | `auto` | MBC7 input: `auto`, `sensor`, `stick`, `off`. See [motion controls](#mbc7-motion-controls). |
 | `-sdl-renderer` | Off | Force the SDL_Renderer compatibility backend for this launch. |
@@ -1934,6 +1979,7 @@ Examples:
 ./GoodBoy -rom "game.gb" -model cgb           # CGB-C, compatibility mode for a DMG ROM
 ./GoodBoy -rom "game.gbc" -model cgb-e        # Later native CGB revision
 ./GoodBoy -rom "dual-mode.gbc" -model dmg     # DMG-B, original Game Boy hardware
+./GoodBoy -rom "sgb-enhanced.gb" -model sgb2   # Super Game Boy enhancements
 ./GoodBoy -rom "test.gb" -model dmg-0         # Early DMG revision selection
 ./GoodBoy -rom "test.gb" -model dmg-c         # DMG-C revision selection
 ./GoodBoy -rom "dual-mode.gbc" -model cgb -compat force
@@ -1946,13 +1992,14 @@ Examples:
 | `-model auto -compat auto` | CGB-C, native | DMG-B |
 | `-model dmg -compat auto` | DMG-B (CGB-only games may not run) | DMG-B |
 | Explicit DMG revision with `-compat auto` | Selected DMG (CGB-only games may not run) | Selected DMG |
+| `-model sgb2 -compat auto` | SGB2 (CGB-only games may not run) | SGB2 |
 | Explicit CGB model with `-compat auto` | Selected CGB, native | Selected CGB, compatibility |
 | `-model auto -compat force` or `dmg` | CGB-C, compatibility | CGB-C, compatibility |
 | Explicit CGB model with `-compat force` or `dmg` | Selected CGB, compatibility | Selected CGB, compatibility |
 
 DMG-B and CGB-C are selected by the unqualified `dmg` and `cgb` aliases.
 `-compat force` and `-compat dmg` cannot be combined with any explicit
-DMG model. The two overrides
+DMG or SGB2 model. The two overrides
 differ only in the boot accumulator value, not physical hardware timing.
 All native-CGB-only registers remain subject to compatibility-mode
 access rules. GoodBoy reports the selected hardware and compatibility
@@ -2083,6 +2130,7 @@ do not merge the infrastructure branch into `master`. See its
 | [src/apu.cpp](src/apu.cpp), [src/apu_clock.h](src/apu_clock.h) | Audio channels, timing, mixing and PCM output |
 | [src/memory_bus.cpp](src/memory_bus.cpp), [src/cart.cpp](src/cart.cpp) | Memory map, cached cartridge windows and battery persistence |
 | [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
+| [src/sgb.cpp](src/sgb.cpp), [src/sgb.h](src/sgb.h) | SGB2 command receiver, palettes, attributes, border transfer/composition, masks and controller selection |
 | [src/gb_camera.cpp](src/gb_camera.cpp), [src/gb_camera.h](src/gb_camera.h), [src/frontend_camera_ui.h](src/frontend_camera_ui.h) | Camera cartridge timing, sensor approximation, photo tiles and host input |
 | [src/mbc7.cpp](src/mbc7.cpp), [src/mbc7.h](src/mbc7.h) | MBC7 serial EEPROM and accelerometer register device |
 | [src/huc1.h](src/huc1.h), [src/huc3.cpp](src/huc3.cpp), [src/huc3.h](src/huc3.h) | Hudson cartridge banking, SRAM/IR selection, HuC3 MCU and alarms |

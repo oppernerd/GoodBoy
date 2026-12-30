@@ -39,6 +39,7 @@
 #include "apu.h"
 #include "host_path.h"
 #include "host_screenshot.h"
+#include "sgb.h"
 #include "frontend_toasts.h"
 
 namespace
@@ -292,6 +293,8 @@ namespace
 		send(load ? frontend_action::load_state : frontend_action::save_state, std::to_string(state_slot));
 	}
 
+	bool show_sgb_border = true;
+
 	// Use one fit calculation for the rendered LCD and screenshot
 	// dimensions. Auto-hidden bars overlay it, even when revealed.
 	host_display::lcd_rect lcd_render_rect()
@@ -301,7 +304,9 @@ namespace
 		const bool overlay = frontend_chrome::overlay(auto_hide_bars, latest.loaded);
 		const float menu = ImGui::GetFrameHeight();
 		return host_display::fit_lcd(viewport->Size.x, viewport->Size.y,
-			overlay ? 0.f : menu, overlay ? 0.f : menu + 4.f, dpi.x, dpi.y);
+			overlay ? 0.f : menu, overlay ? 0.f : menu + 4.f, dpi.x, dpi.y,
+			show_sgb_border && ppu_presented_is_sgb() ? sgb::width : LCD_PIXELS_WIDTH,
+			show_sgb_border && ppu_presented_is_sgb() ? sgb::height : LCD_PIXELS_HEIGHT);
 	}
 
 	bool can_screenshot()
@@ -323,7 +328,7 @@ namespace
 				return;
 			}
 			std::vector<uint8_t> rgb;
-			if (!ppu_capture_presented_rgb(rgb))
+			if (!ppu_capture_presented_rgb(rgb, show_sgb_border))
 			{
 				append_file_error(ui_file_errors, "No LCD frame is available for a screenshot.");
 				return;
@@ -848,10 +853,10 @@ namespace
 					hardware_request::automatic, hardware_request::dmg_0, hardware_request::dmg_a,
 					hardware_request::dmg_b, hardware_request::dmg_c, hardware_request::cgb_0,
 					hardware_request::cgb_a, hardware_request::cgb_b, hardware_request::cgb_c,
-					hardware_request::cgb_d, hardware_request::cgb_e
+					hardware_request::cgb_d, hardware_request::cgb_e, hardware_request::sgb2
 				};
 				const char* names[] = {"Automatic", "DMG-0", "DMG-A", "DMG-B", "DMG-C",
-					"CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E"};
+					"CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E", "SGB2"};
 				for (unsigned i = 0; i < sizeof(models)/sizeof(models[0]); ++i)
 					if (ImGui::MenuItem(names[i], nullptr, selected_model == models[i]))
 					{
@@ -977,11 +982,18 @@ namespace
 				if (ImGui::MenuItem(label, nullptr, window_settings.scale == scale))
 				{
 					auto next = frontend_preferences::scaled_window(scale, window_chrome());
+				if (show_sgb_border && latest.loaded && latest.model == hardware_model::sgb2)
+				{
+					next.width = int(sgb::width) * scale;
+					next.height = int(sgb::height) * scale + window_chrome();
+				}
 					next.fullscreen = window_settings.fullscreen;
 					if (!resize_window(next)) ui_error = "Could not resize the window.";
 				}
 			}
-			if (ImGui::BeginMenu("DMG palette"))
+			if (latest.loaded && latest.model == hardware_model::sgb2 &&
+				ImGui::MenuItem("Super Game Boy border", nullptr, show_sgb_border)) show_sgb_border = !show_sgb_border;
+			if (ImGui::BeginMenu("DMG palette", !latest.loaded || latest.model != hardware_model::sgb2))
 			{
 				for (const auto& palette : host_display::palettes)
 					if (ImGui::MenuItem(palette.name, nullptr, output_settings.palette == palette.id))
@@ -1257,9 +1269,23 @@ namespace
 		if (latest.loaded && lcd_ready && rect.width > 0 && rect.height > 0)
 		{
 			const ImVec2 end(pos.x+rect.width, pos.y+rect.height);
-			if (gpu.active()) gpu.draw_lcd(ImGui::GetBackgroundDrawList(), pos, end);
+			// Both backends allocate enough space for the SGB raster;
+			// handheld frames still upload only the 160 x 144 rectangle.
+			ImVec2 uv0(0, 0), uv1(float(LCD_PIXELS_WIDTH) / sgb::width,
+				float(LCD_PIXELS_HEIGHT) / sgb::height);
+			if (ppu_presented_is_sgb())
+			{
+				if (show_sgb_border) uv1 = ImVec2(1, 1);
+				else
+				{
+					uv0 = ImVec2(float(sgb::lcd_x) / sgb::width, float(sgb::lcd_y) / sgb::height);
+					uv1 = ImVec2(float(sgb::lcd_x + LCD_PIXELS_WIDTH) / sgb::width,
+						float(sgb::lcd_y + LCD_PIXELS_HEIGHT) / sgb::height);
+				}
+			}
+			if (gpu.active()) gpu.draw_lcd(ImGui::GetBackgroundDrawList(), pos, end, uv0, uv1);
 			else
-				ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)(intptr_t)gfx_render_ctx->texture, pos, end);
+				ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)(intptr_t)gfx_render_ctx->texture, pos, end, uv0, uv1);
 		}
 		else if (!latest.loaded)
 		{

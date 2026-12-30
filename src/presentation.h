@@ -63,6 +63,9 @@ struct lcd_presentation_frame
 	bool cgb_color = false;
 	std::array<uint8_t, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT> pixels{};
 	std::array<uint16_t, LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT> colors{};
+	// Only allocated for SGB2. The host composites this independent
+	// RGB555 raster; the original LCD stays 160 x 144.
+	std::vector<uint16_t> sgb_colors;
 };
 
 inline presentation_mailbox<lcd_presentation_frame>& lcd_presentation()

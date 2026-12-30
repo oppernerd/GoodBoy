@@ -350,7 +350,7 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 {
 	if (!valid_hardware_request(request, compatibility))
 	{
-		report_file_error(errors, "Compatibility override requires CGB hardware; omit the explicit DMG model.");
+		report_file_error(errors, "Compatibility override requires CGB hardware; omit the explicit DMG or SGB2 model.");
 		return false;
 	}
 	if (filename == nullptr || !*filename)

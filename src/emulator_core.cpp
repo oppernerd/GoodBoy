@@ -25,6 +25,7 @@
 #include "ppu.h"
 #include "memory_bus.h"
 #include "joypad.h"
+#include "sgb.h"
 #include "apu.h"
 #include "dma.h"
 #include "serial.h"
@@ -1093,6 +1094,15 @@ static void core_apply_input()
 		if (motion_enabled) motion = core_pending_motion;
 	}
 	if (motion_enabled) mbc7_set_acceleration(motion.x, motion.y);
+	if (hardware_is_sgb())
+	{
+		const bool changed = !core_frame_input.events.empty() || core_state_input_resync;
+		core_frame_input.apply(core_active_input, [](unsigned, bool) {});
+		core_frame_input.clear();
+		if (changed) joypad_sgb_inputs(core_active_input.sgb_players());
+		core_state_input_resync = false;
+		return;
+	}
 	core_frame_input.apply(core_active_input, [](unsigned action, bool down) {
 		core_default_keys[action - 1].set_pressed(down);
 	});
@@ -1130,6 +1140,7 @@ void core_prepare_new_session()
 	auto& lcd = lcd_presentation();
 	lcd.write() = {};
 	lcd.write().cgb_color = hardware_is_cgb();
+	if (hardware_is_sgb()) lcd.write().sgb_colors.assign(sgb::width * sgb::height, uint16_t(0));
 	lcd.publish();
 }
 
@@ -1541,6 +1552,9 @@ void core_on_frame()
 		memory_bus_rumble_frame_boundary(host_frame_pacer::clocks_per_frame);
 	if (core_cartridge_has_rtc) rtc_checkpoint();
 	core_apply_input();
+	// MASK_EN and palette commands still affect the SGB display when
+	// the GB LCD is disabled. Publish the retained image, not new clocks.
+	if (hardware_is_sgb() && !LCDC_ENABLE_LCD) render_frame();
 	core_frame_completed = true;
 	// Stepping runs all normal guest frame work above. It deliberately
 	// does not enter the real-time/audio recovery or BGB delivery gates.
@@ -1727,8 +1741,8 @@ bool core_init_gfx_contexts()
 		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE,
 		LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE,
 		"GoodBoy",
-		LCD_PIXELS_WIDTH,
-		LCD_PIXELS_HEIGHT,
+		sgb::width,
+		sgb::height,
 		true
 	);
 
@@ -1778,6 +1792,7 @@ static void core_state_fields(state_archive& ar, bool restore_rtc)
 	memory_bus_state(ar);
 	timer_state(ar);
 	joypad_state(ar);
+	if (hardware_is_sgb()) sgb::state(ar);
 	serial_state(ar);
 	if (core_cartridge_has_rtc) rtc_state(ar, restore_rtc);
 	ppu_state(ar);

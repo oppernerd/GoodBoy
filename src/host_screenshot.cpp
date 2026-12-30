@@ -1,6 +1,7 @@
 #include "host_screenshot.h"
 #include "host_path.h"
 #include "ppu.h"
+#include "sgb.h"
 #include "gb_printer.h"
 #include <algorithm>
 #include <array>
@@ -208,9 +209,11 @@ static result save_numbered(const std::string& rom_path, const std::vector<uint8
 result save(const std::string& rom_path, const std::vector<uint8_t>& rgb,
 	uint32_t width, uint32_t height)
 {
-	if (rom_path.empty() || rgb.size() != LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 3)
+	const bool sgb_frame = rgb.size() == sgb::width * sgb::height * 3;
+	if (rom_path.empty() || (!sgb_frame && rgb.size() != LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 3))
 		return {{}, "No LCD frame is available for a screenshot."};
-	return save_numbered(rom_path, rgb, LCD_PIXELS_WIDTH, LCD_PIXELS_HEIGHT, width, height, "screenshot");
+	return save_numbered(rom_path, rgb, sgb_frame ? sgb::width : LCD_PIXELS_WIDTH,
+		sgb_frame ? sgb::height : LCD_PIXELS_HEIGHT, width, height, "screenshot");
 }
 
 result save_print(const std::string& rom_path, const std::vector<uint8_t>& grayscale)

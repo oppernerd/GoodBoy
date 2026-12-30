@@ -11,6 +11,7 @@
 #include <vector>
 #include "gfx.h"
 #include "ppu.h"
+#include "sgb.h"
 
 // Main-thread only, primary SDL_GPU frontend. SDL_Renderer remains the fallback.
 // A single device backs the emulator and every ImGui-created viewport.
@@ -29,6 +30,7 @@ class frontend_sdl_gpu
 	bool preferences_modal = false, preferences_modal_attempted = false;
 	std::string failure;
 	static constexpr Uint32 lcd_bytes = LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 4;
+	static constexpr Uint32 sgb_bytes = sgb::width * sgb::height * 4;
 
 	bool fail(const char* operation)
 	{
@@ -80,8 +82,8 @@ public:
 		texture_info.type = SDL_GPU_TEXTURETYPE_2D;
 		texture_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 		texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-		texture_info.width = LCD_PIXELS_WIDTH;
-		texture_info.height = LCD_PIXELS_HEIGHT;
+		texture_info.width = sgb::width;
+		texture_info.height = sgb::height;
 		texture_info.layer_count_or_depth = 1;
 		texture_info.num_levels = 1;
 		texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -89,7 +91,7 @@ public:
 		if (!lcd) return fail("Could not create the GPU LCD texture");
 		SDL_GPUTransferBufferCreateInfo transfer_info{};
 		transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-		transfer_info.size = lcd_bytes;
+		transfer_info.size = sgb_bytes;
 		transfer = SDL_CreateGPUTransferBuffer(device, &transfer_info);
 		if (!transfer) return fail("Could not create the GPU LCD transfer buffer");
 		SDL_GPUSamplerCreateInfo sampler_info{};
@@ -136,7 +138,9 @@ public:
 	// The normal PPU presentation path supplies RGBA8 from its reader slot.
 	bool upload(const uint8_t* rgba, size_t bytes)
 	{
-		if (bytes != lcd_bytes) return fail("Invalid GPU LCD upload size");
+		if (bytes != lcd_bytes && bytes != sgb_bytes) return fail("Invalid GPU LCD upload size");
+		const Uint32 width = bytes == sgb_bytes ? sgb::width : LCD_PIXELS_WIDTH;
+		const Uint32 height = bytes == sgb_bytes ? sgb::height : LCD_PIXELS_HEIGHT;
 		void* mapped = SDL_MapGPUTransferBuffer(device, transfer, true);
 		if (!mapped) return fail("Could not map the GPU LCD transfer buffer");
 		std::memcpy(mapped, rgba, bytes);
@@ -151,12 +155,12 @@ public:
 		}
 		SDL_GPUTextureTransferInfo source{};
 		source.transfer_buffer = transfer;
-		source.pixels_per_row = LCD_PIXELS_WIDTH;
-		source.rows_per_layer = LCD_PIXELS_HEIGHT;
+		source.pixels_per_row = width;
+		source.rows_per_layer = height;
 		SDL_GPUTextureRegion destination{};
 		destination.texture = lcd;
-		destination.w = LCD_PIXELS_WIDTH;
-		destination.h = LCD_PIXELS_HEIGHT;
+		destination.w = width;
+		destination.h = height;
 		destination.d = 1;
 		SDL_UploadToGPUTexture(copy, &source, &destination, true);
 		SDL_EndGPUCopyPass(copy);
@@ -164,12 +168,12 @@ public:
 		return true;
 	}
 
-	void draw_lcd(ImDrawList* list, ImVec2 min, ImVec2 max) const
+	void draw_lcd(ImDrawList* list, ImVec2 min, ImVec2 max, ImVec2 uv0, ImVec2 uv1) const
 	{
 		// v1.92.5's backend samples user textures linearly by default. Change
 		// only this LCD draw and restore the font/UI sampler immediately.
 		list->AddCallback(set_nearest, nearest);
-		list->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(lcd)), min, max);
+		list->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(lcd)), min, max, uv0, uv1);
 		list->AddCallback(restore_sampler, nullptr);
 	}
 

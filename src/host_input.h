@@ -89,6 +89,20 @@ public:
 	explicit host_input_state(const host_input_maps& maps) : maps_(maps) {}
 	bool pressed(unsigned action) const { return counts_[action - 1] != 0; }
 
+	// SGB controller order follows attachment order. The keyboard and
+	// first gamepad share player 1; each later gamepad gets its own port.
+	std::array<uint8_t, 4> sgb_players() const
+	{
+		std::array<uint8_t, 4> result{};
+		for (std::size_t i = 0; i < keys_.size(); ++i)
+			if (keys_[i] && maps_.keys[i]) result[0] |= uint8_t(1u << (maps_.keys[i] - 1));
+		for (std::size_t p = 0; p < pads_.size() && p < result.size(); ++p)
+			for (std::size_t i = 0; i < pads_[p].held.size(); ++i)
+				if (pads_[p].held[i] && maps_.pad[i])
+					result[p] |= uint8_t(1u << (maps_.pad[i] - 1));
+		return result;
+	}
+
 	// New cartridge: the guest joypad is separately initialized as before.
 	void reset(const host_input_maps& maps)
 	{

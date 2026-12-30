@@ -375,7 +375,15 @@ void cpu_reset()
 	cpu_registers.sp = 0xFFFE;
 	cpu_registers.pc = 0x0100;
 	cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
-	if (current_hardware_model == hardware_model::dmg_0)
+	if (hardware_is_sgb())
+	{
+		// SGB2 cartridge-entry identity; the timing core remains DMG.
+		cpu_registers.af = 0xFF00;
+		cpu_registers.bc = 0x0014;
+		cpu_registers.de = 0x0000;
+		cpu_registers.hl = 0xC060;
+	}
+	else if (current_hardware_model == hardware_model::dmg_0)
 	{
 		// The launch firmware checks the header before the animation.
 		// Its final register state differs from the later DMG bootstrap.

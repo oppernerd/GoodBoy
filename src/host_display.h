@@ -72,8 +72,9 @@ namespace host_display
 	// and reduction use the full aspect-preserving area; the texture's
 	// nearest-neighbor sampling policy is independent of the scale.
 	inline lcd_rect fit_lcd(float width, float height, float menu, float status,
-		float dpi_x, float dpi_y)
+		float dpi_x, float dpi_y, unsigned native_width = 160, unsigned native_height = 144)
 	{
+		if (!native_width || !native_height) return {};
 		if (!(dpi_x > 0 && dpi_y > 0 && std::isfinite(dpi_x) && std::isfinite(dpi_y)) ||
 			!std::isfinite(width) || !std::isfinite(height) ||
 			!std::isfinite(menu) || !std::isfinite(status)) return {};
@@ -86,13 +87,13 @@ namespace host_display
 		if (right <= 0 || available <= 0) return {};
 
 		// Choose the limiting dimension exactly, then derive the other
-		// from the native 160:144 ratio. Fractional output sizes are valid.
+		// from the native image aspect ratio. Fractional output sizes are valid.
 		// Center only along the unused axis, without quantizing the scale.
-		double w = right, h = right * 144.0 / 160.0;
+		double w = right, h = right * native_height / native_width;
 		if (h > available)
 		{
 			h = available;
-			w = available * 160.0 / 144.0;
+			w = available * native_width / native_height;
 		}
 		return {float((right - w) * .5 / dpi_x),
 			float((top + (available - h) * .5) / dpi_y),

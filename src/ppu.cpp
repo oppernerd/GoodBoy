@@ -8,6 +8,7 @@
 #include "cgb_boot.h"
 #include "emulator_core.h"
 #include "presentation.h"
+#include "sgb.h"
 #include "interrupts.h"
 #include "memory_bus.h"
 #include "debug_log.h"
@@ -3617,6 +3618,12 @@ void render_frame()
 		// The working LCD buffer must not depend on host rendering success.
 		memset(frame_pixels, 0, sizeof(frame_pixels));
 	}
+	if (hardware_is_sgb())
+	{
+		sgb::frame(frame.pixels.data(), frame.blank);
+		sgb::compose(frame.sgb_colors);
+	}
+	else frame.sgb_colors.clear();
 	mailbox.publish();
 }
 
@@ -3633,6 +3640,41 @@ bool ppu_upload_frame(bool redraw)
 	// consume may have released the previous reader slot to the producer.
 	host_uploaded_lcd = nullptr;
 	if (!gfx_render_ctx) return false;
+	// Only the SGB raster takes this path. The handheld pixel conversion
+	// below retains its native resolution and original color mapping.
+	if (!frame->sgb_colors.empty())
+	{
+		if (alternate_lcd_upload)
+		{
+			static std::array<uint8_t, sgb::width * sgb::height * 4> rgba;
+			for (size_t i = 0; i < frame->sgb_colors.size(); ++i)
+			{
+				const auto c = host_display::rgb555(frame->sgb_colors[i]);
+				rgba[i*4] = c.r; rgba[i*4+1] = c.g; rgba[i*4+2] = c.b; rgba[i*4+3] = 255;
+			}
+			if (!alternate_lcd_upload(rgba.data(), rgba.size())) return false;
+		}
+		else
+		{
+			auto* texture = gfx_render_ctx->texture;
+			void* pixels = nullptr;
+			int pitch = 0;
+			if (!SDL_LockTexture(texture, nullptr, &pixels, &pitch)) return false;
+			const auto* format = SDL_GetPixelFormatDetails(texture->format);
+			for (unsigned y = 0; y < sgb::height; ++y)
+			{
+				auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pixels) + y * pitch);
+				for (unsigned x = 0; x < sgb::width; ++x)
+				{
+					const auto c = host_display::rgb555(frame->sgb_colors[y * sgb::width + x]);
+					row[x] = SDL_MapRGBA(format, nullptr, c.r, c.g, c.b, 255);
+				}
+			}
+			SDL_UnlockTexture(texture);
+		}
+		host_uploaded_lcd = frame;
+		return true;
+	}
 	if (alternate_lcd_upload)
 	{
 		// Use the original color conversion and selected DMG palette. Do not
@@ -3709,12 +3751,32 @@ bool ppu_upload_frame(bool redraw)
 	return true;
 }
 
-bool ppu_capture_presented_rgb(std::vector<uint8_t>& rgb)
+bool ppu_presented_is_sgb()
+{
+	return host_uploaded_lcd && !host_uploaded_lcd->sgb_colors.empty();
+}
+
+bool ppu_capture_presented_rgb(std::vector<uint8_t>& rgb, bool border)
 {
 	// Main thread only: the worker cannot change the mailbox's reader slot.
 	// Copy only on demand so the ordinary upload has no extra pixel pass.
 	if (!host_uploaded_lcd) return false;
 	const auto& frame = *host_uploaded_lcd;
+	if (!frame.sgb_colors.empty())
+	{
+		const unsigned w = border ? sgb::width : LCD_PIXELS_WIDTH;
+		const unsigned h = border ? sgb::height : LCD_PIXELS_HEIGHT;
+		const unsigned ox = border ? 0 : sgb::lcd_x, oy = border ? 0 : sgb::lcd_y;
+		rgb.resize(w * h * 3);
+		auto* dst = rgb.data();
+		for (unsigned y = 0; y < h; ++y)
+			for (unsigned x = 0; x < w; ++x)
+			{
+				const auto c = host_display::rgb555(frame.sgb_colors[(y + oy) * sgb::width + x + ox]);
+				*dst++ = c.r; *dst++ = c.g; *dst++ = c.b;
+			}
+		return true;
+	}
 	const auto& selected = host_display::palette(host_uploaded_palette);
 	const auto blank = frame.cgb_color ? host_display::rgb{255,255,255} : selected.blank;
 	rgb.resize(LCD_PIXELS_WIDTH * LCD_PIXELS_HEIGHT * 3);
@@ -3737,8 +3799,10 @@ void ppu_present_frame(bool redraw)
 	if (!gfx_render_ctx->renderer) return;
 	SDL_Renderer* renderer = gfx_render_ctx->renderer;
 	SDL_Texture* texture = gfx_render_ctx->texture;
+	const unsigned width = ppu_presented_is_sgb() ? sgb::width : LCD_PIXELS_WIDTH;
+	const unsigned height = ppu_presented_is_sgb() ? sgb::height : LCD_PIXELS_HEIGHT;
 	if (!gfx_covers_output(gfx_render_ctx,
-		LCD_PIXELS_WIDTH * PPU_RENDER_SCALE, LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE))
+		width * PPU_RENDER_SCALE, height * PPU_RENDER_SCALE))
 	{
 		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
 		SDL_RenderClear(renderer);
@@ -3749,16 +3813,16 @@ void ppu_present_frame(bool redraw)
 	{
 		0.0f,
 		0.0f,
-		static_cast<float>(LCD_PIXELS_WIDTH),
-		static_cast<float>(LCD_PIXELS_HEIGHT)
+		static_cast<float>(width),
+		static_cast<float>(height)
 	};
 
 	const SDL_FRect dst_rect =
 	{
 		0.0f,
 		0.0f,
-		static_cast<float>(LCD_PIXELS_WIDTH * PPU_RENDER_SCALE),
-		static_cast<float>(LCD_PIXELS_HEIGHT * PPU_RENDER_SCALE)
+		static_cast<float>(width * PPU_RENDER_SCALE),
+		static_cast<float>(height * PPU_RENDER_SCALE)
 	};
 
 	if (!SDL_RenderTexture(renderer, texture, &src_rect, &dst_rect)) return;
@@ -5994,6 +6058,7 @@ void ppu_state(state_archive& ar)
 		ppu_bg_quiet_span.invalidate();
 		ppu_quiet_drawing = false;
 		ppu_bg_next_probe = 0;
+		if (hardware_is_sgb()) sgb::compose(displayed.sgb_colors);
 		lcd_presentation().write() = displayed;
 		lcd_presentation().publish();
 		if (ppu_debug_active)
