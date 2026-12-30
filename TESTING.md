@@ -17,6 +17,56 @@ legitimately produce different results.
 
 ## Current release test matrix
 
+### 1.4.0 release verification — 30 December 2026
+
+The final feature snapshot includes camera input, SGB2 and extended
+controller support, MMM01, MBC6, TAMA5, Nintendo Power GB Memory with
+automatic map inference, Mobile Adapter GB (configuration EEPROM and
+protocol diagnostics), the REON compatibility documentation, and Game
+Genie/GameShark. The maintainer reported all Windows regression tests
+passed after verifying both cheat engines in Super Mario Land (World).
+The detailed Windows endpoint/rescore report was not supplied here, so
+the counts below describe independently executed Linux headless checks
+of the pre-version-bump feature snapshot, not an additional Windows run.
+
+| Suite | Passed | Known failures | Unexpected | Unexpected passes |
+| --- | ---: | ---: | ---: | ---: |
+| AGE | 57 | 0 | 0 | 0 |
+| GBMicrotest | 960 | 4 | 0 | 0 |
+| Mooneye | 651 | 0 | 0 | 0 |
+| SameSuite | 320 | 0 | 0 | 0 |
+| **Total** | **1,988** | **4** | **0** | **0** |
+
+The ordered 1,992-case result matches the preceding Mobile Adapter
+trace snapshot exactly with cheats disabled. The known failures remain
+unchanged (see the historical fixture matrix below).
+
+| Focused comparison | Linux headless result |
+| --- | --- |
+| Instrumented quiet-path comparison (DMG-B, native CGB-C and SGB2; diagnostic windows open/closed) | **18/18 exact** including PPU/APU quiet counts and state/audio/video hashes |
+| RTC hardware-state comparison against preceding snapshot (MBC3, HuC3 and TAMA5, adapter detached/attached) | **6/6 exact** |
+| Synthetic cheat audit, core and frontend worker | **2/2 passed** (decoding, ROM comparison, mapped/banked RAM, RTC exclusion, persistence, reset, state load, rewind and link guards) |
+| BGB 1.4 local TCP protocol peer | **PASS** (startup before ROM, pause directions, Preferences, printer after disconnect) |
+| Mobile Adapter mail diagnostic audit | **3/3 passed** (observer, trace off, trace on) |
+
+On Windows the maintainer also reported successful individual feature
+tests during development, including a working SGB-enhanced game,
+MMM01/MBC6 cartridges, TAMA5 RTC restart, automatic GB Memory mapping,
+Pokémon Crystal adapter detection, REON catalogue access from Net de Get,
+and Mobile Trainer browsing/sending/receiving mail with the documented
+server-side Date-header correction. Catalogue access is not a successful
+minigame download test. The tests do not establish physical-cartridge
+accuracy or compatibility with every replacement service.
+
+The following feature-specific development sections preserve the
+results and qualifications recorded at each implementation stage. Later
+Windows verification is summarized here; stage-local statements about
+tests not yet performed are historical. The 1.3.0 full Linux replay
+below remains a separate historical result; a fresh 28,009-endpoint
+Linux replay was not performed for this release preparation.
+Tagged build/fixture/packaging verification on Windows x86/x64 and Linux
+amd64 remains the responsibility of the release-infrastructure workflow.
+
 ### 1.3.0 release regression — 29 December 2026
 
 The final pre-version-bump 1.3.0 candidate, including the SDL_GPU default
@@ -714,7 +764,7 @@ installed executable from a directory unrelated to the build or source
 tree. Test both a build using an existing SDL3 installation and the pinned
 automatic dependency path when changing the build system.
 
-For 1.3.0, also verify the following on the native desktop:
+For release packaging, also verify the following on the native desktop:
 
 - Check **Help → About** for renderer/driver, exercise the default GPU
   path and repeat with `--sdl-renderer`. Verify startup fallback on a
@@ -746,6 +796,16 @@ For 1.3.0, also verify the following on the native desktop:
   metadata against the selected source. A Vulkan loader is recommended,
   not mandatory. On Windows check both x86/x64 packages, their executable
   version, SDL runtime/license files and file associations.
+
+For 1.4.0, also smoke-test the new feature paths on the packaged binaries:
+camera source selection and shutdown, SGB2 border/controller selection,
+persistent special-cartridge data, Mobile Adapter attach/reset/disconnect
+with a trusted local replacement server, and the per-ROM cheat list and
+master switch. Save states/rewind and link attachment should remain
+mutually guarded exactly as described in the README. Check that the
+About dialog and Windows executable version strings report 1.4.0
+(the numeric Windows File/Product version is 1.4.0.0). Keep all user ROMs and private adapter configuration out
+of the packages.
 
 The unified configuration update was exercised with SDL 3.4.0 on Linux.
 The existing virtual-controller host-input harnesses passed 79 mapping

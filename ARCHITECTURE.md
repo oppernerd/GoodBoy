@@ -76,6 +76,7 @@ once, even when several devices observe the same edge.
 | Video and audio hardware | [ppu.cpp](src/ppu.cpp), [apu.cpp](src/apu.cpp), [apu_clock.h](src/apu_clock.h) |
 | Cartridge, mapper and persistent RTC | [cart.cpp](src/cart.cpp), mapper files under [src](src/), [rtc.cpp](src/rtc.cpp) |
 | Save-state schema, archive and rewind | [`save_state.h`](src/save_state.h), [`state_storage.cpp`](src/state_storage.cpp), [`rewind_history.h`](src/rewind_history.h), subsystem state functions, [`emulator_core.cpp`](src/emulator_core.cpp) |
+| Offline cheat rules and profile | [cheats.cpp](src/cheats.cpp), [cheats.h](src/cheats.h), [frontend_cheats_ui.h](src/frontend_cheats_ui.h) |
 | CPU/memory breakpoints and inspection | [`cpu_debugger.h`](src/cpu_debugger.h), [`cpu_disassembly.h`](src/cpu_disassembly.h), [`memory_debugger.h`](src/memory_debugger.h), [`frontend_session.cpp`](src/frontend_session.cpp) |
 | Host configuration, input, window positions and shortcuts | [`frontend_preferences.h`](src/frontend_preferences.h), [`frontend_settings_ui.h`](src/frontend_settings_ui.h), [`host_config.h`](src/host_config.h), [`host_debug_positions.h`](src/host_debug_positions.h), [`host_hotkeys.h`](src/host_hotkeys.h) |
 | Host display, GPU/compatibility presentation and screenshots | [`host_display.h`](src/host_display.h), [`frontend_chrome.h`](src/frontend_chrome.h), [`frontend_sdl_gpu.h`](src/frontend_sdl_gpu.h), [`gfx.cpp`](src/gfx.cpp), [`gfx_gpu_viewers.h`](src/gfx_gpu_viewers.h), [`host_screenshot.cpp`](src/host_screenshot.cpp) |
@@ -1973,6 +1974,18 @@ timestamp handling does not change the file layout or units and does not
 require a version bump. Future changes to the serialized format must
 increment the version and preserve compatible readers.
 
+### Offline cheat policy
+
+Cheat rules are host-owned immutable frontend snapshots, installed by the
+emulation worker. Game Genie substitutions are applied after normal ROM bus
+arbitration, against the original mapped bytes; debugger reads and writable
+flash paths remain raw. GameShark freezes use a restricted storage-only
+write path at the existing completed-frame boundary, before the state/rewind
+capture, without advancing guest clocks, accessing RTC registers or producing
+serial events. The master switch defaults off on load/reset. Sidecar data
+is independent of the save-state schema, and effective rule changes discard
+rewind history. Link attachment and cheat activation are mutually exclusive.
+
 ### Save states: boundary, schema and restore
 
 Save states are a second persistence mechanism, distinct from battery
@@ -2646,13 +2659,16 @@ particular:
   instrumentation. Debug rendering and tracing can disable some
   optimized paths.
 - Keep hardware-reference accuracy distinct from differential
-  stability. The 29 December 2026 release regression matched all
+  stability. The 1.3.0 release regression on 29 December 2026 matched all
   28,009 endpoint comparisons (27,875 ROM/model configurations plus
   extended-budget repeats) and every independent reference score against
   the pinned audit. Printer, IR, quiet paths and BGB protocol checks
   passed separately. This is evidence of no new differential regressions,
   not a claim of hardware perfection. See [TESTING.md](TESTING.md#current-release-test-matrix)
-  for the release matrix, reference results and focused tests.
+  for the release matrix, reference results and focused tests. The final
+  1.4.0 feature snapshot reproduced the 1,992-case fixture report and 18
+  instrumented quiet-path comparisons; RTC, link and cheat checks passed,
+  and the maintainer reported the full Windows regression passed.
 - Keep release automation and redistributable fixtures isolated on the
   [release-infrastructure branch](https://github.com/oppernerd/GoodBoy/tree/release-infrastructure).
   Its workflow checks out the selected production source tag separately,
@@ -2664,16 +2680,3 @@ The phase model, local quiet intervals and specialized fast paths
 are complementary. A detailed boundary makes it possible to prove
 where work is necessary — and where ordinary execution can safely
 avoid it.
-
-
-## Offline cheat policy
-
-Cheat rules are host-owned immutable frontend snapshots, installed by the
-emulation worker. Game Genie substitutions are applied after normal ROM bus
-arbitration, against the original mapped bytes; debugger reads and writable
-flash paths remain raw. GameShark freezes use a restricted storage-only
-write path at the existing completed-frame boundary, before the state/rewind
-capture, without advancing guest clocks, accessing RTC registers or producing
-serial events. The master switch defaults off on load/reset. Sidecar data
-is independent of the save-state schema, and effective rule changes discard
-rewind history. Link attachment and cheat activation are mutually exclusive.

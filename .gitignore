@@ -72,6 +72,12 @@ ipch/
 *.gbc
 *.sav
 *.rtc
+*.state
+*.flash
+*.flash.inferred
+*.map
+*.cheats
+goodboy.conf
 goodboy.keys
 goodboy.pad
 mobile-adapter.eeprom

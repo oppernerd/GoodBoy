@@ -1,7 +1,5 @@
 # GoodBoy
 
-> **Development documentation:** You are reading the documentation for the `master` branch. For released versions, see the corresponding README: [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
-
 GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
@@ -9,7 +7,8 @@ select a Game Boy hardware revision, play using a keyboard or gamepad,
 use save states, fast-forward, rewind, CPU and memory debugging, and runtime
 diagnostics, connect a link cable or infrared over the network, or attach a
 virtual Game Boy Printer, use a Mobile Adapter GB replacement server,
-or take photos using a Game Boy Camera cartridge —
+take photos using a Game Boy Camera cartridge, or configure Game Genie
+and GameShark cheats —
 no command-line options are required for ordinary gameplay.
 
 GoodBoy is written in C++20 and maintained by oppernerd, building on
@@ -74,10 +73,12 @@ and a passive-only endpoint has no such round-trip measurement.
 
 Changing the model or compatibility menu selection is not a live hardware
 mutation: it applies on the next ROM load or reset. Reset uses GoodBoy's
-normal save/close/load/start lifecycle, ends any active link and restores
-the selected post-boot state. Command-line or menu link settings may
-establish a connection before loading a ROM; the first load retains
-that link. Replacing an existing game or resetting it ends its session.
+normal save/close/load/start lifecycle and restores the selected post-boot
+state. It ends ordinary link sessions; the Mobile Adapter is the exception:
+resetting into native CGB retains the attachment and EEPROM but closes its
+sockets and restarts its protocol session. Command-line or menu BGB link
+settings may establish a connection before loading a ROM; the first load
+retains that link. Replacing an existing game ends its session.
 The native file picker can be cancelled without closing the current game.
 An invalid replacement path is rejected before the existing game is stopped.
 
@@ -137,8 +138,13 @@ register pages. No derived registers or transient MCU state are saved. The cartr
 remains a raw SRAM or EEPROM dump, with no RTC data appended. MBC6 and Nintendo Power GB Memory also
 store their writable flash in a separate `.flash` sidecar (e.g.
 `game.gb.flash`, or `.flash.inferred` for generated GB Memory maps).
-Use separate ROM directories for simultaneous emulator instances
-if cartridges save persistent data, to avoid competing writes.
+Cheat lists use a separate ROM-specific `.cheats` sidecar, while the
+Mobile Adapter has its own configuration-directory EEPROM file. Back up
+battery saves, RTC, flash, the genuine GB Memory map where available, and
+any other sidecars before upgrading. Save-state compatibility between
+releases is not guaranteed. Use separate ROM directories for simultaneous
+emulator instances if cartridges save persistent data, to avoid competing
+writes.
 
 ## Using GoodBoy
 
@@ -855,6 +861,7 @@ requirements.
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
 | Camera | Cartridge camera registers, 128 × 112 photos, test card, image file and optional connected camera input; game-controlled capture and album storage |
 | Super Game Boy | SGB2 palettes, screen attributes, downloaded 256 × 224 borders, screen masks, four local controllers, optional twelve-button mapping, save states and rewind |
+| Cheats | Six-/nine-digit Game Genie, supported eight-digit GameShark RAM freezes, per-ROM lists and offline-only activation |
 | Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared; networked GoodBoy-to-GoodBoy optical communication |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
@@ -1168,7 +1175,7 @@ For the amd64 Debian package downloaded from Releases, run from its
 download directory:
 
 ```sh
-sudo apt install ./goodboy_1.3.0_amd64.deb
+sudo apt install ./goodboy_1.4.0_amd64.deb
 GoodBoy
 ```
 
@@ -1458,6 +1465,32 @@ separate corpus and reference runner. In particular, rebuild GBMicrotest
 from source: some of the distributed compiled ROMs are stale or defective.
 
 ### Test suite results
+
+#### 1.4.0 release verification (30 December 2026)
+
+The maintainer reported the full Windows regression suite passed on the
+final feature snapshot; both Game Genie and GameShark were exercised
+interactively in Super Mario Land. The release
+candidate was also checked in the Linux headless environment against the
+previous feature snapshot, with cheats disabled for the compatibility corpus:
+
+| Local check | Result |
+| --- | ---: |
+| Release-infrastructure fixtures | **1,988 passes, four known failures, zero unexpected results** (1,992 cases; identical ordered report) |
+| Instrumented quiet paths | **18/18 exact** (counters, hardware state, PCM, LCD and diagnostics) |
+| RTC hardware-state comparisons | **6/6 exact** (MBC3, HuC3 and TAMA5, Mobile Adapter detached/attached) |
+| Game Genie / GameShark synthetic audit | **2/2 process runs** |
+| BGB 1.4 local protocol peer | **PASS** |
+| Mobile Adapter POP3/ACK/console diagnostic audit | **3/3 process runs** |
+
+The separate camera, SGB2, extended controller, MMM01, MBC6, TAMA5,
+GB Memory and Mobile Adapter development checks are described in
+[TESTING.md](TESTING.md#current-release-test-matrix). The full Windows
+audit result is maintainer-reported; its detailed endpoint/rescore files
+were not independently inspected in this workspace. The 28,009-case
+Linux reference replay below is historical (1.3.0), not a newly measured
+1.4.0 result. Final tagged CI, packaging and physical-hardware validation
+remain distinct release checks.
 
 #### 1.3.0 release regression (29 December 2026)
 
@@ -2395,6 +2428,8 @@ do not merge the infrastructure branch into `master`. See its
 | [src/rtc.cpp](src/rtc.cpp), [src/rtc.h](src/rtc.h), [src/rtc_clock.h](src/rtc_clock.h) | Shared cartridge RTC, calendar progression, emulated-time accounting and versioned persistence |
 | [src/cgb_infrared.h](src/cgb_infrared.h) | CGB RP optical envelope and lazy timing |
 | [src/serial.cpp](src/serial.cpp), [src/link_bgb.cpp](src/link_bgb.cpp) | Guest serial hardware and BGB-compatible network transport |
+| [src/gb_mobile.cpp](src/gb_mobile.cpp), [src/gb_mobile_profile.h](src/gb_mobile_profile.h) | Mobile Adapter protocol, redirected networking and persistent configuration |
+| [src/cheats.cpp](src/cheats.cpp), [src/cheats.h](src/cheats.h), [src/frontend_cheats_ui.h](src/frontend_cheats_ui.h) | Offline cheat rules, per-ROM sidecar and manager |
 | [src/host_pacing.h](src/host_pacing.h), [src/host_audio_pacing.h](src/host_audio_pacing.h), [src/host_audio_stretch.h](src/host_audio_stretch.h) | Host frame pacing and adaptive audio |
 | [src/emulator_core.cpp](src/emulator_core.cpp), [src/frontend_session.cpp](src/frontend_session.cpp), [src/main.cpp](src/main.cpp) | Core integration, input, worker and SDL application lifecycle |
 | [src/save_state.h](src/save_state.h), [src/state_storage.cpp](src/state_storage.cpp) | Versioned guest state serialization and nine-slot archive |
