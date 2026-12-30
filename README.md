@@ -25,6 +25,10 @@ personal access token. See [token setup](tests/README.md#optional-personal-relea
 The built-in token remains the fallback when the secret is not set. The
 attachment job warns when it falls back, reports the authenticated identity
 when using a personal token, and reports the resulting release's author.
+To check the same token selection without building anything, push an empty
+commit titled `Diagnose release authentication` on this branch. Only a
+read-only identity probe runs; no source checkout, builds, tags, or releases
+are needed. See [authentication diagnostics](tests/README.md#authentication-only-diagnostic).
 
 To exercise the full workflow against an existing tag without changing its
 release, push an empty commit titled `Verify release X.Y.Z`. This builds,

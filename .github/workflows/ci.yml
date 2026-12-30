@@ -4,6 +4,7 @@ name: Build and regression tests
 # Ordinary pushes skip every job. "Release X.Y.Z" builds the existing master
 # tag and attaches tested packages. "Verify release X.Y.Z" performs the same
 # build, regression and package checks but never accesses GitHub Releases.
+# "Diagnose release authentication" runs only the read-only identity probe.
 on:
   push:
     branches:
@@ -13,6 +14,38 @@ permissions:
   contents: read
 
 jobs:
+  authentication:
+    name: Diagnose release authentication (read-only)
+    if: github.event.head_commit.message == 'Diagnose release authentication'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: infrastructure
+          persist-credentials: false
+      - name: Identify release token without attaching packages
+        working-directory: infrastructure/.github/scripts
+        env:
+          # Match the attachment step's token source exactly, but perform no writes.
+          GH_TOKEN: ${{ secrets.GOODBOY_RELEASE_TOKEN || github.token }}
+          GOODBOY_RELEASE_AUTH_SOURCE: ${{ secrets.GOODBOY_RELEASE_TOKEN && 'personal' || 'github-actions' }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from attach_release import GitHub, diagnose_authentication
+
+          try:
+              diagnose_authentication(GitHub(os.environ["GITHUB_REPOSITORY"]),
+                                      os.environ.get("GOODBOY_RELEASE_AUTH_SOURCE"))
+          except ValueError as error:
+              raise SystemExit(f"Authentication diagnosis failed: {error}") from None
+          print("Authentication probe complete; no release or tag changes made.")
+          PY
+
   prepare:
     name: Select clean source revision
     if: startsWith(github.event.head_commit.message, 'Release ') || startsWith(github.event.head_commit.message, 'Verify release ')

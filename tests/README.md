@@ -77,8 +77,9 @@ author of newly created drafts; existing release authors are not changed.
    Actions**, create a repository secret named `GOODBOY_RELEASE_TOKEN` and
    enter the generated token as its value. Do not commit or log the token.
 
-The workflow uses the secret only as `GH_TOKEN` for the release attachment
-step. If the secret is absent, the built-in `github.token` is used. An
+The workflow uses the secret only as `GH_TOKEN` for release attachment and the
+explicit authentication-only diagnostic step. If the secret is absent, the
+built-in `github.token` is used. An
 expired or unauthorized personal token causes the attachment step to fail
 rather than silently publishing under another identity. Rotate the secret
 or remove it to restore the default. Checkout, build, test and
@@ -94,6 +95,27 @@ before changing a release; it does not switch tokens. Token values and raw
 authentication responses are not logged. The step also reports the final
 release author and warns if that differs from the authentication identity.
 Reusing a draft created by another account does not change its author.
+
+### Authentication-only diagnostic
+
+To verify token selection and the authenticated GitHub account without
+compiling, running ROM tests, or interacting with a draft release, run:
+
+```sh
+git switch release-infrastructure
+git pull --ff-only origin release-infrastructure
+git commit --allow-empty -m "Diagnose release authentication"
+git push origin release-infrastructure
+```
+
+Only the **Diagnose release authentication (read-only)** job runs on one
+Ubuntu runner. It checks out this exact infrastructure revision and calls
+the same identity diagnostic and token selector used by the attachment job.
+A personal token performs only an authenticated-user API read. An absent
+secret produces the normal bot-fallback warning; an invalid personal token
+fails without falling back. This checks identity, not release write
+permission or an existing draft's author. No production source, build
+artifacts, tags, or releases are read or modified by this job.
 
 ### Verify an existing release without publishing
 
