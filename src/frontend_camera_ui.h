@@ -53,7 +53,7 @@ public:
 		if (permission == SDL_CAMERA_PERMISSION_STATE_DENIED)
 		{
 			use_test_card();
-			error_ = "Webcam permission denied.";
+			error_ = "Camera permission denied.";
 			return;
 		}
 		if (permission != SDL_CAMERA_PERMISSION_STATE_APPROVED) return;
@@ -67,10 +67,10 @@ public:
 			if (image)
 			{
 				gb_camera_set_source(std::move(image));
-				source_name_ = "Webcam";
+				source_name_ = "Camera";
 				error_.clear();
 			}
-			else error_ = "Could not convert webcam frame.";
+			else error_ = "Could not convert camera frame.";
 		}
 	}
 
@@ -79,7 +79,7 @@ public:
 		if (camera_ && device_ == id)
 		{
 			use_test_card();
-			error_ = "Webcam disconnected.";
+			error_ = "Camera disconnected.";
 		}
 		if (initialized_) refresh_devices();
 	}
@@ -94,7 +94,7 @@ public:
 			if (ImGui::Button("Test card")) { use_test_card(); error_.clear(); }
 			ImGui::SameLine();
 			if (ImGui::Button("Load image...")) choose_file = true;
-			if (ImGui::Button("Find webcams"))
+			if (ImGui::Button("Find cameras"))
 			{
 				if (!initialized_)
 				{
@@ -106,7 +106,7 @@ public:
 			if (initialized_)
 			{
 				ImGui::SameLine();
-				if (ImGui::BeginCombo("##webcam", camera_ ? "Active webcam" : "Choose webcam"))
+				if (ImGui::BeginCombo("##webcam", camera_ ? "Active camera" : "Choose camera"))
 				{
 					for (const auto& device : devices_)
 					{
@@ -186,11 +186,11 @@ private:
 			for (int i = 0; i < count; ++i)
 			{
 				const char* name = SDL_GetCameraName(ids[i]);
-				devices_.push_back({ids[i], name ? name : "Webcam"});
+				devices_.push_back({ids[i], name ? name : "Camera"});
 			}
 			SDL_free(ids);
 		}
-		error_ = devices_.empty() ? "No webcams available." : "";
+		error_ = devices_.empty() ? "No cameras available." : "";
 	}
 
 	void start_camera(SDL_CameraID id)
@@ -206,7 +206,7 @@ private:
 		camera_ = SDL_OpenCamera(id, &spec);
 		if (!camera_) { error_ = SDL_GetError(); return; }
 		device_ = id;
-		source_name_ = "Test card (waiting for webcam)";
+		source_name_ = "Test card (waiting for camera)";
 		error_.clear();
 	}
 

@@ -575,14 +575,15 @@ writes it to the ordinary ROM-specific `.sav` file.
 2. Choose **Load image...** to use a BMP (or PNG with SDL 3.4 or newer).
    GoodBoy center-crops the image to the camera's aspect ratio and converts
    it to grayscale.
-3. For live input, choose **Find webcams**, then select a device. Approve
+3. For live input, choose **Find cameras**, then select an available camera.
+   Any camera exposed by SDL as a compatible capture device can be used. Approve
    any operating-system camera permission request. The preview shows the
    current source, before the cartridge's exposure, edges and dithering.
 4. Take a picture and save it from inside the camera game as on hardware.
    To print a photo, connect the virtual printer using the Link menu and
    use the in-game printing feature.
 
-A webcam is never opened automatically. Closing the camera input window
+A host camera is never opened automatically. Closing the camera input window
 stops live capture and returns to the test card. An imported image stays
 selected until replaced, the ROM changes or the session ends. Sources
 are not stored in the configuration or save states.
@@ -646,7 +647,7 @@ requirements.
 | CPU | SM83 instruction set, interrupts, HALT and STOP, intra-cycle bus timing, CGB KEY1 speed switching and held CPU states |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
-| Camera | Cartridge camera registers, 128 × 112 photos, test card, image file and optional SDL webcam input; game-controlled capture and album storage |
+| Camera | Cartridge camera registers, 128 × 112 photos, test card, image file and optional SDL camera input; game-controlled capture and album storage |
 | Infrared | Native CGB RP register, LED, receiver envelope and self-reception; independent HuC1/HuC3 cartridge infrared; networked GoodBoy-to-GoodBoy optical communication |
 | Host timing | Frame-target pacing, configurable maximum recovery speed, peer-aware recovery and bounded link synchronization |
 
