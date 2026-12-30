@@ -704,7 +704,7 @@ requirements.
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export |
 | Hardware | SGB2 command-level mode; DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
-| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC7, HuC1, HuC3 and Game Boy Camera (type 0xFC) |
+| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC7, MMM01, HuC1, HuC3 and Game Boy Camera (type 0xFC) |
 | Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30 and HuC3), ROM-specific nine-slot save-state archive with hardware-model validation |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | PPU | 160 × 144 LCD, background/window/sprites, pixel FIFO, variable mode lengths, STAT/LY/LYC phases; CGB 15-bit RGB, 8 BG + 8 OBJ palettes, automatic boot-ROM compatibility colorization, tile attributes, priority, flips and VRAM banking |
@@ -738,14 +738,24 @@ requirements.
   Hudson optical behavior, HuC3 MCU service latency and buzzer output
   have not been comprehensively measured. Custom HuC3 tone playback
   and extended calendar alarms are not implemented.
-- Cartridge controllers beyond the supported list (including MBC6,
-  MMM01 and TAMA5) are not implemented. GBA hardware/timing is not a
+- Cartridge controllers beyond the supported list (including MBC6
+  and TAMA5) are not implemented. GBA hardware/timing is not a
   supported target. See [Super Game Boy](#super-game-boy) for SGB2
   support and limitations.
 
 For cartridge-specific behavior, validation and known limitations, see
 [the integration tests](TESTING.md#integration-tests). The same
 cartridge-loading interface is used for every supported mapper.
+
+MMM01 multicarts (types `0x0B`–`0x0D`) start in their own game-selection
+menu. Load the ROM normally; both physical-order dumps with the menu at the
+end and older menu-first dumps are accepted. Use complete power-of-two ROM
+images (32 KiB through 8 MiB); the tail header must identify MMM01 and have a
+valid header checksum. The ROM file is never rewritten.
+The mapper supports up to 8 MiB ROM and 128 KiB SRAM, including battery-backed
+SRAM where indicated by the menu header. Reset returns to the menu;
+save states and rewind retain the selected game and mapper registers.
+Unusual mapper configurations still need verification on physical hardware.
 
 ## Building from source
 
@@ -2155,7 +2165,7 @@ do not merge the infrastructure branch into `master`. See its
 | [src/ppu.cpp](src/ppu.cpp) | LCD pipeline, RGB555 output, pixel generation and OAM behavior |
 | [src/apu.cpp](src/apu.cpp), [src/apu_clock.h](src/apu_clock.h) | Audio channels, timing, mixing and PCM output |
 | [src/memory_bus.cpp](src/memory_bus.cpp), [src/cart.cpp](src/cart.cpp) | Memory map, cached cartridge windows and battery persistence |
-| [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
+| [src/mbc1.h](src/mbc1.h), [src/mbc2.h](src/mbc2.h), [src/mbc3.h](src/mbc3.h), [src/mbc5.h](src/mbc5.h), [src/mmm01.h](src/mmm01.h) | Cartridge mapper control and banking (MBC30 shares MBC3) |
 | [src/sgb.cpp](src/sgb.cpp), [src/sgb.h](src/sgb.h) | SGB2 command receiver, palettes, attributes, border transfer/composition, masks and controller selection |
 | [src/gb_camera.cpp](src/gb_camera.cpp), [src/gb_camera.h](src/gb_camera.h), [src/frontend_camera_ui.h](src/frontend_camera_ui.h) | Camera cartridge timing, sensor approximation, photo tiles and host input |
 | [src/mbc7.cpp](src/mbc7.cpp), [src/mbc7.h](src/mbc7.h) | MBC7 serial EEPROM and accelerometer register device |

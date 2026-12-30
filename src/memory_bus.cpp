@@ -10,6 +10,7 @@
 #include "mbc3.h"
 #include "mbc5.h"
 #include "mbc7.h"
+#include "mmm01.h"
 #include "gb_camera.h"
 #include "huc1.h"
 #include "huc3.h"
@@ -166,7 +167,7 @@ static void memory_bus_refresh_rom_mapping()
 
 	if (type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
 		type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::MBC7 &&
-		type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && type != CART_TYPE::POCKET_CAMERA)
+		type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && type != CART_TYPE::POCKET_CAMERA && type != CART_TYPE::MMM01)
 		return;
 
 	const uint16_t num_banks = cart_get_rom_bank_count();
@@ -180,6 +181,8 @@ static void memory_bus_refresh_rom_mapping()
 	uint16_t upper = rom_bank_number;
 	if (type == CART_TYPE::MBC1)
 		mbc1_rom_banks(lower, upper);
+	else if (type == CART_TYPE::MMM01)
+		mmm01.rom_banks(lower, upper);
 	else if (type == CART_TYPE::MBC7)
 		upper = mbc7_rom_bank();
 	else if (type == CART_TYPE::HUC1)
@@ -340,7 +343,8 @@ static void memory_bus_refresh_eram_mapping()
 	}
 
 	const uint16_t ram_banks = cart_get_ram_bank_count();
-	if (!ram_banks || (type != CART_TYPE::NO_MBC && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && !ram_enabled))
+	const bool enabled = type == CART_TYPE::MMM01 ? mmm01.ram_enabled() : ram_enabled;
+	if (!ram_banks || (type != CART_TYPE::NO_MBC && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && !enabled))
 		return;
 
 	uint16_t bank = 0;
@@ -350,6 +354,9 @@ static void memory_bus_refresh_eram_mapping()
 		break;
 	case CART_TYPE::MBC1:
 		bank = mbc1_ram_bank(ram_banks);
+		break;
+	case CART_TYPE::MMM01:
+		bank = mmm01.ram_bank() % ram_banks;
 		break;
 	case CART_TYPE::MBC3:
 		if (!mbc3_ram_bank_valid(ram_banks)) return;
@@ -529,7 +536,7 @@ memory_debug_banks memory_bus_debug_banks(uint16_t addr)
 		const auto type = cart_type_data[cartridge_header->cartridge_type].type;
 		// MBC7 EEPROM and unimplemented device types are not byte-addressed SRAM.
 		if (type != CART_TYPE::NO_MBC && type != CART_TYPE::MBC1 && type != CART_TYPE::MBC2 &&
-			type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && type != CART_TYPE::POCKET_CAMERA)
+			type != CART_TYPE::MBC3 && type != CART_TYPE::MBC5 && type != CART_TYPE::HUC1 && type != CART_TYPE::HUC3 && type != CART_TYPE::POCKET_CAMERA && type != CART_TYPE::MMM01)
 			return {};
 		if (!cartridge_ram_size || cartridge_ram_size > ERAM_SIZE) return {};
 		const uint16_t count = uint16_t((cartridge_ram_size + 0x1FFF) / 0x2000);
@@ -765,6 +772,9 @@ void memory_bus_write(uint16_t addr,
 			mbc1_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping,
 				memory_bus_refresh_cartridge_mapping>(addr, value);
 			break;
+		case CART_TYPE::MMM01:
+			if (mmm01.write(addr, value)) memory_bus_refresh_cartridge_mapping();
+			break;
 		case CART_TYPE::MBC2:
 			mbc2_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping>(addr, value);
 			break;
@@ -960,7 +970,10 @@ void memory_bus_write(uint16_t addr,
 
 void memory_bus_state(state_archive& ar)
 {
-	ar(rom_bank_number, mbc1_bank_high, ram_bank_number, ram_enabled, rom_ram_mode_select);
+	if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MMM01)
+		ar(mmm01);
+	else
+		ar(rom_bank_number, mbc1_bank_high, ram_bank_number, ram_enabled, rom_ram_mode_select);
 	// ROM and echo windows are decoded aliases, not additional RAM.
 	ar.ram(memory + 0x8000, 0x2000); // VRAM bank zero
 	ar.ram(memory + 0xC000, 0x2000); // WRAM banks zero and one

@@ -2219,6 +2219,36 @@ source-only repository.
 The hardware timing suites are not sufficient for testing the desktop
 frontend or external peripherals.
 
+### MMM01 multicart banking (development)
+
+The local MMM01 audit constructs its own ROMs; no commercial ROMs or
+external assets are required. The seven scenario groups check:
+
+- Physical-order and rotated menu-first layouts, boot metadata, initial
+  ROM windows, mapper reset, unmodified ROM files and ROM-only cartridges.
+- Extended ROM/RAM selection, pre- and post-map write locks, bank-zero
+  substitution, SRAM gating, and debugger bank reporting up to 512 ROM
+  banks and 16 RAM banks.
+- Multiplex banking, locked banking mode, battery persistence and reload.
+- Frame-boundary disk states and rewind across mapped bank changes,
+  including restoring the pre-map configuration and using a state with
+  the equivalent rotated ROM.
+- Loader rejection of invalid explicit MMM01 sizes; ordinary-cartridge
+  recognition when a trailing candidate fails the header checksum.
+- Execution of a synthetic menu that switches into an embedded game via
+  a WRAM trampoline, including guest writes and 2 KiB SRAM mirroring.
+
+The development Linux headless audit passed these seven groups. Against
+the extended-SGB baseline, the 1,992-case ROM/model regression report
+matched exactly (1,988 passes and four existing known failures), and
+18 instrumented quiet-path runs matched decoded state, timing counters,
+PCM, LCD and diagnostic outputs. Existing printer, infrared, camera,
+SGB and extended-controller audits also passed, including their RTC
+and link-isolation checks. A local BGB protocol peer test passed.
+These are synthetic/host regression results, not physical-cartridge
+validation; a fresh native Windows build and the full release audit
+remain separate release checks.
+
 ### MBC30 cartridge banking
 
 MBC30 uses the MBC3 cartridge type codes; it is inferred when an

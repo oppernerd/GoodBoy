@@ -1278,10 +1278,8 @@ static void ppu_init_boot_vram()
 	uint16_t dest = 0x8010;
 
 	// Expand the cartridge header logo into 24 tiles.
-	for (uint16_t addr = 0x0104; addr < 0x0134; addr++)
+	for (uint8_t source : cartridge_header->nintendo_logo)
 	{
-		uint8_t source = cartridge_data[addr];
-
 		// Each nibble represents four source pixels.
 		for (uint8_t half = 0; half < 2; half++)
 		{
@@ -1328,7 +1326,7 @@ static void ppu_init_boot_vram()
 	if (hardware_is_cgb())
 	{
 		// CGB also leaves the original cartridge logo buffered in HRAM.
-		memcpy(memory + 0xFF80, cartridge_data + 0x0104, 48);
+		memcpy(memory + 0xFF80, cartridge_header->nintendo_logo, 48);
 		if (cgb_clock.native_mode ||
 			!cgb_boot_profile_for(*cartridge_header).restore_logo_map()) return;
 	}

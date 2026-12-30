@@ -1619,7 +1619,7 @@ readouts and the console filter state remain unchanged.
 
 The memory bus owns address decoding and access rights; individual
 mapper implementations own their control registers and mapped
-device semantics. MBC1/MBC1M, MBC2, MBC3/MBC30, MBC5, MBC7,
+device semantics. MBC1/MBC1M, MBC2, MBC3/MBC30, MBC5, MBC7, MMM01,
 HuC1, HuC3 and Game Boy Camera share this pattern. Register writes that change
 mapping refresh derived windows; ordinary ROM reads can index
 the already mapped 16 KiB region rather than decoding cartridge
@@ -1640,6 +1640,32 @@ The cartridge endpoint is advanced by the guest coordinate and
 not by the host sampling rate; it provides digital light input
 and timestamped LED output. It does not imply a physical/network
 IR transport.
+
+### MMM01 multicarts
+
+[`mmm01.h`](src/mmm01.h) models the four write-only register latches, the
+one-way mapping latch, ROM/RAM write masks and multiplexed banking.
+The cartridge loader recognizes a validated MMM01 menu header in the
+last 32 KiB and normalizes legacy menu-first images into this physical
+bank order in memory. The menu header remains the cartridge metadata
+throughout the session, including battery/model selection and the boot
+projection. The original ROM is not changed.
+
+At reset the two ROM windows point to the final banks. Register writes
+configure the game region and its banking permissions; setting mapping
+enable locks the extended register fields until reset. The decoded
+windows refresh on a latch change, so ordinary CPU and DMA reads retain
+the existing fast path. Save states and rewind serialize only the four
+raw latches for MMM01, plus the normal backing RAM and other hardware;
+the existing restore rebind rebuilds the windows. The payload schema of
+other mapper types is unchanged. MMM01 adds no clocks, peripheral events,
+RTC behavior or link-specific scheduling.
+
+The mapper follows [Pan Docs](https://gbdev.io/pandocs/MMM01.html) and
+the linked hardware investigation. Unmapped ROM windows remain fixed;
+RAM enable is honored before mapping, and a write setting the mapping
+latch also commits its RAM mask. These edge cases and multiplex mode
+still need physical-cartridge validation.
 
 ### Super Game Boy command-level mode
 

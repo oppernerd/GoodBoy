@@ -10,6 +10,7 @@
 #include "mbc2.h"
 #include "mbc3.h"
 #include "mbc7.h"
+#include "mmm01.h"
 #include "gb_camera.h"
 #include "huc1.h"
 #include "huc3.h"
@@ -77,6 +78,7 @@ uint16_t cart_get_ram_bank_count()
 		return 0; // MBC7 has EEPROM, not banked SRAM.
 
 	if (cartridge_header->cartridge_type == 0xFC) return 16;
+	if (cartridge_header->cartridge_type == 0x0B) return 0;
 
 	switch (cartridge_header->ram_size)
 	{
@@ -325,7 +327,18 @@ static bool cartridge_sidecar_alias(const std::filesystem::path& candidate,
 	return host_paths_alias(candidate, save) || host_paths_alias(candidate, rtc);
 }
 
-static bool cartridge_header_plausible(const std::vector<uint8_t>& bytes)
+static bool cartridge_header_fields_valid(const uint8_t* bytes)
+{
+	uint8_t checksum = 0;
+	for (size_t i = 0x134; i <= 0x14C; ++i)
+		checksum = uint8_t(checksum - bytes[i] - 1);
+	return checksum == bytes[0x14D] &&
+		cart_type_data[bytes[0x147]].type != CART_TYPE::UNUSED &&
+		rom_banks_from_size_code(bytes[0x148]) != 0 &&
+		bytes[0x149] <= 5;
+}
+
+static bool cartridge_header_plausible(const uint8_t* bytes)
 {
 	// Hash the first 24 bytes of the standard boot logo field (0104-011B).
 	// CGB boot ROMs only check this half. This is format recognition, not
@@ -337,13 +350,28 @@ static bool cartridge_header_plausible(const std::vector<uint8_t>& bytes)
 
 	// Homebrew may use a custom logo. Its header must otherwise look like
 	// a cartridge. Never require the declared ROM size to match the file.
-	uint8_t checksum = 0;
-	for (size_t i = 0x134; i <= 0x14C; ++i)
-		checksum = uint8_t(checksum - bytes[i] - 1);
-	return checksum == bytes[0x14D] &&
-		cart_type_data[bytes[0x147]].type != CART_TYPE::UNUSED &&
-		rom_banks_from_size_code(bytes[0x148]) != 0 &&
-		bytes[0x149] <= 5;
+	return cartridge_header_fields_valid(bytes);
+}
+
+static bool mmm01_type(uint8_t type)
+{
+	return cart_type_data[type].type == CART_TYPE::MMM01;
+}
+
+static bool mmm01_rom_size_valid(size_t size)
+{
+	return size >= 0x8000 && (size & (size - 1)) == 0;
+}
+
+// A physical MMM01 dump has its boot menu/header at the tail. Require a
+// valid header checksum and fields there before overriding a front header
+// (which may identify one of the contained games instead of the mapper).
+static size_t mmm01_menu_base(const std::vector<uint8_t>& bytes)
+{
+	if (!mmm01_rom_size_valid(bytes.size())) return 0;
+	const size_t tail = bytes.size() - 0x8000;
+	const uint8_t* candidate = bytes.data() + tail;
+	return mmm01_type(candidate[0x147]) && cartridge_header_fields_valid(candidate) ? tail : 0;
 }
 
 bool cart_prepare(const char* filename, hardware_request request, compatibility_request compatibility, prepared_cartridge& result, std::string* errors)
@@ -444,7 +472,14 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 		report_file_error(errors, std::string("This is a GoodBoy save state, not a Game Boy ROM: ") + filename);
 		return false;
 	}
-	if (!cartridge_header_plausible(next.bytes) && !options::get("allow-invalid-header"))
+	const size_t menu_base = mmm01_menu_base(next.bytes);
+	if (mmm01_type(next.bytes[menu_base + 0x147]) && !mmm01_rom_size_valid(size))
+	{
+		report_file_error(errors, std::string("Invalid MMM01 ROM size: ") + filename +
+			" (expected a power of two, at least 32 KiB).");
+		return false;
+	}
+	if (!cartridge_header_plausible(next.bytes.data() + menu_base) && !options::get("allow-invalid-header"))
 	{
 		report_file_error(errors, std::string("Invalid Game Boy cartridge header: ") + filename);
 		return false;
@@ -474,6 +509,13 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 		report_file_error(errors, "Invalid prepared ROM: " + next.filename);
 		return false;
 	}
+	const size_t menu_base = mmm01_menu_base(next.bytes);
+	const bool is_mmm01 = mmm01_type(next.bytes[menu_base + 0x147]);
+	if (is_mmm01 && !mmm01_rom_size_valid(size))
+	{
+		report_file_error(errors, "Invalid MMM01 ROM size: " + next.filename);
+		return false;
+	}
 	const auto request = next.model;
 	const auto compatibility = next.compatibility;
 	const char* filename = next.filename.c_str();
@@ -485,7 +527,18 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	mbc7_detach();
 	gb_camera_detach();
 	memset(cartridge_data, 0, MAX_CART_SIZE);
-	memcpy(cartridge_data, next.bytes.data(), size);
+	// Normalize old menu-first dumps to physical bank order. The source
+	// file remains untouched and both layouts have the same state identity.
+	if (is_mmm01 && !menu_base && size > 0x8000)
+	{
+		memcpy(cartridge_data, next.bytes.data() + 0x8000, size - 0x8000);
+		memcpy(cartridge_data + size - 0x8000, next.bytes.data(), 0x8000);
+	}
+	else
+		memcpy(cartridge_data, next.bytes.data(), size);
+	cartridge_header = reinterpret_cast<cart_header_struct*>(
+		cartridge_data + (is_mmm01 ? size - 0x8000 : 0) + 0x100);
+	mmm01 = {};
 	memset(eram, 0, ERAM_SIZE);
 	rom_bank_number = 1;
 	mbc1_bank_high = 0;
@@ -544,6 +597,8 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	}
 	else if (cart_info.type == CART_TYPE::POCKET_CAMERA)
 		cartridge_ram_size = 16 * 0x2000u;
+	else if (cartridge_header->cartridge_type == 0x0B)
+		cartridge_ram_size = 0;
 	else if (cartridge_header->ram_size == 0x01)
 	{
 		// Legacy 2 KiB SRAM.
@@ -613,6 +668,8 @@ void cart_close()
 	memory_bus_reset_rumble();
 	current_rom.clear();
 	cartridge_loaded = false;
+	cartridge_header = reinterpret_cast<cart_header_struct*>(cartridge_data + 0x100);
+	mmm01 = {};
 	cartridge_rom_size = cartridge_ram_size = 0;
 	cartridge_rom_bank_count = cartridge_ram_bank_count = 0;
 	current_hardware_model = default_dmg_model;
