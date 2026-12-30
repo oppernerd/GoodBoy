@@ -16,10 +16,10 @@ public:
 	static constexpr std::size_t max_bytes = 128u * 1024u * 1024u;
 	using payload = std::vector<uint8_t>;
 
-	void configure(unsigned seconds)
+	void configure(unsigned seconds, unsigned frames_per_second = 60)
 	{
-		// 59.7275 frames/s; round the requested retention up to 60.
-		limit_ = seconds ? (std::min)(seconds, unsigned(max_seconds)) * 60u + 1u : 0;
+		// Round the selected hardware rate upward (60 normally, 62 on SGB1).
+		limit_ = seconds ? (std::min)(seconds, unsigned(max_seconds)) * frames_per_second + 1u : 0;
 		trim();
 	}
 	bool enabled() const { return limit_ != 0; }

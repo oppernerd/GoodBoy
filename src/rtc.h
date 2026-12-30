@@ -4,8 +4,8 @@
 #include <string>
 
 void rtc_init();
-// Completed cartridge-domain clocks (4,194,304 Hz), supplied directly
-// by the emulator scheduler. No frame cursor or running wall-based ticking.
+// Completed cartridge-domain clocks at the selected hardware rate,
+// supplied directly by the scheduler. No frame cursor or wall-based ticking.
 void rtc_advance_clocks(uint32_t clocks);
 // Core batches defer host sampling until a frame, link wait or run exit.
 void rtc_advance_clocks(uint32_t clocks, bool defer_stamp);

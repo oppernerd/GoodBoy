@@ -1,4 +1,5 @@
 #include "timing_debug.h"
+#include "hardware_model.h"
 #include <stdio.h>
 
 timing_debug_counters timing_debug = {};
@@ -13,13 +14,14 @@ void timing_debug_report()
 #if CORE_TIMING_DEBUG
 
 	const double master_seconds =
-		timing_debug.master_clocks / 4194304.0;
+		timing_debug.master_clocks / double(hardware_clock_hz(current_hardware_model));
 
+	const double pcm_rate = hardware_audio_rate(current_hardware_model, 48000);
 	const double audio_seconds =
-		timing_debug.audio_samples / 48000.0;
+		timing_debug.audio_samples / pcm_rate;
 
 	const double expected_samples =
-		master_seconds * 48000.0;
+		timing_debug.master_clocks * (48000.0 / standard_clock_hz);
 
 	const double drift_ms =
 		(audio_seconds - master_seconds) * 1000.0;
@@ -41,7 +43,7 @@ void timing_debug_report()
 		(int64_t)timing_debug.audio_submitted_samples;
 
 	const double bytes_per_second =
-		48000.0 * 2 * sizeof(float);
+		pcm_rate * 2 * sizeof(float);
 
 	const double queued_ms =
 		timing_debug.audio_queued_bytes /

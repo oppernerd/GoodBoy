@@ -380,8 +380,8 @@ void cpu_reset()
 	cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
 	if (hardware_is_sgb())
 	{
-		// SGB2 cartridge-entry identity; the timing core remains DMG.
-		cpu_registers.af = 0xFF00;
+		// SGB1 and SGB2 differ in their cartridge-entry accumulator ID.
+		cpu_registers.af = current_hardware_model == hardware_model::sgb1 ? 0x0100 : 0xFF00;
 		cpu_registers.bc = 0x0014;
 		cpu_registers.de = 0x0000;
 		cpu_registers.hl = 0xC060;

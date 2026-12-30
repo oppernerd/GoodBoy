@@ -22,7 +22,8 @@ public:
 	static constexpr double normal_reserve = 0.050;
 	static constexpr double adaptive_reserve = 0.070;
 
-	void reset() { *this = {}; }
+	void reset(unsigned input_rate = sample_rate) { *this = {}; input_rate_ = input_rate; }
+	unsigned input_rate() const { return input_rate_; }
 
 	void produced(unsigned frames) { native_frames_ += frames; }
 
@@ -47,7 +48,7 @@ public:
 
 	double queued_frames() const { return std::max(0.0, double(write_) - cursor_); }
 	double reserve_seconds() const { return adapting_ ? adaptive_reserve : normal_reserve; }
-	double queue_seconds() const { return queued_frames() / sample_rate; }
+	double queue_seconds() const { return queued_frames() / input_rate_; }
 	double measured_speed() const { return measured_; }
 	double tempo() const { return rate_; }
 	double consumed_frames() const { return cursor_; }
@@ -78,6 +79,7 @@ private:
 	// Power-of-two ring and absolute source positions. Cursor is the
 	// ideal analysis position; MATCH SEARCH OFFSETS NEVER accumulate
 	// into it, which keeps the average tempo tied to actual production.
+	unsigned input_rate_ = sample_rate;
 	float input_[capacity * 2]{};
 	float tail_[hop * 2]{};
 	float pending_[hop * 2]{};
@@ -129,7 +131,7 @@ private:
 		}
 
 		const double reserve = queue_seconds();
-		slow_time_ = measured_ < 0.965 ? slow_time_ + double(hop) / sample_rate : 0.0;
+		slow_time_ = measured_ < 0.965 ? slow_time_ + double(hop) / input_rate_ : 0.0;
 		if (slow_time_ >= 0.070 || reserve < 0.028 || quiet_hops_ > 5)
 		{
 			adapting_ = true;
@@ -138,7 +140,7 @@ private:
 		else if (adapting_ && measured_ >= 0.985 &&
 			reserve >= 0.043 && reserve <= 0.080)
 		{
-			normal_time_ += double(hop) / sample_rate;
+			normal_time_ += double(hop) / input_rate_;
 			if (normal_time_ >= 0.35) adapting_ = false;
 		}
 		else normal_time_ = 0.0;

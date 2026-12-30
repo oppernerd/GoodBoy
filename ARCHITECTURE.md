@@ -2699,3 +2699,49 @@ The phase model, local quiet intervals and specialized fast paths
 are complementary. A detailed boundary makes it possible to prove
 where work is necessary — and where ordinary execution can safely
 avoid it.
+
+
+### Original Super Game Boy (SGB1)
+
+SGB1 appends hardware ID 12 (request 13): existing DMG, CGB, SGB2 and
+MGB IDs and serialized layouts remain unchanged. The `sgb` alias still
+means SGB2. Explicit selection projects AF=$0100, BC=$0014, DE=$0000,
+HL=$C060 and the normal SP/PC handoff, with the SGB boot I/O values
+(inactive chime channel, unselected JOYP and deterministic DIV seed).
+The shared monochrome raster and RAM projection is approximate.
+No firmware is loaded or executed. Both SGB models use the existing
+header gate, JOYP command receiver, 256 × 224 composition and local
+controller input; state/rewind reuse the existing SGB payload.
+
+The original NTSC SGB clock is SNES oscillator / 5, represented by
+4,295,454 integer Hz; all other model rates remain 4,194,304 Hz. The
+scheduler, 70,224-dot frame, divider/peripheral apertures and quiet
+certificates are unchanged. Only host conversion of guest frame
+clocks to deadlines, recovery floor, intentional fast-forward,
+rewind retention/playback, and SDL input PCM frequency are model-aware.
+The mixer continues to produce 48 kHz nominal guest PCM; the SDL
+stream interprets SGB1 PCM at 49,158 Hz and its queue controller uses
+that rate. At normal speed this preserves the original higher pitch
+rather than time-stretching the guest back to the standard rate.
+
+The cartridge RTC's 32.768 kHz oscillator is independent of CPU speed.
+Completed SGB1 guest clocks convert to the existing canonical divider
+using integer division and a carried remainder. Wall-clock fast-forward,
+paused/offline catch-up and existing battery format stay canonical.
+HuC3 alarm timestamps are projected back into guest master ticks; its
+existing MCU command deadlines are not changed. The additional
+sub-canonical remainder is serialized only in SGB1 RTC payloads and
+honors the live/restored RTC policy. Battery saves preserve canonical
+tick accuracy (less than one canonical tick can be lost when closing).
+
+The original cartridge has no external link port: the worker/UI
+prevent BGB or printer attachment, and loading SGB1 closes an existing
+no-ROM listener and disconnects a preselected printer. Mobile Adapter
+and IR compatibility rules are unchanged. Guest serial remains usable
+for offline diagnostic console output. SGB2 and other models retain
+their existing link epochs and host pacing.
+
+References: [Pan Docs, SGB detection](https://gbdev.io/pandocs/SGB_Unlocking.html),
+[GB Complete Technical Reference, clocks](https://gekkio.fi/files/gb-docs/gbctr.pdf),
+[Game Boy Clock Accuracy Challenge](https://github.com/jkotlinski/gbchrono),
+[Super Game Boy hardware differences](https://consolemods.org/wiki/Game_Boy:Super_Game_Boy).

@@ -60,6 +60,8 @@ bool frontend_session::submit(frontend_command command)
 	if (frontend_cheats_active(snapshot_) && (frontend_is_link_start(command.action) ||
 		command.action == frontend_action::ir_listen || command.action == frontend_action::ir_connect ||
 		command.action == frontend_action::printer_connect || command.action == frontend_action::mobile_connect)) return false;
+	if (snapshot_.loaded && !hardware_has_link_port(snapshot_.model) &&
+		(frontend_is_link_start(command.action) || command.action == frontend_action::printer_connect)) return false;
 	if (frontend_is_link_start(command.action) &&
 		(snapshot_.printer_connected || snapshot_.mobile.attached || snapshot_.ir.state != link_ir_state::disconnected || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
 		 rewind_requested_ || snapshot_.rewinding)) return false;
@@ -573,6 +575,13 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	}
 	guest_.paused = false;
 	guest_.path = std::move(path);
+	if (guest_.printer_connected && !hardware_has_link_port(current_hardware_model))
+	{
+		guest_.printer_connected = false;
+		printer_.reset_session();
+		guest_.notice = "SGB1 has no external link port; printer disconnected";
+		++guest_.notice_serial;
+	}
 	if (guest_.printer_connected) attach_printer(); // serial_init has completed
 	// Restore the Mobile Adapter only after serial_init and before the
 	// worker can execute the first instruction of the power-cycled ROM.
@@ -799,6 +808,7 @@ void frontend_session::execute(frontend_command command)
 	}
 	case frontend_action::printer_connect:
 	{
+		if (guest_.loaded && !hardware_has_link_port(current_hardware_model)) break;
 		guest_.link = link_bgb_get_info();
 		guest_.ir = link_ir_get_info();
 		if (cheats::active || !frontend_link_offline(guest_) || guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_)
@@ -892,6 +902,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
+		if (guest_.loaded && !hardware_has_link_port(current_hardware_model)) break;
 		if (cheats::active || guest_.printer_connected || gb_mobile_attached() || link_ir_get_info().state != link_ir_state::disconnected ||
 			guest_.paused || guest_.fast_forward_speed > 1 || guest_.rewinding) break;
 		// Even a failed connection attempt must not bridge link epochs.
@@ -966,8 +977,6 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 	sync_rewind();
 	publish();
 	auto rewind_deadline = host_frame_pacer::clock::now();
-	constexpr auto rewind_interval = std::chrono::nanoseconds(
-		host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
 	while (!core_quitting())
 	{
 		std::optional<frontend_command> command;
@@ -1023,6 +1032,8 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 		}
 		if (guest_.rewinding && !core_quitting())
 		{
+			const auto rewind_interval = std::chrono::nanoseconds(
+				host_frame_pacer::frame_numerator / hardware_clock_hz(guest_.model));
 			if (host_frame_pacer::clock::now() >= rewind_deadline)
 			{
 				// Restore at most one snapshot per host display interval. Rewind

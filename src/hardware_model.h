@@ -5,20 +5,20 @@
 // Physical model/revision is fixed for the lifetime of a loaded ROM.
 // CGB compatibility (monochrome) mode is separate from the physical model.
 // Keep each physical family contiguous and its revisions ordered.
-// SGB2 and MGB are appended so existing model IDs remain stable.
+// SGB2, MGB and SGB1 are appended so existing model IDs remain stable.
 // Do not extend the contiguous DMG/CGB revision ranges.
 // dmg/cgb aliases preserve the original source-level defaults.
 enum class hardware_model : uint8_t
 {
 	dmg_0, dmg_a, dmg_b, dmg_c,
-	cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, sgb2, mgb,
+	cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, sgb2, mgb, sgb1,
 	dmg = dmg_b
 };
 enum class hardware_request : uint8_t
 {
 	automatic,
 	dmg_0, dmg_a, dmg_b, dmg_c,
-	cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, sgb2, mgb,
+	cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, sgb2, mgb, sgb1,
 	dmg = dmg_b, cgb = cgb_c
 };
 
@@ -40,6 +40,7 @@ inline constexpr hardware_model resolve_hardware(hardware_request request, uint8
 {
 	switch (request)
 	{
+		case hardware_request::sgb1: return hardware_model::sgb1;
 		case hardware_request::sgb2: return hardware_model::sgb2;
 		case hardware_request::mgb: return hardware_model::mgb;
 		case hardware_request::dmg_0: return hardware_model::dmg_0;
@@ -98,6 +99,7 @@ inline constexpr bool parse_hardware_request(std::string_view value, hardware_re
 {
 	if (value == "auto") result = hardware_request::automatic;
 	else if (value == "sgb2" || value == "sgb") result = hardware_request::sgb2;
+	else if (value == "sgb1") result = hardware_request::sgb1;
 	else if (value == "mgb") result = hardware_request::mgb;
 	else if (value == "dmg-0") result = hardware_request::dmg_0;
 	else if (value == "dmg-a") result = hardware_request::dmg_a;
@@ -116,6 +118,7 @@ inline constexpr const char* hardware_model_name(hardware_model model)
 {
 	switch (model)
 	{
+		case hardware_model::sgb1: return "SGB1";
 		case hardware_model::sgb2: return "SGB2";
 		case hardware_model::mgb: return "MGB";
 		case hardware_model::dmg_0: return "DMG-0";
@@ -132,7 +135,29 @@ inline constexpr const char* hardware_model_name(hardware_model model)
 	return "Unknown";
 }
 inline bool hardware_is_cgb() { return hardware_is_cgb(current_hardware_model); }
-inline bool hardware_is_sgb() { return current_hardware_model == hardware_model::sgb2; }
+inline constexpr bool hardware_is_sgb(hardware_model model)
+{
+	return model == hardware_model::sgb1 || model == hardware_model::sgb2;
+}
+inline bool hardware_is_sgb() { return hardware_is_sgb(current_hardware_model); }
+
+// Original NTSC Super Game Boy uses the SNES master oscillator / 5.
+// Keep integer-Hz rates at the host/RTC boundary; guest clocks are unscaled.
+inline constexpr uint32_t standard_clock_hz = 4194304;
+inline constexpr uint32_t hardware_clock_hz(hardware_model model)
+{
+	return model == hardware_model::sgb1 ? 4295454u : standard_clock_hz;
+}
+inline constexpr unsigned hardware_audio_rate(hardware_model model, unsigned nominal_rate)
+{
+	return unsigned((uint64_t(nominal_rate) * hardware_clock_hz(model) +
+		standard_clock_hz / 2) / standard_clock_hz);
+}
+// Only the second Super Game Boy has a physical external serial port.
+inline constexpr bool hardware_has_link_port(hardware_model model)
+{
+	return model != hardware_model::sgb1;
+}
 inline bool hardware_is_dmg() { return !hardware_is_cgb(); }
 
 // Only revision differences actually modeled by the core belong here.

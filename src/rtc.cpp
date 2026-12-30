@@ -26,9 +26,11 @@ static uint32_t fractional_clocks = 0;
 static bool rtc_is_huc3 = false;
 static rtc_calendar cartridge_calendar{};
 static uint8_t huc3_seconds = 0;
-constexpr uint32_t clocks_per_second = 4194304;
+constexpr uint32_t clocks_per_second = standard_clock_hz;
+static uint32_t rtc_guest_rate = clocks_per_second;
+static uint32_t rtc_guest_remainder = 0; // numerator in canonical ticks / guest Hz
 
-// Disk fractions are unsigned Q0.32 seconds; one emulated T-clock is
+// Disk fractions are unsigned Q0.32 seconds; one canonical divider tick is
 // exactly 1024 Q32 units. Nanoseconds round-trip without loss, and no
 // native chrono representation or clock-source tag is written to disk.
 constexpr uint64_t phase_scale = uint64_t(1) << 32;
@@ -200,10 +202,10 @@ static void rtc_advance_huc3_minutes(uint64_t elapsed, uint64_t first_tick, bool
 		}
 		rtc_advance_huc3_calendar(alarm.minutes_until);
 		const uint64_t at = powered ? (realtime ? first_tick :
-			first_tick + (alarm.minutes_until - 1) * uint64_t(clocks_per_second) * 2 * 60) : 0;
+			first_tick + (alarm.minutes_until - 1) * uint64_t(rtc_guest_rate) * 2 * 60) : 0;
 		huc3_trigger_alarm(alarm.address, at, powered, cartridge_calendar);
 		elapsed -= alarm.minutes_until;
-		if (powered && !realtime) first_tick = at + uint64_t(clocks_per_second) * 2 * 60;
+		if (powered && !realtime) first_tick = at + uint64_t(rtc_guest_rate) * 2 * 60;
 	}
 }
 
@@ -216,7 +218,7 @@ static void rtc_advance_huc3_seconds(uint64_t elapsed, uint64_t first_tick, bool
 	const uint64_t minutes = advance_counter(huc3_seconds, elapsed, 60);
 	if (minutes)
 		rtc_advance_huc3_minutes(minutes,
-			powered ? (realtime ? first_tick : first_tick + uint64_t(left - 1) * clocks_per_second * 2) : 0,
+			powered ? (realtime ? first_tick : first_tick + uint64_t(left - 1) * rtc_guest_rate * 2) : 0,
 			powered, realtime);
 }
 
@@ -399,6 +401,8 @@ void rtc_catch_up_paused()
 void rtc_init()
 {
 	rtc_save_blocked = false;
+	rtc_guest_rate = hardware_clock_hz(current_hardware_model);
+	rtc_guest_remainder = 0;
 	rtc_fast_forward_realtime = false;
 	rtc_realtime_remainder = 0;
 	rtc_is_huc3 = cartridge_loaded && cartridge_header->cartridge_type == 0xFE;
@@ -478,6 +482,7 @@ static void rtc_service_huc3(uint32_t clocks)
 		{
 			cartridge_calendar = write;
 			fractional_clocks = 0;
+			rtc_guest_remainder = 0;
 			huc3_seconds = 0;
 			rtc_realtime_remainder = 0;
 			rtc_stamp_pending = true;
@@ -504,6 +509,14 @@ static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at
 
 	// Keep the divider remainder in T-clocks. A widened sum also
 	// handles large batches without overflowing a 32-bit accumulator.
+	// Only guest-clock batches use the faster SGB1 oscillator. Wall time,
+	// offline catch-up and RTC disk fractions stay on the original divider.
+	if (!realtime && rtc_guest_rate != clocks_per_second)
+	{
+		const uint64_t numerator = uint64_t(clocks) * clocks_per_second + rtc_guest_remainder;
+		clocks = uint32_t(numerator / rtc_guest_rate);
+		rtc_guest_remainder = uint32_t(numerator % rtc_guest_rate);
+	}
 	const uint64_t total = uint64_t(fractional_clocks) + clocks;
 	fractional_clocks = static_cast<uint32_t>(total % clocks_per_second);
 	if (rtc_is_huc3)
@@ -513,8 +526,8 @@ static void rtc_advance_clocks_at(uint32_t clocks, bool defer_stamp, uint64_t at
 		{
 			// The master timestamp labels alarm events; elapsed time
 			// comes only from the explicitly supplied clocks above.
-			const uint64_t back = 2 * (uint64_t(fractional_clocks) +
-				(elapsed - 1) * clocks_per_second);
+			const uint64_t back = 2 * ((uint64_t(fractional_clocks) * rtc_guest_rate +
+				rtc_guest_remainder) / clocks_per_second + (elapsed - 1) * rtc_guest_rate);
 			rtc_advance_huc3_seconds(elapsed, realtime ? at : (at >= back ? at - back : 0), true, realtime);
 		}
 	}
@@ -572,6 +585,7 @@ void rtc_write(uint8_t reg, uint8_t value)
 	if (reg == 0x08)
 	{
 		fractional_clocks = 0;
+		rtc_guest_remainder = 0;
 		rtc_realtime_remainder = 0;
 	}
 	// A register write can reset the divider or change the halt state.
@@ -622,6 +636,7 @@ void rtc_tama_set_running(bool running)
 		tama_control |= 8;
 		tama_set_number(0, 0);
 		fractional_clocks = 0;
+		rtc_guest_remainder = 0;
 		rtc_realtime_remainder = 0;
 	}
 	else tama_control &= 7;
@@ -930,6 +945,7 @@ bool rtc_load(std::string* errors)
 	auto elapsed_now = now;
 	if (version == 1) elapsed_now.nanoseconds = 0; // Legacy whole-second timestamp.
 	fractional_clocks = rtc_apply_offline_elapsed(phase, stamp, elapsed_now);
+	rtc_guest_remainder = 0;
 	last_walltime = now;
 	rtc_stamp_pending = false;
 	rtc_save_blocked = false;
@@ -940,6 +956,14 @@ bool rtc_load(std::string* errors)
 
 void rtc_state(state_archive& ar, bool restore_live)
 {
+	// Model-tagged payload extension; other models retain byte-for-byte
+	// state layout. Live-RTC restores (including rewind) retain live phase.
+	if (rtc_guest_rate != clocks_per_second)
+	{
+		auto remainder = rtc_guest_remainder;
+		ar.bounded(remainder, rtc_guest_rate - 1);
+		if (ar.loading() && ar.good() && restore_live) rtc_guest_remainder = remainder;
+	}
 	if (rtc_is_tama5)
 	{
 		// Calendar, hour mode, leap counter and timer-enable are live

@@ -35,7 +35,9 @@ void joypad_init()
 
 	// The CGB compatibility boot exits with neither key group selected.
 	// Native CGB and physical DMG exit with both groups selected.
-	memory[JOYPAD_REGISTER_ADDRESS] = hardware_is_cgb() && !cgb_clock.native_mode ? 0xFF : 0xCF;
+	memory[JOYPAD_REGISTER_ADDRESS] = (hardware_is_cgb() && !cgb_clock.native_mode) ||
+		current_hardware_model == hardware_model::sgb1 ? 0xFF : 0xCF;
+	if (current_hardware_model == hardware_model::sgb1) sgb::write_joyp(0x30);
 }
 
 static void joypad_update_input()

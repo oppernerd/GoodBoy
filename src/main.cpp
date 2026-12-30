@@ -867,10 +867,10 @@ namespace
 					hardware_request::automatic, hardware_request::dmg_0, hardware_request::dmg_a,
 					hardware_request::dmg_b, hardware_request::dmg_c, hardware_request::cgb_0,
 					hardware_request::cgb_a, hardware_request::cgb_b, hardware_request::cgb_c,
-					hardware_request::cgb_d, hardware_request::cgb_e, hardware_request::sgb2, hardware_request::mgb
+					hardware_request::cgb_d, hardware_request::cgb_e, hardware_request::sgb1, hardware_request::sgb2, hardware_request::mgb
 				};
 				const char* names[] = {"Automatic", "DMG-0", "DMG-A", "DMG-B", "DMG-C",
-					"CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E", "SGB2", "MGB (Game Boy Pocket)"};
+					"CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E", "SGB1", "SGB2", "MGB (Game Boy Pocket)"};
 				for (unsigned i = 0; i < sizeof(models)/sizeof(models[0]); ++i)
 					if (ImGui::MenuItem(names[i], nullptr, selected_model == models[i]))
 					{
@@ -894,6 +894,7 @@ namespace
 		}
 		if (ImGui::BeginMenu("Link"))
 		{
+			const bool serial_port = !latest.loaded || hardware_has_link_port(latest.model);
 			const bool ready = free && !frontend_cheats_active(latest) && !latest.paused && !fast_forward_engaged() && !rewind_engaged() &&
 				!latest.printer_connected && !latest.mobile.attached && latest.ir.state == link_ir_state::disconnected;
 			if (frontend_cheats_active(latest)) ImGui::TextUnformatted("Disable cheats before attaching a link device.");
@@ -901,12 +902,13 @@ namespace
 			if (latest.mobile.attached) ImGui::TextUnformatted("Disconnect Mobile Adapter to use BGB.");
 			if (fast_forward_engaged()) ImGui::TextUnformatted("Stop fast-forward to use the link.");
 			if (rewind_engaged()) ImGui::TextUnformatted("Stop rewind to use the link.");
-			if (ImGui::MenuItem("Listen...", nullptr, false, ready && link_idle()))
+			if (!serial_port) ImGui::TextUnformatted("SGB1 has no external link port.");
+			if (ImGui::MenuItem("Listen...", nullptr, false, serial_port && ready && link_idle()))
 			{
 				endpoint_action = frontend_action::listen;
 				request_endpoint = true;
 			}
-			if (ImGui::MenuItem("Connect...", nullptr, false, ready && link_idle()))
+			if (ImGui::MenuItem("Connect...", nullptr, false, serial_port && ready && link_idle()))
 			{
 				endpoint_action = frontend_action::connect;
 				request_endpoint = true;
@@ -918,7 +920,7 @@ namespace
 			if (ImGui::MenuItem("Cancel reconnect", nullptr, false, free && latest.link.reconnecting))
 				send(frontend_action::disconnect);
 			ImGui::Separator();
-			if (ImGui::MenuItem("Connect Game Boy Printer", nullptr, false, free && !frontend_cheats_active(latest) &&
+			if (ImGui::MenuItem("Connect Game Boy Printer", nullptr, false, serial_port && free && !frontend_cheats_active(latest) &&
 				frontend_link_offline(latest) && !fast_forward_engaged() && !rewind_engaged()))
 			{
 				send(frontend_action::printer_connect);
@@ -1025,7 +1027,7 @@ namespace
 				if (ImGui::MenuItem(label, nullptr, window_settings.scale == scale))
 				{
 					auto next = frontend_preferences::scaled_window(scale, window_chrome());
-				if (show_sgb_border && latest.loaded && latest.model == hardware_model::sgb2)
+				if (show_sgb_border && latest.loaded && hardware_is_sgb(latest.model))
 				{
 					next.width = int(sgb::width) * scale;
 					next.height = int(sgb::height) * scale + window_chrome();
@@ -1034,9 +1036,9 @@ namespace
 					if (!resize_window(next)) ui_error = "Could not resize the window.";
 				}
 			}
-			if (latest.loaded && latest.model == hardware_model::sgb2 &&
+			if (latest.loaded && hardware_is_sgb(latest.model) &&
 				ImGui::MenuItem("Super Game Boy border", nullptr, show_sgb_border)) show_sgb_border = !show_sgb_border;
-			if (ImGui::BeginMenu("DMG palette", !latest.loaded || latest.model != hardware_model::sgb2))
+			if (ImGui::BeginMenu("DMG palette", !latest.loaded || !hardware_is_sgb(latest.model)))
 			{
 				for (const auto& palette : host_display::palettes)
 					if (ImGui::MenuItem(palette.name, nullptr, output_settings.palette == palette.id))
@@ -1406,7 +1408,7 @@ namespace
 			std::snprintf(state, sizeof(state), "%s%s | Rewinding %ux (%.1fs history) | Slot %u",
 				hardware_model_name(latest.model), hardware_is_cgb(latest.model) ?
 					(latest.native_cgb ? " native" : " compat") : "",
-				latest.rewind_speed, latest.rewind_available * (70224.0 / 4194304.0), state_slot);
+				latest.rewind_speed, latest.rewind_available * (70224.0 / hardware_clock_hz(latest.model)), state_slot);
 		else if (latest.fast_forward_speed > 1)
 			std::snprintf(state, sizeof(state), "%s%s | Fast-forward %ux%s | Slot %u",
 				hardware_model_name(latest.model), hardware_is_cgb(latest.model) ?

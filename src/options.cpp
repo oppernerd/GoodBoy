@@ -23,7 +23,7 @@ namespace
 	constexpr definition definitions[] = {
 		{"rom", "PATH", kind::text, 0, 0, "Open a ROM directly (alternatively supply a positional ROM path)."},
 		{"allow-invalid-header", nullptr, kind::flag, 0, 0, "Allow diagnostic ROMs with invalid headers; save files are still rejected."},
-		{"model", "auto|dmg|dmg-0|dmg-a|dmg-b|dmg-c|cgb|cgb-0|cgb-a|cgb-b|cgb-c|cgb-d|cgb-e|sgb2|mgb", kind::model, 0, 0, "Select physical revision (auto from ROM header; dmg = DMG-B; cgb = CGB-C; sgb = sgb2; mgb = Game Boy Pocket)."},
+		{"model", "auto|dmg|dmg-0|dmg-a|dmg-b|dmg-c|cgb|cgb-0|cgb-a|cgb-b|cgb-c|cgb-d|cgb-e|sgb1|sgb2|mgb", kind::model, 0, 0, "Select physical revision (auto from ROM header; dmg = DMG-B; cgb = CGB-C; sgb = sgb2; sgb1 = original NTSC Super Game Boy; mgb = Game Boy Pocket)."},
 		{"compat", "auto|force|dmg", kind::compatibility, 0, 0, "CGB compatibility override: force retains CGB boot A; dmg sets A=01 (default auto)."},
 		{"motion", "auto|sensor|stick|off", kind::motion, 0, 0, "MBC7 tilt input (default auto: prefer accelerometer, otherwise stick)."},
 		{"max-recovery-overspeed", "PERCENT", kind::decimal, 0, 0, "Override saved maximum recovery percentage above 100% (default 15)."},
@@ -141,7 +141,7 @@ bool parse(int argc, const char* const* argv, std::string& error)
 		{
 			hardware_request request;
 			if (!parse_hardware_request(value, request))
-			{ error = "Invalid model for " + arg + " (expected auto, dmg, dmg-0/a/b/c, cgb, cgb-0/a/b/c/d/e, sgb2, or mgb)"; return false; }
+			{ error = "Invalid model for " + arg + " (expected auto, dmg, dmg-0/a/b/c, cgb, cgb-0/a/b/c/d/e, sgb1, sgb2, or mgb)"; return false; }
 		}
 		else if (def->type == kind::compatibility)
 		{

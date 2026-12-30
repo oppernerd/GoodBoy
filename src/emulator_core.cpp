@@ -1,4 +1,5 @@
 #include "host_console.h"
+#include "host_file_error.h"
 #include "debug_log.h"
 #include "save_state.h"
 #include "cheats.h"
@@ -732,7 +733,7 @@ static host_frame_pacer::time_point core_rtc_execution_anchor{};
 static std::chrono::nanoseconds core_rtc_frame_phase()
 {
 	return std::chrono::nanoseconds(
-		uint64_t(frame_clock_counter) * 1000000000ULL / host_frame_pacer::clocks_per_second);
+		uint64_t(frame_clock_counter) * 1000000000ULL / hardware_clock_hz(current_hardware_model));
 }
 
 
@@ -1195,6 +1196,7 @@ void core_start(bool startup_link, std::string* errors)
 	core_fast_forward_speed = 1;
 	core_fast_forward_rtc = true;
 	// Host-only configuration survives cartridge and link epoch resets.
+	core_frame_pacer.set_clock_rate(hardware_clock_hz(current_hardware_model));
 	core_recovery_setting.apply(core_frame_pacer);
 	if (options::get("max-recovery-overspeed"))
 		std::fprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
@@ -1226,8 +1228,15 @@ void core_start(bool startup_link, std::string* errors)
 	apu_debug_session_started();
 	boot.restore();
 	link_bgb_set_host_frame_pacing(true);
+	if (!hardware_has_link_port(current_hardware_model))
+	{
+		const auto link = link_bgb_get_info();
+		if (startup_link || link.state != link_bgb_state::disconnected || link.listener || link.reconnecting)
+			report_file_error(errors, "SGB1 has no external link port; BGB link not opened.");
+		link_bgb_close();
+	}
 	link_bgb_set_local_running(true);
-	if (startup_link) link_bgb_open_from_options();
+	if (hardware_has_link_port(current_hardware_model) && startup_link) link_bgb_open_from_options();
 	link_bgb_set_wait_callback(core_link_wait_events);
 	core_previous_linked = link_bgb_connected;
 	link_bgb_take_host_wait();
@@ -1299,7 +1308,7 @@ bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed)
 	core_fast_forward_speed = speed;
 	core_fast_forward_rtc = rtc_follows_speed;
 	if (speed == 1) core_frame_pacer.reset(anchor);
-	else core_fast_forward_pacer.reset(now - core_rtc_frame_phase() / speed, speed);
+	else core_fast_forward_pacer.reset(now - core_rtc_frame_phase() / speed, speed, hardware_clock_hz(current_hardware_model));
 	return true;
 }
 
@@ -1690,8 +1699,8 @@ void core_on_frame()
 		auto target = core_frame_pacer.target(now);
 		if (target < now)
 		{
-			constexpr auto recovery_threshold = std::chrono::nanoseconds(
-				2 * host_frame_pacer::frame_numerator / host_frame_pacer::clocks_per_second);
+			const auto recovery_threshold = std::chrono::nanoseconds(
+				2 * host_frame_pacer::frame_numerator / hardware_clock_hz(current_hardware_model));
 			// Peer permission is a host-only bound on additional recovery,
 			// not a replacement frame deadline or an APU timing change.
 			const unsigned peer_budget = linked ? link_bgb_catchup_budget_ms() : UINT32_MAX;
@@ -1768,9 +1777,10 @@ static inline void core_account_clocks(const uint8_t clocks, bool active)
 		timing_debug.master_clocks += clocks;
 		static uint32_t debug_clock_counter = 0;
 		debug_clock_counter += clocks;
-		if (debug_clock_counter >= 4194304)
+		const auto rate = hardware_clock_hz(current_hardware_model);
+		if (debug_clock_counter >= rate)
 		{
-			debug_clock_counter -= 4194304;
+			debug_clock_counter -= rate;
 			timing_debug_report();
 		}
 	}
@@ -1955,7 +1965,8 @@ bool core_mobile_connect(const std::string& server, std::string& error)
 	return true;
 }
 
-void core_rewind_configure(unsigned seconds) { core_rewind.configure(seconds); }
+void core_rewind_configure(unsigned seconds) { core_rewind.configure(seconds, (hardware_clock_hz(current_hardware_model) +
+		host_frame_pacer::clocks_per_frame - 1) / host_frame_pacer::clocks_per_frame); }
 void core_rewind_clear() { core_rewind.clear(); }
 unsigned core_rewind_available() { return core_rewind.available(); }
 

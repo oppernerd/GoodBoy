@@ -3377,3 +3377,47 @@ Native Windows desktop validation, physical LCD/analog characteristics
 and separately evidenced MGB-specific timing differences remain
 outside these headless checks. The Game Boy Light has not been added
 as a hardware model.
+
+### Original Super Game Boy (SGB1) — 1.5.0 development
+
+Select SGB1 explicitly in the hardware menu or use `-model sgb1`. The
+`sgb` alias continues to select SGB2. The original NTSC oscillator is
+represented at 4,295,454 Hz (61.1679 GB frames/s); the 70,224-dot guest
+frame, scheduler and quiet certificates are unchanged. SGB1 and SGB2
+have separate model-tagged state payloads.
+
+Install the optional local SGB1 add-on beside the existing audit
+runner and run `python integrate_sgb1.py`, then use `--sgb1` in the
+existing audit command with the other feature flags retained. For a
+targeted run use `python sgb1_audit.py --source <source> --v7 <v7-root>
+--out <new-output>`. The add-on provides 66 SHA-256-pinned Mooneye v7
+cases and synthetic tests of entry registers, exact host frame and
+fast-forward pacing, recovery limits, audio source rate, RTC boundaries
+(MBC3, TAMA5, HuC3), fractional state restoration, live-RTC and
+restore-RTC rewind, state model rejection, SGB command/transfers,
+controllers/extended inputs and frontend link exclusion.
+
+The real SGB1 cartridge has no external serial link socket. Test that
+BGB and printer attachment are refused only in SGB1, that a pre-opened
+listener is closed on SGB1 load, and that SGB2 can attach again after
+reset. Guest serial console remains available offline. Native CGB
+Mobile Adapter and existing IR rules are not changed.
+
+Fresh Linux headless validation: 65/66 SGB1 Mooneye v7 cases pass,
+including `boot_regs-sgb`, `boot_hwio-S` and `boot_div-S`. The
+alternative `boot_div2-S` does not match the fixed divider handoff and
+is reported as a known non-match, not hidden. Exact SNES startup
+handshake/raster timing and PAL are outside this firmware-free projection.
+Existing 1,992-case CI selection reports 1,988 passes and the same four
+known GBMicrotest failures (zero unexpected); 28,009 pinned endpoints
+match the previously accepted baseline. Instrumented real-core checks
+match all 24 prior DMG-B, native CGB-C, SGB2 and MGB runs in quiet counts,
+serialized guest state, PCM and video hashes; six new SGB1 runs retain
+quiet operation, and three paired guest-state/PCM/video comparisons
+match with debug windows open and closed. Prior printer, infrared,
+SGB2, extended-controller, Mobile Adapter EEPROM/packet/mail and
+Game Genie/GameShark probes pass. The previous MGB audit also passes
+66/66 references, both state/model checks and all five BGB cable pairs;
+the separate BGB pause/resume and device-exclusion probe passes.
+Native Windows builds, GUI behavior
+and physical audio output still require the maintainer's validation.

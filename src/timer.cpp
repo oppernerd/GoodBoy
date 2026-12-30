@@ -62,6 +62,12 @@ void timer_init()
 		// from the later DMG test; retain the shared two-T phase.
 		timer_internal_sysclk = 0x182E;
 	}
+	else if (current_hardware_model == hardware_model::sgb1)
+	{
+		// Deterministic SGB divider handoff (Mooneye boot_div-S).
+		// The real SNES handshake can vary the startup phase.
+		timer_internal_sysclk = 0xD85E;
+	}
 	else if (hardware_is_cgb())
 	{
 		// Native CGB and CGB compatibility take different boot ROM paths.

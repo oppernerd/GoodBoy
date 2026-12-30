@@ -292,12 +292,10 @@ static bool audio_resume_error_reported = false; // Host-only: one dialog per fa
 // filters and the diagnostic capture run regardless of either flag.
 static bool audio_frame_stepping = false, audio_fast_forward = false;
 static bool audio_discard_step_partial = false;
-static constexpr double audio_queue_bytes_per_second =
-	APU_SAMPLE_RATE * 2.0 * sizeof(float);
 
 // SDL invokes this Get callback with the stream lock held, even when
 // the emulation worker is suspended. additional_amount is INPUT-format
-// bytes. Always supply enough 48 kHz stereo PCM for the current pull.
+// bytes. Supply enough model-rate stereo PCM for the current pull.
 static void SDLCALL apu_playback_callback(void*, SDL_AudioStream* stream,
 	int additional_amount, int)
 {
@@ -341,7 +339,7 @@ void apu_host_finish_catchup()
 
 static void apu_reset_queue_control()
 {
-	audio_stretch.reset();
+	audio_stretch.reset(hardware_audio_rate(current_hardware_model, APU_SAMPLE_RATE));
 	audio_pcm_recovery = {};
 	audio_playback_started = false;
 	audio_resume_error_reported = false;
@@ -471,7 +469,7 @@ void apu_init()
 	SDL_AudioSpec spec = {};
 	spec.channels = 2;
 	spec.format = SDL_AUDIO_F32;
-	spec.freq = APU_SAMPLE_RATE;
+	spec.freq = int(hardware_audio_rate(current_hardware_model, APU_SAMPLE_RATE));
 	apu_reset_queue_control();
 	audio_frame_stepping = audio_fast_forward = audio_discard_step_partial = false;
 	apu_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, apu_playback_callback, NULL);
@@ -618,6 +616,23 @@ void apu_reset()
 	audio_registers->nr5[0] = 0x77;
 	audio_registers->nr5[1] = 0xF3;
 	audio_registers->nr5[2] = 0x81;
+	if (current_hardware_model == hardware_model::sgb1)
+	{
+		// SGB firmware initializes the mixer but does not trigger the DMG
+		// chime. Preserve the DAC's enabled digital-zero charge, not the
+		// active channel's duty, length or frequency clock residue.
+		audio_registers->nr1[3] = 0;
+		audio_registers->nr1[4] = 0;
+		audio_registers->nr5[2] = 0x80;
+		sq1_clock_enabled = false;
+		sq1_length_counter = sq1_phase = sq1_freq_counter = 0;
+		sq1_env_counter = sq1_sweep_counter = sq1_sweep_frequency = 0;
+		sweep_shift_count = sweep_shift_operand = 0;
+		sweep_byte = false;
+		apu_div_latched = (timer_internal_sysclk & 0x1000) == 0;
+		apu_frame_ripple = 0;
+		apu_phase = 0;
+	}
 
 	// At cartridge entry the boot chime has decayed to digital zero,
 	// but CH1's DAC is still powered and routed to both outputs at full
@@ -1674,7 +1689,7 @@ void apu_on_frame_end()
 			timing_debug.audio_submission_count++;
 		}
 		else if (!discarded) timing_debug.audio_submission_failures++;
-		timing_debug.audio_queued_bytes = int(after * audio_queue_bytes_per_second);
+		timing_debug.audio_queued_bytes = int(after * audio_stretch.input_rate() * 2.0 * sizeof(float));
 		timing_debug.audio_peak_queued_bytes = std::max(
 			timing_debug.audio_peak_queued_bytes, timing_debug.audio_queued_bytes);
 #endif

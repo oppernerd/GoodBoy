@@ -48,18 +48,24 @@ public:
 	void set_recovery_overspeed(uint64_t percent)
 	{
 		recovery_overspeed_ = percent;
-		minimum_interval_ = recovery_interval(percent);
+		minimum_interval_ = recovery_interval(percent, clock_rate_);
 	}
 
+	// Only change the oscillator across cartridge epochs, before reset.
+	void set_clock_rate(uint64_t hz)
+	{
+		clock_rate_ = hz;
+		minimum_interval_ = recovery_interval(recovery_overspeed_, clock_rate_);
+	}
 	uint64_t recovery_overspeed() const { return recovery_overspeed_; }
 
-	static constexpr std::chrono::nanoseconds recovery_interval(uint64_t percent)
+	static constexpr std::chrono::nanoseconds recovery_interval(uint64_t percent, uint64_t hz = clocks_per_second)
 	{
 		constexpr uint64_t numerator = frame_numerator * 100;
 		// Beyond this representable rate, avoid overflow and round up to 1 ns.
-		if (percent >= numerator / clocks_per_second)
+		if (percent >= numerator / hz)
 			return std::chrono::nanoseconds(1);
-		const uint64_t denominator = clocks_per_second * (100 + percent);
+		const uint64_t denominator = hz * (100 + percent);
 		return std::chrono::nanoseconds(1 + (numerator - 1) / denominator);
 	}
 
@@ -78,10 +84,10 @@ public:
 		// nanoseconds indefinitely; neither host lateness nor peer waits
 		// change the ideal wall-clock deadline or its fractional phase.
 		const uint64_t numerator = frame_numerator + remainder_;
-		const auto interval = std::chrono::nanoseconds(numerator / clocks_per_second);
+		const auto interval = std::chrono::nanoseconds(numerator / clock_rate_);
 		frame_interval_ = interval;
 		deadline_ += interval;
-		remainder_ = numerator % clocks_per_second;
+		remainder_ = numerator % clock_rate_;
 
 		// Delivery is a separate constraint, not an emulated-time anchor.
 		if (deadline_ >= now)
@@ -132,6 +138,7 @@ private:
 		return desired;
 	}
 
+	uint64_t clock_rate_ = clocks_per_second;
 	uint64_t recovery_overspeed_ = default_recovery_overspeed;
 	std::chrono::nanoseconds minimum_interval_ = recovery_interval(default_recovery_overspeed);
 	std::chrono::nanoseconds frame_interval_{};
@@ -150,11 +157,11 @@ public:
 	using time_point = host_frame_pacer::time_point;
 	static constexpr int default_speed = 2, min_speed = 2, max_speed = 16;
 
-	void reset(time_point now, unsigned speed)
+	void reset(time_point now, unsigned speed, uint64_t hz = host_frame_pacer::clocks_per_second)
 	{
 		deadline_ = now;
 		remainder_ = 0;
-		denominator_ = host_frame_pacer::clocks_per_second * speed;
+		denominator_ = hz * speed;
 	}
 
 	time_point target(time_point now)
