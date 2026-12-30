@@ -54,7 +54,7 @@ bool frontend_session::submit(frontend_command command)
 		  command.memory_value != memory_watch_read && command.memory_value != memory_watch_write)))
 		return false;
 	if (frontend_is_link_start(command.action) &&
-		(snapshot_.printer_connected || snapshot_.ir.state != link_ir_state::disconnected || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
+		(snapshot_.printer_connected || snapshot_.mobile.attached || snapshot_.ir.state != link_ir_state::disconnected || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
 		 rewind_requested_ || snapshot_.rewinding)) return false;
 	if (command.action == frontend_action::ir_listen || command.action == frontend_action::ir_connect)
 	{
@@ -69,6 +69,11 @@ bool frontend_session::submit(frontend_command command)
 		(!frontend_link_offline(snapshot_) || preferences_requested_ || fast_forward_requested_ > 1 ||
 		 snapshot_.fast_forward_speed > 1 || rewind_requested_ || snapshot_.rewinding)) return false;
 	if (command.action == frontend_action::printer_disconnect && !snapshot_.printer_connected) return false;
+	if (command.action == frontend_action::mobile_connect &&
+		(!snapshot_.loaded || !snapshot_.native_cgb || !frontend_link_offline(snapshot_) ||
+		 preferences_requested_ || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
+		 rewind_requested_ || snapshot_.rewinding)) return false;
+	if (command.action == frontend_action::mobile_disconnect && !snapshot_.mobile.attached) return false;
 	if (command.action == frontend_action::printer_clear &&
 		(!frontend_can_clear_printer(snapshot_) || preferences_requested_ || fast_forward_requested_ > 1 || rewind_requested_))
 		return false;
@@ -298,7 +303,7 @@ void frontend_session::sync_rewind()
 
 void frontend_session::record_rewind()
 {
-	if (!guest_.printer_connected && !core_rewind_record())
+	if (!guest_.printer_connected && !guest_.mobile.attached && !core_rewind_record())
 		guest_.error = "Rewind history could not be allocated. Capture is disabled until a new ROM or preference change.";
 }
 
@@ -406,6 +411,7 @@ void frontend_session::publish(bool instruction_boundary)
 	guest_.ir = link_ir_get_info();
 	guest_.ir_supported = guest_.loaded && link_ir_supported();
 	if (auto ir_error = link_ir_take_error(); !ir_error.empty()) guest_.error = std::move(ir_error);
+	guest_.mobile = gb_mobile_get_info();
 	guest_.printer_status = printer_.status();
 	guest_.printer_paper = printer_.paper();
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -481,6 +487,7 @@ void frontend_session::close(bool command_line)
 	link_ir_close();
 	if (guest_.printer_connected) detach_printer();
 	core_shutdown(command_line ? nullptr : &errors);
+	guest_.mobile = gb_mobile_get_info();
 	queue_file_errors(errors);
 	command_line_cartridge_ = false;
 	manual_requested_ = false;
@@ -491,8 +498,11 @@ void frontend_session::close(bool command_line)
 	++guest_.generation;
 }
 
-void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line)
+void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line, bool reset)
 {
+	// A power cycle retains the physical attachment, not its live session.
+	// Capture the endpoint before close() tears down all old transports.
+	const std::string mobile_endpoint = reset ? gb_mobile_endpoint() : std::string{};
 	close();
 	std::string path = host_path_to_utf8(cartridge.path);
 	const auto requested_model = cartridge.model;
@@ -539,6 +549,11 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line)
 	guest_.paused = false;
 	guest_.path = std::move(path);
 	if (guest_.printer_connected) attach_printer(); // serial_init has completed
+	// Restore the Mobile Adapter only after serial_init and before the
+	// worker can execute the first instruction of the power-cycled ROM.
+	if (!mobile_endpoint.empty() && cgb_clock.native_mode)
+		core_mobile_connect(mobile_endpoint, guest_.error);
+	guest_.mobile = gb_mobile_get_info();
 	guest_.model = current_hardware_model;
 	guest_.native_cgb = cgb_clock.native_mode;
 	guest_.mbc7 = !cartridge_gb_memory && cartridge_header->cartridge_type == 0x22;
@@ -586,7 +601,7 @@ void frontend_session::execute(frontend_command command)
 			// but never the old one-shot resume exemption.
 			auto saved_breakpoints = cpu_breakpoints_;
 			auto saved_watches = memory_watches_;
-			launch(std::move(cartridge));
+			launch(std::move(cartridge), false, command.action == frontend_action::reset);
 			if (command.action == frontend_action::reset && guest_.loaded)
 			{
 				cpu_breakpoints_ = std::move(saved_breakpoints);
@@ -760,10 +775,41 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::printer_clear:
 		printer_.clear_paper();
 		break;
+	case frontend_action::mobile_connect:
+	{
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		if (!guest_.loaded || !guest_.native_cgb || !frontend_link_offline(guest_) ||
+			guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_)
+		{
+			guest_.error = "Disconnect the other link devices and load a native CGB ROM before connecting.";
+			break;
+		}
+		if (core_mobile_connect(command.value, guest_.error))
+		{
+			cpu_breakpoints_.reset_stop();
+			memory_watches_.reset_stop();
+			guest_.mobile = gb_mobile_get_info();
+			guest_.notice = "Mobile Adapter GB connected";
+			++guest_.notice_serial;
+		}
+		break;
+	}
+	case frontend_action::mobile_disconnect:
+		if (guest_.mobile.attached)
+		{
+			gb_mobile_detach();
+			guest_.mobile = gb_mobile_get_info();
+			core_rewind_clear();
+			guest_.notice = "Mobile Adapter GB disconnected";
+			++guest_.notice_serial;
+		}
+		break;
 	case frontend_action::listen:
 	case frontend_action::connect:
 	{
-		if (guest_.printer_connected || link_ir_get_info().state != link_ir_state::disconnected ||
+		if (guest_.printer_connected || gb_mobile_attached() || link_ir_get_info().state != link_ir_state::disconnected ||
 			guest_.paused || guest_.fast_forward_speed > 1 || guest_.rewinding) break;
 		// Even a failed connection attempt must not bridge link epochs.
 		core_rewind_clear();

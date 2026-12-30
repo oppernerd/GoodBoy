@@ -1,3 +1,4 @@
+#include "gb_mobile.h"
 #include "host_console.h"
 #include "debug_log.h"
 #include "options.h"
@@ -1930,6 +1931,7 @@ bool link_bgb_connected = false;
 
 bool link_bgb_connect(const char* ip, uint16_t port, unsigned timeout)
 {
+	if (gb_mobile_attached()) return false;
 	link_bgb_close();
 	begin_diagnostics();
 	if (!ip || !port || !timeout)
@@ -1945,6 +1947,7 @@ bool link_bgb_connect(const char* ip, uint16_t port, unsigned timeout)
 
 bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout)
 {
+	if (gb_mobile_attached()) return false;
 	link_bgb_close();
 	begin_diagnostics();
 	if (!ip || !port || !timeout || !stream.start_listener(ip, port))

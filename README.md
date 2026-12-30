@@ -8,7 +8,8 @@ ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
 use save states, fast-forward, rewind, CPU and memory debugging, and runtime
 diagnostics, connect a link cable or infrared over the network, or attach a
-virtual Game Boy Printer, or take photos using a Game Boy Camera cartridge —
+virtual Game Boy Printer, use a Mobile Adapter GB replacement server,
+or take photos using a Game Boy Camera cartridge —
 no command-line options are required for ordinary gameplay.
 
 GoodBoy is written in C++20 and maintained by oppernerd, building on
@@ -54,7 +55,7 @@ the animated boot sequence.
 | --- | --- |
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
 | Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
-| Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared |
+| Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared; attach a Mobile Adapter GB to a replacement server |
 | View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, Super Game Boy border toggle, CPU debugger, memory viewer, independent PPU/APU diagnostics, Game Boy Camera input when a camera cartridge is loaded |
 | Audio | Volume and mute |
 | Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
@@ -567,6 +568,52 @@ until cleared or GoodBoy exits. Export anything you want to keep. Thermal
 density and paper movement time are approximations, not a physical printer
 simulation.
 
+### Mobile Adapter GB
+
+The virtual blue Mobile Adapter GB supports native Game Boy Color games
+that use the Japanese mobile network service, such as the Japanese
+version of Pokémon Crystal. It does not recreate the original online
+services: you need a compatible replacement server, running locally or
+on another trusted machine.
+
+1. Load a native CGB ROM and disconnect any existing link device.
+2. Select **Link → Mobile Adapter GB → Connect...**.
+3. Enter the replacement server's numeric IPv4 address, for example
+   `127.0.0.1` for a local server. An optional port, such as
+   `127.0.0.1:8080`, overrides all guest-requested destination ports;
+   without it the game chooses the port.
+4. For games that detect the adapter during startup (such as Pokémon
+   Crystal), choose **Emulation → Reset / power cycle** after connecting.
+   The adapter is available from the first instruction of the new boot.
+5. Use the game's mobile connection feature. The virtual adapter provides
+   a default dial-up profile and virtual ISP login. **Mobile online** in
+   the status bar indicates that the guest has logged in to the virtual
+   ISP; it does not guarantee that the replacement server is reachable.
+6. Choose **Link → Mobile Adapter GB → Disconnect** when finished.
+
+All guest DNS answers and TCP/UDP destinations are redirected to the
+explicitly selected IPv4 address. The virtual ISP login does not contact
+a telephone network, forward ISP credentials or perform real DNS
+lookups. A game may still send its own application data to the selected
+server, so use only a trusted replacement service. Configuration memory
+can be read/written by the guest and persists in memory until GoodBoy
+exits; it is not written to a separate file.
+
+The adapter cannot coexist with BGB, infrared or the printer. Save/load
+state, rewind, fast-forward, frame advance and CPU/memory execution
+debugging are unavailable while attached; ordinary pause/resume and the
+configured RTC pause policy remain available. A hardware reset into
+native CGB mode retains the selected adapter and configuration memory,
+but closes all existing sockets and starts a fresh protocol session.
+Closing or replacing the ROM, switching to non-native CGB hardware on
+reset, or a G-MMC1 guest reset-select disconnects the adapter.
+
+This is a guest protocol and network bridge, not a cellular/PPP or
+original service emulator. Direct phone-to-phone calls, incoming calls,
+the GBA 32-bit transfer mode, and actual DNS resolution are not
+implemented. Commercial game/service interoperability and modem
+timing are not yet fully validated.
+
 ### Super Game Boy
 
 Select **Emulation → Hardware for next load/reset → SGB2** and open an
@@ -683,8 +730,8 @@ serial bytes or host-frame LED samples. Native CGB and cartridge IR
 share the virtual optical medium; the local CGB receiver envelope
 and cartridge input model remain unchanged. Pausing either instance
 also pauses its peer, and the existing RTC pause setting applies.
-BGB, the Game Boy Printer, fast-forward, rewind, state operations and
-debugger execution controls cannot coexist with an IR session.
+BGB, the Game Boy Printer, the Mobile Adapter GB, fast-forward, rewind,
+state operations and debugger execution controls cannot coexist with an IR session.
 Disconnect before resetting or loading another cartridge.
 
 Infrared uses a GoodBoy-specific TCP protocol, not the BGB cable
@@ -704,7 +751,7 @@ requirements.
 | Playback controls | Linked pause/resume, offline frame advance, muted 2×–16× fast-forward, bounded in-memory 2×–16× rewind, screenshot capture, nine save-state slots and configurable RTC pause/restore/fast-forward policy |
 | Diagnostics | CPU register inspection, disassembly, address breakpoints and instruction stepping; bank-selectable hex/ASCII memory viewer, paused RAM editing and read/write watchpoints; independent PPU/APU viewers with CGB VRAM bank selection, game palettes, highlighted FIFO sources and per-channel audio monitor mute |
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
-| Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export |
+| Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export; Mobile Adapter GB (virtual ISP and redirected TCP/UDP) |
 | Hardware | SGB2 command-level mode; DMG-0/A/B/C selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
 | Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC6, MBC7, MMM01, HuC1, HuC3, TAMA5, Nintendo Power GB Memory (G-MMC1), and Game Boy Camera (type 0xFC) |
 | Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30, HuC3 and TAMA5), ROM-specific nine-slot save-state archive with hardware-model validation |
@@ -770,8 +817,8 @@ in-progress flash command; the existing 128 MiB rewind limit means
 MBC6 retains a shorter history than smaller cartridges.
 The flash protocol and nominal operation timing are implemented from
 published hardware documentation; physical-cartridge timing and the
-commercial game have not yet been validated. Mobile adapter emulation
-is not included.
+commercial game have not yet been validated against physical hardware.
+For mobile networking, see [Mobile Adapter GB](#mobile-adapter-gb).
 
 Nintendo Power **GB Memory** cartridges use the G-MMC1 mapper and a
 1 MiB writable flash chip. To load a complete cartridge dump, place the

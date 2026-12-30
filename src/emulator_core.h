@@ -33,6 +33,8 @@ bool core_quitting();
 void core_prepare_new_session();
 void core_start(bool startup_link = true, std::string* errors = nullptr);
 void core_set_paused(bool paused);
+// Worker only: native CGB, mutually exclusive with serial/IR endpoints.
+bool core_mobile_connect(const std::string& server, std::string& error);
 // Intentional offline host speed (1 = normal). Worker only.
 bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed);
 // Worker-only preference; the default freezes the RTC during a pause.

@@ -3,6 +3,7 @@
 #include "link_bgb.h"
 #include "link_ir.h"
 #include "gb_printer.h"
+#include "gb_mobile.h"
 #include "cpu_debugger.h"
 #include "memory_debugger.h"
 #include <condition_variable>
@@ -14,7 +15,7 @@
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
-	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect };
+	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect };
 struct frontend_command
 {
 	frontend_action action;
@@ -41,6 +42,7 @@ struct frontend_status
 	link_ir_info ir;
 	bool ir_supported = false;
 	bool printer_connected = false;
+	gb_mobile_info mobile;
 	uint8_t printer_status = 0;
 	std::shared_ptr<const gb_printer_paper> printer_paper;
 	cpu_debug_snapshot cpu_debug;
@@ -55,20 +57,20 @@ struct frontend_status
 inline bool frontend_can_frame_advance(const frontend_status& status)
 {
 	return status.loaded && status.paused && status.manual_paused && !status.preferences_open &&
-		!status.printer_connected && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
+		!status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
 }
 
 inline bool frontend_can_fast_forward(const frontend_status& status)
 {
 	return status.loaded && !status.paused && !status.preferences_open &&
-		!status.printer_connected && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
+		!status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
 }
 
 inline bool frontend_link_offline(const frontend_status& status)
 {
-	return !status.printer_connected && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
+	return !status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
 }
 
@@ -139,7 +141,7 @@ inline bool frontend_is_state_action(frontend_action action)
 inline bool frontend_can_save_state(const frontend_status& status)
 {
 	return status.loaded && !status.preferences_open &&
-		!status.printer_connected && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
+		!status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
 }
 
@@ -167,7 +169,7 @@ private:
 	void run(std::optional<prepared_cartridge> initial);
 	void publish(bool instruction_boundary = true);
 	void execute(frontend_command command);
-	void launch(prepared_cartridge&& cartridge, bool command_line = false);
+	void launch(prepared_cartridge&& cartridge, bool command_line = false, bool reset = false);
 	void close(bool command_line = false);
 	void attach_printer();
 	void detach_printer();

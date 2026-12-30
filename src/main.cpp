@@ -135,6 +135,7 @@ namespace
 	};
 	char endpoint[96] = "127.0.0.1:8765";
 	char ir_endpoint[96] = "127.0.0.1:8766";
+	char mobile_endpoint[96] = "127.0.0.1";
 	frontend_action endpoint_action = frontend_action::connect;
 	bool request_endpoint = false;
 
@@ -287,7 +288,7 @@ namespace
 		if (!latest.loaded || latest.busy || dialog_open || settings_ui.active()) return;
 		if (!frontend_can_save_state(latest))
 		{
-			ui_error = "Disconnect the link or printer to use save states.";
+			ui_error = "Disconnect the link device to use save states.";
 			return;
 		}
 		send(load ? frontend_action::load_state : frontend_action::save_state, std::to_string(state_slot));
@@ -426,6 +427,7 @@ namespace
 	const char* link_label()
 	{
 		if (latest.printer_connected) return "Printer";
+		if (latest.mobile.attached) return latest.mobile.online ? "Mobile online" : "Mobile Adapter";
 		switch (latest.ir.state)
 		{
 		case link_ir_state::listening: return "IR listening";
@@ -806,6 +808,7 @@ namespace
 		if (ImGui::BeginMenu("Emulation"))
 		{
 			if (latest.printer_connected) ImGui::TextUnformatted("Disconnect the printer for offline playback tools.");
+			if (latest.mobile.attached) ImGui::TextUnformatted("Disconnect Mobile Adapter for offline playback tools.");
 			if (latest.ir.state != link_ir_state::disconnected) ImGui::TextUnformatted("Disconnect infrared for offline playback tools.");
 			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", hotkey_hint(hotkey::pause).c_str(), false,
 				free && latest.loaded)) toggle_pause();
@@ -881,8 +884,9 @@ namespace
 		if (ImGui::BeginMenu("Link"))
 		{
 			const bool ready = free && !latest.paused && !fast_forward_engaged() && !rewind_engaged() &&
-				!latest.printer_connected && latest.ir.state == link_ir_state::disconnected;
+				!latest.printer_connected && !latest.mobile.attached && latest.ir.state == link_ir_state::disconnected;
 			if (latest.printer_connected) ImGui::TextUnformatted("Disconnect the printer to use BGB.");
+			if (latest.mobile.attached) ImGui::TextUnformatted("Disconnect Mobile Adapter to use BGB.");
 			if (fast_forward_engaged()) ImGui::TextUnformatted("Stop fast-forward to use the link.");
 			if (rewind_engaged()) ImGui::TextUnformatted("Stop rewind to use the link.");
 			if (ImGui::MenuItem("Listen...", nullptr, false, ready && link_idle()))
@@ -912,6 +916,27 @@ namespace
 				send(frontend_action::printer_disconnect);
 			if (ImGui::MenuItem("Printer preview", nullptr, printer_window.visible()))
 				if (!printer_window.set_visible(!printer_window.visible())) ui_error = "Could not open printer preview.";
+			ImGui::Separator();
+			if (ImGui::BeginMenu("Mobile Adapter GB"))
+			{
+				if (!latest.loaded || !latest.native_cgb)
+					ImGui::TextUnformatted("Load a native Game Boy Color ROM.");
+				if (ImGui::MenuItem("Connect...", nullptr, false, free && latest.loaded && latest.native_cgb &&
+					frontend_link_offline(latest) && !fast_forward_engaged() && !rewind_engaged()))
+				{
+					endpoint_action = frontend_action::mobile_connect;
+					request_endpoint = true;
+				}
+				if (ImGui::MenuItem("Disconnect", nullptr, false, free && latest.mobile.attached))
+					send(frontend_action::mobile_disconnect);
+				if (latest.mobile.attached)
+				{
+					ImGui::TextUnformatted(latest.mobile.online ? "Virtual ISP online" :
+						latest.mobile.dialed ? "Dialed" : latest.mobile.session ? "Session active" : "Attached");
+					ImGui::Text("Open sockets: %u", latest.mobile.sockets);
+				}
+				ImGui::EndMenu();
+			}
 			ImGui::Separator();
 			if (ImGui::BeginMenu("Infrared"))
 			{
@@ -1066,8 +1091,9 @@ namespace
 	{
 		const bool infrared = endpoint_action == frontend_action::ir_listen || endpoint_action == frontend_action::ir_connect;
 		const bool listening = endpoint_action == frontend_action::listen || endpoint_action == frontend_action::ir_listen;
-		const char* popup = infrared ? "Infrared link" : "BGB link";
-		char* address = infrared ? ir_endpoint : endpoint;
+		const bool mobile = endpoint_action == frontend_action::mobile_connect;
+		const char* popup = mobile ? "Mobile Adapter GB" : infrared ? "Infrared link" : "BGB link";
+		char* address = mobile ? mobile_endpoint : infrared ? ir_endpoint : endpoint;
 		if (request_endpoint)
 		{
 			ImGui::OpenPopup(popup);
@@ -1075,7 +1101,9 @@ namespace
 		}
 		if (ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 		{
-			ImGui::TextUnformatted(listening ? "Listen on IPv4 address and port" : "Connect to IPv4 address and port");
+			ImGui::TextUnformatted(mobile ? "Replacement server IPv4 address (optional :port)" :
+				listening ? "Listen on IPv4 address and port" : "Connect to IPv4 address and port");
+			if (mobile) ImGui::TextUnformatted("All guest connections use this address; no original service is contacted.");
 			ImGui::SetNextItemWidth(280);
 			ImGui::InputText("##endpoint", address, sizeof(endpoint));
 			const bool submit = ImGui::Button(listening ? "Listen" : "Connect", ImVec2(110, 0));
@@ -1084,12 +1112,14 @@ namespace
 			if (submit)
 			{
 				options::endpoint parsed;
-				if (options::parse_endpoint(address, parsed))
+				gb_mobile_server mobile_server;
+				if (mobile ? gb_mobile_parse_server(address, mobile_server) : options::parse_endpoint(address, parsed))
 				{
 					send(endpoint_action, address);
 					ImGui::CloseCurrentPopup();
 				}
-				else ui_error = infrared ? "Use a numeric IPv4 address and port, e.g. 127.0.0.1:8766." :
+				else ui_error = mobile ? "Use a numeric IPv4 address, optionally with a port, e.g. 127.0.0.1:8080." :
+					infrared ? "Use a numeric IPv4 address and port, e.g. 127.0.0.1:8766." :
 					"Use a numeric IPv4 address and port, e.g. 127.0.0.1:8765.";
 			}
 			if (cancel) ImGui::CloseCurrentPopup();

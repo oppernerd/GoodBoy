@@ -2355,6 +2355,48 @@ All six MBC6 scenarios passed and the three MBC6 state files were
 byte-identical to the preceding snapshot. The full 28,009-case release
 audit and native/commercial tests have not been repeated for this change.
 
+### Mobile Adapter GB (development)
+
+The optional local audit (`--mobile`) uses original synthetic CGB ROMs,
+in-memory protocol fixtures and local loopback servers. It requires no
+commercial ROM, internet service or external test server. It covers:
+
+- Packet framing, checksum and acknowledgment errors, cached reply
+  retries, serial clock/IRQ behavior, configuration bounds and checksum,
+  session and virtual ISP transitions, idle timeout and unsupported commands.
+- A guest-executed SM83 serial program receiving a session reply in WRAM.
+- Frontend attach/detach/close, pause/resume, native CGB requirement,
+  mutually exclusive BGB/IR/printer attachment and offline-tool guards;
+  save-state and rewind recovery after disconnect.
+- Actual TCP/UDP loopback transfer, both automatic guest ports and
+  explicit port override, two connection slots, connection refusal,
+  EOF and no duplicate TCP data on reply retransmission.
+- Exact offline versus attached hardware-state comparisons after 120 guest
+  frames for MBC3, HuC3 and TAMA5 RTC cartridges.
+- Real worker power-cycle test: an original guest program performs
+  its startup handshake, virtual ISP login and TCP connection twice.
+  Loopback verifies closure of the old sockets and retention of the
+  configured server port and EEPROM; a new ROM load or a compatibility
+  mode reset disconnects the adapter.
+
+Development Linux headless: all 12 initial process runs passed. The 1,992
+pinned ROM/model results are byte-identical to the automatic GB Memory
+baseline (1,988 passes, four known failures, zero unexpected results).
+All 18 instrumented quiet-path comparisons are exact. The existing
+GB Memory (including automatic mapping and BGB/IR loopback), MBC6,
+TAMA5, printer and infrared audits passed.
+
+Power-cycle retention follow-up: all 13 Mobile Adapter process runs
+passed, including the new guest boot/socket test and three exact RTC
+state comparisons. All 1,992 pinned ROM/model results and 18 instrumented
+quiet-path comparisons remain exact against the preceding Mobile Adapter
+snapshot.
+
+Native Windows/Linux desktop builds, commercial game/replacement-server
+interoperability, physical modem timing and the full 28,009-case release
+audit remain separate validation steps. The test servers in this audit
+do not implement a commercial online service.
+
 ### MBC30 cartridge banking
 
 MBC30 uses the MBC3 cartridge type codes; it is inferred when an

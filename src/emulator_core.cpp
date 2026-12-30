@@ -14,6 +14,7 @@
 #include "mbc7.h"
 #include "mbc6.h"
 #include "gb_memory.h"
+#include "gb_mobile.h"
 #include "macronix_flash.h"
 #include "gb_camera.h"
 #include "cartridge_infrared.h"
@@ -1143,6 +1144,7 @@ static bool core_link_wait_events(void*)
 // Worker thread: all device initialization, guest clocks and persistence.
 void core_prepare_new_session()
 {
+	gb_mobile_detach(); // never carry host sockets across cartridge sessions
 	ppu_debug_clear_presentation();
 	apu_debug_clear_presentation();
 	{
@@ -1274,7 +1276,7 @@ bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed)
 	if (speed != 1 && (speed < unsigned(host_fast_forward_pacer::min_speed) ||
 		speed > unsigned(host_fast_forward_pacer::max_speed) || core_guest_paused || core_rewinding ||
 		link_bgb_get_state() != link_bgb_state::disconnected ||
-		link_ir_get_info().state != link_ir_state::disconnected || core_quitting()))
+		link_ir_get_info().state != link_ir_state::disconnected || gb_mobile_attached() || core_quitting()))
 		return false;
 	if (speed == core_fast_forward_speed && (speed == 1 || rtc_follows_speed == core_fast_forward_rtc))
 		return true;
@@ -1342,6 +1344,7 @@ static void core_gb_memory_reset_if_requested()
 	// epoch rather than retain stale protocol timestamps or partial bytes.
 	if (link_bgb_get_state() != link_bgb_state::disconnected) link_bgb_close();
 	if (link_ir_get_info().state != link_ir_state::disconnected) link_ir_close();
+	gb_mobile_detach(); // an explicit guest reset ends the mobile epoch
 	core_gb_memory_boot_scope boot;
 	memset(memory, 0, MEMORY_SIZE);
 	memory_bus_init_wram();
@@ -1549,7 +1552,7 @@ bool core_advance_frame()
 	// A listener, handshake or automatic reconnect is as ineligible as
 	// an established link. Do not disturb transport or its pause state.
 	if (!core_guest_paused || core_rewinding || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected ||
-		link_ir_get_info().state != link_ir_state::disconnected)
+		link_ir_get_info().state != link_ir_state::disconnected || gb_mobile_attached())
 		return false;
 	core_catch_up_paused_rtc(); // idle time before, not during, this step
 	apu_host_set_frame_step(true);
@@ -1586,6 +1589,7 @@ void core_shutdown(std::string* errors)
 		else
 			rtc_checkpoint();
 	}
+	gb_mobile_detach();
 	link_ir_close();
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_host_frame_pacing(false);
@@ -1627,6 +1631,9 @@ void core_on_frame()
 	// MASK_EN and palette commands still affect the SGB display when
 	// the GB LCD is disabled. Publish the retained image, not new clocks.
 	if (hardware_is_sgb() && !LCDC_ENABLE_LCD) render_frame();
+	// Mobile transport is bounded/nonblocking and only serviced once per
+	// completed frame, never from a CPU or serial clock callback.
+	if (gb_mobile_attached()) gb_mobile_frame();
 	core_frame_completed = true;
 	// Stepping runs all normal guest frame work above. It deliberately
 	// does not enter the real-time/audio recovery or BGB delivery gates.
@@ -1637,7 +1644,7 @@ void core_on_frame()
 		// No listener, reconnect, handshake or peer can coexist with
 		// fast-forward. Defensive fallback for non-frontend callers.
 		if (link_bgb_get_state() == link_bgb_state::disconnected &&
-			link_ir_get_info().state == link_ir_state::disconnected)
+			link_ir_get_info().state == link_ir_state::disconnected && !gb_mobile_attached())
 		{
 			const auto now = host_frame_pacer::clock::now();
 			const auto target = core_fast_forward_pacer.target(now);
@@ -1912,9 +1919,33 @@ static bool core_restore_payload(std::vector<uint8_t>& payload, bool restore_rtc
 static bool core_rewind_offline()
 {
 	const auto link = link_bgb_get_info();
-	return link_ir_get_info().state == link_ir_state::disconnected &&
+	return !gb_mobile_attached() && link_ir_get_info().state == link_ir_state::disconnected &&
 		link.state == link_bgb_state::disconnected && !link.listener &&
 		!link.reconnecting && !link.peer_paused;
+}
+
+bool core_mobile_connect(const std::string& server, std::string& error)
+{
+	error.clear();
+	if (!cartridge_loaded || !cgb_clock.native_mode || core_quitting() ||
+		core_fast_forward_speed != 1 || core_rewinding || !core_rewind_offline())
+	{
+		error = "Mobile Adapter requires a native CGB ROM and a disconnected link at normal speed.";
+		return false;
+	}
+	gb_mobile_server target;
+	if (!gb_mobile_parse_server(server, target))
+	{
+		error = "Use a numeric IPv4 server address, optionally followed by :port.";
+		return false;
+	}
+	if (!gb_mobile_attach(target))
+	{
+		error = "Could not initialize Mobile Adapter networking.";
+		return false;
+	}
+	core_rewind_clear();
+	return true;
 }
 
 void core_rewind_configure(unsigned seconds) { core_rewind.configure(seconds); }
@@ -2004,7 +2035,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 	error.clear();
 	const auto link = link_bgb_get_info();
 	if (!cartridge_loaded || core_quitting() || core_frame_stepping || core_rewinding ||
-		link_ir_get_info().state != link_ir_state::disconnected ||
+		gb_mobile_attached() || link_ir_get_info().state != link_ir_state::disconnected ||
 		link.state != link_bgb_state::disconnected || link.listener || link.reconnecting || link.peer_paused)
 	{
 		error = "Save states require a loaded ROM and a disconnected link.";

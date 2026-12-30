@@ -1,3 +1,4 @@
+#include "gb_mobile.h"
 #include "link_ir.h"
 #include "memory_bus.h"
 #include "cartridge_infrared.h"
@@ -317,6 +318,7 @@ link_ir_info link_ir_get_info() { return info; }
 
 bool link_ir_open(const char* address, uint16_t port, bool listen)
 {
+	if (gb_mobile_attached()) return false;
 	if (info.state != link_ir_state::disconnected || !link_ir_supported()) return false;
 	error.clear();
 #ifdef _WIN32

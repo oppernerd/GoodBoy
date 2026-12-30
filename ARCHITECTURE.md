@@ -2490,6 +2490,50 @@ export uses the existing host
 image writer on a background task. Neither preview nor export
 enables tracing or changes quiet-path admission.
 
+### Mobile Adapter GB
+
+[`gb_mobile.cpp`](src/gb_mobile.cpp) implements a worker-owned external
+serial endpoint for native CGB. SC writes and internal-clock exchange
+callbacks feed a bounded packet parser one bit at a time; the existing
+serial clock, speed selection and IRQ remain authoritative. The parser
+handles sync, command/length fields, checksums, device/acknowledgment
+bytes and reply retransmission. It caches the reply rather than
+re-executing a command on a checksum-error retry. A bounded idle-frame
+timeout clears incomplete sessions.
+
+The virtual blue adapter exposes 256 bytes of configuration memory,
+a synthetic dial-up profile, virtual ISP login/logout, DNS answers and
+two TCP/UDP connection slots. Its host transport deliberately redirects
+guest destinations to a user-selected numeric IPv4 address (with an
+optional port override). There is no real telephone network, PPP stack,
+original service implementation or arbitrary guest-controlled DNS
+lookup. Configuration memory is retained only for this process.
+The packet format follows
+[Dan Docs](https://shonumi.github.io/dandocs.html) and the documented
+[libmobile](https://github.com/REONTeam/libmobile) protocol behavior.
+
+Socket creation, nonblocking connect, readiness polling, send and receive
+run only from the completed-frame service hook. No host socket call is
+made by the bit callback; bounded jobs return pending/idle bytes until a
+response is ready. Transfer and connection timeouts advance in guest
+frames and stop while paused. They are nominal, not measured physical
+modem timings. No RTC calculations, DIV phases, quiet-interval admission
+or existing BGB/IR packet formats are changed.
+
+The frontend and core reject incompatible attached devices and
+time-changing execution controls. Attaching clears rewind history;
+detaching clears the serial callbacks and closes sockets. Every reset
+ends the existing protocol session and closes the sockets. For an
+explicit hardware power cycle, the worker captures the selected endpoint
+before the ordinary cartridge shutdown and restores it after
+`serial_init` and core startup, before any guest instruction executes.
+The physical adapter's configuration memory is retained in process;
+attachment is restored only in native CGB mode. Explicit ROM replacement
+or close, and G-MMC1 reset-select, still disconnect the adapter.
+External adapter memory, packet state and sockets are not serialized.
+Offline save-state format and rewind payloads are unchanged. The UI
+consumes worker-published status snapshots and never touches the sockets.
+
 ### Network infrared
 
 [`link_ir.cpp`](src/link_ir.cpp) is an independent worker-owned TCP
