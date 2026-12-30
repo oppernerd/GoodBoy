@@ -178,7 +178,9 @@ jobs:
           merge-multiple: false
       - name: Attach packages to existing release or prepare a draft
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Optional maintainer identity, scoped to this publishing step only.
+          # An unset Actions secret is empty, so retain the built-in token.
+          GH_TOKEN: ${{ secrets.GOODBOY_RELEASE_TOKEN || github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           SOURCE_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: >

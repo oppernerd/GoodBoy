@@ -52,7 +52,7 @@ def verified_files(artifacts, version):
 
 
 class GitHub:
-    """Use only the Actions job token through the official GitHub CLI."""
+    """Use the step's configured GH_TOKEN through the official GitHub CLI."""
 
     def __init__(self, repo):
         self.repo = repo

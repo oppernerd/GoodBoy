@@ -61,6 +61,30 @@ conflicting asset names are an error rather than silently overwritten.
 An interrupted upload can be retried using the same workflow run's
 artifacts. A fresh rebuild is not guaranteed to be byte-identical.
 
+### Optional personal release token
+
+The release attachment step can use a maintainer's personal GitHub
+identity rather than the built-in GitHub Actions token. This affects the
+author of newly created drafts; existing release authors are not changed.
+
+1. In GitHub account settings, open **Developer settings → Personal access
+   tokens → Fine-grained tokens** and generate a token with an expiration.
+2. Select the GoodBoy repository owner, restrict **Repository access** to
+   the GoodBoy repository, and grant **Contents: Read and write** under
+   repository permissions. No additional write permissions are needed for
+   this workflow, which uses an existing tag on the clean production tree.
+3. In the GoodBoy repository, open **Settings → Secrets and variables →
+   Actions**, create a repository secret named `GOODBOY_RELEASE_TOKEN` and
+   enter the generated token as its value. Do not commit or log the token.
+
+The workflow uses the secret only as `GH_TOKEN` for the release attachment
+step. If the secret is absent, the built-in `github.token` is used. An
+expired or unauthorized personal token causes the attachment step to fail
+rather than silently publishing under another identity. Rotate the secret
+or remove it to restore the default. Checkout, build, test and
+verification-only jobs never receive the personal token; the normal
+read-only verification request still cannot modify a published release.
+
 ### Verify an existing release without publishing
 
 Use an existing tag (for example 1.3.0) without creating or moving it:

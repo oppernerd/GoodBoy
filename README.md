@@ -18,6 +18,12 @@ source, assets, configuration and user documentation live on
    1,992-case ROM regression suite before the packages are attached to a draft
    or existing release. Review and publish the draft manually.
 
+By default, the attachment step authenticates as GitHub Actions. To have
+new drafts created under the maintainer's account, optionally configure
+the repository Actions secret `GOODBOY_RELEASE_TOKEN` with a fine-grained
+personal access token. See [token setup](tests/README.md#optional-personal-release-token).
+The built-in token remains the fallback when the secret is not set.
+
 To exercise the full workflow against an existing tag without changing its
 release, push an empty commit titled `Verify release X.Y.Z`. This builds,
 tests and packages all three platforms, then validates the assembled
