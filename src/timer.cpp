@@ -2,6 +2,7 @@
 #include "cgb_clock.h"
 #include "cart.h"
 #include "cgb_boot.h"
+#include "sgb_boot.h"
 #include "timer.h"
 #include "clock_phase.h"
 #include "memory_bus.h"
@@ -62,11 +63,10 @@ void timer_init()
 		// from the later DMG test; retain the shared two-T phase.
 		timer_internal_sysclk = 0x182E;
 	}
-	else if (current_hardware_model == hardware_model::sgb1)
+	else if (hardware_is_sgb())
 	{
-		// Deterministic SGB divider handoff (Mooneye boot_div-S).
-		// The real SNES handshake can vary the startup phase.
-		timer_internal_sysclk = 0xD85E;
+		// Both revisions share the header-dependent startup handshake.
+		timer_internal_sysclk = sgb_boot_divider(*cartridge_header);
 	}
 	else if (hardware_is_cgb())
 	{

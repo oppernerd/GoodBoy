@@ -792,8 +792,10 @@ This is command-level SGB support, not full SNES emulation. No SNES
 or SGB BIOS is required or executed. SGB1 models NTSC guest cadence,
 not PAL timing, SNES-side audio/executable code, BIOS menus, built-in
 border art, SNES OBJ commands, exact ICD pulse/transfer timing or
-SNES video refresh conversion. Its handoff uses a deterministic
-divider seed and shared approximate monochrome raster/RAM residue;
+SNES video refresh conversion. Both SGB revisions use a deterministic,
+cartridge-header-dependent divider phase and the SGB startup JOYP/mixer
+values. This models the timing contribution of the header packets without
+running boot firmware. The monochrome raster/RAM residue remains approximate;
 the original SNES startup handshake is not simulated.
 
 The cartridge RTC retains its independent real-time rate, battery

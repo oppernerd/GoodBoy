@@ -616,7 +616,7 @@ void apu_reset()
 	audio_registers->nr5[0] = 0x77;
 	audio_registers->nr5[1] = 0xF3;
 	audio_registers->nr5[2] = 0x81;
-	if (current_hardware_model == hardware_model::sgb1)
+	if (hardware_is_sgb())
 	{
 		// SGB firmware initializes the mixer but does not trigger the DMG
 		// chime. Preserve the DAC's enabled digital-zero charge, not the

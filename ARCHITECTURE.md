@@ -1872,7 +1872,7 @@ deadlines have been introduced.
 SGB2 command support is based on
 [Pan Docs' SGB command descriptions](https://eldred.fr/pandocs/SGB_Command_Packet.html).
 Full SNES CPU/APU,
-BIOS menu and SGB1 timing emulation are outside this implementation.
+BIOS menu and full SNES-side timing emulation are outside this implementation.
 
 ### Game Boy Camera cartridge
 
@@ -2738,11 +2738,26 @@ SGB1 appends hardware ID 12 (request 13): existing DMG, CGB, SGB2 and
 MGB IDs and serialized layouts remain unchanged. The `sgb` alias still
 means SGB2. Explicit selection projects AF=$0100, BC=$0014, DE=$0000,
 HL=$C060 and the normal SP/PC handoff, with the SGB boot I/O values
-(inactive chime channel, unselected JOYP and deterministic DIV seed).
+(inactive chime channel, unselected JOYP and header-dependent DIV seed).
 The shared monochrome raster and RAM projection is approximate.
 No firmware is loaded or executed. Both SGB models use the existing
 header gate, JOYP command receiver, 256 × 224 composition and local
 controller input; state/rewind reuse the existing SGB payload.
+
+Both SGB revisions share [the cartridge-entry phase projection](src/sgb_boot.h).
+Six startup packets transfer the 76 bytes at $0104–$014F with eight
+zero-padding bytes in the last packet. The variable timing contribution
+comes from each payload bit and its packet's eight-bit additive checksum.
+Each set bit shortens transmission by four T-clocks; the last LY poll
+selects a phase in a 32-T-clock window. Fold the fixed packet identifiers
+and overhead into the origin and use DIV internal phase $D842–$D85E
+in four-T increments (the existing two-T alignment). This is constrained
+by both Mooneye SGB startup-divider fixtures, not a full SNES handshake
+or raster simulation. SGB1 and SGB2 both enter with JOYP=$FF and NR52=$F0.
+The calculation runs only at reset, never during a guest clock window
+or state restoration. Actual oscillator rates, timer edge logic, RTC,
+quiet certificates and the state format are unchanged.
+
 
 The original NTSC SGB clock is SNES oscillator / 5, represented by
 4,295,454 integer Hz; all other model rates remain 4,194,304 Hz. The

@@ -3390,7 +3390,7 @@ Install the optional local SGB1 add-on beside the existing audit
 runner and run `python integrate_sgb1.py`, then use `--sgb1` in the
 existing audit command with the other feature flags retained. For a
 targeted run use `python sgb1_audit.py --source <source> --v7 <v7-root>
---out <new-output>`. The add-on provides 66 SHA-256-pinned Mooneye v7
+--out <new-output>`. The original add-on provides 66 SHA-256-pinned Mooneye v7
 cases and synthetic tests of entry registers, exact host frame and
 fast-forward pacing, recovery limits, audio source rate, RTC boundaries
 (MBC3, TAMA5, HuC3), fractional state restoration, live-RTC and
@@ -3403,10 +3403,11 @@ listener is closed on SGB1 load, and that SGB2 can attach again after
 reset. Guest serial console remains available offline. Native CGB
 Mobile Adapter and existing IR rules are not changed.
 
-Fresh Linux headless validation: 65/66 SGB1 Mooneye v7 cases pass,
+Original SGB1 implementation, Linux headless validation: 65/66 SGB1 Mooneye v7 cases pass,
 including `boot_regs-sgb`, `boot_hwio-S` and `boot_div-S`. The
 alternative `boot_div2-S` does not match the fixed divider handoff and
-is reported as a known non-match, not hidden. Exact SNES startup
+was reported as a known non-match, not hidden (resolved in the
+SGB startup timing correction below). Exact SNES startup
 handshake/raster timing and PAL are outside this firmware-free projection.
 Existing 1,992-case CI selection reports 1,988 passes and the same four
 known GBMicrotest failures (zero unexpected); 28,009 pinned endpoints
@@ -3454,7 +3455,56 @@ GCC headless audit against the patched sources:
   and state-load/rewind/reset invalidation.
 
 The host album UI compiled in syntax checks with the existing SDL/ImGui
-headless declarations. Native Windows compilation and the visual
-smoke test with a real Camera/Pocket Camera save are still required.
+headless declarations. The maintainer subsequently confirmed native
+Windows regression success. A visual smoke test with a real Camera/Pocket
+Camera save remains separate.
 The add-on integrates as `--camera-album` in the local audit kit; it
 uses exclusively synthetic cartridge and SRAM data, not the user's save.
+
+
+### 1.5.0 development — SGB1/SGB2 startup timing correction
+
+Based on the Windows-accepted Camera album export snapshot. The
+original SGB1 fixed divider seed passed `boot_div-S` but not
+`boot_div2-S`; SGB2 incorrectly inherited ordinary DMG DIV, JOYP
+and startup audio state. The startup packet bit counts and checksums
+produce eight possible aligned divider phases ($D842–$D85E). Both
+SGB revisions now use that firmware-free projection and shared
+SGB JOYP/NR52 initialization. No BIOS is required or included.
+
+Install the updated SGB local audit add-on over the previous one.
+The existing `--sgb1` option now validates both models: 66 pinned
+Mooneye v7 cases per model, with the appropriate startup-register
+fixture for each. Both divider variants and `boot_hwio-S` must pass
+for both models; no SGB divider mismatch is waived. Synthetic startup
+tests exercise all eight phases under both models, variations beyond
+the header boundary, startup I/O/CPU IDs, model clock rates and
+evolved divider restoration. Existing SGB1 RTC, link gate, command,
+extended input, save/rewind and frontend probes still run.
+
+The cold-start SGB state (and hence some early audio/timing hashes)
+changes deliberately. Existing state archives keep their stored phase:
+the seed is calculated only on reset. DMG, MGB, CGB, RTC conversion,
+frame lengths, quiet scheduling and link timing/port policy are
+unchanged. This is a startup projection, not full SNES-side, PAL or
+cycle-exact SGB boot emulation.
+
+GCC headless validation against the corrected sources:
+- SGB1: 66/66 passed (previously 65/66); SGB2: 66/66 passed
+  (previously 63/66). All 132 references are required passes.
+  All synthetic SGB probes passed, including 32 cartridge-entry cases.
+- Standard 1,992-case CI selection: 1,988 passes, four unchanged
+  expected GBMicrotest failures, zero unexpected results or XPASS.
+  All 28,009 pinned endpoints match exactly.
+- Instrumented quiet path: 18 exact cold-start DMG-B/CGB-C/MGB
+  comparisons; 12 exact SGB1/SGB2 comparisons after restoring accepted
+  baseline guest payloads (counts, state, PCM, LCD and diagnostic
+  hashes). Six additional corrected-SGB pairs with diagnostics toggled
+  have identical guest, PCM and LCD hashes and retain quiet intervals.
+- MGB 66/66 and its five BGB transfers; Camera capture/album/PNG,
+  SGB commands/extended controllers, printer, infrared, Mobile Adapter
+  EEPROM/mail/packet, Game Genie/GameShark and BGB peer lifecycle probes
+  passed.
+
+Native Windows regression and physical SGB hardware validation of this
+correction have not yet been performed.
