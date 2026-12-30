@@ -1,5 +1,13 @@
 # GoodBoy development roadmap
 
+## Long-term design decisions
+
+GoodBoy intentionally recreates the model-specific cartridge-entry state
+without executing or requiring external boot firmware. Firmware-free
+startup is a permanent project design choice. User-supplied boot ROM
+execution is not a planned or deferred feature for any release; improve
+the shared handoff using documented hardware references instead.
+
 ## 1.5.0 — hardware fidelity and everyday usability
 
 **Status:** Planned. Development starts from the published [1.4.0
@@ -17,11 +25,10 @@ Those features are the baseline to preserve, not new roadmap tasks.
 | Priority | Feature | Scope and acceptance criteria |
 | --- | --- | --- |
 | 1 — next | Game Boy Pocket (MGB) hardware selection | Establish revision-specific cartridge-entry state and timing from hardware references; add an explicit model using the shared monochrome core, not a second CPU/PPU implementation. Investigate Game Boy Light separately and add a display preset if appropriate; do not claim a distinct MGL timing model without evidence. Validate boot-state, model-specific ROM tests, legacy DMG/CGB behavior, reset, state restore and link transfers. |
-| 2 | Optional boot ROM execution | Allow users to select their own compatible DMG-family or CGB firmware dumps. Emulate the boot mapping and handoff, including firmware disable and model-specific initialization. Preserve the existing firmware-free fast boot as the default. Test reset, firmware identity/validation, boot-time state restoration and the existing CGB compatibility-palette path. No firmware or copyrighted boot assets will be distributed with GoodBoy. |
-| 3 | Original Super Game Boy (SGB1) model | Reuse the SGB2 command receiver, border compositor and controller protocol, with model-selected clock and pacing based on documented hardware behavior. Validate guest clocks, audio pitch/pacing, SGB transfers and multiplayer, the shared RTC's time policy, save states/rewind and compatible link behavior. Keep the SGB2 and ordinary DMG/CGB paths unchanged. This is still command-level support, not a SNES emulator. |
-| 4 | Game Boy Camera photo export | Add a read-only album viewer and PNG export of selected saved photographs (optionally a contact sheet), working directly with the user's existing Camera/Pocket Camera save data. Verify image decoding and album slot selection against synthetic fixtures and user-provided saves; leave the original save, active capture state, RTC and virtual printer behavior unchanged. |
-| 5 | Debugger workflow improvements | Load optional user-provided RGBDS-style symbol files for named addresses and banks; add bounded, opt-in instruction trace export and breakpoint/watchpoint organization. Trace only observed execution, never read side-effectful guest registers to populate the UI. With tracing disabled, quiet-path counters, timing, audio/video and state hashes must remain unchanged; preserve all existing online debugging restrictions. |
-| 6 | Mobile Adapter GB interoperability improvements | Evaluate DNS/hostname resolution for compatible replacement services, opt-in diagnostics and graceful handling of invalid or unavailable server responses. Keep the existing explicit server-redirection mode and local REON behavior. Exercise synthetic network peers, Mobile Trainer browsing/SMTP/POP3, Net de Get catalogue access, reset/EEPROM persistence, and normal BGB/printer/IR device exclusion. Do not silently redirect to public services or rewrite application data. |
+| 2 | Original Super Game Boy (SGB1) model | Reuse the SGB2 command receiver, border compositor and controller protocol, with model-selected clock and pacing based on documented hardware behavior. Validate guest clocks, audio pitch/pacing, SGB transfers and multiplayer, the shared RTC's time policy, save states/rewind and compatible link behavior. Keep the SGB2 and ordinary DMG/CGB paths unchanged. This is still command-level support, not a SNES emulator. |
+| 3 | Game Boy Camera photo export | Add a read-only album viewer and PNG export of selected saved photographs (optionally a contact sheet), working directly with the user's existing Camera/Pocket Camera save data. Verify image decoding and album slot selection against synthetic fixtures and user-provided saves; leave the original save, active capture state, RTC and virtual printer behavior unchanged. |
+| 4 | Debugger workflow improvements | Load optional user-provided RGBDS-style symbol files for named addresses and banks; add bounded, opt-in instruction trace export and breakpoint/watchpoint organization. Trace only observed execution, never read side-effectful guest registers to populate the UI. With tracing disabled, quiet-path counters, timing, audio/video and state hashes must remain unchanged; preserve all existing online debugging restrictions. |
+| 5 | Mobile Adapter GB interoperability improvements | Evaluate DNS/hostname resolution for compatible replacement services, opt-in diagnostics and graceful handling of invalid or unavailable server responses. Keep the existing explicit server-redirection mode and local REON behavior. Exercise synthetic network peers, Mobile Trainer browsing/SMTP/POP3, Net de Get catalogue access, reset/EEPROM persistence, and normal BGB/printer/IR device exclusion. Do not silently redirect to public services or rewrite application data. |
 
 ### Stretch goals and research
 
@@ -60,7 +67,7 @@ For every feature:
 - Exercise save states, rewind, reset, cartridge persistence, and relevant
   version/model/ROM checks. Explicitly document any required state-format
   changes; never silently load an incompatible state or modify original
-  ROMs, firmware dumps or mapping files.
+  ROMs or mapping files.
 - Keep BGB cable communication, network infrared, link-device exclusion,
   Game Boy Printer and Mobile Adapter behavior unchanged unless a feature
   explicitly extends that subsystem. Do not serialize socket connections,
@@ -92,8 +99,8 @@ For every feature:
 
 - Full Game Boy Advance or SNES emulation, including a complete SNES-side
   audio/code execution environment for Super Game Boy.
-- Bundled commercial ROMs, proprietary boot firmware or built-in licensed
-  border/art assets. Users supply their own dumps and other private data.
+- Bundled commercial ROMs or built-in licensed border/art assets. Users
+  supply their own cartridge dumps and other private data.
 - A rewrite of the shared clock, RTC, serial, renderer or save-state
   architecture merely to accommodate a new feature.
 
