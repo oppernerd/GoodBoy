@@ -5,19 +5,20 @@
 // Physical model/revision is fixed for the lifetime of a loaded ROM.
 // CGB compatibility (monochrome) mode is separate from the physical model.
 // Keep each physical family contiguous and its revisions ordered.
-// SGB2 is appended so existing model IDs remain stable.
+// SGB2 and MGB are appended so existing model IDs remain stable.
+// Do not extend the contiguous DMG/CGB revision ranges.
 // dmg/cgb aliases preserve the original source-level defaults.
 enum class hardware_model : uint8_t
 {
 	dmg_0, dmg_a, dmg_b, dmg_c,
-	cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, sgb2,
+	cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, sgb2, mgb,
 	dmg = dmg_b
 };
 enum class hardware_request : uint8_t
 {
 	automatic,
 	dmg_0, dmg_a, dmg_b, dmg_c,
-	cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, sgb2,
+	cgb_0, cgb_a, cgb_b, cgb_c, cgb_d, cgb_e, sgb2, mgb,
 	dmg = dmg_b, cgb = cgb_c
 };
 
@@ -40,6 +41,7 @@ inline constexpr hardware_model resolve_hardware(hardware_request request, uint8
 	switch (request)
 	{
 		case hardware_request::sgb2: return hardware_model::sgb2;
+		case hardware_request::mgb: return hardware_model::mgb;
 		case hardware_request::dmg_0: return hardware_model::dmg_0;
 		case hardware_request::dmg_a: return hardware_model::dmg_a;
 		case hardware_request::dmg_b: return hardware_model::dmg_b;
@@ -96,6 +98,7 @@ inline constexpr bool parse_hardware_request(std::string_view value, hardware_re
 {
 	if (value == "auto") result = hardware_request::automatic;
 	else if (value == "sgb2" || value == "sgb") result = hardware_request::sgb2;
+	else if (value == "mgb") result = hardware_request::mgb;
 	else if (value == "dmg-0") result = hardware_request::dmg_0;
 	else if (value == "dmg-a") result = hardware_request::dmg_a;
 	else if (value == "dmg" || value == "dmg-b") result = hardware_request::dmg_b;
@@ -114,6 +117,7 @@ inline constexpr const char* hardware_model_name(hardware_model model)
 	switch (model)
 	{
 		case hardware_model::sgb2: return "SGB2";
+		case hardware_model::mgb: return "MGB";
 		case hardware_model::dmg_0: return "DMG-0";
 		case hardware_model::dmg_a: return "DMG-A";
 		case hardware_model::dmg_b: return "DMG-B";

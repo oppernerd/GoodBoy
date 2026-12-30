@@ -3335,3 +3335,45 @@ and explicit RAM bank freezes, RTC register isolation, unclocked writes,
 state and rewind behavior, sidecar validation and persistence, reset policy,
 and mutual exclusion with link devices. Run the existing full regression
 with cheats disabled as well.
+
+### Game Boy Pocket (MGB) — 1.5.0 development
+
+MGB is selected explicitly via `-model mgb` or the hardware menu. The
+local `--mgb` audit add-on uses the existing portable headless compiler
+and private run directories. It does not modify the original pinned
+DMG/CGB manifest or require any boot firmware. Its separate
+`mgb-reference.json` pins 66 Mooneye v7 acceptance ROMs: the MGB
+register test, shared later-DMG/MGB divider, hardware I/O and serial
+startup checks, and generic/GS CPU, interrupts, DMA, PPU and timer
+checks applicable to MGB. Model-specific tests for other machines
+are not silently reclassified.
+
+The synthetic pair checks all 256 checksum-dependent flag cases,
+distinct A identities, auto/explicit selection, CGB-only register
+and Mobile Adapter exclusion, normalized MGB/DMG-B hardware state
+at startup and after 60 frames with an MBC3 RTC, battery persistence,
+both RTC save-state/rewind policies, mixed-model archive slots and
+cross-model rejection, and both serial shift directions. The frontend
+probe resets from automatic native CGB to MGB and back to DMG-B. Five
+local BGB cable pairs exchange actual bytes (MGB/DMG and MGB/native
+CGB-C at normal serial speed in both clock roles, plus MGB/MGB) and
+verify that offline state tools remain blocked.
+
+Fresh Linux headless validation: 66/66 MGB Mooneye reference cases
+passed; the synthetic MGB/DMG comparison, frontend and cable probes
+passed. The existing pinned 1,992-case fixture set passed with
+1,988 ordinary passes, the same four expected GBMicrotest failures
+and zero unexpected outcomes. All 28,009 historical pinned ROM/model
+endpoint fingerprints also match the accepted reference exactly.
+Six MBC3/HuC3/TAMA5 RTC/guest-state comparisons (offline and Mobile
+Adapter attached) match the previous snapshot, and the existing BGB,
+infrared, printer, SGB/SGB2 controller, Mobile Adapter EEPROM/packet/mail
+trace and cheat probes pass. Separately instrumented quiet-window
+probes match the previous build in 18 DMG-B, CGB-C and SGB2 runs and
+match DMG-B in six new MGB runs (identical quiet counts, serialized
+hardware, audio and video fingerprints after the guest clears A).
+
+Native Windows desktop validation, physical LCD/analog characteristics
+and separately evidenced MGB-specific timing differences remain
+outside these headless checks. The Game Boy Light has not been added
+as a hardware model.

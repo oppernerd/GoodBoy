@@ -367,7 +367,10 @@ void cpu_reset()
 	// its additive inverse. Z is set, N is clear, and H/C depend on
 	// the low nibble / full byte respectively. DMG-0 and CGB override AF.
 	const uint8_t checksum = cartridge_header->header_checksum;
-	cpu_registers.af = uint16_t(0x0180 | (checksum ? 0x10 : 0)
+	// MGB shares the later DMG handoff, except for its accumulator ID.
+	// Retain the checksum-dependent flags for both physical models.
+	const uint16_t boot_a = current_hardware_model == hardware_model::mgb ? 0xFF00 : 0x0100;
+	cpu_registers.af = uint16_t(boot_a | 0x80 | (checksum ? 0x10 : 0)
 									  | ((checksum & 0x0F) ? 0x20 : 0));
 	cpu_registers.bc = 0x0013;
 	cpu_registers.de = 0x00D8;

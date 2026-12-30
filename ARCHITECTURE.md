@@ -606,6 +606,25 @@ not execute a substituted test-oriented boot ROM as part of normal
 startup. Physical revision and the cartridge's CGB operating mode
 are separate.
 
+MGB (Game Boy Pocket) is appended after SGB2: the on-disk model IDs
+0–10 and existing request values remain unchanged, and MGB uses model
+ID 11. It is not inside the contiguous CGB range. Explicit selection
+uses the shared later-DMG reset projection (divider, PPU raster, APU,
+serial, RAM) with accumulator `0xFF` rather than `0x01`; F still
+depends on the header checksum. Pan Docs' [Power-Up Sequence](https://gbdev.io/pandocs/Power_Up_Sequence.html)
+and the MGB-labelled Mooneye acceptance tests constrain the handoff.
+The [Game Boy Complete Technical Reference](https://gekkio.fi/files/gb-docs/gbctr.pdf)
+documents the shared DMG/MGB oscillator frequency. Untouched SRAM uses
+the existing deterministic seed, and no new hardware timing claims
+are made for the DMG-C-specific OAM/palette observations.
+
+MGB enters the physical monochrome scheduling path at 4,194,304 Hz;
+no new clock, divider, quiet-window admission, serial endpoint,
+RTC policy or payload field is added. Same-model save states and
+rewind reuse the existing codec; the disk model ID prevents cross-model
+loads. Native CGB-only features remain unavailable. Automatic ROM
+selection is unchanged, and the host grayscale palette is optional.
+
 | Clock coordinate | Physical DMG | CGB normal speed | CGB double speed |
 | --- | ---: | ---: | ---: |
 | Master oscillator coordinate | T-clock domain | 8,388,608 Hz | 8,388,608 Hz |

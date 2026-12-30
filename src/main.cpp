@@ -867,10 +867,10 @@ namespace
 					hardware_request::automatic, hardware_request::dmg_0, hardware_request::dmg_a,
 					hardware_request::dmg_b, hardware_request::dmg_c, hardware_request::cgb_0,
 					hardware_request::cgb_a, hardware_request::cgb_b, hardware_request::cgb_c,
-					hardware_request::cgb_d, hardware_request::cgb_e, hardware_request::sgb2
+					hardware_request::cgb_d, hardware_request::cgb_e, hardware_request::sgb2, hardware_request::mgb
 				};
 				const char* names[] = {"Automatic", "DMG-0", "DMG-A", "DMG-B", "DMG-C",
-					"CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E", "SGB2"};
+					"CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E", "SGB2", "MGB (Game Boy Pocket)"};
 				for (unsigned i = 0; i < sizeof(models)/sizeof(models[0]); ++i)
 					if (ImGui::MenuItem(names[i], nullptr, selected_model == models[i]))
 					{
