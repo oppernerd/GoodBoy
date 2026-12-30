@@ -74,6 +74,7 @@ ipch/
 *.rtc
 goodboy.keys
 goodboy.pad
+mobile-adapter.eeprom
 logfile.txt
 *.log
 

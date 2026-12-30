@@ -25,6 +25,9 @@ unsigned serial_cgb_period = 256;
 static serial_exchange_bit_callback serial_exchange = nullptr;
 static void* serial_exchange_context = nullptr;
 static bool serial_console_output = true;
+// Host-only observer deliberately survives serial_init so an unexpected
+// callback reset while the adapter remains attached is still observable.
+static serial_console_observer serial_console_watch = nullptr;
 static serial_control_callback serial_control = nullptr;
 static void* serial_control_context = nullptr;
 
@@ -74,6 +77,11 @@ void serial_set_console_output(bool enabled)
 	serial_console_output = enabled;
 }
 
+void serial_set_console_observer(serial_console_observer observer)
+{
+	serial_console_watch = observer;
+}
+
 static void serial_shift_bit(bool incoming);
 
 static void serial_internal_falling_edge()
@@ -106,7 +114,10 @@ void serial_on_sc_write(uint8_t value)
 	// Preserve the existing debug convention: print the initially written
 	// byte only for an internally clocked transfer, not for each bit.
 	if (serial_transfer_active && (value & 0x01) && serial_console_output && host_console::stdout_available())
+	{
 		printf("%c", (char)memory[serial_sb]);
+		if (serial_console_watch) serial_console_watch();
+	}
 
 	if (serial_control)
 		serial_control(memory[serial_sc], memory[serial_sb], serial_control_context);

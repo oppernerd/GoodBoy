@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gb_mobile_profile.h"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -27,3 +28,16 @@ bool gb_mobile_attach(const gb_mobile_server& server);
 void gb_mobile_detach();
 void gb_mobile_reset_guest();
 void gb_mobile_frame();
+
+// Host lifecycle entry points, called only on the emulation worker.
+// Empty file path selects the original process-only behavior (headless).
+bool gb_mobile_open_profile(const std::filesystem::path& path, std::string& error);
+gb_mobile_profile gb_mobile_get_profile();
+bool gb_mobile_set_profile(const gb_mobile_profile& profile, bool reset, std::string& error);
+bool gb_mobile_flush_profile(std::string& error);
+
+
+// Optional metadata-only diagnostics, owned by the worker. Open before
+// loading a cartridge; finish after shutting down the core and links.
+bool gb_mobile_open_trace(const std::filesystem::path& path, std::string& error);
+bool gb_mobile_finish_trace(std::string& error);

@@ -15,7 +15,7 @@
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
-	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect };
+	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure };
 struct frontend_command
 {
 	frontend_action action;
@@ -26,6 +26,8 @@ struct frontend_command
 	uint16_t address = 0;
 	uint8_t memory_value = 0;
 	uint64_t memory_revision = 0;
+	std::optional<gb_mobile_profile> mobile_profile;
+	bool mobile_restore_defaults = false;
 };
 struct frontend_status
 {
@@ -43,6 +45,7 @@ struct frontend_status
 	bool ir_supported = false;
 	bool printer_connected = false;
 	gb_mobile_info mobile;
+	gb_mobile_profile mobile_profile;
 	uint8_t printer_status = 0;
 	std::shared_ptr<const gb_printer_paper> printer_paper;
 	cpu_debug_snapshot cpu_debug;
@@ -149,7 +152,7 @@ class frontend_session
 {
 public:
 	~frontend_session();
-	bool start(std::optional<prepared_cartridge> initial = {});
+	bool start(std::optional<prepared_cartridge> initial = {}, std::filesystem::path mobile_profile_file = {});
 	bool submit(frontend_command command);
 	frontend_status status();
 	// Drain acknowledged-by-main-thread file reports, even after stop().
@@ -166,7 +169,7 @@ public:
 	bool set_rewind(bool held, bool restore_rtc, unsigned speed);
 	void stop();
 private:
-	void run(std::optional<prepared_cartridge> initial);
+	void run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file);
 	void publish(bool instruction_boundary = true);
 	void execute(frontend_command command);
 	void launch(prepared_cartridge&& cartridge, bool command_line = false, bool reset = false);

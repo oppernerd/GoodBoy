@@ -2500,6 +2500,12 @@ handles sync, command/length fields, checksums, device/acknowledgment
 bytes and reply retransmission. It caches the reply rather than
 re-executing a command on a checksum-error retry. A bounded idle-frame
 timeout clears incomplete sessions.
+The complete 8-bit packet-body range (0–255 bytes) is supported;
+a socket transfer reserves one byte for the slot, leaving up to 254
+network bytes per request or response. The reserved header byte is
+checksum-covered but not interpreted. Declared lengths above 255
+are rejected before buffering any body bytes. Oversized UDP datagrams
+are discarded rather than truncated into successful replies.
 
 The virtual blue adapter exposes 256 bytes of configuration memory,
 a synthetic dial-up profile, virtual ISP login/logout, DNS answers and
@@ -2507,8 +2513,7 @@ two TCP/UDP connection slots. Its host transport deliberately redirects
 guest destinations to a user-selected numeric IPv4 address (with an
 optional port override). There is no real telephone network, PPP stack,
 original service implementation or arbitrary guest-controlled DNS
-lookup. Configuration memory is retained only for this process.
-The packet format follows
+lookup. The packet format follows
 [Dan Docs](https://shonumi.github.io/dandocs.html) and the documented
 [libmobile](https://github.com/REONTeam/libmobile) protocol behavior.
 
@@ -2527,12 +2532,51 @@ ends the existing protocol session and closes the sockets. For an
 explicit hardware power cycle, the worker captures the selected endpoint
 before the ordinary cartridge shutdown and restores it after
 `serial_init` and core startup, before any guest instruction executes.
-The physical adapter's configuration memory is retained in process;
+The physical adapter's configuration memory is retained across the reset;
 attachment is restored only in native CGB mode. Explicit ROM replacement
 or close, and G-MMC1 reset-select, still disconnect the adapter.
 External adapter memory, packet state and sockets are not serialized.
 Offline save-state format and rewind payloads are unchanged. The UI
 consumes worker-published status snapshots and never touches the sockets.
+
+[`gb_mobile_profile.h`](src/gb_mobile_profile.h) defines the four
+fixed-width EEPROM text fields and the storage format. The desktop
+frontend passes a configuration-directory path to the worker at startup;
+headless callers may omit it to retain process-only memory. The worker
+loads a versioned `mobile-adapter.eeprom` (8-byte magic/version, 256 raw
+EEPROM bytes, 4-byte little-endian FNV-1a checksum). The file checksum is
+independent of the guest checksum at 0xBE–0xBF, so incomplete guest writes
+are preserved exactly. Explicit offline profile edits update the guest
+checksum, while Restore defaults replaces the entire EEPROM. Other
+bytes are preserved during ordinary edits.
+
+Guest 0x1A writes only update memory and a dirty flag; no filesystem
+operations occur at the byte/bit callback or frame service hook.
+Dirty data is flushed on offline lifecycle boundaries, after the existing
+RTC shutdown checkpoint where applicable. Explicit edits commit only
+after successful storage. A sibling temporary directory serializes
+writers, and a comparison with the last loaded/saved image prevents stale
+instances from replacing newer data. Corrupt or unreadable files are
+reported without overwriting them. This is external peripheral storage:
+no save-state, rewind, RTC, serial-clock, quiet-path or link-protocol
+format changes are required.
+
+The opt-in `GOODBOY_MOBILE_TRACE` diagnostics use a bounded, worker-owned
+event ring and are flushed only after shutdown. Version 2 additionally
+classifies response acknowledgments and observes POP3 TCP streams on
+guest or redirected ports 110/1100. The independent observer matches
+only allowlisted command verbs, response status and line framing;
+it records cumulative multiline bytes (excluding the initial status
+line, including the terminator), strict/non-CRLF dot termination and
+unfinished responses on socket close. It handles fragmented/coalesced
+streams without storing message text, parameters, credentials or raw
+acknowledgment bytes. Unsupported authentication/TLS, unknown response
+framing or queue overflow stops only the observer. It never changes
+transport data, connection decisions or guest replies. A host-only
+console observer records a payload-free event if serial output is
+printed while the traced adapter is attached. It survives serial
+initialization and is removed on detach; no serial clocks, IRQs,
+hardware state, save-state fields or quiet intervals are altered.
 
 ### Network infrared
 

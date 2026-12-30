@@ -1,4 +1,6 @@
 #include "gb_mobile.h"
+#include "gb_mobile_trace.h"
+#include "gb_mobile_pop3_trace.h"
 #include "options.h"
 #include "serial.h"
 #include <algorithm>
@@ -43,11 +45,15 @@ namespace
 	// Wire format and command semantics: Dan Docs, Mobile Adapter GB,
 	// and REONTeam/libmobile's documented protocol behavior. The parser
 	// and transport below are independent implementations.
-	constexpr unsigned max_body = 254, idle_limit = 180, connect_limit = 120, receive_limit = 60;
+	// The full 8-bit body length includes the socket slot byte:
+	// a transfer can carry up to 254 network bytes in a 255-byte body.
+	constexpr unsigned max_body = 0xff, idle_limit = 180, connect_limit = 120, receive_limit = 60;
 	constexpr uint8_t idle_byte = 0xD2, adapter_id = 0x88;
 	enum class phase { magic1, magic2, header, body, checksum_hi, checksum_lo,
 		device, acknowledge, working, reply };
 	enum class work { command, connecting, transfer };
+	using trace_kind = gb_mobile_trace::kind;
+	using trace_reason = gb_mobile_trace::reason;
 
 	struct connection
 	{
@@ -99,6 +105,11 @@ namespace
 			return {attached_, session_, dialed_, online_, count};
 		}
 		bool attached() const { return attached_; }
+		bool tracing() const { return trace_.enabled(); }
+		void console_output()
+		{
+			if (attached_) trace_.record(trace_kind::serial_console_output);
+		}
 		std::string endpoint() const
 		{
 			if (!attached_) return {};
@@ -112,6 +123,76 @@ namespace
 			return result;
 		}
 
+		bool open_profile(const std::filesystem::path& path, std::string& error)
+		{
+			error.clear();
+			if (attached_) { error = "Disconnect Mobile Adapter before opening configuration."; return false; }
+			profile_path_ = path;
+			persisted_.reset();
+			configured_ = dirty_ = false;
+			config_.fill(0);
+			if (path.empty()) return true;
+			gb_mobile_eeprom::image stored{};
+			const auto result = gb_mobile_eeprom::load(path, stored);
+			if (result == gb_mobile_eeprom::load_result::missing) return true;
+			if (result != gb_mobile_eeprom::load_result::loaded)
+			{
+				error = "Mobile Adapter EEPROM is damaged or unreadable. Defaults will be used; rename the file and restart GoodBoy before saving a new profile.";
+				return false;
+			}
+			config_ = stored;
+			persisted_ = stored;
+			configured_ = true;
+			return true;
+		}
+
+		gb_mobile_profile profile() const
+		{
+			return configured_ ? gb_mobile_eeprom::fields(config_) : gb_mobile_profile{};
+		}
+
+		bool set_profile(const gb_mobile_profile& profile, bool reset, std::string& error)
+		{
+			error.clear();
+			if (attached_) { error = "Disconnect Mobile Adapter before editing its configuration."; return false; }
+			if (!gb_mobile_eeprom::valid(profile))
+			{
+				error = "Mobile Adapter fields must be nonempty printable ASCII, without spaces.";
+				return false;
+			}
+			auto next = configured_ && !reset ? config_ : gb_mobile_eeprom::defaults();
+			gb_mobile_eeprom::apply_profile(next, profile);
+			if (!profile_path_.empty() && !gb_mobile_eeprom::save(profile_path_, next, persisted_, error))
+				return false;
+			config_ = next;
+			configured_ = true;
+			dirty_ = false;
+			if (!profile_path_.empty()) persisted_ = next;
+			return true;
+		}
+
+		bool flush_profile(std::string& error)
+		{
+			error.clear();
+			if (!dirty_ || profile_path_.empty()) return true;
+			if (attached_) { error = "Disconnect Mobile Adapter before flushing EEPROM."; return false; }
+			if (!gb_mobile_eeprom::save(profile_path_, config_, persisted_, error)) return false;
+			persisted_ = config_;
+			dirty_ = false;
+			return true;
+		}
+
+		bool open_trace(const std::filesystem::path& path, std::string& error)
+		{
+			if (attached_) { error = "Disconnect Mobile Adapter before starting a trace."; return false; }
+			return trace_.open(path, error);
+		}
+		bool finish_trace(std::string& error)
+		{
+			if (attached_) { error = "Disconnect Mobile Adapter before finishing a trace."; return false; }
+			return trace_.finish(error);
+		}
+
 		bool attach(const gb_mobile_server& server)
 		{
 			if (attached_) return false;
@@ -121,7 +202,8 @@ namespace
 #endif
 			server_ = server;
 			if (!configured_) init_config();
-			reset_guest();
+			trace_.record(trace_kind::attach, server.port);
+			reset_guest(trace_reason::attach);
 			attached_ = true;
 			return true;
 		}
@@ -129,16 +211,18 @@ namespace
 		void detach()
 		{
 			if (!attached_) return;
-			reset_guest();
+			trace_.record(trace_kind::detach);
+			reset_guest(trace_reason::detach);
 			attached_ = false;
 #ifdef _WIN32
 			WSACleanup();
 #endif
 		}
 
-		void reset_guest()
+		void reset_guest(trace_reason why = trace_reason::guest_reset)
 		{
-			close_connections();
+			trace_.record(trace_kind::reset, uint32_t(why));
+			close_connections(why);
 			session_ = dialed_ = online_ = false;
 			reset_packet();
 			wire_active_ = false;
@@ -181,9 +265,11 @@ namespace
 		void frame()
 		{
 			if (!attached_) return;
+			trace_.frame();
 			if (idle_frames_ < idle_limit && ++idle_frames_ == idle_limit)
 			{
-				reset_guest();
+				trace_.record(trace_kind::idle_timeout, idle_frames_, uint32_t(phase_));
+				reset_guest(trace_reason::inactivity);
 				idle_frames_ = idle_limit;
 				return;
 			}
@@ -199,33 +285,27 @@ namespace
 	private:
 		void init_config()
 		{
-			// Synthetic, non-billable local adapter profile. No actual
-			// ISP credentials or original service addresses are used.
-			config_.fill(0);
-			config_[0] = 'M'; config_[1] = 'A'; config_[2] = 0x81;
-			std::copy(server_.address.begin(), server_.address.end(), config_.begin() + 4);
-			std::copy(server_.address.begin(), server_.address.end(), config_.begin() + 8);
-			auto field = [&](size_t offset, std::string_view value)
-			{
-				std::copy(value.begin(), value.end(), config_.begin() + offset);
-			};
-			field(0x0C, "g000000000");
-			field(0x2C, "goodboy@local.invalid");
-			field(0x4A, "mail.local.invalid");
-			field(0x5E, "pop.local.invalid");
-			for (unsigned offset : {0x76u, 0x8Eu, 0xA6u})
-				std::fill_n(config_.begin() + offset, 8, uint8_t(0xFF));
-			config_[0x76] = 0xA9; config_[0x77] = 0x67; config_[0x78] = 0x7F;
-			field(0x7E, "DION PDC/CDMAONE");
-			uint16_t sum = 0;
-			for (unsigned i = 0; i < 0xBE; ++i) sum = uint16_t(sum + config_[i]);
-			config_[0xBE] = uint8_t(sum >> 8); config_[0xBF] = uint8_t(sum);
+			config_ = gb_mobile_eeprom::defaults(server_.address);
 			configured_ = true;
 		}
 
-		void close_connections()
+		void close_slot(unsigned slot, trace_reason why)
 		{
-			for (auto& c : sockets_) c.close();
+			if (sockets_[slot].socket != no_socket)
+			{
+				if (trace_.enabled()) pop3_[slot].close(trace_, slot);
+				trace_.record(trace_kind::socket_close, slot, uint32_t(why));
+			}
+			sockets_[slot].close();
+		}
+		void close_connections(trace_reason why)
+		{
+			for (unsigned i = 0; i < sockets_.size(); ++i) close_slot(i, why);
+		}
+		void socket_failure(trace_reason why, int os_error = 0)
+		{
+			trace_.record(trace_kind::socket_failure, slot_, uint32_t(why), uint32_t(os_error));
+			close_slot(slot_, why);
 		}
 		void reset_packet()
 		{
@@ -271,8 +351,17 @@ namespace
 				if (header_pos_ == header_.size())
 				{
 					command_ = header_[0];
-					length_ = header_[3];
-					if (header_[1] || header_[2] || length_ > max_body) { reset_packet(); break; }
+					length_ = (unsigned(header_[2]) << 8) | header_[3];
+					if (length_ > max_body)
+					{
+						if (trace_.enabled()) trace_.record(trace_kind::header_rejected,
+							known_command() ? command_ : 0, length_, unsigned(header_[1] != 0));
+						reset_packet(); break;
+					}
+					// The reserved byte is included in the checksum, but is not
+					// interpreted by the adapter (as in the libmobile wire parser).
+					if (header_[1] && trace_.enabled()) trace_.record(trace_kind::header_reserved_ignored,
+						known_command() ? command_ : 0, length_);
 					body_pos_ = 0;
 					phase_ = length_ ? phase::body : phase::checksum_hi;
 				}
@@ -293,6 +382,7 @@ namespace
 			case phase::device:
 				ack_ = supplied_ != checksum_ ? 0xF1 :
 					byte != 0x80 || !known_command() ? 0xF0 : uint8_t(command_ ^ 0x80);
+				if (trace_.enabled()) trace_.record(trace_kind::request, known_command() ? command_ : 0, length_, ack_);
 				phase_ = phase::acknowledge;
 				break;
 			case phase::acknowledge:
@@ -303,16 +393,32 @@ namespace
 					work_ = work::command;
 					job_frames_ = 0;
 				}
-				else reset_packet();
+				else
+				{
+					trace_.record(trace_kind::request_discarded, unsigned(byte == 0));
+					reset_packet();
+				}
 				break;
 			case phase::working: break;
 			case phase::reply:
+				if (trace_.enabled() && reply_pos_ == reply_size_ - 2)
+					reply_peer_device_ = byte == 0x80;
 				if (++reply_pos_ == reply_size_)
 				{
+					if (trace_.enabled()) trace_.record(trace_kind::reply_ack, reply_[2],
+						uint32_t(gb_mobile_trace::classify_ack(byte)), unsigned(reply_peer_device_));
 					// Only the already constructed response is retried:
 					// never repeat writes or side effects on bad ACKs.
-					if (byte == 0xF1 && retries_++ < 3) reply_pos_ = 0;
-					else reset_packet();
+					if (byte == 0xF1 && retries_++ < 3)
+					{
+						trace_.record(trace_kind::reply_retry, retries_);
+						reply_pos_ = 0;
+					}
+					else
+					{
+						trace_.record(trace_kind::reply_done, unsigned(byte == 0xF1));
+						reset_packet();
+					}
 				}
 				break;
 			}
@@ -320,6 +426,7 @@ namespace
 
 		void reply(uint8_t command, const uint8_t* data, unsigned size)
 		{
+			trace_.record(trace_kind::response, uint32_t(command | 0x80), size);
 			reply_[0] = 0x99; reply_[1] = 0x66;
 			reply_[2] = uint8_t(command | 0x80);
 			reply_[3] = reply_[4] = 0; reply_[5] = uint8_t(size);
@@ -339,10 +446,15 @@ namespace
 		{
 			reply(command, data.begin(), unsigned(data.size()));
 		}
-		void fail(uint8_t code) { reply(0x6E, {command_, code}); }
+		void fail(uint8_t code)
+		{
+			trace_.record(trace_kind::protocol_error, command_, code);
+			reply(0x6E, {command_, code});
+		}
 
 		void execute()
 		{
+			trace_.record(trace_kind::execute, command_, length_);
 			if (!session_ && command_ != 0x10) { fail(1); return; }
 			switch (command_)
 			{
@@ -354,7 +466,7 @@ namespace
 				break;
 			case 0x11: case 0x16:
 				if (length_) { fail(2); break; }
-				close_connections();
+				close_connections(command_ == 0x16 ? trace_reason::reset : trace_reason::end);
 				dialed_ = online_ = false;
 				session_ = command_ == 0x16;
 				reply(command_);
@@ -380,7 +492,7 @@ namespace
 			case 0x13:
 				if (length_) { fail(2); break; }
 				if (!dialed_) { fail(1); break; }
-				close_connections();
+				close_connections(trace_reason::hangup);
 				dialed_ = online_ = false;
 				reply(command_);
 				break;
@@ -404,11 +516,18 @@ namespace
 				break;
 			}
 			case 0x1A:
+			{
 				if (!length_ || length_ > 129 || unsigned(body_[0]) + length_ - 1 > config_.size())
 				{ fail(2); break; }
-				std::copy_n(body_.begin() + 1, length_ - 1, config_.begin() + body_[0]);
+				auto first = config_.begin() + body_[0];
+				if (!std::equal(body_.begin() + 1, body_.begin() + length_, first))
+				{
+					std::copy_n(body_.begin() + 1, length_ - 1, first);
+					dirty_ = true;
+				}
 				reply(command_, {body_[0], uint8_t(length_ - 1)});
 				break;
+			}
 			case 0x21:
 			{
 				if (!dialed_) { fail(1); break; }
@@ -427,7 +546,7 @@ namespace
 			}
 			case 0x22:
 				if (!online_) { fail(dialed_ ? 0 : 1); break; }
-				close_connections();
+				close_connections(trace_reason::logout);
 				online_ = false;
 				reply(command_);
 				break;
@@ -443,7 +562,7 @@ namespace
 				if (length_ != 1 || body_[0] >= sockets_.size() ||
 					sockets_[body_[0]].socket == no_socket || sockets_[body_[0]].udp != (command_ == 0x26))
 				{ fail(0); break; }
-				sockets_[body_[0]].close();
+				close_slot(body_[0], trace_reason::guest_close);
 				reply(command_, {body_[0]});
 				break;
 			case 0x15:
@@ -471,7 +590,17 @@ namespace
 			auto& c = sockets_[slot_];
 			c.udp = command_ == 0x25;
 			c.socket = socket(AF_INET, c.udp ? SOCK_DGRAM : SOCK_STREAM, 0);
-			if (c.socket == no_socket || !nonblocking(c.socket)) { c.close(); fail(3); return; }
+			if (c.socket == no_socket || !nonblocking(c.socket))
+			{
+				socket_failure(trace_reason::open_error, trace_.enabled() ? socket_error() : 0);
+				fail(3); return;
+			}
+			trace_.record(trace_kind::socket_open, slot_, port, unsigned(c.udp));
+			if (trace_.enabled())
+			{
+				const unsigned guest_port = unsigned(body_[4]) << 8 | body_[5];
+				pop3_[slot_].open(!c.udp && (guest_port == 110 || guest_port == 1100 || port == 110 || port == 1100));
+			}
 #if defined(SO_NOSIGPIPE)
 			const int enabled = 1;
 			setsockopt(c.socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
@@ -481,8 +610,14 @@ namespace
 			address.sin_port = htons(port);
 			std::memcpy(&address.sin_addr, server_.address.data(), 4);
 			const int result = connect(c.socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
-			if (!result) { reply(command_, {uint8_t(slot_)}); return; }
-			if (!would_wait(socket_error())) { c.close(); fail(3); return; }
+			if (!result)
+			{
+				trace_.record(trace_kind::socket_connected, slot_);
+				reply(command_, {uint8_t(slot_)}); return;
+			}
+			const int error = socket_error();
+			if (!would_wait(error)) { socket_failure(trace_reason::connect_error, error); fail(3); return; }
+			trace_.record(trace_kind::socket_pending, slot_);
 			work_ = work::connecting;
 			job_frames_ = 0;
 		}
@@ -490,8 +625,16 @@ namespace
 		{
 			auto& c = sockets_[slot_];
 			const int ready = connection_ready(c.socket);
-			if (ready > 0) reply(command_, {uint8_t(slot_)});
-			else if (ready < 0 || ++job_frames_ >= connect_limit) { c.close(); fail(3); }
+			if (ready > 0)
+			{
+				trace_.record(trace_kind::socket_connected, slot_);
+				reply(command_, {uint8_t(slot_)});
+			}
+			else if (ready < 0 || ++job_frames_ >= connect_limit)
+			{
+				socket_failure(ready < 0 ? trace_reason::connect_error : trace_reason::connect_timeout);
+				fail(3);
+			}
 		}
 		void poll_transfer()
 		{
@@ -506,11 +649,24 @@ namespace
 #endif
 				const auto n = send(c.socket, reinterpret_cast<const char*>(body_.data() + 1 + sent_),
 					int(payload - sent_), flags);
-				if (n > 0) sent_ += unsigned(n);
-				else if (n < 0 && !would_wait(socket_error())) { c.close(); fail(0); return; }
+				if (n > 0)
+				{
+					trace_.record(trace_kind::socket_send, slot_, unsigned(n));
+					if (trace_.enabled()) pop3_[slot_].sent(trace_, slot_, body_.data() + 1 + sent_, unsigned(n));
+					sent_ += unsigned(n);
+				}
+				else if (n < 0)
+				{
+					const int e = socket_error();
+					if (!would_wait(e)) { socket_failure(trace_reason::send_error, e); fail(0); return; }
+				}
 				if (sent_ < payload)
 				{
-					if ((c.udp && sent_) || ++job_frames_ >= connect_limit) { c.close(); fail(0); }
+					if ((c.udp && sent_) || ++job_frames_ >= connect_limit)
+					{
+						socket_failure(trace_reason::send_timeout);
+						fail(0);
+					}
 					return;
 				}
 			}
@@ -519,12 +675,15 @@ namespace
 			std::array<uint8_t, max_body + 1> result{};
 			result[0] = uint8_t(slot_);
 			const auto n = recv(c.socket, reinterpret_cast<char*>(result.data() + 1), int(c.udp ? max_body : max_body - 1), 0);
+			if (n > 0 || (n == 0 && c.udp))
+				trace_.record(trace_kind::socket_receive, slot_, unsigned(n));
+			if (n > 0 && trace_.enabled()) pop3_[slot_].received(trace_, slot_, result.data() + 1, unsigned(n));
 			if (c.udp && n == int(max_body)) fail(0);
 			else if (n > 0 || (n == 0 && c.udp))
 				reply(command_, result.data(), unsigned(n) + 1);
 			else if (n == 0)
 			{
-				c.close();
+				close_slot(slot_, trace_reason::remote_eof);
 				reply(0x1F);
 			}
 			else
@@ -535,15 +694,25 @@ namespace
 				// not misreported as a partial TCP stream.
 				if (c.udp && e == WSAEMSGSIZE) { fail(0); return; }
 #endif
-				if (!would_wait(e)) { c.close(); fail(0); }
-				else if (payload || ++job_frames_ >= receive_limit) reply(command_, {uint8_t(slot_)});
+				if (!would_wait(e)) { socket_failure(trace_reason::receive_error, e); fail(0); }
+				else if (payload || ++job_frames_ >= receive_limit)
+				{
+					trace_.record(trace_kind::receive_empty, slot_, unsigned(payload != 0), job_frames_);
+					reply(command_, {uint8_t(slot_)});
+				}
 			}
 		}
 
+		gb_mobile_trace::capture trace_;
+		std::array<gb_mobile_trace::pop3_observer, 2> pop3_{};
+		bool reply_peer_device_ = false;
 		gb_mobile_server server_{};
 		bool attached_ = false, configured_ = false, session_ = false, dialed_ = false, online_ = false;
 		std::array<connection, 2> sockets_{};
-		std::array<uint8_t, 256> config_{};
+		gb_mobile_eeprom::image config_{};
+		std::filesystem::path profile_path_;
+		std::optional<gb_mobile_eeprom::image> persisted_;
+		bool dirty_ = false;
 		phase phase_ = phase::magic1, wire_phase_ = phase::magic1;
 		work work_ = work::command;
 		std::array<uint8_t, 4> header_{};
@@ -583,6 +752,7 @@ bool gb_mobile_attach(const gb_mobile_server& server)
 {
 	if (!mobile.attach(server)) return false;
 	serial_set_console_output(false);
+	if (mobile.tracing()) serial_set_console_observer([] { mobile.console_output(); });
 	serial_set_control_callback([](uint8_t control, uint8_t, void*) { mobile.control(control); });
 	serial_set_exchange_callback([](bool outgoing, void*) { return mobile.exchange_bit(outgoing); });
 	return true;
@@ -592,8 +762,20 @@ void gb_mobile_detach()
 	if (!mobile.attached()) return;
 	serial_set_control_callback(nullptr);
 	serial_set_exchange_callback(nullptr);
+	serial_set_console_observer(nullptr);
 	serial_set_console_output(true);
 	mobile.detach();
 }
 void gb_mobile_reset_guest() { if (mobile.attached()) mobile.reset_guest(); }
 void gb_mobile_frame() { mobile.frame(); }
+
+bool gb_mobile_open_profile(const std::filesystem::path& path, std::string& error) { return mobile.open_profile(path, error); }
+gb_mobile_profile gb_mobile_get_profile() { return mobile.profile(); }
+bool gb_mobile_set_profile(const gb_mobile_profile& profile, bool reset, std::string& error)
+{
+	return mobile.set_profile(profile, reset, error);
+}
+bool gb_mobile_flush_profile(std::string& error) { return mobile.flush_profile(error); }
+
+bool gb_mobile_open_trace(const std::filesystem::path& path, std::string& error) { return mobile.open_trace(path, error); }
+bool gb_mobile_finish_trace(std::string& error) { return mobile.finish_trace(error); }

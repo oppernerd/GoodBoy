@@ -18,12 +18,12 @@
 
 frontend_session::~frontend_session() { stop(); }
 
-bool frontend_session::start(std::optional<prepared_cartridge> initial)
+bool frontend_session::start(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file)
 {
 	try
 	{
 		snapshot_.busy = initial.has_value();
-		worker_ = std::thread(&frontend_session::run, this, std::move(initial));
+		worker_ = std::thread(&frontend_session::run, this, std::move(initial), std::move(mobile_profile_file));
 		return true;
 	}
 	catch (const std::system_error& error)
@@ -73,6 +73,9 @@ bool frontend_session::submit(frontend_command command)
 		(!snapshot_.loaded || !snapshot_.native_cgb || !frontend_link_offline(snapshot_) ||
 		 preferences_requested_ || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
 		 rewind_requested_ || snapshot_.rewinding)) return false;
+	if (command.action == frontend_action::mobile_configure &&
+		(!command.mobile_profile || !frontend_link_offline(snapshot_) || preferences_requested_ ||
+		 fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 || rewind_requested_ || snapshot_.rewinding)) return false;
 	if (command.action == frontend_action::mobile_disconnect && !snapshot_.mobile.attached) return false;
 	if (command.action == frontend_action::printer_clear &&
 		(!frontend_can_clear_printer(snapshot_) || preferences_requested_ || fast_forward_requested_ > 1 || rewind_requested_))
@@ -412,6 +415,7 @@ void frontend_session::publish(bool instruction_boundary)
 	guest_.ir_supported = guest_.loaded && link_ir_supported();
 	if (auto ir_error = link_ir_take_error(); !ir_error.empty()) guest_.error = std::move(ir_error);
 	guest_.mobile = gb_mobile_get_info();
+	guest_.mobile_profile = gb_mobile_get_profile();
 	guest_.printer_status = printer_.status();
 	guest_.printer_paper = printer_.paper();
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -487,6 +491,10 @@ void frontend_session::close(bool command_line)
 	link_ir_close();
 	if (guest_.printer_connected) detach_printer();
 	core_shutdown(command_line ? nullptr : &errors);
+	// EEPROM is physical adapter data, not cartridge state. Flush only
+	// after the core's existing RTC/shutdown checkpoint has completed.
+	std::string mobile_error;
+	if (!gb_mobile_flush_profile(mobile_error)) append_file_error(errors, mobile_error);
 	guest_.mobile = gb_mobile_get_info();
 	queue_file_errors(errors);
 	command_line_cartridge_ = false;
@@ -775,6 +783,24 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::printer_clear:
 		printer_.clear_paper();
 		break;
+	case frontend_action::mobile_configure:
+	{
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		if (!command.mobile_profile || !frontend_link_offline(guest_) ||
+			guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_)
+		{
+			guest_.error = "Disconnect link devices and stop playback tools before editing the Mobile Adapter.";
+			break;
+		}
+		if (gb_mobile_set_profile(*command.mobile_profile, command.mobile_restore_defaults, guest_.error))
+		{
+			guest_.notice = "Mobile Adapter configuration updated";
+			++guest_.notice_serial;
+		}
+		break;
+	}
 	case frontend_action::mobile_connect:
 	{
 		guest_.link = link_bgb_get_info();
@@ -786,6 +812,15 @@ void frontend_session::execute(frontend_command command)
 			guest_.error = "Disconnect the other link devices and load a native CGB ROM before connecting.";
 			break;
 		}
+		// Reject an invalid endpoint before committing any profile edit.
+		gb_mobile_server target;
+		if (!gb_mobile_parse_server(command.value, target))
+		{
+			guest_.error = "Use a numeric IPv4 server address, optionally followed by :port.";
+			break;
+		}
+		if (command.mobile_profile &&
+			!gb_mobile_set_profile(*command.mobile_profile, command.mobile_restore_defaults, guest_.error)) break;
 		if (core_mobile_connect(command.value, guest_.error))
 		{
 			cpu_breakpoints_.reset_stop();
@@ -800,6 +835,8 @@ void frontend_session::execute(frontend_command command)
 		if (guest_.mobile.attached)
 		{
 			gb_mobile_detach();
+			std::string error;
+			if (!gb_mobile_flush_profile(error)) queue_file_errors(error);
 			guest_.mobile = gb_mobile_get_info();
 			core_rewind_clear();
 			guest_.notice = "Mobile Adapter GB disconnected";
@@ -856,8 +893,16 @@ void frontend_session::execute(frontend_command command)
 	}
 }
 
-void frontend_session::run(std::optional<prepared_cartridge> initial)
+void frontend_session::run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file)
 {
+	std::string profile_error;
+	if (!gb_mobile_open_profile(mobile_profile_file, profile_error)) queue_file_errors(profile_error);
+	// Opt-in temporary diagnostics. Open a new file before guest startup;
+	// write the buffered metadata only after the final core shutdown.
+	if (const char* path = SDL_getenv("GOODBOY_MOBILE_TRACE"); path && *path)
+	{
+		if (!gb_mobile_open_trace(host_path_from_utf8(path), profile_error)) queue_file_errors(profile_error);
+	}
 	link_bgb_set_local_running(false);
 	if (initial && !core_quitting()) launch(std::move(*initial), true);
 	// Startup options also apply to an empty frontend. Do not reopen
@@ -1009,10 +1054,15 @@ void frontend_session::run(std::optional<prepared_cartridge> initial)
 		}
 	}
 	if (guest_.loaded) close(command_line_cartridge_);
-	else link_bgb_close();
+	else
+	{
+		link_bgb_close();
+		if (!gb_mobile_flush_profile(profile_error)) queue_file_errors(profile_error);
+	}
 	link_ir_close();
 	link_ir_set_callbacks(nullptr, nullptr, nullptr, nullptr);
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_pause_callbacks(nullptr, nullptr);
+	if (!gb_mobile_finish_trace(profile_error)) queue_file_errors(profile_error);
 	publish();
 }

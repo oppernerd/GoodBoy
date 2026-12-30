@@ -2392,6 +2392,53 @@ state comparisons. All 1,992 pinned ROM/model results and 18 instrumented
 quiet-path comparisons remain exact against the preceding Mobile Adapter
 snapshot.
 
+The additional optional `--mobile-profile` audit covers configurable
+DION/email/SMTP/POP3 fields and persistent EEPROM (10 process runs):
+separate-process reopen, raw 0x19/0x1A data and retransmission,
+transactional updates, invalid/corrupt/stale file protection, and
+worker-driven guest serial writes across power cycles and ROM changes.
+It also compares complete RTC-bearing hardware state for MBC3, HuC3 and
+TAMA5 with and without the adapter attached after 120 guest frames.
+
+Development Linux headless: all ten profile process runs passed.
+All 1,992 pinned ROM/model results are byte-identical to the supplied
+Mobile Adapter baseline (1,988 passes, four known failures, zero
+unexpected results). All 18 instrumented quiet-path comparisons are
+exact (quiet counters, state, PCM, LCD and diagnostic output).
+
+The optional `--mobile-packet` audit exercises the complete packet-body
+range, checksum wraparound, reserved header bytes, invalid upper length
+bytes and recovery, response retransmission without duplicate traffic,
+synthetic SMTP DATA transfers of 253 and 254 network bytes, and exact
+UDP receive boundaries (including non-truncated rejection of 255/256-byte
+datagrams). It confirms trace metadata without recording payloads.
+
+Development Linux headless: all three packet-boundary process runs passed.
+The 1,992 pinned ROM/model results are byte-identical to the protocol-
+tracing baseline (1,988 passes, four known failures, zero unexpected
+results); 18 quiet-path comparisons are exact with tracing on and off.
+The MBC3/HuC3/TAMA5 RTC state pairs, 180-frame adapter inactivity
+boundary, EEPROM, BGB, printer, infrared, camera, SGB, MMM01 and
+MBC6 checks passed. The native Windows SMTP reproduction remains
+a separate verification step.
+
+The optional `--mobile-mail-trace` audit tests the v2 diagnostic observer
+with fragmented/coalesced command and reply streams, per-slot state,
+dot-stuffing, CRLF/non-CRLF termination, incomplete and error responses,
+bounded queues and unsupported authentication. Loopback POP3 tests run
+with tracing enabled and disabled; they check identical guest-visible
+data, no duplicate sent commands on retransmission, ACK classification,
+console-output observation/teardown and absence of synthetic secrets
+in the trace.
+
+Development Linux headless: all three mail-trace process runs passed.
+The 1,992 pinned ROM/model results and 18 instrumented quiet-path
+comparisons match the packet-boundary baseline exactly, including
+tracing on/off. All three RTC hardware-state pairs, Mobile Adapter
+packet/profile and exact inactivity tests, BGB, printer and infrared
+checks passed. The Mobile Trainer/REON reproduction on native Windows
+remains outstanding; the diagnostic extension does not change behavior.
+
 Native Windows/Linux desktop builds, commercial game/replacement-server
 interoperability, physical modem timing and the full 28,009-case release
 audit remain separate validation steps. The test servers in this audit

@@ -55,7 +55,7 @@ the animated boot sequence.
 | --- | --- |
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
 | Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset |
-| Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared; attach a Mobile Adapter GB to a replacement server |
+| Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared; configure or attach a Mobile Adapter GB to a replacement server |
 | View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, Super Game Boy border toggle, CPU debugger, memory viewer, independent PPU/APU diagnostics, Game Boy Camera input when a camera cartridge is loaded |
 | Audio | Volume and mute |
 | Settings | Preferences for display, input, hotkeys, audio, RTC and host timing, toast notifications and Windows file associations |
@@ -582,22 +582,44 @@ on another trusted machine.
    `127.0.0.1` for a local server. An optional port, such as
    `127.0.0.1:8080`, overrides all guest-requested destination ports;
    without it the game chooses the port.
-4. For games that detect the adapter during startup (such as Pokémon
+4. Set the DION login ID, email address, SMTP and POP3 server names
+   to match your replacement-service profile, if needed. Choose
+   **Save & Connect** if you changed the fields, or **Connect** to use
+   the existing EEPROM. The default login is `g000000000`.
+5. For games that detect the adapter during startup (such as Pokémon
    Crystal), choose **Emulation → Reset / power cycle** after connecting.
    The adapter is available from the first instruction of the new boot.
-5. Use the game's mobile connection feature. The virtual adapter provides
+6. Use the game's mobile connection feature. The virtual adapter provides
    a default dial-up profile and virtual ISP login. **Mobile online** in
    the status bar indicates that the guest has logged in to the virtual
    ISP; it does not guarantee that the replacement server is reachable.
-6. Choose **Link → Mobile Adapter GB → Disconnect** when finished.
+7. Choose **Link → Mobile Adapter GB → Disconnect** when finished.
 
 All guest DNS answers and TCP/UDP destinations are redirected to the
 explicitly selected IPv4 address. The virtual ISP login does not contact
 a telephone network, forward ISP credentials or perform real DNS
 lookups. A game may still send its own application data to the selected
-server, so use only a trusted replacement service. Configuration memory
-can be read/written by the guest and persists in memory until GoodBoy
-exits; it is not written to a separate file.
+server, so use only a trusted replacement service. Enter passwords in
+the game; the GoodBoy dialog configures EEPROM fields, not application
+authentication. The virtual ISP itself does not validate the credentials
+against the replacement server.
+
+Use **Link → Mobile Adapter GB → Configure...** when no link device is
+attached to edit the profile independently of any ROM. The full 256-byte
+adapter EEPROM (including guest-written data) is retained separately from
+cartridge saves, in `mobile-adapter.eeprom` beside `goodboy.conf`: beside
+the executable on Windows or in the GoodBoy XDG configuration directory
+on Linux. Explicit profile saves are immediate; guest changes are saved
+on disconnect, ROM close/replacement, power cycle or clean exit.
+**Restore defaults** followed by **Save** (or **Save & Connect**) resets
+the entire EEPROM. Cancel keeps the previous profile.
+
+Keep this file private: guest software may store personal information in
+the EEPROM. An unreadable or concurrently modified file is never silently
+overwritten. If a damaged file is reported, back it up or rename it and
+restart GoodBoy before saving a new profile. No server address or port is
+saved by the dialog. If the configuration directory is unavailable, the
+adapter continues to work with session-only memory.
 
 The adapter cannot coexist with BGB, infrared or the printer. Save/load
 state, rewind, fast-forward, frame advance and CPU/memory execution
@@ -613,6 +635,37 @@ original service emulator. Direct phone-to-phone calls, incoming calls,
 the GBA 32-bit transfer mode, and actual DNS resolution are not
 implemented. Commercial game/service interoperability and modem
 timing are not yet fully validated.
+
+#### REON and Mobile Trainer email compatibility
+
+[REON](https://github.com/REONTeam/reon) can be used as a local replacement
+service. Web browsing with Mobile Trainer and the Net de Get server
+catalogue have been verified on Windows, as has sending and receiving
+email with Mobile Trainer using the server-side correction below.
+
+The REON Docker development setup using Inbucket 3.1.1 can store mail
+without a standalone `Date:` header. Mobile Trainer may submit such mail
+and subsequently hang on its animated message-checking screen when
+receiving it, even after a successful POP3 `RETR` response. A timestamp
+in a `Received:` header is not a substitute for the required `Date:`
+field (see [RFC 5322, section 3.6](https://www.rfc-editor.org/rfc/rfc5322#section-3.6)).
+
+For local testing, configure the mail server or an SMTP ingress relay to
+insert a valid `Date:` header using the server's receipt time only when
+that field is absent. Preserve existing dates, other headers, message
+encoding and body bytes, and let the mail server calculate its POP3
+message sizes from the corrected stored message. Back up or export any
+existing affected messages before removing them from the test inbox:
+normalizing new SMTP submissions does not repair previously stored mail.
+With REON running locally, connect GoodBoy to `127.0.0.1` without a port
+override so the game can select SMTP port 25 and POP3 port 110.
+
+The missing-header failure was reproduced with a real Mobile Trainer
+ROM and a controlled POP3 server; adding only `Date:` allowed the guest
+to finish retrieval and issue `DELE` and `QUIT`. The SMTP ingress
+correction was then verified with REON on Windows. This is a guest/mail
+format compatibility issue, not an emulated RTC or link timing error.
+GoodBoy intentionally does not rewrite SMTP or POP3 application data.
 
 ### Super Game Boy
 

@@ -136,6 +136,8 @@ namespace
 	char endpoint[96] = "127.0.0.1:8765";
 	char ir_endpoint[96] = "127.0.0.1:8766";
 	char mobile_endpoint[96] = "127.0.0.1";
+	gb_mobile_profile mobile_draft;
+	bool mobile_restore_defaults = false;
 	frontend_action endpoint_action = frontend_action::connect;
 	bool request_endpoint = false;
 
@@ -244,16 +246,22 @@ namespace
 			filters, int(sizeof(filters)/sizeof(filters[0])), nullptr, false);
 	}
 
-	void send(frontend_action action, std::string value = {})
+	bool send(frontend_action action, std::string value = {},
+		std::optional<gb_mobile_profile> profile = {}, bool restore_defaults = false)
 	{
-		if (session.submit({action, std::move(value), selected_model, selected_compat, rtc_state_restore}))
+		frontend_command command{action, std::move(value), selected_model, selected_compat, rtc_state_restore};
+		command.mobile_profile = std::move(profile);
+		command.mobile_restore_defaults = restore_defaults;
+		if (session.submit(std::move(command)))
 		{
 			latest.busy = true;
 			latest.fast_forward_requested = false;
 			latest.rewind_requested = false;
 			shown_worker_error.clear();
-			if (!frontend_is_state_action(action)) core_frontend_input_release();
+			if (!frontend_is_state_action(action) && action != frontend_action::mobile_configure) core_frontend_input_release();
+			return true;
 		}
+		return false;
 	}
 
 	bool link_idle() { return latest.link.state == link_bgb_state::disconnected; }
@@ -921,6 +929,12 @@ namespace
 			{
 				if (!latest.loaded || !latest.native_cgb)
 					ImGui::TextUnformatted("Load a native Game Boy Color ROM.");
+				if (ImGui::MenuItem("Configure...", nullptr, false, free &&
+					frontend_link_offline(latest) && !fast_forward_engaged() && !rewind_engaged()))
+				{
+					endpoint_action = frontend_action::mobile_configure;
+					request_endpoint = true;
+				}
 				if (ImGui::MenuItem("Connect...", nullptr, false, free && latest.loaded && latest.native_cgb &&
 					frontend_link_offline(latest) && !fast_forward_engaged() && !rewind_engaged()))
 				{
@@ -1091,32 +1105,70 @@ namespace
 	{
 		const bool infrared = endpoint_action == frontend_action::ir_listen || endpoint_action == frontend_action::ir_connect;
 		const bool listening = endpoint_action == frontend_action::listen || endpoint_action == frontend_action::ir_listen;
-		const bool mobile = endpoint_action == frontend_action::mobile_connect;
+		const bool configuring_mobile = endpoint_action == frontend_action::mobile_configure;
+		const bool mobile = configuring_mobile || endpoint_action == frontend_action::mobile_connect;
 		const char* popup = mobile ? "Mobile Adapter GB" : infrared ? "Infrared link" : "BGB link";
 		char* address = mobile ? mobile_endpoint : infrared ? ir_endpoint : endpoint;
 		if (request_endpoint)
 		{
+			if (mobile)
+			{
+				mobile_draft = latest.mobile_profile;
+				mobile_restore_defaults = false;
+			}
 			ImGui::OpenPopup(popup);
 			request_endpoint = false;
 		}
 		if (ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 		{
-			ImGui::TextUnformatted(mobile ? "Replacement server IPv4 address (optional :port)" :
-				listening ? "Listen on IPv4 address and port" : "Connect to IPv4 address and port");
-			if (mobile) ImGui::TextUnformatted("All guest connections use this address; no original service is contacted.");
-			ImGui::SetNextItemWidth(280);
-			ImGui::InputText("##endpoint", address, sizeof(endpoint));
-			const bool submit = ImGui::Button(listening ? "Listen" : "Connect", ImVec2(110, 0));
+			if (!configuring_mobile)
+			{
+				ImGui::TextUnformatted(mobile ? "Replacement server IPv4 address (optional :port)" :
+					listening ? "Listen on IPv4 address and port" : "Connect to IPv4 address and port");
+				if (mobile) ImGui::TextUnformatted("All guest connections use this address; no original service is contacted.");
+				ImGui::SetNextItemWidth(280);
+				ImGui::InputText("##endpoint", address, sizeof(endpoint));
+			}
+			if (mobile)
+			{
+				ImGui::Separator();
+				ImGui::TextUnformatted("Adapter configuration (EEPROM)");
+				auto field = [](const char* label, auto& buffer)
+				{
+					ImGui::SetNextItemWidth(280);
+					ImGui::InputText(label, buffer.data(), buffer.size());
+				};
+				field("DION login ID", mobile_draft.login);
+				field("Email address", mobile_draft.email);
+				field("SMTP server", mobile_draft.smtp);
+				field("POP3 server", mobile_draft.pop);
+				ImGui::TextUnformatted("Enter passwords in the game. ISP login remains virtual.");
+				if (config_path.empty()) ImGui::TextUnformatted("Configuration directory unavailable: session only.");
+				else ImGui::TextUnformatted("EEPROM is retained between sessions.");
+				if (ImGui::Button("Restore defaults"))
+				{
+					mobile_draft = gb_mobile_profile{};
+					mobile_restore_defaults = true;
+				}
+				if (mobile_restore_defaults) ImGui::TextUnformatted("Saving will reset all adapter EEPROM bytes.");
+			}
+			const bool profile_changed = mobile && (configuring_mobile || mobile_restore_defaults || mobile_draft != latest.mobile_profile);
+			const bool submit = ImGui::Button(configuring_mobile ? "Save" : profile_changed ? "Save & Connect" :
+				listening ? "Listen" : "Connect", ImVec2(profile_changed && !configuring_mobile ? 140 : 110, 0));
 			ImGui::SameLine();
 			const bool cancel = ImGui::Button("Cancel", ImVec2(90, 0));
 			if (submit)
 			{
 				options::endpoint parsed;
 				gb_mobile_server mobile_server;
-				if (mobile ? gb_mobile_parse_server(address, mobile_server) : options::parse_endpoint(address, parsed))
+				if (profile_changed && !gb_mobile_eeprom::valid(mobile_draft))
+					ui_error = "Adapter fields must be nonempty ASCII without spaces.";
+				else if (configuring_mobile || (mobile ? gb_mobile_parse_server(address, mobile_server) : options::parse_endpoint(address, parsed)))
 				{
-					send(endpoint_action, address);
-					ImGui::CloseCurrentPopup();
+					if (send(endpoint_action, configuring_mobile ? std::string{} : std::string(address),
+						profile_changed ? std::optional<gb_mobile_profile>{mobile_draft} : std::nullopt, mobile_restore_defaults))
+						ImGui::CloseCurrentPopup();
+					else ui_error = "The emulator is busy or a link device is attached.";
 				}
 				else ui_error = mobile ? "Use a numeric IPv4 address, optionally with a port, e.g. 127.0.0.1:8080." :
 					infrared ? "Use a numeric IPv4 address and port, e.g. 127.0.0.1:8766." :
@@ -1599,7 +1651,9 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	}
 	if (restored_window.fullscreen && !resize_window(restored_window))
 		errorprintf("[Config] Could not restore fullscreen mode: %s\n", SDL_GetError());
-	if (!session.start(std::move(initial))) return SDL_APP_FAILURE;
+	const auto mobile_profile_file = config_path.empty() ? std::filesystem::path{} :
+		host_path_from_utf8(config_path).parent_path() / "mobile-adapter.eeprom";
+	if (!session.start(std::move(initial), mobile_profile_file)) return SDL_APP_FAILURE;
 	settings_ready = true;
 	return SDL_APP_CONTINUE;
 }
