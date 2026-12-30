@@ -1,4 +1,6 @@
 """Offline release-job tests: no credentials, network or actual releases."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -30,6 +32,7 @@ class FakeGitHub:
     def create_draft(self, tag, version):
         self.created += 1
         self.release = {"id": 7, "draft": True, "body": "",
+                        "author": {"login": "maintainer"},
                         "html_url": f"https://example.invalid/releases/{tag}"}
 
     def assets(self, release):
@@ -69,9 +72,11 @@ class ReleaseJobTests(unittest.TestCase):
         self.api = FakeGitHub()
 
     def attach(self):
-        job.attach(self.api, "1.2.0", "1.2.0", "commit", self.files)
+        job.attach(self.api, "1.2.0", "1.2.0", "commit", self.files,
+                   login="maintainer")
 
-    def call_main(self, subject, *, verify_only=False, tag="1.2.0", commit="commit"):
+    def call_main(self, subject, *, verify_only=False, tag="1.2.0", commit="commit",
+                  auth_source=None):
         source = self.root / "source"
         source.mkdir(exist_ok=True)
         (source / "CMakeLists.txt").write_text("project(GoodBoy VERSION 1.2.0 LANGUAGES CXX)\n")
@@ -84,16 +89,20 @@ class ReleaseJobTests(unittest.TestCase):
             argv.append("--verify-only")
         env = {"GITHUB_EVENT_PATH": str(event), "GITHUB_REF": BRANCH_REF,
                "GITHUB_EVENT_NAME": "push", "GITHUB_REPOSITORY": "owner/repo"}
+        if auth_source is not None:
+            env["GOODBOY_RELEASE_AUTH_SOURCE"] = auth_source
         with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), \
                 patch.object(job, "git", return_value="commit"), \
                 patch.object(job, "clean_source"):
             job.main()
 
     def test_verify_only_validates_without_creating_api_client(self):
-        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach:
-            self.call_main("Verify release 1.2.0", verify_only=True)
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach, \
+                patch.object(job, "diagnose_authentication") as diagnose:
+            self.call_main("Verify release 1.2.0", verify_only=True, auth_source="personal")
             github.assert_not_called()
             attach.assert_not_called()
+            diagnose.assert_not_called()
 
     def test_verify_only_rejects_corrupted_artifact_without_api(self):
         next(iter(self.files.values()))[0].write_bytes(b"corrupted")
@@ -129,10 +138,95 @@ class ReleaseJobTests(unittest.TestCase):
 
     def test_release_request_still_calls_attachment(self):
         with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach:
-            self.call_main("Release 1.2.0")
+            github.return_value.authenticated_login.return_value = "maintainer"
+            self.call_main("Release 1.2.0", auth_source="personal")
             github.assert_called_once_with("owner/repo")
             attach.assert_called_once_with(github.return_value, "1.2.0", "1.2.0",
-                                           "commit", self.files)
+                                           "commit", self.files, login="maintainer")
+
+    def test_release_request_with_bot_fallback(self):
+        output = StringIO()
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach, \
+                redirect_stdout(output):
+            self.call_main("Release 1.2.0", auth_source="github-actions")
+            github.return_value.authenticated_login.assert_not_called()
+            attach.assert_called_once_with(github.return_value, "1.2.0", "1.2.0",
+                                           "commit", self.files, login="github-actions[bot]")
+        self.assertIn("::warning title=Release authentication fallback::", output.getvalue())
+        self.assertIn("github-actions[bot]", output.getvalue())
+
+    def test_invalid_personal_token_stops_before_attachment(self):
+        private = "SYNTHETIC_PRIVATE_RESPONSE"
+        error = subprocess.CalledProcessError(1, ["gh", "api", "user"],
+                                              output=private, stderr=private)
+        output = StringIO()
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach, \
+                redirect_stdout(output):
+            github.return_value.authenticated_login.side_effect = error
+            with self.assertRaisesRegex(ValueError, "No fallback attempted") as raised:
+                self.call_main("Release 1.2.0", auth_source="personal")
+            attach.assert_not_called()
+        self.assertNotIn(private, str(raised.exception))
+        self.assertNotIn(private, output.getvalue())
+
+    def test_missing_auth_selector_stops_before_attachment(self):
+        with patch.object(job, "GitHub") as github, patch.object(job, "attach") as attach:
+            with self.assertRaisesRegex(ValueError, "invalid release authentication source"):
+                self.call_main("Release 1.2.0")
+            github.return_value.authenticated_login.assert_not_called()
+            attach.assert_not_called()
+
+    def test_existing_bot_draft_reports_author_without_changing_it(self):
+        self.api.create_draft("1.2.0", "1.2.0")
+        self.api.release["author"] = {"login": "github-actions[bot]"}
+        output = StringIO()
+        with redirect_stdout(output):
+            self.attach()
+        self.assertEqual(self.api.created, 1)
+        self.assertEqual(self.api.release["author"]["login"], "github-actions[bot]")
+        self.assertEqual(set(self.api.uploaded), set(self.files))
+        self.assertIn("Release author: github-actions[bot]", output.getvalue())
+        self.assertIn("::warning title=Release author differs::", output.getvalue())
+
+    def test_new_personal_draft_reports_matching_author(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            self.attach()
+        self.assertIn("Release author: maintainer", output.getvalue())
+        self.assertNotIn("::warning", output.getvalue())
+
+    def test_login_diagnostic_uses_same_cli_token_without_logging_it(self):
+        api = job.GitHub("owner/repo")
+        secret = "ghp_" + "x" * 36
+        output = StringIO()
+        with patch.dict(os.environ, {"GH_TOKEN": secret}), \
+                patch.object(subprocess, "check_output", return_value="oppernerd\n") as cli, \
+                redirect_stdout(output):
+            self.assertEqual(job.diagnose_authentication(api, "personal"), "oppernerd")
+            cli.assert_called_once_with(["gh", "api", "user", "--jq", ".login"],
+                                        text=True, stderr=subprocess.DEVNULL)
+        self.assertIn("GitHub user: oppernerd", output.getvalue())
+        self.assertNotIn(secret, output.getvalue())
+
+    def test_unexpected_identity_response_is_not_logged(self):
+        api = Mock()
+        for login in ("", "github-actions[bot]", "ghp_" + "x" * 36,
+                      "user\n::warning::unexpected", "invalid account"):
+            with self.subTest(login=login), redirect_stdout(StringIO()) as output:
+                api.authenticated_login.return_value = login
+                with self.assertRaisesRegex(ValueError, "valid personal GitHub account"):
+                    job.diagnose_authentication(api, "personal")
+                self.assertEqual(output.getvalue(), "")
+
+    def test_release_author_is_case_insensitive_and_sanitized(self):
+        with redirect_stdout(StringIO()) as output:
+            job.report_release_author({"author": {"login": "Maintainer"}}, "maintainer")
+            job.report_release_author({"author": {"login": "bad\nresponse"}}, "maintainer")
+            job.report_release_author({"author": None}, "maintainer")
+        self.assertIn("Release author: Maintainer", output.getvalue())
+        self.assertNotIn("Release author differs", output.getvalue())
+        self.assertNotIn("bad\nresponse", output.getvalue())
+        self.assertEqual(output.getvalue().count("Could not determine release author"), 2)
 
     def test_create_draft_and_retry(self):
         self.attach()

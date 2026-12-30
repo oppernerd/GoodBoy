@@ -85,6 +85,16 @@ or remove it to restore the default. Checkout, build, test and
 verification-only jobs never receive the personal token; the normal
 read-only verification request still cannot modify a published release.
 
+The release attachment step logs its authentication source and the account
+name returned by GitHub's authenticated-user API for a personal token. A
+missing or unavailable secret produces an explicit workflow warning before
+using `github-actions[bot]` (the installation token cannot query `/user`).
+If the configured personal token cannot identify a user, attachment stops
+before changing a release; it does not switch tokens. Token values and raw
+authentication responses are not logged. The step also reports the final
+release author and warns if that differs from the authentication identity.
+Reusing a draft created by another account does not change its author.
+
 ### Verify an existing release without publishing
 
 Use an existing tag (for example 1.3.0) without creating or moving it:

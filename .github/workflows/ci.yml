@@ -181,6 +181,8 @@ jobs:
           # Optional maintainer identity, scoped to this publishing step only.
           # An unset Actions secret is empty, so retain the built-in token.
           GH_TOKEN: ${{ secrets.GOODBOY_RELEASE_TOKEN || github.token }}
+          # Only a nonsecret selector is logged; keep the token in this step.
+          GOODBOY_RELEASE_AUTH_SOURCE: ${{ secrets.GOODBOY_RELEASE_TOKEN && 'personal' || 'github-actions' }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           SOURCE_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: >

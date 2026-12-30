@@ -57,8 +57,14 @@ class GitHub:
     def __init__(self, repo):
         self.repo = repo
 
-    def gh(self, *args):
-        return subprocess.check_output(["gh", *args], text=True)
+    def gh(self, *args, **kwargs):
+        return subprocess.check_output(["gh", *args], text=True, **kwargs)
+
+    def authenticated_login(self):
+        # A PAT can query /user; a GitHub App installation token cannot.
+        # Do not echo response bodies, headers or CLI diagnostics on failure.
+        return self.gh("api", "user", "--jq", ".login",
+                       stderr=subprocess.DEVNULL).strip()
 
     def api(self, path, *args):
         return json.loads(self.gh("api", f"repos/{self.repo}/{path}", *args))
@@ -139,7 +145,52 @@ def wait_for_release(api, tag):
     return None
 
 
-def attach(api, tag, version, commit, files):
+def valid_login(login):
+    # Print only a bounded GitHub login, never arbitrary API response text.
+    return isinstance(login, str) and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}(?:\[bot\])?", login) is not None
+
+
+def diagnose_authentication(api, source):
+    """Identify the same token used for the subsequent release operations."""
+    if source == "github-actions":
+        print("::warning title=Release authentication fallback::"
+              "GOODBOY_RELEASE_TOKEN is unavailable; using the built-in "
+              "GitHub Actions token (github-actions[bot]).", flush=True)
+        # This is the known built-in identity, not a successful /user query.
+        return "github-actions[bot]"
+    if source != "personal":
+        raise ValueError("Missing or invalid release authentication source")
+    try:
+        login = api.authenticated_login()
+    except (OSError, subprocess.CalledProcessError):
+        raise ValueError("Could not identify GOODBOY_RELEASE_TOKEN via GitHub's "
+                         "authenticated-user API; check the personal token. "
+                         "No fallback attempted.") from None
+    if not valid_login(login) or login.endswith("[bot]"):
+        raise ValueError("GOODBOY_RELEASE_TOKEN did not identify a valid personal "
+                         "GitHub account; no fallback attempted.")
+    print(f"Release authentication: GOODBOY_RELEASE_TOKEN (GitHub user: {login})",
+          flush=True)
+    return login
+
+
+def report_release_author(release, login):
+    author = release.get("author")
+    author_login = author.get("login") if isinstance(author, dict) else None
+    if not valid_login(author_login):
+        print("::warning title=Release author::Could not determine release author.",
+              flush=True)
+        return
+    print(f"Release author: {author_login}", flush=True)
+    if author_login.lower() != login.lower():
+        print("::warning title=Release author differs::The release author differs "
+              "from the authenticated identity. Existing releases retain their "
+              "author when packages are attached; review the attribution manually.",
+              flush=True)
+
+
+def attach(api, tag, version, commit, files, *, login):
     api.verify_tag(tag, commit)
     release = api.find_release(tag)
     if release is None:
@@ -182,6 +233,7 @@ def attach(api, tag, version, commit, files):
         if name not in assets or not api.asset_matches(tag, assets[name], expected):
             raise ValueError(f"{name}: uploaded asset could not be verified")
     print(f"Verified {len(files)} release assets: {after['html_url']}")
+    report_release_author(after, login)
     if after["draft"]:
         print("Draft retained for maintainer review and publication.")
 
@@ -211,7 +263,9 @@ def main():
             print(f"{digest}  {name}")
         print(f"Verified {len(files)} build packages for {tag} ({commit}); release untouched.")
         return
-    attach(GitHub(os.environ["GITHUB_REPOSITORY"]), tag, version, commit, files)
+    api = GitHub(os.environ["GITHUB_REPOSITORY"])
+    login = diagnose_authentication(api, os.environ.get("GOODBOY_RELEASE_AUTH_SOURCE"))
+    attach(api, tag, version, commit, files, login=login)
 
 
 if __name__ == "__main__":
