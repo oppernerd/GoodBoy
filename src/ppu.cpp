@@ -345,14 +345,15 @@ static bool cgb_mode0_irq_ready = false;
 // to the oscillator reset on LCDC enable, including across KEY1.
 static bool cgb_mode2_irq_lead = false;
 static uint8_t cgb_stat_line_tail = 0;
-// CGB normal-speed compatibility-mode STAT.2 read driver.
+// CGB-D/E normal-speed compatibility-mode STAT.2 read driver.
 // Capture the outgoing sampled coincidence before the vertical
 // comparison input changes; the IRQ comparator is independent.
 static bool cgb_compat_stat_coincidence_tail = false;
 
-static inline bool cgb_compat_stat_read()
+static inline bool cgb_late_compat_stat_read()
 {
-	return hardware_is_cgb() && !cgb_clock.native_mode && !cgb_clock.double_speed;
+	return hardware_is_cgb() && current_hardware_model >= hardware_model::cgb_d &&
+		!cgb_clock.native_mode && !cgb_clock.double_speed;
 }
 // A short-lived fine-comparator input, independent of SCX storage
 // and of the tile-map address input. The first-line retention and
@@ -1531,7 +1532,7 @@ void ppu_check_ly_compare()
 
 static void ppu_set_ly_compare_input(int16_t value)
 {
-	if (value != ppu_ly_compare_input && cgb_compat_stat_read())
+	if (value != ppu_ly_compare_input && cgb_late_compat_stat_read())
 		cgb_compat_stat_coincidence_tail = ppu_clocks.lyc_source;
 	ppu_ly_compare_input = value;
 	ppu_check_ly_compare();
@@ -1569,12 +1570,10 @@ static bool ppu_cgb_terminal_stat_aperture()
 
 static uint8_t ppu_read_stat_driver()
 {
-	// The normal-speed line-zero mode driver can retain VBlank
-	// across the CPU read aperture. Early CGB compatibility mode
-	// exposes this only at the local HCLK phase-2 selection.
-	// IRQ and OAM ownership still use their original raw mode edges.
-	if (hardware_is_cgb() && (current_hardware_model >= hardware_model::cgb_d ||
-		 (!cgb_clock.native_mode && ppu_hclk_phase() == 2)) &&
+	// On CGB-D/E, at normal speed the first line-0 CPU read aperture
+	// still sees the preceding VBlank mode. The IRQ and OAM parser
+	// use their existing raw mode edges.
+	if (hardware_is_cgb() && current_hardware_model >= hardware_model::cgb_d &&
 		!cgb_clock.double_speed && !cgb_lcd_started_double_speed &&
 		LCDC_ENABLE_LCD && !ppu_first_frame_after_lcd_enable &&
 		!ppu_final_vblank_line && ppu_lcd_registers->ly == 0 &&
@@ -1617,15 +1616,13 @@ static uint8_t ppu_read_stat_driver()
 uint8_t ppu_read_stat()
 {
 	uint8_t value = ppu_read_stat_driver();
-	// Compatibility-mode STAT.2 retains the outgoing coincidence on
-	// ordinary LY increments. The special line-zero and final-VBlank
-	// transitions on the early revisions also sample the HCLK half-phase.
-	// This read aperture does not change the IRQ or raster sources.
-	if (cgb_compat_stat_read() && LCDC_ENABLE_LCD &&
+	// In the late CGB compatibility-mode read aperture, a previous
+	// high coincidence survives the first dot of the following line,
+	// or the first sampled dot of final-VBlank's 153->0 comparison.
+	// The following read sees the new flag; IRQ timing, raster and
+	// the CGB native-mode and early-model drivers remain unchanged.
+	if (cgb_late_compat_stat_read() && LCDC_ENABLE_LCD &&
 		cgb_compat_stat_coincidence_tail &&
-		(current_hardware_model >= hardware_model::cgb_d ||
-		 (!ppu_final_vblank_line && ppu_lcd_registers->ly > 1) ||
-		 !(ppu_hclk_phase() & 2)) &&
 		((!ppu_final_vblank_line && ppu_lcd_registers->ly != 0 && ppu_scanline_dot == 0) ||
 		 (ppu_final_vblank_line && ppu_scanline_dot == 8)))
 		value |= 4;
