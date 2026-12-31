@@ -1069,7 +1069,7 @@ requirements.
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | PPU | 160 × 144 LCD, background/window/sprites, pixel FIFO, variable mode lengths, STAT/LY/LYC phases; CGB 15-bit RGB, 8 BG + 8 OBJ palettes, automatic boot-ROM compatibility colorization, tile attributes, priority, flips and VRAM banking |
 | APU | Two pulse channels, wave and noise, frame sequencer, sweep, envelopes, wave RAM, stereo mixing and filtering; CGB PCM12/PCM34, speed-domain timing and revision-dependent channel behavior |
-| Audio output | 48 kHz stereo output, adaptive pitch-preserving playback, crossfaded catch-up recovery and approximate HuC3 cartridge alarm/buzzer output |
+| Audio output | 48 kHz stereo output, adaptive pitch-preserving playback, crossfaded catch-up recovery and approximate HuC3 cartridge alarm/buzzer output, including supported programmable tone patterns |
 | CPU | SM83 instruction set, interrupts, HALT and STOP, intra-cycle bus timing, CGB KEY1 speed switching and held CPU states |
 | Memory/DMA | DMG memory map and OAM corruption; CGB 32 KiB banked WRAM, 16 KiB banked VRAM, HDMA/GDMA, bus arbitration with OAM DMA, no DMG OAM corruption on physical CGB |
 | Timer | DIV/TIMA/TMA/TAC, divider edges, reload/interrupt timing; CGB speed-switch divider/reset phases and interrupt acknowledge behavior |
@@ -1097,8 +1097,12 @@ requirements.
 - Specialty cartridge behavior is modeled within available hardware
   evidence: MBC7 sensor calibration and EEPROM programming time,
   Hudson optical behavior, HuC3 MCU service latency and buzzer output
-  have not been comprehensively measured. Custom HuC3 tone playback
-  and extended calendar alarms are not implemented.
+  have not been comprehensively measured. HuC3 programmable tones support
+  a bounded subset of the [GBKiss alarm pattern investigation](https://gbkiss.org/tech/alarm#pattern)
+  (note lengths, pitches, rests, transposition and termination). The
+  tempo and waveform are nominal approximations, not measured firmware
+  behaviour. Unsupported or incomplete streams retain the generic buzzer;
+  unknown extended calendar alarms remain deferred.
 - Cartridge controllers beyond the supported list are not implemented. GBA hardware/timing is not a
   supported target. See [Super Game Boy](#super-game-boy) for SGB1/SGB2
   support and limitations.

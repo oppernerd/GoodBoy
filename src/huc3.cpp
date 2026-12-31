@@ -17,14 +17,85 @@ namespace
 		uint64_t deadline = 0;
 	} state;
 
-	// Cartridge speaker, not the console APU. Keep a small history for
-	// audio blocks that straddle a command or minute boundary.
-	struct tone_event { uint64_t start = 0, end = 0; uint8_t selection = 0; };
-	std::array<tone_event, 16> tone_events{};
-	unsigned next_tone = 0;
 	constexpr uint64_t ms_ticks(unsigned ms)
 	{
 		return uint64_t(ms) * huc3_master_frequency / 1000;
+	}
+	// The programmable area holds at most 112 packed bytes. The GBKiss.org
+	// alarm pattern investigation describes a partial command set, but not
+	// the exact tempo encoding. Use a nominal 300 ms quarter note; the
+	// existing crystal/master-tick coordinate still owns all deadlines.
+	constexpr unsigned max_pattern_bytes = (0x100 - 0x20) / 2;
+	constexpr uint64_t sixteenth_ticks = ms_ticks(75);
+	constexpr unsigned note_units[] = {1, 2, 3, 4, 6, 8, 12, 16};
+	struct tone_note { uint16_t end = 0; uint8_t pitch = 0; }; // pitch 0 = rest; otherwise MIDI
+	struct custom_tone
+	{
+		std::array<uint8_t, max_pattern_bytes> bytes{};
+		std::array<tone_note, max_pattern_bytes> notes{};
+		uint8_t size = 0, count = 0;
+		uint64_t duration() const { return count ? notes[count - 1].end * sixteenth_ticks : 0; }
+	};
+	// Cartridge speaker, not the console APU. Keep a small history for
+	// audio blocks that straddle a command or minute boundary. Snapshot
+	// the decoded stream: later guest writes must not revoice old PCM.
+	struct tone_event { uint64_t start = 0, end = 0; uint8_t selection = 0; custom_tone custom{}; };
+	std::array<tone_event, 16> tone_events{};
+	unsigned next_tone = 0;
+
+	// Only accept the documented/hypothesized pattern subset with an
+	// explicit terminator. Unknown commands or a truncated stream retain
+	// the previous generic alert, rather than inventing instructions.
+	bool decode_custom(custom_tone& out, unsigned available)
+	{
+		out.size = out.count = 0;
+		if (available < 4 || available > max_pattern_bytes || out.bytes[0] != 0x40 ||
+			(out.bytes[1] >> 4 != 0xC && out.bytes[1] >> 4 != 0xF) || out.bytes[2] >> 4 != 0xA)
+			return false;
+		unsigned transpose = out.bytes[2] & 15, units = 0;
+		for (unsigned i = 3; i < available; ++i)
+		{
+			const unsigned op = out.bytes[i] >> 4, arg = out.bytes[i] & 15;
+			if (op == 0xB && arg == 0 && out.count)
+			{
+				out.size = uint8_t(i + 1);
+				return true;
+			}
+			if (op == 0xA) { transpose = arg; continue; }
+			if (op < 8 || (op == 8 && arg < 8))
+			{
+				units += note_units[op == 8 ? arg : op];
+				// Use the reported pitch anchor A7 + 1 = C4 (MIDI 60).
+				// A2 (MIDI 45) is the corresponding zero offset.
+				out.notes[out.count++] = {uint16_t(units), uint8_t(op == 8 ? 0 : 45 + 2 * transpose + arg)};
+				continue;
+			}
+			break;
+		}
+		out.count = 0;
+		return false;
+	}
+
+	bool read_custom(uint8_t selection, custom_tone& out)
+	{
+		// Nibble-addressed MCU memory; even and odd pointers are valid.
+		// Do not guess firmware wrap behaviour at the end of RAM.
+		const unsigned available = (0x100 - unsigned(selection)) / 2;
+		for (unsigned i = 0; i < available; ++i)
+		{
+			const unsigned a = unsigned(selection) + 2 * i;
+			out.bytes[i] = uint8_t(state.io[a] | (state.io[a + 1] << 4));
+		}
+		return decode_custom(out, available);
+	}
+
+	uint32_t pitch_millihz(uint8_t pitch)
+	{
+		// Equal-tempered approximation anchored to A2 = 110 Hz.
+		constexpr uint32_t octave[] = {110000,116541,123471,130813,138591,146832,
+			155563,164814,174614,184997,195998,207652};
+		const unsigned offset = pitch - 45;
+		return octave[offset % 12] << (offset / 12);
 	}
 	// Acoustic timing has not been measured. These are bounded generic
 	// alert sounds, not reconstructed firmware tones or custom melodies.
@@ -123,8 +194,8 @@ namespace
 
 		if (selection >= 0x20)
 		{
-			// Four-nibble custom tone header is observable. The actual
-			// command stream/firmware decoding remains unknown.
+			// Preserve the observable four-nibble custom tone header,
+			// including the historical bounded handling of short pointers.
 			if (selection <= 0xFC)
 				for (unsigned i = 0; i < 4; ++i)
 					state.io[0x1A + i] = state.io[selection + i];
@@ -133,8 +204,14 @@ namespace
 		}
 		if (!powered) return; // reconstruct MCU state, never replay stale audio
 		if (at < state.tone_end) return; // collision priority unmeasured
-		state.tone_end = at + ms_ticks(tone_duration(selection));
-		tone_events[next_tone] = {at, state.tone_end, selection};
+		// Both manual preview and automatic alarms already arrive here
+		// from the shared RTC's command/alarm dispatcher. A decoded
+		// pattern changes only the length and PCM of this speaker event.
+		auto& event = tone_events[next_tone];
+		event = {at, 0, selection};
+		const bool decoded = selection >= 0x20 && read_custom(selection, event.custom);
+		state.tone_end = at + (decoded ? event.custom.duration() : ms_ticks(tone_duration(selection)));
+		event.end = state.tone_end;
 		next_tone = (next_tone + 1) % tone_events.size();
 		if (manual)
 		{
@@ -457,16 +534,34 @@ bool huc3_mix_audio(const float* pcm, float* mixed, unsigned frames, unsigned ra
 			{
 				if (t < e.start || t >= e.end) continue;
 				const uint64_t age = t - e.start;
-				const unsigned kind = e.selection >= 0x20 ? 1 : e.selection & 3;
-				constexpr unsigned hz[] = {1100, 460, 1520, 820};
-				constexpr unsigned cadence[] = {150, 300, 100, 240};
-				if ((age / ms_ticks(cadence[kind])) & 1) break;
-				// Quantized bipolar output, a generic approximation of
-				// the cartridge's three-bit transducer drive.
+				unsigned phase;
+				uint64_t edge;
+				if (e.custom.size)
+				{
+					const auto begin = e.custom.notes.begin();
+					const auto end = begin + e.custom.count;
+					const auto note = std::upper_bound(begin, end, age / sixteenth_ticks,
+						[](uint64_t unit, const tone_note& n) { return unit < n.end; });
+					if (note == end || !note->pitch) break;
+					const uint64_t within = age - (note == begin ? 0 : (note - 1)->end * sixteenth_ticks);
+					edge = std::min(within, note->end * sixteenth_ticks - age);
+					phase = unsigned(within * pitch_millihz(note->pitch) * 8 /
+						(uint64_t(huc3_master_frequency) * 1000)) & 7;
+				}
+				else
+				{
+					// Preserve the original built-in and unknown-format
+					// approximations, including their envelope/phase.
+					const unsigned kind = e.selection >= 0x20 ? 1 : e.selection & 3;
+					constexpr unsigned hz[] = {1100, 460, 1520, 820};
+					constexpr unsigned cadence[] = {150, 300, 100, 240};
+					if ((age / ms_ticks(cadence[kind])) & 1) break;
+					phase = unsigned(age * hz[kind] * 8 / huc3_master_frequency) & 7;
+					const uint64_t within = age % ms_ticks(cadence[kind]);
+					edge = std::min(within, ms_ticks(cadence[kind]) - within);
+				}
+				// Same quantized cartridge-speaker output and host mixer.
 				constexpr float wave[8] = {0, 0.5f, 1, 0.5f, 0, -0.5f, -1, -0.5f};
-				const unsigned phase = unsigned(age * hz[kind] * 8 / huc3_master_frequency) & 7;
-				const uint64_t within = age % ms_ticks(cadence[kind]);
-				const uint64_t edge = std::min(within, ms_ticks(cadence[kind]) - within);
 				const float envelope = float(std::min(edge, ms_ticks(3))) / float(ms_ticks(3));
 				tone = wave[phase] * 0.12f * envelope;
 				break;
@@ -480,11 +575,25 @@ bool huc3_mix_audio(const float* pcm, float* mixed, unsigned frames, unsigned ra
 
 
 
+// Obtain a scalar's wire value in all three archive modes, including
+// the non-mutating validation pass. Only the local decoded value is used
+// to decide whether the optional speaker snapshot is present.
+namespace
+{
+	template<class T> T tone_wire(state_archive& ar, T& value)
+	{
+		T decoded{};
+		ar.checked(value, [&](T v) { decoded = v; return true; });
+		return decoded;
+	}
+}
+
 void huc3_state_fields(state_archive& ar)
 {
 	ar(state.io, state.rom_bank, state.ram_bank, state.mode, state.index);
 	ar(state.send, state.response, state.pending_command, state.busy, state.finishing_tone);
-	ar(state.tone_end, state.deadline);
+	const uint64_t tone_end = tone_wire(ar, state.tone_end);
+	ar(state.deadline);
 	// Retain the currently sounding transducer's phase/selection, not
 	// the host PCM history ring. Earlier completed tones are not hardware.
 	tone_event sounding{};
@@ -500,8 +609,29 @@ void huc3_state_fields(state_archive& ar)
 				break;
 			}
 	}
-	ar(active, sounding.start, sounding.selection);
-	if (ar.loading())
+	// UINT64_MAX cannot be the start of a valid active event (end > start).
+	// Use it as a tag for the bounded extension, preserving old archives
+	// and the exact inactive/built-in schema. Old readers reject the extra
+	// payload rather than silently restore a different stream.
+	constexpr uint64_t custom_tag = UINT64_MAX;
+	uint64_t wire_start = sounding.custom.size ? custom_tag : sounding.start;
+	const bool wire_active = tone_wire(ar, active);
+	const uint64_t start_tag = tone_wire(ar, wire_start);
+	const uint8_t selection = tone_wire(ar, sounding.selection);
+	if (wire_active && start_tag == custom_tag)
+	{
+		const uint64_t start = tone_wire(ar, sounding.start);
+		const unsigned size = tone_wire(ar, sounding.custom.size);
+		ar.require(selection >= 0x20 && size >= 4 && size <= max_pattern_bytes &&
+			unsigned(selection) + 2 * size <= 0x100 && start < tone_end);
+		if (!ar.good()) return;
+		for (unsigned i = 0; i < size; ++i)
+			sounding.custom.bytes[i] = tone_wire(ar, sounding.custom.bytes[i]);
+		ar.require(ar.good() && decode_custom(sounding.custom, size) &&
+			sounding.custom.size == size && sounding.custom.duration() == tone_end - start);
+	}
+	else if (ar.loading()) sounding.start = start_tag;
+	if (ar.loading() && ar.good())
 	{
 		tone_events = {};
 		next_tone = 0;

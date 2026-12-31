@@ -2835,8 +2835,9 @@ The cartridge speaker is a bounded host PCM overlay after the
 console's filtering, before stretching/recovery. The native APU
 state and PCM are untouched. Built-in tones use generic approximate
 beeps, custom pointers and header readback are recognized but custom
-tone playback and unknown extended/calendar alarm records are not
-implemented. Exact firmware command latency, crystal phase following
+tone playback was not implemented in the original alarm baseline (see the
+1.6.0 refinement below); unknown extended/calendar alarm records remain
+unsupported. Exact firmware command latency, crystal phase following
 a time write, tone waveform, pitch, duration, level, overlapping tone
 priority and some extended register/list semantics are unmeasured.
 The prolonged busy period inherits the approximate duration of the
@@ -3782,5 +3783,73 @@ feature options including `--camera`, passed all probes and matched all
 comparisons matched the Windows-accepted input movie snapshot. The refreshed original
 Mobile Adapter audit passed, including exact MBC3/HuC3/TAMA5 offline/attached
 state comparisons. No RTC, clock scheduler, serial, rewind, state schema,
-or non-Camera guest behavior code was changed. Native Windows and real
-camera testing of this refinement remain pending.
+or non-Camera guest behavior code was changed. The maintainer subsequently verified the full Windows regression suite.
+Real camera calibration remains pending.
+
+
+## 1.6.0 HuC3 programmable tone (development)
+
+The [GBKiss pattern investigation](https://gbkiss.org/tech/alarm#pattern)
+identifies a partial, hypothesized programmable tone format. GoodBoy
+accepts bounded, explicitly terminated streams beginning with the observed
+40/Cx-or-Fx/Ax header, note commands 0x–7x, rest commands 80–87,
+transposition Ax and end B0. Byte assembly uses the existing MCU's
+nibble-addressed memory, including odd pointers; it never wraps a truncated
+stream into unrelated registers. No ROM tone data is built in. Other
+headers, unknown commands, missing terminators and truncated patterns
+retain the existing generic 600 ms custom-alert fallback. The extended
+calendar alarm rules in the [physical research](https://gbdev.gg8.se/forums/viewtopic.php?id=744&p=2)
+are still incomplete, so the existing decision not to fire unknown extended
+records is preserved.
+
+The pitch anchor is A7 + 1 = C4; equal-tempered pitch, note lengths and a
+nominal 300 ms quarter note approximate the proposed encoding. The source
+lists tentatively identified tempo commands but no verified mapping, so the
+tempo argument does not change the nominal duration. Exact pitches,
+firmware timing, waveform, envelopes, rests and unknown commands need
+further physical verification. Built-in alert approximations are unchanged.
+The decoded duration is applied at the existing `fire_alarm()` entry for
+both automatic alarms and double-6E preview; the same MCU deadline and
+existing cartridge master ticks defer commands. The native APU and its
+PCM are not changed. The speaker history snapshots a bounded pattern at
+trigger time so later MCU writes do not alter previously generated audio.
+Offline delivery retains alarm state and the header without synthesizing
+or replaying old audio. No RTC divider, calendar, scheduler, alarm scan,
+repeat policy, serial, link or GBR persistence implementation is changed.
+
+Save-state/rewind archives retain the existing HuC3 field layout for all
+inactive, built-in and old generic-alert states. A newly decoded sounding
+tone uses the impossible active-start value UINT64_MAX as a marker for a
+checked extension containing its actual start and bounded latched stream.
+The decoder reconstructs the duration at validation/load and verifies that
+it equals the existing tone deadline. Older generic custom alerts remain
+generic after load. Older builds cannot load states with the new active
+pattern extension. No extension is written to GBR battery files. Movies
+that include newly decoded custom alarms may require rerecording because
+the guest-visible busy duration and final state can differ.
+
+The local audit adds `--huc3-tone` through `huc3_tone_audit.py --integrate`,
+using `harness/huc3_tone_probe.cpp`. It can also run standalone. Seven
+synthetic fixtures cover DMG-B, MGB, CGB-C compatibility, native normal
+and double speed, SGB1 and SGB2. They check separate notes/rests at 48 kHz
+and 32768 Hz, exact end/deferred-command deadlines, the HuC3 header and
+last-alarm readout, odd pointers and end-of-RAM bounds, unchanged generic
+and built-in fallback, malformed extension validation, disk state restore,
+rewind with both RTC policies, the ordinary repeating alarm dispatched
+through real guest clocks, offline alarm delivery without audio, and the
+original battery record size. All seven passed in Linux/GCC. The new
+harness fails on the Windows-accepted Camera baseline at the old fixed
+custom alert duration. No proprietary ROMs or tone sequences are included.
+
+The full Linux/GCC main local run passed with all 19 feature options and
+all 28,009 endpoints matching the pinned references and the accepted
+Camera snapshot (4,547 ROM hashes verified). All 1,992 standard fixture
+cases matched (1,988 passes, four unchanged known failures, no unexpected
+results or XPASS), and 30 quiet-interval three-way comparisons matched
+exactly. The original 12-process Mobile Adapter probe, including exact
+MBC3/HuC3/TAMA5 offline/attached state comparisons, also passed. Cross-build
+checks restored a previously saved generic custom preview without altering
+its duration and verified that the old build rejected a new active custom
+snapshot without modifying its guest state. No independent `--rescore`
+scoring was repeated. Native Windows and real HuC3 cartridge verification
+of the new pattern interpretation remain pending.
