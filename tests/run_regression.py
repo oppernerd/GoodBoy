@@ -57,7 +57,12 @@ def load_cases(fixture_dir):
                     if readback != 512 or not re.fullmatch(r"[a-f0-9]{1024}", reference.get("wram","")):
                         raise ValueError(f"{name}: missing primary WRAM capture for model {model}")
                 oracle = spec.get("embedded_oracle")
-                if name.startswith("samesuite/v7/apu/") and (not oracle or oracle.get("models") != list(range(4,10))):
+                if oracle:
+                    oracle_models = oracle.get("models", [])
+                    if (not oracle_models or len(set(oracle_models)) != len(oracle_models) or
+                            any(type(m) is not int or not 0 <= m < len(MODELS) for m in oracle_models)):
+                        raise ValueError(f"{name}: invalid embedded oracle model list")
+                if name.startswith("samesuite/v7/apu/") and (not oracle or not set(range(4,10)).issubset(oracle["models"])):
                     raise ValueError(f"{name}: missing original model-array oracles")
                 if oracle and model not in oracle["models"]:
                     oracle = None

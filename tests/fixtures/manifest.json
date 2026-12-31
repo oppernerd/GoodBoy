@@ -72824,34 +72824,34 @@
     "protocol": "register",
     "dots": 32000000,
     "models": {
-      "0": "fail",
-      "1": "fail",
-      "2": "fail",
-      "3": "fail",
+      "0": "pass",
+      "1": "pass",
+      "2": "pass",
+      "3": "pass",
       "4": "unknown",
       "5": "unknown",
       "6": "unknown",
       "7": "pass",
       "8": "pass",
       "9": "pass",
-      "10": "fail",
-      "11": "fail",
-      "12": "fail"
+      "10": "pass",
+      "11": "pass",
+      "12": "pass"
     },
     "expectation_sources": {
-      "0": "SameSuite README: other APU tests require CGB PCM",
-      "1": "SameSuite README: other APU tests require CGB PCM",
-      "2": "SameSuite README: other APU tests require CGB PCM",
-      "3": "SameSuite README: other APU tests require CGB PCM",
+      "0": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "1": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "2": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "3": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
       "4": "early CGB generic table; PCM/NRx2 revision-dependent",
       "5": "early CGB generic table; PCM/NRx2 revision-dependent",
       "6": "early CGB generic table; PCM/NRx2 revision-dependent",
       "7": "existing pinned release selection",
       "8": "existing pinned release selection",
       "9": "existing pinned release selection",
-      "10": "SameSuite README: other APU tests require CGB PCM",
-      "11": "SameSuite README: other APU tests require CGB PCM",
-      "12": "SameSuite README: other APU tests require CGB PCM"
+      "10": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "11": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "12": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)"
     },
     "reference_results": {
       "0": {
@@ -72933,41 +72933,54 @@
         "wram": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00114533442a66778899aabbccdd04ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
       }
     },
-    "wram_size": 512
+    "wram_size": 512,
+    "embedded_oracle": {
+      "offset": 0,
+      "expected_bytes": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00114533442a66778899aabbccdd04ff",
+      "models": [
+        0,
+        1,
+        2,
+        3,
+        10,
+        11,
+        12
+      ]
+    }
   },
   "samesuite/apu/channel_3/channel_3_wave_ram_locked_write.gb": {
     "sha256": "559d3a47d8589bae82843fa635a7a93a38a276629788ff6ec25e54096d0cb086",
     "protocol": "register",
     "dots": 32000000,
     "models": {
-      "0": "fail",
-      "1": "fail",
-      "2": "fail",
-      "3": "fail",
+      "0": "pass",
+      "1": "pass",
+      "2": "pass",
+      "3": "pass",
       "4": "unknown",
       "5": "unknown",
       "6": "unknown",
       "7": "pass",
       "8": "pass",
       "9": "pass",
-      "10": "fail",
-      "11": "fail",
-      "12": "fail"
+      "10": "pass",
+      "11": "pass",
+      "12": "pass"
     },
     "expectation_sources": {
-      "0": "SameSuite README: other APU tests require CGB PCM",
-      "1": "SameSuite README: other APU tests require CGB PCM",
-      "2": "SameSuite README: other APU tests require CGB PCM",
-      "3": "SameSuite README: other APU tests require CGB PCM",
+      "0": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "1": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "2": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "3": "SameSuite locked-write: physical DMG-C pass, https://mattcurrie.com/bdm-demo/test-results",
       "4": "early CGB generic table; PCM/NRx2 revision-dependent",
       "5": "early CGB generic table; PCM/NRx2 revision-dependent",
       "6": "early CGB generic table; PCM/NRx2 revision-dependent",
       "7": "existing pinned release selection",
       "8": "existing pinned release selection",
       "9": "existing pinned release selection",
-      "10": "SameSuite README: other APU tests require CGB PCM",
-      "11": "SameSuite README: other APU tests require CGB PCM",
-      "12": "SameSuite README: other APU tests require CGB PCM"
+      "10": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "11": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "12": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)"
     },
     "reference_results": {
       "0": {
@@ -73049,7 +73062,20 @@
         "wram": "2a112233445566778899aabbccddeeff002a2233445566778899aabbccddeeff00112a33445566778899aabbccddeeff0011222a445566778899aabbccddeeff001122332a5566778899aabbccddeeff00112233442a66778899aabbccddeeff0011223344552a778899aabbccddeeff001122334455662a8899aabbccddeeff00112233445566772a99aabbccddeeff3687e2c9c9c9c9c9c9c9c9c993ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
       }
     },
-    "wram_size": 512
+    "wram_size": 512,
+    "embedded_oracle": {
+      "offset": 0,
+      "expected_bytes": "2a112233445566778899aabbccddeeff002a2233445566778899aabbccddeeff00112a33445566778899aabbccddeeff0011222a445566778899aabbccddeeff001122332a5566778899aabbccddeeff00112233442a66778899aabbccddeeff0011223344552a778899aabbccddeeff001122334455662a8899aabbccddeeff00112233445566772a99aabbccddeeff",
+      "models": [
+        0,
+        1,
+        2,
+        3,
+        10,
+        11,
+        12
+      ]
+    }
   },
   "samesuite/apu/channel_3/channel_3_wave_ram_sync.gb": {
     "sha256": "20af000aef4866a87805d1e3b1fbde1db6f3c811ae07d7ff250fc95cce3d114a",
@@ -82348,46 +82374,53 @@
     "protocol": "register",
     "dots": 32000000,
     "models": {
-      "0": "fail",
-      "1": "fail",
-      "2": "fail",
-      "3": "fail",
+      "0": "pass",
+      "1": "pass",
+      "2": "pass",
+      "3": "pass",
       "4": "unknown",
       "5": "unknown",
       "6": "unknown",
       "7": "pass",
       "8": "pass",
       "9": "pass",
-      "10": "fail",
-      "11": "fail",
-      "12": "fail"
+      "10": "pass",
+      "11": "pass",
+      "12": "pass"
     },
     "expectation_sources": {
-      "0": "SameSuite README: other APU tests require CGB PCM",
-      "1": "SameSuite README: other APU tests require CGB PCM",
-      "2": "SameSuite README: other APU tests require CGB PCM",
-      "3": "SameSuite README: other APU tests require CGB PCM",
+      "0": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "1": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "2": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "3": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
       "4": "early CGB generic table; PCM/NRx2 revision-dependent",
       "5": "early CGB generic table; PCM/NRx2 revision-dependent",
       "6": "early CGB generic table; PCM/NRx2 revision-dependent",
       "7": "SameSuite APU README CGB-C wave/non-channel",
       "8": "SameSuite APU README late CGB",
       "9": "SameSuite APU README late CGB",
-      "10": "SameSuite README: other APU tests require CGB PCM",
-      "11": "SameSuite README: other APU tests require CGB PCM",
-      "12": "SameSuite README: other APU tests require CGB PCM"
+      "10": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "11": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)",
+      "12": "SameSuite test source: inactive CH3 DAC-on RAM access; no PCM dependency (Gameboy sound hardware, gbdev)"
     },
     "wram_size": 512,
     "embedded_oracle": {
       "offset": 0,
       "expected_bytes": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00114533442a66778899aabbccdd04ff",
       "models": [
+        0,
+        1,
+        2,
+        3,
         4,
         5,
         6,
         7,
         8,
-        9
+        9,
+        10,
+        11,
+        12
       ]
     },
     "reference_results": {
@@ -82476,46 +82509,53 @@
     "protocol": "register",
     "dots": 32000000,
     "models": {
-      "0": "fail",
-      "1": "fail",
-      "2": "fail",
-      "3": "fail",
+      "0": "pass",
+      "1": "pass",
+      "2": "pass",
+      "3": "pass",
       "4": "unknown",
       "5": "unknown",
       "6": "unknown",
       "7": "pass",
       "8": "pass",
       "9": "pass",
-      "10": "fail",
-      "11": "fail",
-      "12": "fail"
+      "10": "pass",
+      "11": "pass",
+      "12": "pass"
     },
     "expectation_sources": {
-      "0": "SameSuite README: other APU tests require CGB PCM",
-      "1": "SameSuite README: other APU tests require CGB PCM",
-      "2": "SameSuite README: other APU tests require CGB PCM",
-      "3": "SameSuite README: other APU tests require CGB PCM",
+      "0": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "1": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "2": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "3": "SameSuite locked-write: physical DMG-C pass, https://mattcurrie.com/bdm-demo/test-results",
       "4": "early CGB generic table; PCM/NRx2 revision-dependent",
       "5": "early CGB generic table; PCM/NRx2 revision-dependent",
       "6": "early CGB generic table; PCM/NRx2 revision-dependent",
       "7": "SameSuite APU README CGB-C wave/non-channel",
       "8": "SameSuite APU README late CGB",
       "9": "SameSuite APU README late CGB",
-      "10": "SameSuite README: other APU tests require CGB PCM",
-      "11": "SameSuite README: other APU tests require CGB PCM",
-      "12": "SameSuite README: other APU tests require CGB PCM"
+      "10": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "11": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)",
+      "12": "SameSuite locked-write: DMG-C hardware pass; monochrome shared fetch aperture at period 2 (family expectation, not per-revision measurement)"
     },
     "wram_size": 512,
     "embedded_oracle": {
       "offset": 0,
       "expected_bytes": "2a112233445566778899aabbccddeeff002a2233445566778899aabbccddeeff00112a33445566778899aabbccddeeff0011222a445566778899aabbccddeeff001122332a5566778899aabbccddeeff00112233442a66778899aabbccddeeff0011223344552a778899aabbccddeeff001122334455662a8899aabbccddeeff00112233445566772a99aabbccddeeff",
       "models": [
+        0,
+        1,
+        2,
+        3,
         4,
         5,
         6,
         7,
         8,
-        9
+        9,
+        10,
+        11,
+        12
       ]
     },
     "reference_results": {
