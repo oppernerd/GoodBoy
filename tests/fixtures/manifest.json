@@ -58698,7 +58698,7 @@
     "protocol": "register",
     "dots": 32000000,
     "models": {
-      "0": "pass",
+      "0": "fail",
       "1": "pass",
       "2": "pass",
       "3": "pass",
@@ -58713,7 +58713,7 @@
       "12": "pass"
     },
     "expectation_sources": {
-      "0": "existing pinned release selection",
+      "0": "Mooneye upstream explicitly lists DMG 0 as failing stat_irq_blocking: https://github.com/Gekkio/mooneye-test-suite/blob/1ae00bf/acceptance/ppu/stat_irq_blocking.s",
       "1": "existing pinned release selection",
       "2": "existing pinned release selection",
       "3": "existing pinned release selection",
@@ -66042,7 +66042,7 @@
     "protocol": "register",
     "dots": 32000000,
     "models": {
-      "0": "pass",
+      "0": "fail",
       "1": "pass",
       "2": "pass",
       "3": "pass",
@@ -66057,7 +66057,7 @@
       "12": "pass"
     },
     "expectation_sources": {
-      "0": "Mooneye generic acceptance or mapper test",
+      "0": "Mooneye upstream explicitly lists DMG 0 as failing stat_irq_blocking: https://github.com/Gekkio/mooneye-test-suite/blob/1ae00bf/acceptance/ppu/stat_irq_blocking.s",
       "1": "Mooneye generic acceptance or mapper test",
       "2": "Mooneye generic acceptance or mapper test",
       "3": "Mooneye generic acceptance or mapper test",

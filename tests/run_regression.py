@@ -13,10 +13,35 @@ import sys
 import tempfile
 import zipfile
 
+from fixtures.generate_ppu_revision_fixtures import fixtures as generated_ppu_fixtures
+
 MODELS = ("DMG-0", "DMG-A", "DMG-B", "DMG-C",
           "CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E", "SGB2", "MGB", "SGB1")
 WRAM = re.compile(rb"(?m)^GOODBOY_WRAM ([0-9a-f]{1024})\r?$")
 RESULT = re.compile(rb"(?m)^GOODBOY_RESULT (\w+) (\d+) (\d+) (\d+)\r?$")
+
+
+def verify_generated_ppu(archive, manifest):
+    # The checked-in ROMs are the pinned inputs, not freshly generated
+    # oracles. Rebuild them in memory so edits to the generator, archive
+    # or model selections cannot silently diverge.
+    generated = list(generated_ppu_fixtures())
+    names = {name for name, *_ in generated}
+    pinned = {name for name in manifest if name.startswith("goodboy/ppu/")}
+    if not names or len(names) != len(generated) or names != pinned:
+        raise ValueError("generated GoodBoy PPU fixture inventory differs from manifest")
+    for name, data, family, early, late in generated:
+        if archive.read(name) != data:
+            raise ValueError(f"{name}: pinned ROM differs from generator")
+        if family not in ("cgbDE", "GScgb0ABC"):
+            raise ValueError(f"{name}: unknown generated PPU hardware family")
+        supported = {8, 9} if family == "cgbDE" else set(range(len(MODELS))) - {8, 9}
+        spec = manifest[name]
+        expected = {str(m): "pass" if m in supported else "fail" for m in range(len(MODELS))}
+        byte = late if family == "cgbDE" else early
+        if spec["models"] != expected or spec.get("embedded_oracle") != {
+                "offset": 0, "expected_bytes": f"{byte:02x}", "models": list(range(len(MODELS)))}:
+            raise ValueError(f"{name}: generated PPU model or byte oracle differs from manifest")
 
 
 def load_cases(fixture_dir):
@@ -28,6 +53,7 @@ def load_cases(fixture_dir):
         members = archive.namelist()
         if len(set(members)) != len(members) or set(members) != set(manifest) | licenses:
             raise ValueError("fixture archive and manifest differ")
+        verify_generated_ppu(archive, manifest)
         for suite in suites:
             if archive.read(f"{suite}/LICENSE.txt") != (fixture_dir / f"{suite}-LICENSE.txt").read_bytes():
                 raise ValueError(f"{suite}: license differs from the included notice")
