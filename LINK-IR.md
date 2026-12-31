@@ -643,7 +643,10 @@ hardware state retains its existing optical model.
 Version 1 has been exercised with GoodBoy-to-GoodBoy exchanges in the
 local infrared regression environment, including:
 
-- Exact CGB-C and CGB-E pulse arrival and receiver detection timings.
+- Exact CGB-C and CGB-E pulse arrival and receiver detection timings,
+  including documented short transmit pulses with the refined warm threshold.
+- Native CGB-0 through E at both speeds: short-pulse detection, fade,
+  gate behavior, self-reception, disk state and rewind in offline tests.
 - DMG cartridge optical endpoints and mixed CGB/cartridge exchanges.
 - A generated guest ROM emitting and receiving repeated optical pulses
   through real CPU instructions in two processes.

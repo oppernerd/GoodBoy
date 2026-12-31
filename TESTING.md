@@ -3216,11 +3216,12 @@ tested with core instrumentation, without a network or GUI. External
 light events must be applied on the emulation worker at an appropriate
 master-clock boundary. There is no IR transport over BGB.
 
-The nominal envelope uses 8,388,608 Hz master periods. Test the
+The original nominal envelope used 8,388,608 Hz master periods, with a
 20,140-period cold rise, 240-period warmed rise and 31,500-period
 detection window under sustained illumination (approximately 2.401 ms,
-28.61 µs and 3.755 ms). These durations are model parameters, not
-validated measurements for each physical revision.
+28.61 µs and 3.755 ms). These durations were model parameters, not
+validated measurements for each physical revision. For the updated
+warm rise, see [1.6.0 infrared receiver refinement](#160-infrared-receiver-refinement-development).
 
 Recorded integration results on the infrared revision:
 
@@ -3853,3 +3854,56 @@ its duration and verified that the old build rejected a new active custom
 snapshot without modifying its guest state. No independent `--rescore`
 scoring was repeated. Native Windows and real HuC3 cartridge verification
 of the new pattern interpretation remain pending.
+
+
+## 1.6.0 infrared receiver refinement (development)
+
+Nintendo's [Game Boy Programming Manual, sections 2.6.3.3–2.6.3.4, p. 38](https://files.nekoblog.org/uploads/pdf/39999184-GameBoy-Programming-Manual.pdf#page=38)
+describes double-speed transmission pulses of about 25 microseconds
+(approximately 210 master periods), and recommends a 50 ms receiver
+settling interval before communication. The previous fully warmed
+240-period threshold exceeded that pulse width. A valid short pulse
+could therefore pass without RP bit 1 ever becoming low.
+
+The nominal warmed rise is now 160 master periods (about 19.07 µs),
+leaving about 50 periods for guest polling of a 25 µs pulse. This is
+a compatibility-oriented engineering choice, not a measured physical
+threshold for all CGB revisions. The cold detection threshold (20,140),
+sustained-light detection window (31,500), saturation ceiling (52,148),
+and RP gating/read masks are unchanged; the idle equilibrium increases
+by 80 periods. The manual's requested settling time is a programming
+recommendation, not an exact measured cold detection threshold, so
+the existing cold-rise model is retained. We do not model ambient
+lighting, strength, distance-dependent fade, phototransistor noise, or
+the reported ambiguous RP enable/disable behavior without better
+physical measurements.
+
+Only `src/cgb_infrared.h` changes in the production core. The lazy
+settlement still uses the shared native CGB master time and the same
+13 serialized bytes (cursor, charge, external light); no new clock,
+per-tick polling, state version, event queue, RTC or link timing
+path exists. Incoming network edges are still applied at their original
+guest timestamps with the same propagation delay. HuC1/HuC3 digital
+cartridge IR, serial links, the Mobile Adapter, and offline RTC policies
+are unchanged. A saved receiver restores its original charge and
+timestamp using the refined thresholds, without archive conversion.
+
+The existing local `run.py --infrared` now executes twenty groups
+(thirty process runs), preserving the original eight groups. Twelve
+new native receiver groups cover all CGB revisions at both speeds,
+using the production clock dispatcher and RP bus. Tests cover cold
+threshold, fade, dark recovery, 158/160/208/210/216 master-period
+pulses, local LED feedback, enable-mask behavior, disk state and
+rewind midway through a pulse. All five original timestamped network
+pairs also exercise a 210-period valid pulse and a 158-period pulse
+below the new nominal threshold. The original guest-ROM frontend
+pause/exclusion and MBC3/HuC3 offline/linked hardware-state comparisons
+are retained. The existing Mobile Adapter interoperability harness also
+checks the revised exact IR detection boundary for its hostname and IPv6
+peer cases; no Mobile Adapter or BGB behavior changes. The new short-pulse
+check fails on the Windows-accepted
+HuC3 baseline before applying the refinement.
+
+The audit is headless and uses synthetic cartridges. Actual IR range,
+ambient behavior, exact phototransistor response and end-to-end live
+game exchanges with this revision remain to be verified.

@@ -8,12 +8,17 @@ class cgb_infrared_receiver
 {
 	// One fixed-strength reflected/input light source. These are nominal
 	// envelope timings, not transistor-level or optical measurements.
-	static constexpr uint32_t idle_charge = 19900;
-	static constexpr uint32_t rise = 240;
-	static constexpr uint32_t detect = idle_charge + rise;
+	// Nintendo's programming manual (2.6.3.3) specifies an approximately
+	// 25 us double-speed transmit pulse (~210 master periods). The old
+	// 240-period warmed threshold rejected it outright. Allow a polling
+	// margin with a nominal 160-period rise; retain the cold threshold,
+	// sustained-light fade and saturation limits of the existing model.
+	static constexpr uint32_t rise = 160;
+	static constexpr uint32_t detect = 20140;
+	static constexpr uint32_t idle_charge = detect - rise;
 	static constexpr uint32_t fade = detect + 31500;
 	// Leave room above the detection range so continuous light fades.
-	static constexpr uint32_t saturation = fade + rise + 268;
+	static constexpr uint32_t saturation = fade + 508;
 
 	uint64_t cursor = 0;
 	uint32_t charge = 0;

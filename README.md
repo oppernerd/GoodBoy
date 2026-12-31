@@ -1038,8 +1038,9 @@ the built-in optical port, or a HuC1/HuC3 cartridge for cartridge IR.
 
 The endpoints synchronize guest-timestamped optical transitions, not
 serial bytes or host-frame LED samples. Native CGB and cartridge IR
-share the virtual optical medium; the local CGB receiver envelope
-and cartridge input model remain unchanged. Pausing either instance
+share the virtual optical medium while retaining their separate receiver
+models. The warmed CGB receiver now detects shorter pulses of the kind
+specified for double-speed IR communication; cartridge IR remains digital. Pausing either instance
 also pauses its peer, and the existing RTC pause setting applies.
 BGB, the Game Boy Printer, the Mobile Adapter GB, fast-forward, rewind,
 state operations and debugger execution controls cannot coexist with an IR session.
@@ -2064,12 +2065,16 @@ corrections; not rerun as part of the final headless regression):
   A previous unspaced sweep received an explicit inactive reply at its
   third fast byte. This is a remaining interoperability limitation,
   not a reason to alter the emulated serial clock.
-- Infrared: 3,396/3,420 observations agree with SameBoy 1.0.2, including
+- Original infrared receiver (before the 1.6.0 short-pulse refinement):
+  3,396/3,420 observations agree with SameBoy 1.0.2, including
   all 3,072 RP register-mask samples. The 24 intentional differences
   arise from GoodBoy allowing the receiver to fade under prolonged
   illumination. 60,000 randomized lazy/scalar comparisons and eight
   edge/long-gap checks passed. These are deterministic model checks,
-  not optical measurements on each physical CGB revision.
+  not optical measurements on each physical CGB revision. The later
+  [1.6.0 short-pulse refinement](TESTING.md#160-infrared-receiver-refinement-development)
+  intentionally reduces the warmed threshold while preserving cold rise,
+  sustained-light fade, RP masks and the existing archive layout.
 
 The 1.3.0 audit additionally passed the local BGB protocol handshake/pause
 checks and the eight network infrared groups, including DMG/CGB mixed
