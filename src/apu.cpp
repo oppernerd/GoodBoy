@@ -2734,10 +2734,16 @@ static void apu_restart_sq1()
 			restart_offset += 4;
 		cgb_sq1_terminal_hold = false;
 		cgb_sq1_reload = {};
-		// Keep the period load asserted for three 2 MHz intervals from
-		// FEKU. In the normal-speed write projection this is about eight
-		// dots from NR14, matching the CGB04C sweep-reset boundary.
-		cgb_sweep_restart_release = cgb_clock.dot_edges + 6;
+		// FEKU masks the period counter's incoming divider edge. A cold
+		// trigger retains three 2 MHz intervals on every CGB revision.
+		// Project D's distinct warm-retrigger boundary as a release one
+		// local phase earlier when the old channel clock is enabled.
+		// This is test-constrained; exact D silicon timing is unmeasured.
+		// Sample the old channel clock-enable before the trigger reload
+		// below. The shared divider, frame clock and serialized deadline
+		// are unchanged.
+		cgb_sweep_restart_release = cgb_clock.dot_edges +
+			(current_hardware_model == hardware_model::cgb_d && sq1_clock_enabled ? 4 : 6);
 		cgb_sq1_alt_reload = false;
 	}
 	const uint16_t period = 4 * (2048 - SQ1_FREQUENCY);
