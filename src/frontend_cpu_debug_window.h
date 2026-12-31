@@ -3,6 +3,8 @@
 #include "gfx.h"
 #include "frontend_debug_imgui.h"
 #include <algorithm>
+#include <future>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -33,7 +35,7 @@ public:
 			if (!context) return false;
 			// Native widgets no longer need the legacy 1.5x SDL canvas.
 			if (gfx_is_imgui_viewer(context))
-			{ context->fixed_width = 800; context->fixed_height = 370; }
+			{ context->fixed_width = 1080; context->fixed_height = 640; }
 			// A fixed-size viewer can still be resized by some Linux WMs.
 			// Use a single logical coordinate space for drawing and input.
 			if (!gfx_set_logical_presentation(context, width, height))
@@ -186,9 +188,9 @@ public:
 						if (inside(disassembly_row(i), x, y))
 						{
 							const auto pc = last_view_.debug.disassembly[i].address;
-							const bool marked = has_breakpoint(last_view_.debug, pc);
-							if (marked || room)
-								submit(session, status, marked ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, pc);
+							const auto bp = breakpoint_at(last_view_.debug, pc, last_view_.debug.disassembly_banks[i]);
+							if (bp || room)
+								submit(session, status, bp ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, pc, bp.value_or(memory_debug_mapped_bank));
 							break;
 						}
 				}
@@ -203,7 +205,7 @@ public:
 				for (unsigned i = 0; i < page_size && page_ * page_size + i < view.debug.count; ++i)
 					if (inside(remove_button(i), x, y))
 					{
-						submit(session, status, frontend_action::breakpoint_remove, view.debug.breakpoints[page_ * page_size + i]);
+						submit(session, status, frontend_action::breakpoint_remove, view.debug.breakpoints[page_ * page_size + i], view.debug.breakpoint_banks[page_ * page_size + i]);
 						break;
 					}
 			return;
@@ -342,10 +344,11 @@ private:
 		gfx_destroy(context);
 	}
 
-	static void submit(frontend_session& session, frontend_status& status, frontend_action action, uint16_t address = 0)
+	static void submit(frontend_session& session, frontend_status& status, frontend_action action, uint16_t address = 0, uint16_t bank = memory_debug_mapped_bank)
 	{
 		frontend_command command{action};
 		command.address = address;
+		command.debug_bank = bank;
 		if (session.submit(std::move(command))) status.busy = true;
 	}
 
@@ -397,10 +400,102 @@ private:
 		if (navigate(session, disassembly_history_.back())) disassembly_history_.pop_back();
 	}
 
-	static bool has_breakpoint(const cpu_debug_snapshot& debug, uint16_t pc)
+	static std::optional<uint16_t> breakpoint_at(const cpu_debug_snapshot& debug, uint16_t pc, uint16_t mapped = memory_debug_mapped_bank)
 	{
-		const auto end = debug.breakpoints.begin() + debug.count;
-		return std::find(debug.breakpoints.begin(), end, pc) != end;
+		for (unsigned i = 0; i < debug.count; ++i)
+			if (debug.breakpoints[i] == pc && (debug.breakpoint_banks[i] == mapped || debug.breakpoint_banks[i] == memory_debug_mapped_bank))
+				return debug.breakpoint_banks[i];
+		return {};
+	}
+	static std::optional<debugger_coordinate> coordinate(std::string_view input, const frontend_status& status)
+	{
+		debugger_coordinate pos;
+		const auto colon = input.find(':');
+		if (colon != std::string_view::npos)
+		{
+			if (!parse_address(input.substr(0, colon), pos.bank) || pos.bank == memory_debug_mapped_bank ||
+				!parse_address(input.substr(colon + 1), pos.address)) return {};
+		}
+		else if (status.symbols)
+		{
+			if (auto named = status.symbols->resolve(input)) pos = *named;
+			else if (!parse_address(input, pos.address)) return {};
+		}
+		else if (!parse_address(input, pos.address)) return {};
+		if (pos.address >= 0xFE00 && pos.bank == 0) pos.bank = memory_debug_mapped_bank;
+		return pos;
+	}
+	void draw_tools(const view_state& view, frontend_status& status, frontend_session& session)
+	{
+		if (trace_export_.valid() && trace_export_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+		{
+			try
+			{
+				const auto result = trace_export_.get();
+				tool_message_ = result.error.empty() ? "Trace saved: " + result.path : result.error;
+			}
+			catch (const std::exception& e) { tool_message_ = e.what(); }
+		}
+		const bool enabled = view.ready && !status.busy;
+		ImGui::BeginDisabled(!enabled);
+		ImGui::TextUnformatted("Symbol file"); ImGui::SameLine();
+		ImGui::SetNextItemWidth(390);
+		ImGui::InputText("##symbol-file", symbol_file_, sizeof(symbol_file_));
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		if (debug_imgui::button("Load .sym", enabled && symbol_file_[0]))
+		{
+			std::string error;
+			auto symbols = debugger_symbols::load(symbol_file_, error);
+			if (!symbols) tool_message_ = error;
+			else
+			{
+				frontend_command command{frontend_action::debug_symbols_set};
+				command.debug_generation = status.generation;
+				command.symbols = std::move(symbols);
+				if (session.submit(std::move(command))) { status.busy = true; tool_message_.clear(); }
+			}
+		}
+		ImGui::SameLine();
+		if (debug_imgui::button("Clear symbols", enabled && !status.busy && bool(status.symbols)))
+		{
+			frontend_command command{frontend_action::debug_symbols_set};
+			command.debug_generation = status.generation;
+			if (session.submit(std::move(command))) { status.busy = true; tool_message_.clear(); }
+		}
+		ImGui::SameLine();
+		ImGui::Text("%zu symbols", status.symbols ? status.symbols->size() : size_t(0));
+		ImGui::BeginDisabled(!enabled || status.busy);
+		ImGui::SetNextItemWidth(320);
+		ImGui::InputText("##symbol-query", symbol_query_, sizeof(symbol_query_));
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		const auto pos = coordinate(symbol_query_, status);
+		if (debug_imgui::button("Add symbol/bank BP", enabled && !status.busy && pos.has_value() && view.debug.count < view.debug.breakpoints.size()))
+			submit(session, status, frontend_action::breakpoint_add, pos->address, pos->bank);
+		ImGui::SameLine();
+		if (debug_imgui::button("Go (mapped)", enabled && !status.busy && navigation_ready(view) && pos.has_value()) && navigate(session, pos->address))
+			disassembly_history_.clear();
+		ImGui::SameLine(); ImGui::TextDisabled("Label or BANK:ADDR (hex)");
+		if (debug_imgui::button("Start new trace", enabled && !status.busy && !status.trace_active))
+			submit(session, status, frontend_action::debug_trace_start);
+		ImGui::SameLine();
+		if (debug_imgui::button("Stop trace", enabled && !status.busy && status.trace_active))
+			submit(session, status, frontend_action::debug_trace_stop);
+		ImGui::SameLine();
+		if (debug_imgui::button("Export trace", enabled && !status.busy && status.trace_capture && status.trace_count && !trace_export_.valid()))
+		{
+			try
+			{
+				trace_export_ = std::async(std::launch::async, [capture = status.trace_capture] { return debugger_save_trace(*capture); });
+				tool_message_ = "Exporting trace...";
+			}
+			catch (const std::exception& e) { tool_message_ = e.what(); }
+		}
+		ImGui::SameLine(); ImGui::Text("%zu/%zu | %s", status.trace_count, debugger_trace::limit,
+			status.trace_active ? "Capturing" : status.trace_capture ? "Stopped" : "Off");
+		if (!tool_message_.empty()) ImGui::TextWrapped("%s", tool_message_.c_str());
+		ImGui::Separator();
 	}
 
 	static unsigned pages(unsigned count) { return (std::max)(1u, (count + page_size - 1) / page_size); }
@@ -466,7 +561,7 @@ private:
 		if (ImGui::BeginTable("instructions", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
 		{
 			ImGui::TableSetupColumn("BP", ImGuiTableColumnFlags_WidthFixed, 24);
-			ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 56);
+			ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 88);
 			ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 68);
 			ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch);
 			ImGui::TableHeadersRow();
@@ -474,8 +569,11 @@ private:
 				for (const auto& line : debug.disassembly)
 				{
 					const bool pc = line.address == debug.pc;
-					const bool marked = has_breakpoint(debug, line.address);
+					const auto bank = debug.disassembly_banks[&line - debug.disassembly.data()];
+					const auto bp = breakpoint_at(debug, line.address, bank);
+					const bool marked = bp.has_value();
 					ImGui::PushID(int(line.address));
+					ImGui::PushID(int(bank));
 					ImGui::TableNextRow();
 					ImGui::TableSetColumnIndex(0);
 					const bool room = debug.count < debug.breakpoints.size();
@@ -484,9 +582,10 @@ private:
 					if (debug_imgui::selectable(marked ? "B###bp" : pc ? ">###bp" : ".###bp",
 						marked ? breakpoint_color_ : pc ? green_ : muted_, pc || marked,
 						view.ready && !status.busy && !navigation_pending_ && (room || marked), ImGuiSelectableFlags_SpanAllColumns))
-						submit(session, status, marked ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, line.address);
+						submit(session, status, marked ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, line.address, bp.value_or(memory_debug_mapped_bank));
 					ImGui::TableSetColumnIndex(1);
-					debug_imgui::text(pc ? green_ : white_, "$%04X", unsigned(line.address));
+					if (bank == memory_debug_mapped_bank) debug_imgui::text(pc ? green_ : white_, "----:%04X", unsigned(line.address));
+					else debug_imgui::text(pc ? green_ : white_, "%03X:%04X", unsigned(bank), unsigned(line.address));
 					ImGui::TableSetColumnIndex(2);
 					char bytes[3][3]{};
 					for (unsigned j = 0; j < line.length && j < std::size(bytes); ++j)
@@ -494,7 +593,12 @@ private:
 					debug_imgui::text(white_, "%s %s %s", bytes[0], bytes[1], bytes[2]);
 					ImGui::TableSetColumnIndex(3);
 					debug_imgui::text(line.valid & 1 ? white_ : muted_, line.mnemonic.data());
-					ImGui::PopID();
+					if (status.symbols)
+					{
+						const auto label = status.symbols->label(line.address, bank);
+						if (!label.empty()) { ImGui::SameLine(); debug_imgui::text(cyan_, "%.*s", int(label.size()), label.data()); }
+					}
+					ImGui::PopID(); ImGui::PopID();
 				}
 			ImGui::EndTable();
 		}
@@ -515,11 +619,12 @@ private:
 		// cannot activate a row or input belonging to the next ROM.
 		ImGui::PushID(int(view.generation >> 32));
 		ImGui::PushID(int(view.generation));
+		draw_tools(view, status, session);
 		if (ImGui::BeginTable("cpu layout", 2))
 		{
 			// Keep enough width for all breakpoint controls, and give the
 			// remainder to disassembly (including the longest mnemonics).
-			ImGui::TableSetupColumn("Controls", ImGuiTableColumnFlags_WidthFixed, 332);
+			ImGui::TableSetupColumn("Controls", ImGuiTableColumnFlags_WidthFixed, 396);
 			ImGui::TableSetupColumn("Disassembly", ImGuiTableColumnFlags_WidthStretch);
 			ImGui::TableNextRow();
 			ImGui::TableSetColumnIndex(0);
@@ -573,15 +678,20 @@ private:
 			if (!debug.count) ImGui::TextDisabled("No breakpoints");
 			for (unsigned i = 0; i < page_size && page_ * page_size + i < debug.count; ++i)
 			{
-				const auto pc = debug.breakpoints[page_ * page_size + i];
-				if (i & 1u) ImGui::SameLine(0, 12);
-				ImGui::BeginGroup();
-				ImGui::PushID(int(pc));
-				debug_imgui::text(debug.hit == pc ? amber_ : white_, "$%04X", unsigned(pc));
+				const auto index = page_ * page_size + i;
+				const auto pc = debug.breakpoints[index], bank = debug.breakpoint_banks[index];
+				ImGui::PushID(int(pc)); ImGui::PushID(int(bank));
+				const SDL_Color color = debug.hit == pc && (bank == memory_debug_mapped_bank || bank == debug.hit_bank) ? amber_ : white_;
+				if (bank == memory_debug_mapped_bank) debug_imgui::text(color, "all:%04X", unsigned(pc));
+				else debug_imgui::text(color, "%03X:%04X", unsigned(bank), unsigned(pc));
 				ImGui::SameLine();
-				if (debug_imgui::button("Remove", view.ready && !status.busy)) submit(session, status, frontend_action::breakpoint_remove, pc);
-				ImGui::PopID();
-				ImGui::EndGroup();
+				if (debug_imgui::button("Remove", view.ready && !status.busy)) submit(session, status, frontend_action::breakpoint_remove, pc, bank);
+				if (status.symbols && bank != memory_debug_mapped_bank)
+				{
+					const auto label = status.symbols->label(pc, bank);
+					if (!label.empty()) { ImGui::SameLine(); debug_imgui::text(cyan_, "%.22s", label.data()); }
+				}
+				ImGui::PopID(); ImGui::PopID();
 			}
 			const float bp_scroll = debug_imgui::wheel_over(bp_start, ImVec2(bp_start.x + bp_width, ImGui::GetCursorScreenPos().y));
 			if (bp_scroll > 0 && view.ready && page_) --page_;
@@ -622,7 +732,7 @@ private:
 				const auto& line = debug.disassembly[i];
 				const auto rect = disassembly_row(i);
 				const bool pc = line.address == debug.pc;
-				const bool marked = has_breakpoint(debug, line.address);
+				const bool marked = breakpoint_at(debug, line.address, debug.disassembly_banks[i]).has_value();
 				if (pc) fill(rect, {34, 69, 96, 255});
 				else if (marked) fill(rect, {70, 40, 40, 255});
 				else if (i & 1) fill(rect, {26, 26, 30, 255});
@@ -686,10 +796,12 @@ private:
 		for (unsigned i = 0; i < page_size && page_ * page_size + i < debug.count; ++i)
 		{
 			const auto pc = debug.breakpoints[page_ * page_size + i];
-			const bool hit = debug.hit == pc;
+			const auto bank = debug.breakpoint_banks[page_ * page_size + i];
+			const bool hit = debug.hit == pc && (bank == memory_debug_mapped_bank || bank == debug.hit_bank);
 			const auto rect = remove_button(i);
 			if (hit) fill({12, rect.y, 240, rect.h}, {82, 61, 32, 255});
-			text(16, rect.y + 3, hit ? amber_ : white_, "$%04X", unsigned(pc));
+			if (bank == memory_debug_mapped_bank) text(16, rect.y + 3, hit ? amber_ : white_, "all:%04X", unsigned(pc));
+			else text(16, rect.y + 3, hit ? amber_ : white_, "%03X:%04X", unsigned(bank), unsigned(pc));
 			button(rect, "Remove", view.ready);
 		}
 		if (!debug.count) text(16, 193, muted_, "No breakpoints");
@@ -705,7 +817,9 @@ private:
 	gfx_context* context_ = nullptr;
 	bool presenting_ = false, closing_ = false, dirty_ = true;
 	bool editing_ = false, select_all_ = false;
-	std::string address_;
+	std::string address_, tool_message_;
+	char symbol_file_[1024]{}, symbol_query_[256]{};
+	std::future<debugger_trace_export> trace_export_;
 	size_t caret_ = 0;
 	unsigned page_ = 0;
 	uint64_t navigation_generation_ = UINT64_MAX;
@@ -714,5 +828,5 @@ private:
 	std::vector<uint16_t> disassembly_history_;
 	view_state last_view_{};
 	static constexpr SDL_Color white_{230, 230, 230, 255}, muted_{152, 152, 160, 255},
-		amber_{255, 195, 106, 255}, green_{140, 230, 160, 255}, breakpoint_color_{255, 112, 112, 255};
+		cyan_{115, 210, 230, 255}, amber_{255, 195, 106, 255}, green_{140, 230, 160, 255}, breakpoint_color_{255, 112, 112, 255};
 };

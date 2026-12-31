@@ -1407,7 +1407,8 @@ static bool core_iterate_impl(cpu_debug_breakpoints* debugger, memory_watchpoint
 			// Include HALT's first overlapping opcode prefetch, but not
 			// subsequent idle M-cycles. Never split the physical bus cycle.
 			if (!cpu_crashed && cpu_data_clock_running() &&
-				debugger->stop_before(cpu_registers.pc))
+				debugger->stop_before(cpu_registers.pc, debugger->candidate(cpu_registers.pc) ?
+					memory_bus_debug_banks(cpu_registers.pc).mapped : memory_debug_mapped_bank))
 			{
 				if (!dispatched) core_frame_completed = was_completed;
 				// Rewind stores only whole frames. Do not retain a partial
@@ -1440,11 +1441,21 @@ bool core_iterate() { return core_iterate_impl<false, false>(nullptr, nullptr); 
 
 static bool core_rewind_offline();
 
-bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* watches)
+namespace
+{
+	struct instruction_trace_scope
+	{
+		explicit instruction_trace_scope(debugger_trace* trace) { cpu_set_instruction_trace(trace); }
+		~instruction_trace_scope() { cpu_set_instruction_trace(nullptr); }
+	};
+}
+
+bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* watches, debugger_trace* trace)
 {
 	if (debugger) debugger->hit.reset();
 	if (watches) watches->reset_stop();
 	if (!core_rewind_offline() || core_fast_forward_speed != 1) return core_iterate();
+	instruction_trace_scope trace_scope(trace);
 	const bool execute = debugger && debugger->armed();
 	const bool memory = watches && watches->armed();
 	if (!memory)
@@ -1468,6 +1479,7 @@ bool core_iterate_debug(cpu_debug_breakpoints& debugger)
 void core_cpu_debug_snapshot(cpu_debug_snapshot& out)
 {
 	out.pc = cpu_registers.pc;
+	out.pc_bank = memory_bus_debug_banks(out.pc).mapped;
 	out.sp = cpu_registers.sp;
 	out.af = cpu_registers.af;
 	out.bc = cpu_registers.bc;
@@ -1480,8 +1492,10 @@ void core_cpu_debug_snapshot(cpu_debug_snapshot& out)
 	out.interrupt_flags = memory[ADDR_IO_IF] & INTERRUPT_REQUEST_MASK;
 	out.interrupt_enable = memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK;
 	uint16_t address = out.disassembly_address.value_or(out.pc);
-	for (auto& line : out.disassembly)
+	for (unsigned i = 0; i < out.disassembly.size(); ++i)
 	{
+		auto& line = out.disassembly[i];
+		out.disassembly_banks[i] = memory_bus_debug_banks(address).mapped;
 		line = cpu_disassemble(address, memory_bus_debug_peek);
 		address = uint16_t(address + line.length);
 	}
@@ -1535,7 +1549,7 @@ static void core_finish_paused_step()
 	}
 }
 
-bool core_cpu_debug_step(bool& retired)
+bool core_cpu_debug_step(bool& retired, debugger_trace* trace)
 {
 	retired = false;
 	if (!cartridge_loaded || !core_guest_paused || core_rewinding ||
@@ -1551,7 +1565,10 @@ bool core_cpu_debug_step(bool& retired)
 	const auto before = cpu_instruction_counter;
 	// No HALT batching past the single requested hardware dispatch.
 	// PPU/APU/timer quiet paths still use their ordinary clock scheduler.
-	cpu_tick(0);
+	{
+		instruction_trace_scope scope(trace);
+		cpu_tick(0);
+	}
 	retired = cpu_instruction_counter != before;
 	core_gb_memory_reset_if_requested();
 	core_finish_paused_step();

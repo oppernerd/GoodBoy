@@ -5,6 +5,7 @@
 #include "apu_clock.h"
 #include "cgb_clock.h"
 #include "cpu.h"
+#include "debugger_tools.h"
 #include "cpu_instructions.h"
 #include "cpu_routines.h"
 #include "memory_bus.h"
@@ -54,6 +55,19 @@ static bool cpu_stop_irq_pending = false;
 // Only actual CPU samples/issued writes are observed, not DMA reads,
 // intermediate bus-driver observations, debugger peeks or trace dumps.
 static memory_watchpoints* cpu_memory_watches = nullptr;
+static debugger_trace* cpu_instruction_trace = nullptr;
+void cpu_set_instruction_trace(debugger_trace* trace) { cpu_instruction_trace = trace; }
+
+static inline void cpu_trace_begin(uint16_t address, bool retained = false)
+{
+	if (cpu_instruction_trace) [[unlikely]]
+		cpu_instruction_trace->begin(address, retained ? memory_debug_mapped_bank :
+			memory_bus_debug_banks(address).mapped, cpu_current_op_code, retained);
+}
+static inline void cpu_trace_operand(uint8_t value)
+{
+	if (cpu_instruction_trace) [[unlikely]] cpu_instruction_trace->operand(value);
+}
 
 void cpu_set_memory_watchpoints(memory_watchpoints* watches)
 {
@@ -260,8 +274,9 @@ uint8_t cpu_read_mcycle(const uint16_t addr,
 
 uint8_t cpu_read_pc_mcycle(const uint8_t mcycles)
 {
-	return cpu_execute_read_mcycle<cpu_bus_read_kind::pc_operand>(
-		0, mcycles, true);
+	const auto value = cpu_execute_read_mcycle<cpu_bus_read_kind::pc_operand>(0, mcycles, true);
+	cpu_trace_operand(value);
+	return value;
 }
 
 static inline void cpu_write_t4(const uint16_t addr, const uint8_t value)
@@ -530,6 +545,7 @@ static void cpu_finish_instruction()
 	if (cpu_execute())
 	{
 		cpu_instruction_counter++;
+		if (cpu_instruction_trace) [[unlikely]] cpu_instruction_trace->retire(cpu_registers);
 
 		// EI becomes effective after the following
 		// instruction has completed.
@@ -635,6 +651,7 @@ void cpu_tick(uint32_t halt_dot_budget)
 					// The fetch cycle already occurred; execute the
 					// sampled opcode without a PC increment.
 					cpu_current_op_code = cpu_watch_opcode_read(cpu_registers.pc);
+					cpu_trace_begin(cpu_registers.pc);
 					if (cpu_decode_fetched_opcode(cpu_mcycle_window{ cpu_machine_cycle_clocks }))
 						cpu_finish_instruction();
 					cpu_service_instruction_interrupt();
@@ -752,6 +769,7 @@ static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
 
 		const uint8_t cpu_current_op_code_cb =
 			cpu_watch_opcode_read(cpu_registers.pc++);
+		cpu_trace_operand(cpu_current_op_code_cb);
 		const gb_cpu_pre_cb_instruction& cb_instruction =
 			cb_instructions[cpu_current_op_code_cb];
 		cpu_current_instruction_execute =
@@ -786,6 +804,7 @@ bool cpu_fetch()
 {
 	if (cpu_dma_prefetch_pending) [[unlikely]]
 	{
+		const uint16_t dispatch_pc = cpu_registers.pc;
 		cpu_dma_prefetch_pending = false;
 		const bool consumed = cpu_dma_prefetch_credit;
 		const bool advance_pc = cpu_dma_prefetch_advance_pc;
@@ -807,6 +826,9 @@ bool cpu_fetch()
 		cpu_halt_bug = false;
 		cpu_current_op_code = cpu_dma_prefetched;
 		cpu_dma_retiring_prefetch = consumed;
+		// The retained byte may have been sampled before the capture or
+		// a state restore. Its exact source bank is not reconstructed.
+		cpu_trace_begin(dispatch_pc, true);
 		const bool ok = cpu_decode_fetched_opcode(window);
 		if (!ok) cpu_dma_retiring_prefetch = false;
 		return ok;
@@ -869,6 +891,7 @@ bool cpu_fetch()
 		cpu_current_op_code = cpu_watch_opcode_read(fetch_pc);
 	}
 
+	cpu_trace_begin(fetch_pc);
 	return cpu_decode_fetched_opcode(window);
 }
 
@@ -1034,6 +1057,7 @@ void cpu_stop()
 		// A coincident normal-speed raster request belongs to the
 		// STOP handoff, not to an ordinary running-CPU grant.
 		operand = cpu_watch_opcode_read(cpu_registers.pc);
+		cpu_trace_operand(operand);
 		cpu_stop_irq_pending = cpu_pending_interrupt_pins() != 0;
 		if (!cpu_stop_irq_pending)
 			++cpu_registers.pc;

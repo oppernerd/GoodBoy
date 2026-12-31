@@ -3506,5 +3506,31 @@ GCC headless validation against the corrected sources:
   EEPROM/mail/packet, Game Genie/GameShark and BGB peer lifecycle probes
   passed.
 
-Native Windows regression and physical SGB hardware validation of this
-correction have not yet been performed.
+Native Windows regression and both WHICHBOOT SGB/SGB2 identity and
+startup timing checks were subsequently reported passing by the maintainer.
+Physical SGB hardware validation is not claimed.
+
+## 1.5.0 debugger workflow
+
+The synthetic local `--debugger-workflow` add-on exercises symbol parsing
+(BOM/CRLF, comments, aliases, ambiguity, invalid and oversized inputs),
+bank-specific breakpoint matching and exact removal, watchpoint ordering
+and cross-page navigation/removal, normal and CB instruction bytes, MBC1
+bank switches, HALT idle exclusion, the 65,536-row cap, exclusive trace
+exports and byte-for-byte guest-state equivalence with tracing on/off.
+Worker probes cover stale generation rejection, capture lifetime,
+paused stepping, frame advance, reset, state restoration, and printer
+attachment exclusion. No commercial ROMs or symbol files are required.
+
+Linux/GCC headless validation against the Windows-accepted SGB timing
+baseline: 1,992 standard cases with zero unexpected results, all 28,009
+pinned endpoints exact, and all 30 instrumented cases exact in a
+three-way comparison (accepted baseline, new code trace disabled, new
+code trace enabled). The instrumented cases cover DMG-B, native CGB-C,
+MGB, SGB1 and SGB2, comparing quiet scheduler counts, serialized guest
+state, PCM, LCD and diagnostic hashes. SGB1/SGB2 132/132 and MGB 66/66
+reference tests, five MGB BGB transfers, Camera album/capture, printer,
+infrared, Mobile Adapter profile/packet/mail and cheat probes passed.
+Both ImGui viewer headers passed a headless C++ syntax check. Native
+Windows GUI and regression acceptance of this debugger patch remain
+pending.

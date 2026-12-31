@@ -377,10 +377,11 @@ The viewer updates at safe scheduler boundaries. Enter a 16-bit hexadecimal CPU 
 **Add**, or use **Add PC** to set a breakpoint at the displayed address.
 Up to 64 breakpoints can be removed individually or cleared together;
 use **Prev** / **Next** or the mouse wheel to browse them.
-Addresses refer to the current CPU address space (all mapped banks).
+Plain addresses refer to the current CPU address space (all mapped banks).
+The sorted breakpoint list also accepts explicitly bank-qualified entries.
 
 The disassembly on the right follows the PC by default and shows
-instruction addresses, raw bytes and decoded operands. Click an
+mapped bank, instruction address, raw bytes and decoded operands. Click an
 instruction row to toggle its address breakpoint. The green marker
 identifies the current PC; the red **B** marks an armed breakpoint.
 Enter a hexadecimal address in the existing address field and click
@@ -392,8 +393,8 @@ Disassembly reads the currently mapped backing storage without guest
 bus accesses. Dynamic I/O, cartridge-device registers and unmapped
 memory are displayed as unknown bytes (`??`); transient DMA/PPU
 access restrictions and prefetched opcodes are not simulated by the
-linear disassembler. Breakpoints still match CPU addresses across
-all banks.
+linear disassembler. Plain breakpoints match CPU addresses across all
+banks; bank-qualified breakpoints match only when that bank is mapped.
 
 A breakpoint pauses before its next CPU dispatch. **Resume** permits
 that stopped boundary to execute once; **Step instruction** executes
@@ -410,6 +411,58 @@ instruction step clears rewind history; disk save states still require
 a completed frame (use frame advance if necessary). Instruction steps
 respect the existing paused RTC policy. CPU debugging is suspended
 during any link session, fast-forward or rewind.
+
+#### Symbols and instruction traces
+
+In the ImGui CPU debugger, enter the path to a user-provided RGBDS-style
+`.sym` file in **Symbol file**, then click **Load .sym**. For example:
+
+```text
+00:0150 EntryPoint
+01:4000 Update
+02:4000 OtherBank
+00:C000 Counter
+```
+
+Names are shown next to matching instructions and bank-specific
+breakpoints. Enter a label, a hexadecimal address, or a hexadecimal
+`BANK:ADDR` coordinate in the second field. **Add symbol/bank BP**
+creates the corresponding breakpoint; **Go (mapped)** moves the
+disassembly to that CPU address without switching the mapper. **Clear
+symbols** unloads the index. The file is optional, read-only, limited to
+8 MiB and 100,000 entries; malformed files leave the previous symbols
+intact. Aliases at one location are accepted; a duplicated name at
+different coordinates cannot be resolved as a name. Bank numbers use
+the memory viewer's existing mapper conventions (including MBC6's
+8 KiB windows). Symbols and breakpoints are session-local and survive
+a reset of the same ROM, but not closing or replacing it.
+
+**Start new trace** captures at most 65,536 retired instructions on
+normal-speed offline execution, including explicit instruction steps.
+It starts empty and replaces any prior stopped capture. **Stop trace**
+freezes the capture; reaching the limit stops it automatically.
+**Export trace** writes a numbered, non-overwriting text file beside
+the ROM, e.g. `game.gb.instruction-trace-0001.txt`. The file includes
+the observed bank/address, fetched bytes, mnemonic, post-instruction
+AF/BC/DE/HL/SP/PC and any matching label. The symbol index in use at
+capture start is retained with that trace. HALT idle, discarded
+interrupt fetches and peripheral traffic do not invent instruction
+rows; a previously retained DMA/STOP opcode is marked with an unknown
+source bank. The mnemonic is a linear decoding of the sampled bytes,
+while the reported next PC is the actual register value.
+
+Tracing is off by default and never writes a file unless explicitly
+exported. Pausing or hitting a breakpoint allows further stepping or
+resuming the same capture. Closing the debugger, reaching the limit,
+resetting, loading a state, entering rewind/fast-forward, opening
+preferences, changing RAM/cheats, frame advance or starting a link
+ends the capture so unrelated execution is not silently joined.
+Export a stopped trace before closing/replacing its ROM. Debugger
+controls remain suspended during active links, including Printer,
+infrared and Mobile Adapter. The legacy non-ImGui canvas retains the
+original address controls and bank-aware breakpoint removal; symbol
+loading, trace export and the watchpoint list require the normal ImGui
+viewer (SDL_GPU or compatible renderer).
 
 ### Memory viewer
 
@@ -460,7 +513,10 @@ write or the byte does not change. The viewer jumps to the watched
 address and reports the access, byte and dispatch PC. A debugger
 peek/edit, autonomous DMA or internal peripheral storage access does
 not trigger a breakpoint. Toggle the same control to remove it,
-or use **Clear all**.
+or use **Clear all**. The ImGui viewer lists watchpoints from every page
+and bank in sorted order. Use **Go** to inspect a listed address and
+bank without changing the mapper, or **Remove** to delete that exact
+entry even if it is on another page.
 
 Memory breakpoints are active only with the memory viewer open during
 normal-speed offline execution. Closing it disarms but retains the

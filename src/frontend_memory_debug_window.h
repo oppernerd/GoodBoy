@@ -28,7 +28,7 @@ public:
 			if (!context) return false;
 			// Native widgets no longer need the legacy 1.5x SDL canvas.
 			if (gfx_is_imgui_viewer(context))
-			{ context->fixed_width = 740; context->fixed_height = 410; }
+			{ context->fixed_width = 740; context->fixed_height = 610; }
 			if (!gfx_set_logical_presentation(context, width, height))
 			{
 				gfx_destroy(context);
@@ -652,6 +652,52 @@ private:
 		ImGui::SameLine(); debug_imgui::text(cyan_, "Cyan: R");
 		ImGui::SameLine(); debug_imgui::text(red_, "Red: W");
 		ImGui::SameLine(); debug_imgui::text({210,120,230,255}, "Purple: R/W");
+		ImGui::Separator();
+		ImGui::Text("Watchpoints (%u/64)", debug.watchpoint_count);
+		const unsigned pages = (std::max)(1u, (unsigned(debug.watchpoint_count) + 5) / 6);
+		watch_page_ = (std::min)(watch_page_, pages - 1);
+		ImGui::SameLine();
+		if (debug_imgui::button("Prev##watch", watch_page_ > 0)) --watch_page_;
+		ImGui::SameLine(); ImGui::Text("%u/%u", watch_page_ + 1, pages);
+		ImGui::SameLine();
+		if (debug_imgui::button("Next##watch", watch_page_ + 1 < pages)) ++watch_page_;
+		for (unsigned i = watch_page_ * 6; i < debug.watchpoint_count && i < (watch_page_ + 1) * 6; ++i)
+		{
+			const auto& w = debug.watchpoints[i];
+			ImGui::PushID(int(w.address)); ImGui::PushID(int(w.bank));
+			const char* access = w.access == (memory_watch_read | memory_watch_write) ? "R/W" : w.access == memory_watch_read ? "R" : "W";
+			if (w.bank == memory_debug_mapped_bank) ImGui::Text("all:%04X %s", unsigned(w.address), access);
+			else ImGui::Text("%03X:%04X %s", unsigned(w.bank), unsigned(w.address), access);
+			const auto list_action = [&](frontend_action action) {
+				frontend_command command{action};
+				command.address = w.address;
+				command.debug_bank = w.bank;
+				command.memory_revision = debug.revision;
+				if (session.submit(std::move(command)))
+				{
+					status.busy = true;
+					if (action == frontend_action::memory_watch_goto)
+					{
+						selected_ = w.address;
+						pending_bank_ = w.bank;
+						navigation_pending_ = true;
+						if ((w.address & 0xFF00) == debug.base && w.bank == debug.bank)
+						{ navigation_pending_ = false; reset_fields(view); }
+					}
+				}
+			};
+			const bool ready = grid_enabled && !navigation_pending_ && !status.busy;
+			ImGui::SameLine();
+			if (debug_imgui::button("Go", ready)) list_action(frontend_action::memory_watch_goto);
+			ImGui::SameLine();
+			if (debug_imgui::button("Remove", ready && !status.busy)) list_action(frontend_action::memory_watch_remove);
+			if (status.symbols && w.bank != memory_debug_mapped_bank)
+			{
+				const auto label = status.symbols->label(w.address, w.bank);
+				if (!label.empty()) { ImGui::SameLine(); debug_imgui::text(cyan_, "%.*s", int(label.size()), label.data()); }
+			}
+			ImGui::PopID(); ImGui::PopID();
+		}
 		ImGui::PopID(); ImGui::PopID(); ImGui::PopID(); ImGui::PopID();
 	}
 
@@ -766,6 +812,7 @@ private:
 	field editing_ = field::none;
 	bool select_all_ = false;
 	size_t caret_ = 0;
+	unsigned watch_page_ = 0;
 	uint16_t selected_ = 0, pending_bank_ = memory_debug_mapped_bank;
 	uint64_t last_watch_hit_ = 0;
 	std::string address_, value_, bank_;

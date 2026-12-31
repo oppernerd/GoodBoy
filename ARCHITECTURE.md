@@ -2259,7 +2259,10 @@ the link is active.
 When the debugger window is visible, at normal speed and fully disconnected, the
 worker may select a specialization of the ordinary frame loop that
 checks the current PC before a dispatch. With no armed breakpoints the
-ordinary frame loop has no per-dispatch breakpoint check. The check
+ordinary frame loop has no per-dispatch breakpoint check. Candidate
+addresses use a bitmap before resolving bank metadata; entries are sorted
+by address and bank, with an explicit any-bank scope. The one-dispatch
+resume exemption identifies the observed address and mapped bank. The check
 includes the HALT instruction's overlapping first prefetch but not
 later idle M-cycles. A breakpoint uses the existing manual pause
 reason, and resuming exempts only the stopped boundary from detection.
@@ -2279,6 +2282,30 @@ No debugger execution request is accepted while a listener, handshake,
 connection, reconnect or peer pause is active. The worker also
 rechecks transport eligibility; an exact-edge serial callback cannot
 publish a CPU-boundary snapshot or execute a debugger command.
+
+### Host-only debugger workflow
+
+The optional immutable symbol index and fixed-capacity trace buffer are
+defined in [`debugger_tools.h`](src/debugger_tools.h). The main thread
+parses the user's symbol file and submits the index with the cartridge
+generation; only the worker owns active breakpoint/watchpoint entries
+and trace capture. A scoped observer is installed only around an eligible
+normal-speed frame or instruction step. It observes sampled opcode and
+operand bytes and successful instruction retirement; never performs
+additional guest bus reads or clock advances; and is detached on every
+return. Capacity is reserved up front and disabled tracing performs no
+trace allocation or formatting. Mapped-bank metadata comes from the
+existing pure memory-viewer mapping, not device registers. Retained
+prefetch bytes have unknown source bank rather than speculative provenance.
+
+Stopping publishes the immutable capture, which can be formatted and
+written on a host background thread without touching emulation or the
+guest state archive. Reset, state restoration, rewind, fast-forward,
+unsafe execution scopes and intentional RAM/cheat edits break trace
+continuity. Watchpoint list navigation and removal validate the current
+paused publication revision and exact address/bank entry on both threads.
+No persisted hardware schema, RTC policy, or transport callback changes
+are required.
 
 ### Paused memory viewer
 

@@ -75,6 +75,8 @@ void cpu_tick(uint32_t halt_dot_budget = 0);
 // Worker-only CPU access observer, active only inside an offline debug slice.
 class memory_watchpoints;
 void cpu_set_memory_watchpoints(memory_watchpoints* watches);
+class debugger_trace;
+void cpu_set_instruction_trace(debugger_trace* trace);
 bool cpu_fetch();
 bool cpu_execute();
 void cpu_wake_from_stop();

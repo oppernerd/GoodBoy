@@ -43,9 +43,10 @@ bool core_iterate();
 // Optional offline CPU debugger. The ordinary hot loop has no breakpoint
 // checks. Step uses the same atomic CPU dispatch as normal execution.
 bool core_iterate_debug(cpu_debug_breakpoints& debugger);
-bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* watches);
+class debugger_trace;
+bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* watches, debugger_trace* trace = nullptr);
 void core_cpu_debug_snapshot(cpu_debug_snapshot& out);
-bool core_cpu_debug_step(bool& retired);
+bool core_cpu_debug_step(bool& retired, debugger_trace* trace = nullptr);
 bool core_memory_debug_snapshot(memory_debug_snapshot& out);
 memory_debug_write_result core_memory_debug_write(uint16_t addr, uint8_t value, uint16_t bank = memory_debug_mapped_bank);
 // A single normal host-frame boundary while manually paused/offline.

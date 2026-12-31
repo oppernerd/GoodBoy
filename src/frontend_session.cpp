@@ -2,6 +2,7 @@
 #include "host_file_error.h"
 #include "debug_log.h"
 #include "frontend_session.h"
+#include <algorithm>
 #include "emulator_core.h"
 #include "state_storage.h"
 #include "ppu.h"
@@ -34,6 +35,19 @@ bool frontend_session::start(std::optional<prepared_cartridge> initial, std::fil
 	}
 }
 
+namespace
+{
+	bool listed_watch_action(frontend_action action)
+	{
+		return action == frontend_action::memory_watch_remove || action == frontend_action::memory_watch_goto;
+	}
+	bool listed_watch(const memory_debug_snapshot& view, const frontend_command& command)
+	{
+		return std::any_of(view.watchpoints.begin(), view.watchpoints.begin() + view.watchpoint_count,
+			[&](const auto& w) { return w.address == command.address && w.bank == command.debug_bank; });
+	}
+}
+
 bool frontend_session::submit(frontend_command command)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -50,14 +64,16 @@ bool frontend_session::submit(frontend_command command)
 	if (frontend_is_cpu_debug_action(command.action) &&
 		(!cpu_debugger_requested_ || !frontend_can_cpu_debug(snapshot_) || preferences_requested_ ||
 		 rewind_requested_ || fast_forward_requested_ > 1 ||
-		 (command.action == frontend_action::debug_step && !frontend_can_cpu_step(snapshot_))))
+		 (command.action == frontend_action::debug_step && !frontend_can_cpu_step(snapshot_)) ||
+		 (command.action == frontend_action::debug_symbols_set && command.debug_generation != snapshot_.generation)))
 		return false;
 	if (frontend_is_memory_debug_action(command.action) &&
 		(!memory_viewer_requested_ || !frontend_can_debug_memory(snapshot_) || !manual_requested_ ||
 		 preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
 		 command.memory_revision != snapshot_.memory_debug.revision ||
-		 (command.address & 0xFF00) != memory_page_requested_ ||
 		 snapshot_.memory_debug.base != memory_page_requested_ || snapshot_.memory_debug.bank != memory_bank_requested_ ||
+		 (listed_watch_action(command.action) ? !listed_watch(snapshot_.memory_debug, command) :
+		  (command.address & 0xFF00) != memory_page_requested_) ||
 		 (command.action == frontend_action::memory_write &&
 		  snapshot_.memory_debug.permissions[command.address & 0xFF] != memory_debug_snapshot::writable) ||
 		 (command.action == frontend_action::memory_watch_toggle &&
@@ -450,6 +466,9 @@ void frontend_session::publish(bool instruction_boundary)
 		instruction_boundary && frontend_link_offline(guest_);
 	guest_.cpu_debug.disassembly_address = cpu_disassembly_requested_;
 	if (guest_.cpu_debug.available) core_cpu_debug_snapshot(guest_.cpu_debug);
+	if (trace_capture_ && (trace_capture_->full() || !frontend_can_cpu_debug(guest_) || preferences_requested_))
+		finish_debug_trace();
+	if (trace_capture_) guest_.trace_count = trace_capture_->rows().size();
 	cpu_breakpoints_.publish(guest_.cpu_debug);
 	auto& memory_view = guest_.memory_debug;
 	if (memory_view.visible != memory_viewer_requested_) memory_watches_.reset_stop();
@@ -489,9 +508,21 @@ void frontend_session::detach_printer()
 	printer_.reset_session();
 }
 
+void frontend_session::finish_debug_trace()
+{
+	if (!trace_capture_) return;
+	guest_.trace_count = trace_capture_->rows().size();
+	guest_.trace_capture = std::move(trace_capture_);
+	guest_.trace_active = false;
+}
+
 void frontend_session::close(bool command_line)
 {
 	if (!guest_.loaded) return;
+	finish_debug_trace();
+	guest_.trace_capture.reset();
+	guest_.trace_count = 0;
+	guest_.symbols.reset();
 	cpu_breakpoints_.clear();
 	memory_watches_.clear();
 	{
@@ -659,6 +690,10 @@ void frontend_session::execute(frontend_command command)
 	}
 	guest_.error.clear();
 	guest_.notice.clear();
+	if (frontend_is_link_start(command.action) || command.action == frontend_action::ir_listen ||
+		command.action == frontend_action::ir_connect || command.action == frontend_action::printer_connect ||
+		command.action == frontend_action::mobile_connect)
+		finish_debug_trace();
 	switch (command.action)
 	{
 	case frontend_action::camera_album_snapshot:
@@ -680,6 +715,9 @@ void frontend_session::execute(frontend_command command)
 			// but never the old one-shot resume exemption.
 			auto saved_breakpoints = cpu_breakpoints_;
 			auto saved_watches = memory_watches_;
+			finish_debug_trace();
+			auto saved_symbols = guest_.symbols;
+			auto saved_trace = guest_.trace_capture;
 			launch(std::move(cartridge), false, command.action == frontend_action::reset);
 			if (command.action == frontend_action::reset && guest_.loaded)
 			{
@@ -687,6 +725,9 @@ void frontend_session::execute(frontend_command command)
 				cpu_breakpoints_.reset_stop();
 				memory_watches_ = std::move(saved_watches);
 				memory_watches_.reset_stop();
+				guest_.symbols = std::move(saved_symbols);
+				guest_.trace_capture = std::move(saved_trace);
+				guest_.trace_count = guest_.trace_capture ? guest_.trace_capture->rows().size() : 0;
 				guest_.notice = "Reset";
 				++guest_.notice_serial;
 			}
@@ -700,6 +741,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::resume:
 		break; // independent pause requests are handled by sync_pause()
 	case frontend_action::frame_advance:
+		finish_debug_trace();
 		cpu_breakpoints_.reset_stop();
 		memory_watches_.reset_stop();
 		// Recheck on the worker, including every live transport state.
@@ -735,7 +777,7 @@ void frontend_session::execute(frontend_command command)
 			const bool load = command.action == frontend_action::load_state;
 			if (core_save_state(unsigned(command.value[0] - '0'), load, command.restore_rtc, guest_.error))
 			{
-				if (load) { cpu_breakpoints_.reset_stop(); memory_watches_.reset_stop(); guest_.camera_snapshot.reset(); }
+				if (load) { finish_debug_trace(); cpu_breakpoints_.reset_stop(); memory_watches_.reset_stop(); guest_.camera_snapshot.reset(); }
 				guest_.notice = std::string(load ? "Loaded state " : "Saved state ") + command.value;
 				++guest_.notice_serial;
 			}
@@ -762,6 +804,7 @@ void frontend_session::execute(frontend_command command)
 		if (next.entries != guest_.cheat_config->entries && !cheat_storage_.save(next, guest_.error)) break;
 		if (cheats::install(next))
 		{
+			finish_debug_trace();
 			core_rewind_clear();
 			cpu_breakpoints_.reset_stop();
 			memory_watches_.reset_stop();
@@ -774,6 +817,8 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::memory_write:
 	case frontend_action::memory_watch_toggle:
 	case frontend_action::memory_watch_clear:
+	case frontend_action::memory_watch_remove:
+	case frontend_action::memory_watch_goto:
 	{
 		guest_.link = link_bgb_get_info();
 		guest_.ir = link_ir_get_info();
@@ -782,19 +827,28 @@ void frontend_session::execute(frontend_command command)
 		if (!memory_viewer_requested_ || !frontend_can_debug_memory(guest_) ||
 			!manual_requested_ || preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
 			command.memory_revision != view.revision || view.base != memory_page_requested_ ||
-			view.bank != memory_bank_requested_ || (command.address & 0xFF00) != view.base)
+			view.bank != memory_bank_requested_ || (listed_watch_action(command.action) ?
+				!listed_watch(view, command) : (command.address & 0xFF00) != view.base))
 		{
 			guest_.error = "Memory controls require a current paused snapshot and no active link.";
 			break;
 		}
 		if (command.action == frontend_action::memory_write)
 		{
-			if (view.permissions[command.address & 0xFF] != memory_debug_snapshot::writable ||
-				core_memory_debug_write(command.address, command.memory_value, view.bank) == memory_debug_write_result::rejected)
-				guest_.error = "Memory edits require a writable RAM byte.";
+			const auto result = view.permissions[command.address & 0xFF] != memory_debug_snapshot::writable ?
+				memory_debug_write_result::rejected : core_memory_debug_write(command.address, command.memory_value, view.bank);
+			if (result == memory_debug_write_result::rejected) guest_.error = "Memory edits require a writable RAM byte.";
+			else if (result == memory_debug_write_result::changed) finish_debug_trace();
 		}
 		else if (command.action == frontend_action::memory_watch_clear)
 			memory_watches_.clear();
+		else if (command.action == frontend_action::memory_watch_remove)
+			memory_watches_.remove(command.address, command.debug_bank);
+		else if (command.action == frontend_action::memory_watch_goto)
+		{
+			memory_page_requested_ = command.address & 0xFF00;
+			memory_bank_requested_ = command.debug_bank;
+		}
 		else if (!memory_watches_.toggle(command.address, view.bank, command.memory_value))
 			guest_.error = "At most 64 memory watchpoints are supported.";
 		break;
@@ -805,13 +859,17 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::breakpoint_add:
 	case frontend_action::breakpoint_remove:
 	case frontend_action::breakpoint_clear:
+	case frontend_action::debug_symbols_set:
+	case frontend_action::debug_trace_start:
+	case frontend_action::debug_trace_stop:
 	{
 		guest_.link = link_bgb_get_info();
 		guest_.ir = link_ir_get_info();
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (!cpu_debugger_requested_ || !frontend_can_cpu_debug(guest_) ||
-				preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1)
+				preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
+				(command.action == frontend_action::debug_symbols_set && command.debug_generation != guest_.generation))
 			{
 				guest_.error = "CPU debugger controls require a loaded ROM, normal speed and no active link.";
 				break;
@@ -830,7 +888,7 @@ void frontend_session::execute(frontend_command command)
 				apu_debug_sync_request(true);
 			}
 			if (!frontend_can_cpu_step(guest_) || !manual_requested_ ||
-				!core_cpu_debug_step(retired))
+				!core_cpu_debug_step(retired, trace_capture_.get()))
 			{
 				if (!core_quitting()) guest_.error = "CPU stepping requires a manually paused ROM with no active link.";
 				break;
@@ -843,10 +901,27 @@ void frontend_session::execute(frontend_command command)
 			break;
 		}
 		case frontend_action::breakpoint_add:
-			if (!cpu_breakpoints_.add(command.address)) guest_.error = "At most 64 CPU breakpoints are supported.";
+			if (!cpu_breakpoints_.add(command.address, command.debug_bank)) guest_.error = "At most 64 CPU breakpoints are supported.";
 			break;
-		case frontend_action::breakpoint_remove: cpu_breakpoints_.remove(command.address); break;
+		case frontend_action::breakpoint_remove: cpu_breakpoints_.remove(command.address, command.debug_bank); break;
 		case frontend_action::breakpoint_clear: cpu_breakpoints_.clear(); break;
+		case frontend_action::debug_symbols_set:
+			guest_.symbols = std::move(command.symbols);
+			break;
+		case frontend_action::debug_trace_start:
+			if (!trace_capture_)
+			{
+				try
+				{
+					trace_capture_ = std::make_shared<debugger_trace>(guest_.path, guest_.symbols);
+					guest_.trace_capture.reset();
+					guest_.trace_count = 0;
+					guest_.trace_active = true;
+				}
+				catch (const std::exception& e) { guest_.error = std::string("Could not allocate trace: ") + e.what(); }
+			}
+			break;
+		case frontend_action::debug_trace_stop: finish_debug_trace(); break;
 		default: break;
 		}
 		break;
@@ -1102,8 +1177,9 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 			const bool offline = frontend_link_offline(guest_);
 			const bool debugging = frontend_can_cpu_debug(guest_) && cpu_breakpoints_.armed();
 			const bool watching = frontend_can_watch_memory(guest_) && memory_watches_.armed();
-			if (!(debugging || watching ? core_iterate_debug(debugging ? &cpu_breakpoints_ : nullptr,
-				watching ? &memory_watches_ : nullptr) : core_iterate())) break;
+			auto* trace = frontend_can_cpu_debug(guest_) ? trace_capture_.get() : nullptr;
+			if (!(debugging || watching || trace ? core_iterate_debug(debugging ? &cpu_breakpoints_ : nullptr,
+				watching ? &memory_watches_ : nullptr, trace) : core_iterate())) break;
 			// A printer session has no BGB wait slices or debugger stops:
 			// each successful iteration completes one ordinary guest frame.
 			if (guest_.printer_connected) printer_.advance_frame();

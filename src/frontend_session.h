@@ -8,6 +8,7 @@
 #include "camera_album.h"
 #include "cpu_debugger.h"
 #include "memory_debugger.h"
+#include "debugger_tools.h"
 #include <condition_variable>
 #include <atomic>
 #include <mutex>
@@ -17,7 +18,7 @@
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
-	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot };
+	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot, debug_symbols_set, debug_trace_start, debug_trace_stop, memory_watch_remove, memory_watch_goto };
 struct frontend_command
 {
 	frontend_action action;
@@ -32,6 +33,9 @@ struct frontend_command
 	bool mobile_restore_defaults = false;
 	std::shared_ptr<const cheats::configuration> cheat_base;
 	std::optional<cheats::configuration> cheat_config;
+	uint16_t debug_bank = memory_debug_mapped_bank;
+	uint64_t debug_generation = 0;
+	std::shared_ptr<const debugger_symbols> symbols;
 };
 struct frontend_status
 {
@@ -56,6 +60,10 @@ struct frontend_status
 	std::shared_ptr<const gb_printer_paper> printer_paper;
 	cpu_debug_snapshot cpu_debug;
 	memory_debug_snapshot memory_debug;
+	std::shared_ptr<const debugger_symbols> symbols;
+	std::shared_ptr<const debugger_trace> trace_capture; // stopped, immutable
+	bool trace_active = false;
+	size_t trace_count = 0;
 	uint64_t generation = 0;
 	// Increment on each successful command, including repeated saves
 	// to the same slot. The notice itself survives snapshot publication.
@@ -116,7 +124,9 @@ inline bool frontend_is_cpu_debug_action(frontend_action action)
 {
 	return action == frontend_action::debug_pause || action == frontend_action::debug_resume ||
 		action == frontend_action::debug_step || action == frontend_action::breakpoint_add ||
-		action == frontend_action::breakpoint_remove || action == frontend_action::breakpoint_clear;
+		action == frontend_action::breakpoint_remove || action == frontend_action::breakpoint_clear ||
+		action == frontend_action::debug_symbols_set || action == frontend_action::debug_trace_start ||
+		action == frontend_action::debug_trace_stop;
 }
 
 inline bool frontend_can_cpu_debug(const frontend_status& status)
@@ -134,7 +144,8 @@ inline bool frontend_can_cpu_step(const frontend_status& status)
 inline bool frontend_is_memory_debug_action(frontend_action action)
 {
 	return action == frontend_action::memory_write || action == frontend_action::memory_watch_toggle ||
-		action == frontend_action::memory_watch_clear;
+		action == frontend_action::memory_watch_clear || action == frontend_action::memory_watch_remove ||
+		action == frontend_action::memory_watch_goto;
 }
 
 inline bool frontend_can_watch_memory(const frontend_status& status)
@@ -201,6 +212,7 @@ private:
 	void execute(frontend_command command);
 	void launch(prepared_cartridge&& cartridge, bool command_line = false, bool reset = false);
 	void close(bool command_line = false);
+	void finish_debug_trace();
 	void attach_printer();
 	void detach_printer();
 	void queue_file_errors(const std::string& errors);
@@ -231,6 +243,7 @@ private:
 	uint16_t memory_page_requested_ = 0, memory_bank_requested_ = memory_debug_mapped_bank; // mutex protected
 	cpu_debug_breakpoints cpu_breakpoints_; // worker only
 	memory_watchpoints memory_watches_; // worker only
+	std::shared_ptr<debugger_trace> trace_capture_; // mutable only on worker
 	// Protected by mutex_; guest_.fast_forward_speed is worker-owned.
 	unsigned fast_forward_requested_ = 1;
 	bool fast_forward_rtc_requested_ = true;

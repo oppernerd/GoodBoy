@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <algorithm>
 #include <bitset>
 #include <optional>
 #include <cstdint>
@@ -87,6 +88,17 @@ public:
 		rebuild_address(address);
 		return true;
 	}
+	void remove(uint16_t address, uint16_t bank)
+	{
+		for (unsigned i = 0; i < count_; ++i)
+			if (entries_[i].address == address && entries_[i].bank == bank)
+			{
+				entries_[i] = entries_[--count_];
+				rebuild_address(address);
+				if (hit && hit->address == address && hit->bank == bank) reset_stop();
+				return;
+			}
+	}
 	void clear()
 	{
 		count_ = 0;
@@ -116,6 +128,9 @@ public:
 	void publish(memory_debug_snapshot& out) const
 	{
 		out.watchpoints = entries_;
+		std::sort(out.watchpoints.begin(), out.watchpoints.begin() + count_, [](const auto& a, const auto& b) {
+			return a.address != b.address ? a.address < b.address : a.bank < b.bank;
+		});
 		out.watchpoint_count = count_;
 		out.watch_hit = hit;
 	}

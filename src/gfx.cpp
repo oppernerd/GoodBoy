@@ -295,8 +295,8 @@ gfx_context* gfx_init_viewer(unsigned width, unsigned height, const char* title,
 		{
 		case debug_window_kind::ppu: client_width = 560; client_height = 810; break;
 		case debug_window_kind::apu: client_width = 560; client_height = 620; break;
-		case debug_window_kind::cpu: client_width = 800; client_height = 370; break;
-		case debug_window_kind::memory: client_width = 740; client_height = 410; break;
+		case debug_window_kind::cpu: client_width = 1080; client_height = 640; break;
+		case debug_window_kind::memory: client_width = 740; client_height = 610; break;
 		default: break;
 		}
 		ctx = gfx_init_impl(client_width, client_height, title, texture_width, texture_height, true, true, kind);
