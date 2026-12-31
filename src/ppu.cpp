@@ -1389,6 +1389,8 @@ void ppu_init()
 void ppu_reset()
 {
 	ppu_quiet_span.invalidate();
+	// A hardware reset seeds the local oscillator phase. LCDC transitions retain it.
+	if (hardware_is_cgb()) ppu_total_clocks = 0;
 	dmg_modes = {}; // post-boot physical VBlank, mode1 set
 	const bool cgb_boot = hardware_is_cgb();
 	const bool dmg0_boot = current_hardware_model == hardware_model::dmg_0;
@@ -1567,10 +1569,12 @@ static bool ppu_cgb_terminal_stat_aperture()
 
 static uint8_t ppu_read_stat_driver()
 {
-	// On CGB-D/E, at normal speed the first line-0 CPU read aperture
-	// still sees the preceding VBlank mode. The IRQ and OAM parser
-	// use their existing raw mode edges.
-	if (hardware_is_cgb() && current_hardware_model >= hardware_model::cgb_d &&
+	// The normal-speed line-zero mode driver can retain VBlank
+	// across the CPU read aperture. Early CGB compatibility mode
+	// exposes this only at the local HCLK phase-2 selection.
+	// IRQ and OAM ownership still use their original raw mode edges.
+	if (hardware_is_cgb() && (current_hardware_model >= hardware_model::cgb_d ||
+		 (!cgb_clock.native_mode && ppu_hclk_phase() == 2)) &&
 		!cgb_clock.double_speed && !cgb_lcd_started_double_speed &&
 		LCDC_ENABLE_LCD && !ppu_first_frame_after_lcd_enable &&
 		!ppu_final_vblank_line && ppu_lcd_registers->ly == 0 &&
@@ -1614,13 +1618,14 @@ uint8_t ppu_read_stat()
 {
 	uint8_t value = ppu_read_stat_driver();
 	// Compatibility-mode STAT.2 retains the outgoing coincidence on
-	// the first dot of an ordinary LY increment. Only the late revisions
-	// also retain it across the line-zero exit and final-VBlank clear.
+	// ordinary LY increments. The special line-zero and final-VBlank
+	// transitions on the early revisions also sample the HCLK half-phase.
 	// This read aperture does not change the IRQ or raster sources.
 	if (cgb_compat_stat_read() && LCDC_ENABLE_LCD &&
 		cgb_compat_stat_coincidence_tail &&
 		(current_hardware_model >= hardware_model::cgb_d ||
-		 (!ppu_final_vblank_line && ppu_lcd_registers->ly > 1)) &&
+		 (!ppu_final_vblank_line && ppu_lcd_registers->ly > 1) ||
+		 !(ppu_hclk_phase() & 2)) &&
 		((!ppu_final_vblank_line && ppu_lcd_registers->ly != 0 && ppu_scanline_dot == 0) ||
 		 (ppu_final_vblank_line && ppu_scanline_dot == 8)))
 		value |= 4;
