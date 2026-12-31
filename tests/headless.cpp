@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <iomanip>
 #include <limits>
 #include <string_view>
 
@@ -18,18 +19,20 @@ extern bool cpu_crashed;
 int main(int argc, char** argv)
 {
 	// One ROM in a fresh process, with a scratch working directory.
-	if (argc != 5)
+	if (argc != 5 && argc != 6)
 	{
-		std::cerr << "Usage: GoodBoyRegression ROM MODEL(0-9) DOTS register|micro\n";
+		std::cerr << "Usage: GoodBoyRegression ROM MODEL(0-12) DOTS register|micro [wram]\n";
 		return 2;
 	}
 	char* end = nullptr;
 	const auto model = std::strtol(argv[2], &end, 10);
-	if (*end || model < 0 || model > 9) return 2;
+	if (*end || model < 0 || model > 12) return 2;
 	const auto budget = std::strtoull(argv[3], &end, 10);
 	if (*end || !budget || budget > 1000000000ULL) return 2;
 	const std::string_view protocol = argv[4];
 	if (protocol != "register" && protocol != "micro") return 2;
+	const bool readback = argc == 6 && std::string_view(argv[5]) == "wram";
+	if (argc == 6 && !readback) return 2;
 
 	SDL_SetMainReady();
 	if (!SDL_Init(SDL_INIT_AUDIO))
@@ -102,6 +105,13 @@ int main(int argc, char** argv)
 	// Unique prefix on a fresh line even when a test prints serial bytes.
 	std::cout << "\nGOODBOY_RESULT " << result << ' ' << dots << ' '
 		<< unsigned(memory[0xff80]) << ' ' << unsigned(memory[0xff81]) << '\n';
+	if (readback)
+	{
+		std::cout << "GOODBOY_WRAM " << std::hex << std::setfill('0');
+		for (unsigned i = 0; i < 0x200; ++i)
+			std::cout << std::setw(2) << unsigned(memory[0xc000 + i]);
+		std::cout << std::dec << '\n';
+	}
 	core_shutdown(&errors);
 	SDL_Quit();
 	if (!errors.empty())

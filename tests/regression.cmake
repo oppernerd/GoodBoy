@@ -35,7 +35,7 @@ function(goodboy_infrastructure_add_regression)
 	add_test(NAME rom-regression
 		COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/run_regression.py"
 			"$<TARGET_FILE:GoodBoyRegression>")
-	set_tests_properties(rom-regression PROPERTIES TIMEOUT 900)
+	set_tests_properties(rom-regression PROPERTIES TIMEOUT 3600)
 endfunction()
 
 cmake_language(DEFER CALL goodboy_infrastructure_add_regression)

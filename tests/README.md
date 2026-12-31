@@ -44,7 +44,7 @@ The first job verifies the tag identifies an ancestor of the current
 `master` head, that its source contains neither the infrastructure
 directories nor a mismatched CMake version, and pins its commit SHA for
 every subsequent checkout. The three jobs build Windows x86 (Win32),
-Windows x64 and Linux amd64 (Ubuntu 24.04), execute the same 1,992
+Windows x64 and Linux amd64 (Ubuntu 24.04), execute the same 10,478
 ROM/model cases and package the exact selected source. No CMake, source
 or test fixtures are copied back to `master`.
 
@@ -176,21 +176,21 @@ python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
 ## Pinned fixtures
 
-`fixtures/roms.zip` contains 656 small redistributable test ROMs from
+`fixtures/roms.zip` contains 806 small redistributable test ROMs from
 the local 1.1.0 audit inputs. Each file has an exact SHA-256 identity,
-bounded guest-dot budget, result protocol and explicit hardware revision
-selection in `fixtures/manifest.json`. The archive contains the license
+bounded guest-dot budget, result protocol and explicit expected verdict for all 13 hardware revisions
+ in `fixtures/manifest.json`. The archive contains the license
 notices as well; the same texts are present beside it for review. These
 are test fixtures, not a distribution of commercial games or boot ROMs.
 No network ROM download or assembler is needed for routine CI.
 
 | Suite | ROMs | ROM/model cases | Source |
 | --- | ---: | ---: | --- |
-| [GBMicrotest](https://github.com/aappleby/GBMicrotest) | 482 | 964 | Source-built at `463eb6bc0fe31d61781ef63060ad6d74090c0255`, WLA-DX 10.9a |
-| [Mooneye](https://github.com/Gekkio/mooneye-test-suite) | 76 | 651 | Compiled upstream snapshot `mts-20211031-1956-1ae00bf` |
-| [SameSuite](https://github.com/LIJI32/SameSuite) | 69 | 320 | Source-built, unmodified RGBDS 1.0.4 |
-| [AGE test ROMs](https://github.com/c-sp/age-test-roms) | 29 | 57 | Source-built, RGBDS 1.0.4 |
-| **Total** | **656** | **1,992** | |
+| [GBMicrotest](https://github.com/aappleby/GBMicrotest) | 482 | 6,266 | Source-built at `463eb6bc0fe31d61781ef63060ad6d74090c0255`, WLA-DX 10.9a |
+| [Mooneye](https://github.com/Gekkio/mooneye-test-suite) | 147 | 1,911 | Compiled upstream snapshot `mts-20211031-1956-1ae00bf`; the complete pinned v7 MGB/SGB boot and acceptance reference selection, deduplicated by ROM hash |
+| [SameSuite](https://github.com/LIJI32/SameSuite) | 148 | 1,924 | Unmodified RGBDS 1.0.4 builds and pinned v7 originals (all 70 APU ROMs of each build), plus SGB controller tests |
+| [AGE test ROMs](https://github.com/c-sp/age-test-roms) | 29 | 377 | Source-built, RGBDS 1.0.4 |
+| **Total** | **806** | **10,478** | |
 
 The original source/compiled archive SHA-256 identities are:
 
@@ -203,19 +203,33 @@ GBMicrotest uses its HRAM result bytes (FF80–FF82). Mooneye, SameSuite
 and AGE use the documented Fibonacci-register / LD B,B completion
 protocol. The manifest selects automatically scorable GBMicrotest tests,
 Mooneye acceptance/mapper cases with known applicable models, and
-previously passing register cases from the rebuilt SameSuite and
+the complete SameSuite APU selections (including nonpassing cases) and
 model-labelled AGE selections. Manual tests, the separate GBMicrotest
-sprite oracle, unsupported hardware, nonselected source-built SameSuite
+sprite oracle, unsupported hardware, nonselected non-APU source-built SameSuite
 cases and visual/audio-reference tests remain part of the wider offline
 audit rather than being asserted as CI passes.
 
 The two documented GBMicrotest oracle differences
 (`halt_op_dupe_delay`, `stat_write_glitch_l154_d`) are expected failures on
 DMG-B and DMG-C, with their actual and expected bytes pinned. All four
-are reported separately; any changed failure bytes, new failure, timeout,
-crash or unexpected pass fails CI. An unexpected pass is useful evidence,
-but updating an oracle requires deliberate review, not automatic
-acceptance. Fixture updates should preserve the original licenses, record
+are reported separately. Every fixture executes on DMG-0/A/B/C,
+CGB-0/A/B/C/D/E, SGB2, MGB and SGB1, even if its model selector excludes
+that revision. A documented negative that passes is XPASS and fails CI.
+A positive that fails or does not finish also fails CI. Unknown means no
+model-specific hardware oracle is established; its captured raw verdict
+and result bytes remain pinned for drift detection, not correctness.
+Negative timeout/crash is reported separately from a completed expected
+failure; a change from its pinned baseline fails CI. Host/runner errors
+always fail. No reference is refreshed automatically.
+The primary driver captures 512 bytes of WRAM during each of the 1,820 APU
+executions, in the same process as its register result. Both original v7
+and source-built test variants run across all 13 models. The 420 original
+CGB embedded result-array checks are part of the manifest and are not an
+optional audit. All selected MGB/SGB reference ROMs are included in the
+main fixture archive. The expanded gate exposes existing failures (including CGB-D
+`channel_1_sweep_restart_2` XPASS and the modern RGBDS DIV tests); do not
+publish by simply updating the captured result to a passing expectation.
+Fixture updates should preserve the original licenses, record
 the upstream source/compiled revision and toolchain, and review the
 hardware-model selections and verdict changes individually.
 

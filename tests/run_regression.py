@@ -14,7 +14,8 @@ import tempfile
 import zipfile
 
 MODELS = ("DMG-0", "DMG-A", "DMG-B", "DMG-C",
-          "CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E")
+          "CGB-0", "CGB-A", "CGB-B", "CGB-C", "CGB-D", "CGB-E", "SGB2", "MGB", "SGB1")
+WRAM = re.compile(rb"(?m)^GOODBOY_WRAM ([0-9a-f]{1024})\r?$")
 RESULT = re.compile(rb"(?m)^GOODBOY_RESULT (\w+) (\d+) (\d+) (\d+)\r?$")
 
 
@@ -36,44 +37,80 @@ def load_cases(fixture_dir):
                 raise ValueError(f"{name}: ROM checksum mismatch")
             if spec["protocol"] not in ("register", "micro") or not spec["models"]:
                 raise ValueError(f"{name}: invalid test specification")
+            if set(spec["models"]) != {str(i) for i in range(len(MODELS))}:
+                raise ValueError(f"{name}: incomplete hardware matrix")
+            if set(spec.get("reference_results", {})) != set(spec["models"]):
+                raise ValueError(f"{name}: missing full reference results")
             for model, expected in spec["models"].items():
                 failure_bytes = spec.get("known_failure_bytes", {}).get(model)
                 model = int(model)
-                if not 0 <= model < len(MODELS) or expected not in ("pass", "fail"):
+                if not 0 <= model < len(MODELS) or expected not in ("pass", "fail", "unknown"):
                     raise ValueError(f"{name}: invalid model or verdict")
-                if expected == "fail" and (spec["protocol"] != "micro" or
+                if failure_bytes is not None and (expected != "fail" or spec["protocol"] != "micro" or
                                            not isinstance(failure_bytes, list) or len(failure_bytes) != 2):
                     raise ValueError(f"{name}: expected failure must identify actual/oracle bytes")
-                cases.append((name, data, model, expected, spec["dots"], spec["protocol"], failure_bytes))
+                reference = spec["reference_results"][str(model)]
+                readback = spec.get("wram_size")
+                if name.startswith("samesuite/") and "/apu/" in name and readback != 512:
+                    raise ValueError(f"{name}: required primary APU readback missing")
+                if readback is not None:
+                    if readback != 512 or not re.fullmatch(r"[a-f0-9]{1024}", reference.get("wram","")):
+                        raise ValueError(f"{name}: missing primary WRAM capture for model {model}")
+                oracle = spec.get("embedded_oracle")
+                if name.startswith("samesuite/v7/apu/") and (not oracle or oracle.get("models") != list(range(4,10))):
+                    raise ValueError(f"{name}: missing original model-array oracles")
+                if oracle and model not in oracle["models"]:
+                    oracle = None
+                if oracle and (readback != 512 or not oracle["expected_bytes"] or not 0 <= oracle["offset"] <= 512-len(oracle["expected_bytes"])//2 or
+                               bytes.fromhex(oracle["expected_bytes"]) not in data):
+                    raise ValueError(f"{name}: invalid embedded result-array oracle")
+                cases.append((name, data, model, expected, spec["dots"], spec["protocol"], failure_bytes, reference, readback, oracle))
     if not cases:
         raise ValueError("no test cases")
     return cases
 
 
 def run_case(exe, case):
-    name, data, model, expected, dots, protocol, failure_bytes = case
+    name, data, model, expected, dots, protocol, failure_bytes, reference, readback, oracle = case
     result = {"rom": name, "model": MODELS[model], "expected": expected,
-              "result": "error"}
+              "result": "error", "reference": reference}
     # Even battery-backed mapper tests get a private ROM/SRAM location.
     with tempfile.TemporaryDirectory(prefix="goodboy-regression-") as directory:
         path = Path(directory) / "probe.gb"
         path.write_bytes(data)
         env = dict(os.environ, SDL_AUDIO_DRIVER="dummy")
         try:
+            command = [str(exe), str(path), str(model), str(dots), protocol]
+            if readback:
+                command.append("wram")
             proc = subprocess.run(
-                [str(exe), str(path), str(model), str(dots), protocol],
+                command,
                 cwd=directory, env=env, capture_output=True, timeout=60, check=False)
             matches = RESULT.findall(proc.stdout)
             if len(matches) == 1:
-                verdict, elapsed, actual, oracle = matches[0]
+                verdict, elapsed, actual, oracle_byte = matches[0]
                 result.update(result=verdict.decode(), dots=int(elapsed),
-                              actual=int(actual), oracle=int(oracle))
+                              actual=int(actual), oracle=int(oracle_byte))
+            if readback:
+                dumps = WRAM.findall(proc.stdout)
+                if len(dumps) != 1:
+                    result["result"] = "error"
+                else:
+                    result["wram"] = dumps[0].decode()
+                    result["readback_match"] = result["wram"] == reference.get("wram")
+                    if oracle and result["result"] in ("pass","fail"):
+                        start = 2*oracle["offset"]
+                        end = start+len(oracle["expected_bytes"])
+                        result["embedded_match"] = result["wram"][start:end] == oracle["expected_bytes"]
+                        if result["embedded_match"] != (result["result"]=="pass"):
+                            result["result"] = "error"
             # A crash, timeout, invalid ROM or shutdown failure cannot
             # masquerade as an expected guest failure.
-            if expected == "fail" and result["result"] == "fail":
+            if expected == "fail" and result["result"] == "fail" and failure_bytes is not None:
                 if [result["actual"], result["oracle"]] != failure_bytes:
                     result["result"] = "changed-failure"
-            if proc.returncode != 0 and result["result"] in ("pass", "fail"):
+            if (result["result"] in ("pass", "fail") and proc.returncode != 0) or (
+                    result["result"] in ("timeout", "crash", "stalled") and proc.returncode != 1):
                 result["result"] = "error"
             if proc.returncode != 0 or result["result"] != expected:
                 result["log"] = (proc.stdout + proc.stderr).decode(errors="replace")[-2000:]
@@ -102,22 +139,33 @@ def main():
         for index, result in enumerate(pool.map(lambda case: run_case(exe, case), cases), 1):
             results.append(result)
             expected, actual = result["expected"], result["result"]
-            status = ("PASS" if actual == expected == "pass" else
+            status = ("UNSCORED" if expected == "unknown" and actual in ("pass", "fail", "timeout", "crash", "stalled") else
+                      "NEGATIVE INCOMPLETE" if expected == "fail" and actual in ("timeout", "crash", "stalled") else
+                      "PASS" if actual == expected == "pass" else
                       "KNOWN FAIL" if actual == expected == "fail" else
                       "XPASS" if expected == "fail" and actual == "pass" else
                       "UNEXPECTED")
+            # Baseline observations never override a documented model verdict.
+            if status in ("UNSCORED", "NEGATIVE INCOMPLETE"):
+                ref = result["reference"]
+                if actual != ref["verdict"] or (status == "UNSCORED" and
+                        (result.get("actual"), result.get("oracle")) != (ref["actual"], ref["oracle"])):
+                    status = "UNEXPECTED"
+            if result.get("readback_match") is False and status != "XPASS":
+                status = "UNEXPECTED"
+            result["status"] = status
             totals[result["rom"].split("/")[0]][status] += 1
-            if status != "PASS":
+            if status not in ("PASS", "UNSCORED", "KNOWN FAIL"):
                 print(f"{status}: {result['rom']} [{result['model']}] "
                       f"expected {expected}, observed {actual}", flush=True)
             if index % 200 == 0:
                 print(f"{index}/{len(cases)}", flush=True)
 
     args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    print("\nSuite           Pass  Known fail  Unexpected  XPASS")
+    print("\nSuite           Pass  Known fail  Unexpected  XPASS  Unscored  Negative incomplete")
     for suite, counts in sorted(totals.items()):
         print(f"{suite:15} {counts['PASS']:4} {counts['KNOWN FAIL']:11} "
-              f"{counts['UNEXPECTED']:11} {counts['XPASS']:6}")
+              f"{counts['UNEXPECTED']:11} {counts['XPASS']:6} {counts['UNSCORED']:9} {counts['NEGATIVE INCOMPLETE']:19}")
     unexpected = sum(c["UNEXPECTED"] + c["XPASS"] for c in totals.values())
     print(f"{len(cases)} cases, {unexpected} unexpected results. Report: {args.output}")
     return int(bool(unexpected))

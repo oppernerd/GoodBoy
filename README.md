@@ -15,7 +15,7 @@ source, assets, configuration and user documentation live on
 3. The workflow resolves the tag to a clean master commit, checks the CMake
    version, and checks out that exact source separately from the infrastructure.
 4. Windows x86, Windows x64 and Linux amd64 builds must all pass the pinned
-   1,992-case ROM regression suite before the packages are attached to a draft
+   10,478-case ROM regression suite before the packages are attached to a draft
    or existing release. Review and publish the draft manually.
 
 By default, the attachment step authenticates as GitHub Actions. To have
