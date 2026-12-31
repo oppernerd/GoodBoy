@@ -16,6 +16,33 @@ A passing test is evidence for the behavior it exercises, not a guarantee of
 complete hardware accuracy. Tests written for other hardware revisions may
 legitimately produce different results.
 
+## Full-model audit expansion (31 December 2026)
+
+The SGB1/SGB2 MLT_REQ controller counter is now clocked independently of
+the packet receiver, including packet reset and data pulses. Both SGB
+register tests (`command_mlt_req` and `command_mlt_req_1_incrementing`)
+pass on SGB1 and SGB2 in the original v7 and rebuilt SameSuite sets.
+All non-SGB model runs retain negative results. The expanded local audit
+executes 5,151 distinct ROMs on 13 models (66,963 configurations, 68,671
+endpoint rows including historical short-budget/repeated runs). Every
+original endpoint row (28,009) and every original independent score
+remains exact. The SGB before/after comparison covers 10,570 executions;
+10,560 are exact and the ten differences belong only to the two MLT_REQ
+tests and their rebuilt variants. Eight terminal cases become passes;
+two short-budget fingerprints change without changing their verdict.
+
+The strict model gate separates documented expectations from emulator
+reference observations. It reports 63 unexpected passes and 44 failed
+positive register cases in the current snapshot including binary rebuild
+variants. These are pre-existing conflicts, not newly accepted passes.
+CGB-D `channel_1_sweep_restart_2` already incorrectly passed the original
+1.1.0 executable and remains a hard XPASS pending hardware correction;
+no APU code was changed in this patch. Unknown model oracles are not
+hardware passes. The separate release-infrastructure fixture matrix now
+contains 664 ROMs × 13 models (8,632 cases) and is likewise deliberately
+red until existing strict failures are addressed.
+
+
 ## Current release test matrix
 
 ### 1.5.0 release verification — 31 December 2026
