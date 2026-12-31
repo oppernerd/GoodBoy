@@ -5,6 +5,8 @@
 #include "clock_phase.h"
 #include "host_codegen.h"
 #include "memory_debugger.h"
+#include "apu.h"
+#include "cgb_clock.h"
 
 #define CLEAR_BIT(number, bit)		number &= ~(1UL << bit)
 #define CHECK_BIT(number, bit)		((number >> bit) & 1U)
@@ -96,6 +98,7 @@ struct cpu_bus_read_plan
 	// A peripheral can observe an asserted read strobe before the
 	// CPU samples data. Ordinary debug/bus peeks do not assert it.
 	bool drive_aperture = false;
+	bool envelope_aperture = false;
 };
 
 void memory_bus_open_cpu_read(uint16_t addr);
@@ -108,6 +111,12 @@ static inline bool memory_bus_cpu_read_has_strobe(uint16_t addr)
 		(addr >= 0xFF30 && addr <= 0xFF3F);
 }
 
+static inline bool memory_bus_cpu_read_pcm_aperture(uint16_t addr)
+{
+	return (addr == 0xFF76 || addr == 0xFF77) &&
+		cgb_clock.native_mode && cgb_clock.double_speed;
+}
+
 static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
 	const uint16_t addr, const cpu_bus_read_kind kind,
 	const bool allow_retained_tail)
@@ -118,6 +127,8 @@ static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
 	// discrete clock pipeline; enable bits are stable during a read.
 	if (addr == 0xFF41)
 		return { { 4 }, false, 0x07, { 2 } };
+	if (memory_bus_cpu_read_pcm_aperture(addr))
+		return { { 4 }, false, 0, { 2 }, false, true };
 
 	// ASAM and BENA/CAZU select OAM and wave RAM during CPU read apertures.
 	if (memory_bus_cpu_read_has_strobe(addr))
@@ -135,6 +146,29 @@ static inline cpu_bus_read_plan memory_bus_plan_cpu_read(
 	return { { uint8_t(retain ? 2 : 4) }, retain };
 }
 
+// A CPU bus read has the same retained pin observations regardless of
+// which decoder will consume the byte. The owning read window advances
+// the common clock; the observer only holds pin values within that M-cycle.
+struct cpu_bus_read_observation
+{
+	clock_precharged_bus<uint8_t> data;
+	apu_pcm_envelope_pins envelope;
+
+	void observe(uint16_t addr, const cpu_bus_read_plan& plan)
+	{
+		if (plan.envelope_aperture)
+			envelope = apu_pcm_envelope_sample(addr);
+		else if (plan.discharge_mask)
+			data.observe(memory_bus_read(addr), plan.discharge_mask);
+	}
+
+	uint8_t resolve(uint16_t addr, uint8_t value) const
+	{
+		value = data.resolve(value);
+		return envelope.ticking ? apu_pcm_envelope_resolve(addr, envelope, value) : value;
+	}
+};
+
 // A driven strobe or repeated precharge observations are uncommon.
 // Keep their scheduler out of the usual single-sample read path.
 // The caller supplies the final sample so PC/IDU side effects stay
@@ -146,18 +180,23 @@ uint8_t memory_bus_execute_read_aperture(uint16_t addr,
 {
 	const clock_position sample = plan.sample.offset(prefix);
 	uint8_t value = 0;
-	clock_precharged_bus<uint8_t> data;
+	cpu_bus_read_observation pins;
 	clock_position event = plan.aperture.offset(prefix);
 	clock_execute_events(sample.clock, [&]() { return event; },
 		[&](clock_position p) {
 			if (p == sample)
 			{
-				value = data.resolve(sample_data());
+				value = pins.resolve(addr, sample_data());
 				// Operand/data reads sample while the strobe is held.
 				// Opcode fetch has its own close-before-sample path.
 				if (plan.drive_aperture)
 					memory_bus_close_cpu_read(addr);
 				event = clock_position::end();
+			}
+			else if (plan.envelope_aperture)
+			{
+				pins.observe(addr, plan);
+				event = sample;
 			}
 			else if (plan.drive_aperture)
 			{
@@ -166,7 +205,7 @@ uint8_t memory_bus_execute_read_aperture(uint16_t addr,
 			}
 			else
 			{
-				data.observe(memory_bus_read(addr), plan.discharge_mask);
+				pins.observe(addr, plan);
 				++event.clock;
 				if (event.key() >= sample.key())
 					event = sample;

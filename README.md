@@ -1092,6 +1092,16 @@ requirements.
   selected RGB555 BG and OBJ palettes. GoodBoy skips the animated boot
   sequence, so boot-time button combinations for manual palette selection
   are not emulated. Physical DMG models retain the four-shade display.
+- Early CGB PCM readout and envelope-write quirks differ by hardware
+  revision. The generic SameSuite APU expected results are not universal
+  silicon references; the remaining discrepancies require model-labelled
+  measurements. The [cross-domain timing audit](TESTING.md#160-early-cgb-cross-domain-apu-timing-study)
+  preserves the actual readback bytes, tests the shared CPU/divider/APU
+  timeline and distinguishes hardware-oracle comparisons from regression
+  fingerprints. The double-speed envelope PCM read-aperture candidate
+  models the documented bit-level transients without changing the mixer,
+  shared clock or state layout. Its precise aperture and CGB-0 variation
+  are provisional pending physical validation.
 - Infrared receiver timings are a deterministic nominal envelope, not a
   calibrated analog optical simulation. GoodBoy uses a nominal fixed virtual propagation delay for
   networked IR; BGB networking carries only the serial link.

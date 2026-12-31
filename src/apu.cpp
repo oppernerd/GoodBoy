@@ -2279,6 +2279,49 @@ static uint8_t apu_square_pcm(uint16_t counter, uint8_t phase, uint8_t pwm,
 	return pwm * volume;
 }
 
+apu_pcm_envelope_pins apu_pcm_envelope_sample(uint16_t addr)
+{
+	apu_cgb_flush_quiet();
+	if (!APU_POWER_STATUS) return {};
+	const auto ticking = [](const apu_envelope_latch& l, unsigned period, unsigned restart) {
+		return l.tick && !l.stopped && period && !restart;
+	};
+	if (addr == 0xFF76)
+		return { uint8_t(sq1_env_volume | (sq2_env_volume << 4)),
+			uint8_t((ticking(env1_latch, SQ1_ENV_PERIOD, apu_restart_high & 1) ? 1:0) |
+					(ticking(env2_latch, SQ2_ENV_PERIOD, apu_restart_high & 2) ? 2:0)),
+			uint8_t(apu_restart_high & 3), apu_div_latched };
+	return { uint8_t(noise_env_volume << 4),
+		uint8_t(ticking(env4_latch, NOISE_ENV_PERIOD, apu_restart_high & 8) ? 2:0),
+		uint8_t((apu_restart_high & 8) >> 2), apu_div_latched };
+}
+
+uint8_t apu_pcm_envelope_resolve(uint16_t addr, apu_pcm_envelope_pins before, uint8_t value)
+{
+	if (!before.ticking) return value;
+	const auto after = apu_pcm_envelope_sample(addr);
+	// Observe the shared BARA/BURE edge itself. A trigger restart
+	// also clears EG_TICK, but does not produce the envelope ripple.
+	if (before.divider_latched || !after.divider_latched) return value;
+	const auto closed = before.ticking & ~after.ticking & ~after.restarting;
+	if (!closed) return value;
+	clock_precharged_bus<uint8_t> bus;
+	// The local first ripple stage drives immediately; higher stages
+	// retain low lines during the shared CPU data read. PWM is independent.
+	if ((closed & 1) && ((before.volume ^ after.volume) & 15))
+		bus.observe(before.volume, 0x0e);
+	if ((closed & 2) && ((before.volume ^ after.volume) & 0xf0))
+	{
+		// Documented CGB-0 unit-to-unit behavior is variable. Model the
+		// reported nominal extra hold for the CH2 1->2 transition.
+		const bool extra_hold = addr == 0xFF76 &&
+			current_hardware_model == hardware_model::cgb_0 &&
+			(before.volume >> 4) == 1 && (after.volume >> 4) == 2;
+		bus.observe(before.volume, addr == 0xFF76 && !extra_hold ? 0xc0 : 0xe0);
+	}
+	return bus.resolve(value);
+}
+
 uint8_t apu_read_pcm(uint16_t addr)
 {
 	apu_cgb_flush_quiet();

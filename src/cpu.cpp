@@ -86,9 +86,9 @@ static inline uint8_t cpu_watch_read_result(uint16_t addr, uint8_t value)
 	return value;
 }
 
-static inline uint8_t cpu_watch_opcode_read(uint16_t addr)
+static inline uint8_t cpu_watch_opcode_read(uint16_t addr, const cpu_bus_read_observation& pins = {})
 {
-	return cpu_watch_read_result(addr, memory_bus_read(addr));
+	return cpu_watch_read_result(addr, pins.resolve(addr, memory_bus_read(addr)));
 }
 
 static inline uint8_t cpu_watch_prefetch_read(uint16_t addr)
@@ -251,7 +251,7 @@ static inline uint8_t cpu_execute_read_mcycle(
 		value = ppu_vram_read_blocked() && early_available
 			? early : cpu_sample_read<kind>(addr);
 	}
-	else if (plan.drive_aperture || plan.discharge_mask)
+	else if (plan.drive_aperture || plan.discharge_mask || plan.envelope_aperture)
 		value = memory_bus_execute_read_aperture(addr, plan, prefix_clocks,
 			[&]() { return cpu_sample_read<kind>(addr); });
 	else
@@ -511,16 +511,31 @@ static bool cpu_opcode_read_is_late(uint16_t addr, bool strobe)
 
 // Finish an opcode read's clock window, without sampling or changing PC.
 // Unlike operand reads, opcode reads close the strobe before sampling.
-static void cpu_finish_opcode_read_window(uint16_t addr, bool strobe,
+static cpu_bus_read_observation cpu_finish_opcode_read_window(uint16_t addr, bool strobe,
 	cpu_mcycle_window& window)
 {
-	if (strobe)
+	cpu_bus_read_observation pins;
+	if (addr == 0xFF41 || memory_bus_cpu_read_pcm_aperture(addr))
+	{
+		// The interrupt request has its own T2 sample. The data bus's
+		// precharge and receiver pins use the ordinary read plan, even
+		// when its value is consumed as an opcode or a CB suffix.
+		const auto plan = memory_bus_plan_cpu_read(addr, cpu_bus_read_kind::pc_operand, false);
+		for (uint8_t t = plan.aperture.clock; t < plan.sample.clock; ++t)
+		{
+			window.sample_at(t, [&]() { pins.observe(addr, plan); });
+			if (plan.envelope_aperture) break;
+		}
+		window.finish();
+	}
+	else if (strobe)
 	{
 		window.sample_at(cpu_opcode_strobe_open_clock, [&]() { memory_bus_open_cpu_read(addr); });
 		window.sample_at(cpu_machine_cycle_clocks, [&]() { memory_bus_close_cpu_read(addr); });
 	}
 	else
 		window.finish();
+	return pins;
 }
 
 // No interrupt entry is possible without an enabled request. Keep
@@ -605,6 +620,7 @@ void cpu_tick(uint32_t halt_dot_budget)
 		if (prefetch)
 			ppu_oam_bus_conflict(cpu_registers.pc, ppu_oam_access::read);
 		uint8_t early_request = 0;
+		cpu_bus_read_observation pins;
 		uint8_t wake;
 		if (prefetch)
 		{
@@ -613,7 +629,7 @@ void cpu_tick(uint32_t halt_dot_budget)
 			cpu_mcycle_window window;
 			early_request = cpu_sample_fetch_request(window);
 			const uint16_t addr = cpu_registers.pc;
-			cpu_finish_opcode_read_window(addr,
+			pins = cpu_finish_opcode_read_window(addr,
 				memory_bus_cpu_read_has_strobe(addr), window);
 			// YOII samples the request already held by the data-phase
 			// latch on the M-clock edge. If IF rises after that aperture,
@@ -650,7 +666,7 @@ void cpu_tick(uint32_t halt_dot_budget)
 				{
 					// The fetch cycle already occurred; execute the
 					// sampled opcode without a PC increment.
-					cpu_current_op_code = cpu_watch_opcode_read(cpu_registers.pc);
+					cpu_current_op_code = cpu_watch_opcode_read(cpu_registers.pc, pins);
 					cpu_trace_begin(cpu_registers.pc);
 					if (cpu_decode_fetched_opcode(cpu_mcycle_window{ cpu_machine_cycle_clocks }))
 						cpu_finish_instruction();
@@ -764,11 +780,12 @@ static bool cpu_decode_fetched_opcode(cpu_mcycle_window window)
 		// The second opcode byte is subject to the same bus timing,
 		// including live I/O read data.
 		const bool strobe = memory_bus_cpu_read_has_strobe(cpu_registers.pc);
+		cpu_bus_read_observation pins;
 		if (cpu_opcode_read_is_late(cpu_registers.pc, strobe))
-			cpu_finish_opcode_read_window(cpu_registers.pc, strobe, window);
+			pins = cpu_finish_opcode_read_window(cpu_registers.pc, strobe, window);
 
 		const uint8_t cpu_current_op_code_cb =
-			cpu_watch_opcode_read(cpu_registers.pc++);
+			cpu_watch_opcode_read(cpu_registers.pc++, pins);
 		cpu_trace_operand(cpu_current_op_code_cb);
 		const gb_cpu_pre_cb_instruction& cb_instruction =
 			cb_instructions[cpu_current_op_code_cb];
@@ -887,8 +904,8 @@ bool cpu_fetch()
 
 	if (late_sample)
 	{
-		cpu_finish_opcode_read_window(fetch_pc, strobe, window);
-		cpu_current_op_code = cpu_watch_opcode_read(fetch_pc);
+		const auto pins = cpu_finish_opcode_read_window(fetch_pc, strobe, window);
+		cpu_current_op_code = cpu_watch_opcode_read(fetch_pc, pins);
 	}
 
 	cpu_trace_begin(fetch_pc);

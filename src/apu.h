@@ -134,4 +134,16 @@ void apu_open_wave_cpu_read(uint16_t addr);
 void apu_close_wave_cpu_read();
 uint8_t apu_read(uint16_t addr);
 uint8_t apu_read_pcm(uint16_t addr);
+// The CPU can sample the envelope ripple while its higher PCM drivers
+// are still settling. This is a read-window observation, not saved APU
+// state or an additional clock. Debug and DMA peeks are settled reads.
+struct apu_pcm_envelope_pins
+{
+	uint8_t volume = 0;
+	uint8_t ticking = 0;
+	uint8_t restarting = 0;
+	bool divider_latched = false;
+};
+apu_pcm_envelope_pins apu_pcm_envelope_sample(uint16_t addr);
+uint8_t apu_pcm_envelope_resolve(uint16_t addr, apu_pcm_envelope_pins before, uint8_t value);
 void apu_write(uint16_t addr, uint8_t value);

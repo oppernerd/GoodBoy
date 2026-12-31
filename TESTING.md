@@ -3907,3 +3907,332 @@ HuC3 baseline before applying the refinement.
 The audit is headless and uses synthetic cartridges. Actual IR range,
 ambient behavior, exact phototransistor response and end-to-end live
 game exchanges with this revision remain to be verified.
+
+## 1.6.0 early-CGB cross-domain APU timing study
+
+Baseline: the maintainer's Windows-validated 1.6.0-development infrared
+receiver snapshot, including the complete shared RTC, deterministic
+input movie, HuC3 tone and Mobile Adapter work. This investigation changes
+only documentation and the optional local audit. No emulator timing,
+model selection, startup registers, ROM contents, shared scheduler,
+quiet-boundary certificates, state schema, RTC or link behavior is changed.
+
+The local SameSuite v7 input set contains 70 APU ROMs. The result-table
+addresses and expected arrays were extracted from the corresponding
+supplied SameSuite source (including symbol addresses where appropriate),
+then checked against the unchanged ROM bytes. Each test is run to its
+register completion signature with a 32,000,000-dot upper bound, not a
+fixed partial-frame observation. The audit retains both the actual
+accepted-snapshot bytes and the original embedded expected bytes.
+
+| Model | Raw | Explicit suffix filter | Exact accepted readbacks and terminal dots |
+| --- | ---: | ---: | ---: |
+| CGB-0 | 43/70 | 43/67 | 70/70 |
+| CGB-A | 63/70 | 59/63 | 70/70 |
+| CGB-B | 43/70 | 43/67 | 70/70 |
+| CGB-C | 39/70 | 39/63 | 70/70 |
+| CGB-D | 63/70 | 63/63 | 70/70 |
+| CGB-E | 63/70 | 63/63 | 70/70 |
+
+The suffix selection is unchanged from the earlier table (including the
+explicit 0/B and 0/B/C selectors, rather than attributing those references
+to A). The 76 remaining eligible failures all occur on CH1/CH2 on
+0/A/B/C; the earlier same-model SameBoy comparison reproduced 60 of their
+arrays exactly. Neither that agreement nor the raw passes is independent
+physical evidence. The supplied SameSuite APU README specifically cautions
+that PCM reads on C and earlier can glitch in the M-cycle of a change and
+that NRx2 envelope writes were characterized on E, not all early parts.
+The relevant frequency-change tests separate the immediate PCM sample from
+a later sample. In particular A and 0/B/C have distinct expected pairs.
+
+### Cross-domain hypotheses
+
+We built private research variants on the accepted source, with the
+existing scheduler and bus-event plans, not changes to oscillator rates
+or separate APU/RTC clocks. The unmodified research binary reproduced
+all 420 cases including state/PCM/LCD endpoint fingerprints. Each
+counterfactual below covers the 36 CH1/CH2 ROMs on 0/A/B/C (144 cases).
+Changes are relative to the accepted raw results. "Endpoint" includes
+the terminal time and the existing state/audio/video fingerprint; the
+result-table columns refer exclusively to guest PCM and status bytes.
+
+| Counterfactual | Changed arrays | Changed endpoints | Raw gains / losses |
+| --- | ---: | ---: | ---: |
+| PCM12 precharged CPU bus observation from T2 or T3, retaining existing early rise mask (0/B/C) | 0 | 0 | 0 / 0 |
+| PCM12 T4 before-tick or after-timer sample, retaining existing mask (0/B/C) | 0 | 0 | 0 / 0 |
+| Narrow existing early rise mask from two dots to one, or remove it | 72 | 72 | 63 / 3 |
+| Remove mask plus T2 precharge observation | 27 | 27 | 18 / 3 |
+| Remove mask plus T3 precharge observation | 72 | 72 | 63 / 3 |
+| Extend early rise mask to three dots | 0 | 0 | 0 / 0 |
+| NRx4 T3 to T2 | 0 | 0 | 0 / 0 |
+| NRx4 T3 to T4 | 108 | 108 | 0 / 42 |
+| NRx2 T2 to T3 or T4; low frequency write to T3; DIV T2 to T3 (separately) | 0 | 0 | 0 / 0 |
+| Short KEY1 settling interval plus or minus one old-speed T-clock | 0 | 44 | 0 / 0 |
+| Old-speed APU DIV reset input aperture 2T to 0T or 4T | 0 | 0 | 0 / 0 |
+| Sweep restart release hold 6 to 4 dots | 4 | 4 | 0 / 4 |
+| Sweep restart release hold 6 to 8 dots | 0 | 0 | 0 / 0 |
+| Local APU control reset phase 0 to 1 or 2 | 106 | 106 | 6 / 40 |
+| Local APU control reset phase 0 to 3 | 8 | 8 | 0 / 2 |
+| Local APU control reset phase 0 to 4 | 0 | 0 | 0 / 0 |
+| Combined local bus shift: NRx4 T2, NRx2 T3, frequency low T3, DIV T3, PCM12 T3 aperture | 0 | 0 | 0 / 0 |
+| Combined speed: selector +1T, old-tap input aperture 4T, NRx4 T2, PCM12 T3 aperture | 0 | 44 | 0 / 0 |
+| Combined APU reset phase 2, NRx4 T2, PCM12 T3 aperture, DIV T3 | 106 | 106 | 6 / 40 |
+
+The mask-removal raw gains include passes against revision-inapplicable
+expectations. All three explicitly 0/B/C-labelled frequency-change
+passes are lost in these variants. A shorter sweep hold loses four
+passes; moving the selector changes no table but moves endpoint
+coordinates across other clock consumers. Large reset-phase or trigger
+write shifts damage existing timing rather than resolving the small
+remaining PCM differences. These experiments do not establish that
+every untested aperture is correct. They do rule out treating these
+particular combinations, or the late PCM path by itself, as verified
+refinements. No research knobs or altered timing constants are shipped.
+
+Next evidence needed: model-labelled captures of PCM12/34 immediately
+before/after rising and falling PWM and envelope transitions in both
+speeds, with DIV, TIMA and LY observations that distinguish oscillator
+phase from CPU read aperture; NRx2 writes with stopped and running
+envelopes; CH1 sweep reloads following DIV and KEY1/STOP. Compare
+against the existing measured revision-specific frequency and extra
+length cases. Do not select timing constants by generic pass count.
+
+### Local audit and state replay
+
+The optional local flag `--early-cgb-apu` adds
+`harness/apu_revision_probe.cpp` and
+`harness/cgb_apu_timing_probe.cpp`. Its new pinned
+`reference/cgb-apu-readbacks.jsonl.gz` contains 420 rows of input
+SHA-256, result-table offset, actual and original expected bytes,
+terminal dot coordinate and model applicability. It is an accepted
+emulator regression reference, not a replacement hardware oracle.
+Old reference files and original checks are unchanged. The driver
+writes the actual byte differences to the chosen output's logs; it does
+not regenerate references or turn known failures into hardware passes.
+
+A synthetic native-CGB guest repeatedly writes NRx2/NRx4/frequency,
+samples PCM12/34, NR52, DIV, TIMA, STAT and LY, resets DIV, and executes
+ordinary KEY1/STOP transitions. Progress bytes verify execution at each
+speed. Six independent model runs save at a real host-frame boundary
+and replay six frames from disk and rewind. Digital state and LCD
+match uninterrupted execution exactly. The analog coupling capacitor
+charge matches to within 1e-12; state load deliberately resets the host
+resampler/PCM queue, so the uninterrupted host audio epoch is not
+compared bit-for-bit to a reset epoch. Both restored executions must
+match each other byte-for-byte, including the full guest state and PCM
+and LCD fingerprints. No state-format or audio-epoch policy change.
+
+An independently rebuilt private scalar test disabled CGB CPU quiet
+windows and retained double-speed APU credit, leaving the same CPU,
+timer and APU tick functions and raw-sample machinery intact. All 420
+SameSuite raw arrays, completion coordinates and full endpoint
+fingerprints matched the normal optimized build exactly. All six
+synthetic cross-domain replay fingerprints also matched exactly,
+including serialized state, PCM and LCD. The scalar build was only a
+test instrument, not an additional production scheduler.
+
+The integrator `integrate_early_cgb_apu_audit.py` (equivalently
+`early_cgb_apu_audit.py --integrate`) adds the optional flag without
+replacing the existing runner, and is idempotent. The standalone
+driver takes `--source`, `--v7`, `--out` and `--jobs`.
+Use the already pinned v7 ROM tree, a fresh output directory and the
+native compiler. No supplied or commercial ROMs are included in the
+audit add-on. Native Windows verification of this new harness remains
+pending.
+
+Linux/GCC validation passed with all 20 feature flags in the main local
+run, verifying all 4,547 pinned ROM hashes and matching all 28,009
+existing endpoints. The separate standard 1,992-case regression had
+1,988 passes, four unchanged expected failures and no unexpected
+results. The original 12-process Mobile Adapter probe passed, including
+exact MBC3/HuC3/TAMA5 offline/attached guest-state comparisons. The
+new audit independently passed all 420 exact readbacks and six replay
+runs and then passed again within the main local run. Independent
+`--rescore` was not repeated for this documentation/audit-only change.
+
+
+### Shared envelope clock / PCM aperture candidate
+
+Do not confuse a revision-specific PWM-rise suppression with a volume
+ripple. The generic alignment tests and the explicitly 0/B/C-labelled
+frequency-change captures exercise the former. Their outcomes remain
+unchanged. The DMG-CPU B netlist is a structural guide, not a CGB die
+netlist: HORU samples volume/period terminal state, EG_TICK holds the
+complemented period load open, and the BURE edge releases that hold and
+can clock the falling-edge volume TFF bank. The first clock and
+higher direction-selected ripple clocks are not interchangeable. CGB
+adds PCM register observation of the resulting digital levels.
+
+Published SameBoy behavior
+(https://github.com/LIJI32/SameBoy/blob/master/Core/apu.c ,
+envelope tick observations) is consistent with higher PCM bits lagging
+on double-speed envelope transitions, with different immediately
+available low bits on CH1, CH2 and CH4. It describes CGB-0 variability
+even among individual units, including a reported CH2 1-to-2 case.
+This is empirical inspiration from a separate implementation, not
+proof that the CGB uses the same physical cell routing. The proposed
+T2/T4 aperture and deterministic reported CGB-0 nominal behavior
+remain provisional.
+
+The candidate samples the existing EG_TICK/volume pins at the
+existing CPU read-window opening and closing edges. Only an observed
+shared divider-latch rising edge, running envelope tick closing, no
+coincident channel restart, and corresponding volume changing can
+retain low bits of the higher ripple stages; final live PCM
+still supplies all PWM gating. The existing precharged-bus primitive
+resolves the output. No timed event is added to the APU, no independent
+clock or counter is introduced, and no new serialized state is needed:
+both observations occur within one CPU bus operation. The mixer,
+ordinary debug/DMA peeks, normal-speed reads, and old PWM-rise and
+length/restart/sweep rules are unchanged. Operand, normal opcode,
+CB opcode and HALT-prefetch reads use their existing read windows.
+Dedicated opcode/HALT-prefetch collision vectors have not yet been
+measured on hardware.
+
+The original generated guest uses period-1 envelopes and natural
+divider edges (not an externally assigned APU position). Its four
+initial states exercise 1->2, 3->4, 7->8 and 8->7, across four CPU
+read alignments, with CH1/CH2 together or CH4 alone. Example candidate
+PCM12 byte transitions at the coincident double-speed read:
+
+| Volume transition | Before | Settled | Coincident, nominal B | Coincident, nominal 0 |
+| --- | --- | --- | --- | --- |
+| 1 to 2 | 11 | 22 | 20 | 00 |
+| 3 to 4 | 33 | 44 | 00 | 00 |
+| 7 to 8 | 77 | 88 | 00 | 00 |
+| 8 to 7 | 88 | 77 | 31 | 31 |
+
+All bytes are hexadecimal. The following read sees the settled value.
+CH4 alone produces 00/00/00/10 respectively, with CH3 silent. All
+12 normal-speed controls pass on both the accepted and candidate core.
+The original core fails all 12 new double-speed candidate tests; the
+candidate passes all 24. These are explicitly hypothesis checks, not
+new hardware captures. No existing expected arrays have been changed.
+
+The local audit generates the probe ROMs in its chosen output run
+directory and reports them separately from the 420 pinned SameSuite
+comparisons. The accepted readbacks, raw pass totals and terminal
+fingerprints remain exact (420/420). A privately rebuilt scalar
+candidate, using the existing scalar comparison instrument, matches
+all 420 original arrays/fingerprints and all 24 candidate-vs-optimized
+generated guest readbacks exactly. This is a candidate patch for
+review, not a claim that the earlier revision-specific failures
+have been corrected.
+
+Linux/GCC: full build of the candidate and all twenty feature flags
+passed, matching 28,009/28,009 existing endpoints; the standard
+1,992-case regression also passed with four unchanged known failures.
+After additionally requiring the shared divider-latch transition and
+excluding coincident restart, the relinked final candidate passed the
+420-table/24-guest/six-replay audit, the 1,992-case regression, and
+the original 12-process Mobile Adapter test (exact offline/attached
+MBC3, HuC3 and TAMA5 hardware state). Windows and new physical
+hardware validation remain pending.
+
+### Shared signal fanout investigation and CPU read-bus candidate
+
+Baseline: the shared envelope / PCM aperture candidate above, subsequently
+verified on Windows. The standard CGB SameSuite set outside the APU
+(four applicable DMA cases, one interrupt case and one PPU case per
+revision) has 36/36 matching passing endpoints on CGB-0 through E.
+These are not a complete hardware coverage set. Decomposing all 76
+suffix-eligible APU failures using the original result arrays:
+
+| Difference | Models | Cases |
+| --- | --- | ---: |
+| Rising square PCM only: 00 instead of 08 or 80 | 0/B/C | 60 (309 individual bytes) |
+| CH1/CH2 NRx2 glitch and volume | 0/A/B/C | 16 (four tests each) |
+
+The two groups do not have the same model partition. For comparison,
+the existing CPU WRAM DMA contention behavior separates 0/A, B and
+C onward; early length-write behavior separates 0/A/B from C onward.
+A global early/late revision phase cannot express these partitions.
+
+Investigated shared signals, using the DMG CPU-B circuit as a structural
+guide, not a purported CGB circuit extraction:
+
+- CPU data clock (BELU): already consumed by OAM DMA byte transfers,
+  PPU OAM arbitration, and APU trigger and wave RAM gates. Neither the
+  APU nor DMA should have a parallel implementation of this signal.
+- Divider and speed selection: BARA/BURE, TIMA and serial use the
+  shared divider; PPU and APU dot domains remain independent of DIV
+  resets. Earlier combined DIV/KEY1 counterfactuals did not resolve
+  the remaining tables; some moved previously matching endpoints.
+- CPU read bus precharge: STAT mode/coincidence drivers and the PCM
+  envelope read aperture already use retained low pins. These are
+  consumer-specific drive masks, not a global modification of the
+  clock phase or every I/O read.
+- CPU write receiver: the NRx2/DAC/polynomial T2 aperture uses the
+  existing event scheduler, as does FF04. Early NRx2 has an existing
+  precharge/direction/stop-latch mechanism, distinct from D/E's
+  settled-data write. Prior T2/T3/T4 experiments made no result-table
+  difference, and forcing the late path is not a validated early-model
+  correction. The sixteen generic arrays require model-labelled
+  evidence of this receiver's intermediate values, not another clock.
+
+For a diagnostic-only run, logged every suppressed square PWM read in
+the 60 generic failure cases and the three matching explicit 0/B/C
+frequency-change cases. On each of 0, B and C, the 20 generic cases had
+103 suppressed reads (79 normal speed with raw phase 0, 16 double
+speed with raw phase 1, 8 double speed with raw phase 3).
+The explicit passing case had one suppressed read at normal/raw 0
+and one at double/raw 3. Every recorded suppression was at local APU
+phase 0, DIV low two bits 2, one dot after reload, running CPU data
+clock, dot phase 0, no active OAM DMA and LCD disabled. The two
+explicitly measured combinations are also present in the generic
+failures. Thus these shared clock/gate observations cannot distinguish
+all generic failures from the known-good revision-specific cases;
+16 of the 103 generic events use double/raw 1, but changing those alone
+would not explain the group. No trace
+instrumentation or revised PWM mask is shipped. This is a comparison
+of emulator state, not a measurement of new CGB silicon.
+
+A concrete shared-bus discrepancy *outside* the APU was found while
+following the precharge signal: ordinary STAT data/operand reads
+observe discharged bits at T2/T3 before T4, while normal instruction
+fetch and CB suffix fetch from STAT previously sampled only the final
+settled register. The candidate uses one short-lived
+`cpu_bus_read_observation` driven by the existing read plan in
+both read windows. It retains the existing interrupt request sample
+and close-before-sample wave/OAM opcode strobe ordering. HALT-prefetch
+uses the same observer. Neither the scheduler, divider, PPU, APU,
+RTC, link timing, serialized state nor rewind format changes.
+
+Two original guest programs run from real guest instructions, with
+LCD disabled/restarted for every observation. A control loads STAT
+as data, and the experiment jumps to STAT itself (ADD A,r) or to LCDC
+(which supplies a CB prefix; STAT supplies RES 0,r). SCY supplies
+the following RST 38; the guest decodes which operation executed and
+records the inferred bus byte. Each pair sweeps 112 alignments,
+including mode 0/2/3 transitions. Old primary/CB readback differs at
+one alignment in every model/speed pair:
+
+| Speed | Data bus | Old opcode bus | Corrected opcode bus |
+| --- | --- | --- | --- |
+| Normal | 80 | 82 | 80 |
+| Double | 80 | 83 | 80 |
+
+Baseline 24/24 pairs disagree; candidate 24/24 pairs agree across
+all six CGB revisions, two speeds and both opcode classes (48 guest
+runs, 2,688 paired observations). The control retains the old exact
+transition byte, and the generator rejects missing/unexecuted samples.
+The test does not alter the original 420 result arrays. Direct hardware
+opcode/CB fetch measurements remain outstanding; matching the established
+data-bus behavior is an internal consistency correction, not proof of
+an unmeasured silicon aperture. No APU result improvements are claimed.
+
+The existing `--early-cgb-apu` audit builds both original C++ harnesses
+and now also generates these STAT sweep ROMs under its chosen output
+directory. There is no new runner flag or reference rebasing. The scalar
+comparison matches 420/420 accepted APU arrays/terminal times and all
+48 generated STAT guest readbacks/terminal times against the optimized
+candidate. Separate standard regression: 1,992 cases, zero unexpected,
+four unchanged expected failures; original Mobile Adapter checks: 12/12
+processes, including exact MBC3/HuC3/TAMA5 offline/attached hardware
+states. All six cross-domain state/rewind replays and all 24 prior
+envelope cases remain passing. Windows and direct silicon validation of
+this patch remain pending.
+Linux/GCC full local audit with all twenty feature options: 28,009/28,009
+pinned endpoints matched; 4,547 inputs verified and all feature
+harnesses passed. Including the unchanged 420 APU comparisons and
+the new 48 STAT guests within the main run avoids separate audit paths.
