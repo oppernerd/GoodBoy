@@ -1,6 +1,6 @@
 # GoodBoy
 
-> **Release documentation — GoodBoy 1.6.0.** See the [release notes and packages](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0) for this version. For earlier releases, use their tagged documentation.
+> **Development documentation:** You are reading the documentation for the `master` branch, targeting GoodBoy 1.7.0. For released versions, see the corresponding README: [1.6.0](https://github.com/oppernerd/GoodBoy/blob/1.6.0/README.md) · [1.5.0](https://github.com/oppernerd/GoodBoy/blob/1.5.0/README.md) · [1.4.0](https://github.com/oppernerd/GoodBoy/blob/1.4.0/README.md) · [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
 
 GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear

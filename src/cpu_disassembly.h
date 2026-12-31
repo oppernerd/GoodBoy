@@ -1,5 +1,6 @@
 #pragma once
 #include "cpu_instructions.h"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <stdint.h>
@@ -51,8 +52,12 @@ cpu_disassembly_line cpu_disassemble(uint16_t address, Read read)
 	const uint8_t opcode = line.bytes[0];
 	const auto& instruction = instructions[opcode];
 	// STOP has a second byte even though the executor handles it itself.
-	line.length = opcode == 0x10 ? 2 : uint8_t(1 + instruction.operand_length);
-	for (unsigned i = 1; i < line.length; ++i) sample(i);
+	// Calculate in a wide type and cap the result to the SM83's byte buffer.
+	// Sample only the two possible operand slots, even if metadata is invalid.
+	const unsigned length = opcode == 0x10 ? 2u : 1u + instruction.operand_length;
+	line.length = uint8_t(std::min(length, unsigned(line.bytes.size())));
+	if (line.length >= 2) sample(1);
+	if (line.length >= 3) sample(2);
 
 	if (opcode == 0xCB)
 	{
