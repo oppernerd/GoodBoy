@@ -3,6 +3,7 @@
 #include "clock_phase.h"
 #include "cpu_debugger.h"
 #include "memory_debugger.h"
+#include "input_movie.h"
 #include <stdint.h>
 #include <string>
 
@@ -62,6 +63,10 @@ bool core_rewind_step(unsigned frames = 1);
 void core_rewind_end();
 // Worker only: disconnected ROM, at a completed scheduler slice.
 bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& error);
+// Host input movies reuse the ordinary guest state and input boundary.
+input_movie::status core_movie_status();
+bool core_movie_start(const std::filesystem::path& path, bool playback, std::string& error);
+bool core_movie_stop(std::string& error);
 void core_handle_event(const SDL_Event& event);
 void core_shutdown(std::string* errors = nullptr);
 void core_on_frame();

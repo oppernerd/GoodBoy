@@ -5,6 +5,7 @@
 #include "gb_printer.h"
 #include "gb_mobile.h"
 #include "cheats.h"
+#include "input_movie.h"
 #include "camera_album.h"
 #include "cpu_debugger.h"
 #include "memory_debugger.h"
@@ -18,7 +19,7 @@
 
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
-	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot, debug_symbols_set, debug_trace_start, debug_trace_stop, memory_watch_remove, memory_watch_goto };
+	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot, debug_symbols_set, debug_trace_start, debug_trace_stop, memory_watch_remove, memory_watch_goto, movie_record, movie_play, movie_stop };
 struct frontend_command
 {
 	frontend_action action;
@@ -42,6 +43,8 @@ struct frontend_status
 	bool loaded = false, paused = false, busy = false, mbc7 = false, camera = false;
 	bool manual_paused = false, preferences_open = false;
 	bool native_cgb = false, double_speed = false;
+	bool movie_supported = false;
+	input_movie::status movie;
 	unsigned fast_forward_speed = 1;
 	bool fast_forward_requested = false;
 	bool rewind_requested = false, rewinding = false;
@@ -73,14 +76,14 @@ struct frontend_status
 // Shared UI/worker eligibility; callers separately gate pending commands.
 inline bool frontend_can_frame_advance(const frontend_status& status)
 {
-	return status.loaded && status.paused && status.manual_paused && !status.preferences_open &&
+	return !status.movie.active() && status.loaded && status.paused && status.manual_paused && !status.preferences_open &&
 		!status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
 }
 
 inline bool frontend_can_fast_forward(const frontend_status& status)
 {
-	return status.loaded && !status.paused && !status.preferences_open &&
+	return !status.movie.active() && status.loaded && !status.paused && !status.preferences_open &&
 		!status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
 }
@@ -95,7 +98,7 @@ inline bool frontend_link_offline(const frontend_status& status)
 // memory read or a request to stop playback/change RTC policy.
 inline bool frontend_can_read_camera_album(const frontend_status& status)
 {
-	return status.loaded && status.camera && !status.preferences_open &&
+	return !status.movie.active() && status.loaded && status.camera && !status.preferences_open &&
 		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
 		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
 }
@@ -107,14 +110,14 @@ inline bool frontend_cheats_active(const frontend_status& status)
 
 inline bool frontend_can_edit_cheats(const frontend_status& status)
 {
-	return status.loaded && status.cheat_config && !status.preferences_open &&
+	return !status.movie.active() && status.loaded && status.cheat_config && !status.preferences_open &&
 		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
 		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
 }
 
 inline bool frontend_can_clear_printer(const frontend_status& status)
 {
-	return !status.busy && !status.preferences_open &&
+	return !status.movie.active() && !status.busy && !status.preferences_open &&
 		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
 		!status.rewinding && !status.rewind_requested &&
 		(status.printer_connected || frontend_link_offline(status));
@@ -131,7 +134,7 @@ inline bool frontend_is_cpu_debug_action(frontend_action action)
 
 inline bool frontend_can_cpu_debug(const frontend_status& status)
 {
-	return status.loaded && status.cpu_debug.visible && status.cpu_debug.available && !status.preferences_open &&
+	return !status.movie.active() && status.loaded && status.cpu_debug.visible && status.cpu_debug.available && !status.preferences_open &&
 		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
 		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
 }
@@ -150,14 +153,14 @@ inline bool frontend_is_memory_debug_action(frontend_action action)
 
 inline bool frontend_can_watch_memory(const frontend_status& status)
 {
-	return status.loaded && status.memory_debug.visible && !status.preferences_open &&
+	return !status.movie.active() && status.loaded && status.memory_debug.visible && !status.preferences_open &&
 		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
 		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
 }
 
 inline bool frontend_can_debug_memory(const frontend_status& status)
 {
-	return status.loaded && status.paused && status.manual_paused && !status.preferences_open &&
+	return !status.movie.active() && status.loaded && status.paused && status.manual_paused && !status.preferences_open &&
 		status.memory_debug.visible && status.memory_debug.available &&
 		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
 		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
@@ -165,13 +168,35 @@ inline bool frontend_can_debug_memory(const frontend_status& status)
 
 inline bool frontend_can_rewind(const frontend_status& status)
 {
-	return status.loaded && !status.preferences_open && status.rewind_available &&
+	return !status.movie.active() && status.loaded && !status.preferences_open && status.rewind_available &&
 		status.fast_forward_speed == 1 && !status.fast_forward_requested && frontend_link_offline(status);
 }
 
 inline bool frontend_is_link_start(frontend_action action)
 {
 	return action == frontend_action::listen || action == frontend_action::connect;
+}
+
+inline bool frontend_is_movie_start(frontend_action action)
+{
+	return action == frontend_action::movie_record || action == frontend_action::movie_play;
+}
+
+inline bool frontend_can_start_movie(const frontend_status& status)
+{
+	return status.loaded && status.movie_supported && !status.movie.active() && !status.preferences_open &&
+		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
+		!status.rewinding && !status.rewind_requested && !frontend_cheats_active(status) &&
+		frontend_link_offline(status);
+}
+
+inline bool frontend_movie_allows(const frontend_status& status, frontend_action action)
+{
+	if (!status.movie.active()) return action != frontend_action::movie_stop;
+	return action == frontend_action::movie_stop ||
+		action == frontend_action::pause ||
+		(action == frontend_action::resume && (status.movie.state == input_movie::mode::recording ||
+			status.movie.state == input_movie::mode::playing));
 }
 
 inline bool frontend_is_state_action(frontend_action action)
@@ -181,7 +206,7 @@ inline bool frontend_is_state_action(frontend_action action)
 
 inline bool frontend_can_save_state(const frontend_status& status)
 {
-	return status.loaded && !status.preferences_open &&
+	return !status.movie.active() && status.loaded && !status.preferences_open &&
 		!status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
 }

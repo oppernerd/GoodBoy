@@ -1,0 +1,40 @@
+#pragma once
+#include "state_storage.h"
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+// Host-only input archive. No guest clocks, RTC or mapper implementation.
+namespace input_movie
+{
+	enum class mode { idle, recording, playing, finished, failed };
+	struct status
+	{
+		mode state = mode::idle;
+		size_t frames = 0, total = 0;
+		bool playback = false;
+		std::string error;
+		bool active() const { return state != mode::idle; }
+	};
+	struct frame
+	{
+		uint64_t dots = 0; // relative to the captured instruction boundary
+		std::vector<uint8_t> changes; // ordered A..Down transitions, or four SGB player masks
+	};
+	inline constexpr size_t max_frames = 1000000, max_changes = 4096;
+	inline constexpr size_t max_file_size = 64 * 1024 * 1024;
+	inline constexpr size_t frame_header_size = 10;
+	struct recording
+	{
+		state_storage::rom_identity rom{};
+		uint32_t schema = 0, phase = 0;
+		uint8_t model = 0, compatibility = 0, mapper = 0;
+		bool sgb = false;
+		uint64_t final_hash = 0;
+		std::vector<uint8_t> initial;
+		std::vector<frame> frames;
+	};
+	bool save(const std::filesystem::path& path, const recording& movie, std::string& error);
+	bool load(const std::filesystem::path& path, recording& movie, std::string& error);
+}

@@ -6,7 +6,7 @@ GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear
 ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
-use save states, fast-forward, rewind, CPU and memory debugging, and runtime
+use save states, fast-forward, rewind, deterministic input movies, CPU and memory debugging, and runtime
 diagnostics, connect a link cable or infrared over the network, or attach a
 virtual Game Boy Printer, use a Mobile Adapter GB replacement server,
 take and export photos using a Game Boy Camera cartridge, or configure Game Genie
@@ -55,7 +55,7 @@ the animated boot sequence.
 | Menu | Controls |
 | --- | --- |
 | File | Open ROM (Ctrl+O), up to eight persistent recent ROMs, save screenshot (F12), close ROM, exit |
-| Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), reset (F8), hardware/compatibility for next load/reset; Game Genie / GameShark cheats |
+| Emulation | Pause/resume (F5), fast-forward (Tab), frame advance (F6), rewind (F7), nine save-state slots (F2/F3, Ctrl+1–9), input movie recording/playback, reset (F8), hardware/compatibility for next load/reset; Game Genie / GameShark cheats |
 | Link | Listen, connect, disconnect, cancel listen and cancel reconnect; connect a Game Boy Printer and open its preview; connect two loaded IR-capable games via infrared; configure or attach a Mobile Adapter GB to a replacement server |
 | View | Fullscreen (F11), 2×–6× window presets, auto-hide menu/status bars, DMG palettes, Super Game Boy border toggle, CPU debugger, memory viewer, independent PPU/APU diagnostics, Game Boy Camera input when a camera cartridge is loaded; Game Boy Camera album (including standalone saves) |
 | Audio | Volume and mute |
@@ -266,6 +266,58 @@ fast-forward. It permits temporary recovery after a late host frame:
 The quick slider covers 0–100; enter a larger nonnegative whole number
 in **Overspeed (%)** if desired. Audio and link synchronization limits
 still apply.
+
+### Deterministic input movies (1.6.0 development)
+
+An input movie is an offline recording of guest joypad changes, not a
+video or a save-state slot. It contains the initial guest state (including
+the live cartridge RTC and SRAM), model/mode and ROM identity, the ordered
+logical input changes at the normal guest-frame boundary, and a final
+guest-state checksum. SGB movies include all four controller masks.
+The file contains game data; share it only if you intend to share that
+initial state.
+
+1. Load a supported ROM at normal speed with all link devices disconnected.
+   Disable cheats, armed CPU/memory breakpoints and instruction tracing.
+   In Preferences → Emulation, turn off **Keep RTC running while paused**.
+2. Select **Emulation → Input movie → Start recording...** and choose a
+   new `.gbmovie` filename. Recording starts at the completed guest
+   boundary after the chooser returns. If paused, resume with F5.
+3. Play normally. Pause/resume is allowed; paused wall time adds no guest
+   clock or input timestamp. Use **Stop and save recording** to write the
+   file. Existing files are never overwritten.
+4. To replay, load the same ROM and select the same hardware and
+   compatibility mode, then choose **Play recording...**. The initial
+   guest state and RTC phase are restored through the ordinary state
+   restoration code. Live keyboard/gamepad input is ignored by the
+   guest during playback.
+5. The final complete CPU dispatch pauses automatically. A verified
+   movie shows **Playback verified**; a clock or final-state mismatch
+   shows a failure instead. Review the final frame, then select
+   **Stop playback / return**. The pre-playback guest state (including
+   SRAM and live RTC) is restored and remains paused until resumed.
+   Playback time does not elapse on that original session's RTC.
+
+Movies are buffered in memory until stopped; stop explicitly before
+quitting. A recording that exceeds the bounded format (1,000,000 frame
+boundaries, 4,096 logical transitions per boundary or 64 MiB archive)
+fails rather than silently truncating. A failed file write is reported;
+the recording is not a substitute for a battery backup. The format is
+versioned separately from save states. Identical replay is intended for
+the same compatible GoodBoy build; unsupported schemas, wrong ROMs or
+models and damaged input archives are rejected.
+
+While a movie is active, reset/ROM replacement, save-state operations,
+rewind capture/restore, fast-forward, frame/instruction stepping,
+debugger changes, cheat edits, Preferences and link attachment are
+unavailable. The rewind history is cleared when entering and leaving
+movie mode, since it is a separate host timeline. Ordinary save-state,
+rewind, RTC, serial and quiet-clock behavior is unchanged outside movie
+sessions. Live Camera, MBC7 motion and MBC6/GB Memory writable-flash
+cartridges are excluded from this first offline format. Playback is a
+temporary session; closing GoodBoy restores the original guest state
+before saving battery data, rather than committing the playback SRAM
+or RTC.
 
 ### Cheats
 
@@ -927,7 +979,12 @@ are not stored in the configuration or save states.
 The camera's digital banking, registers, cartridge-clock capture delay,
 threshold matrix and 2bpp output are emulated. Analog sensor response
 and edge filtering are approximations, not calibrated against a physical
-camera. Loading or rewinding an in-progress capture restores its original
+camera. Exposure uses the cartridge clock speed at capture start: a native
+CGB double-speed capture needs twice the exposure register value for the
+same simulated sensor response, as documented in [Pan Docs' Camera timing
+notes](https://gbdev.io/pandocs/Gameboy_Camera.html#game-boy-camera-timings).
+This does not change the capture deadline in guest CPU clocks. Loading or
+rewinding an in-progress capture restores its original
 latched picture and timing; a subsequent capture uses the current source.
 The camera is independent of the link cable and RTC.
 

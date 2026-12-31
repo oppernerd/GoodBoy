@@ -126,6 +126,8 @@ namespace
 	enum class selection { pending, selected, cancelled, failed };
 	selection dialog_result = selection::pending;
 	bool dialog_open = false, camera_dialog = false, camera_save_dialog = false;
+	std::optional<frontend_action> movie_dialog;
+	constexpr SDL_DialogFileFilter movie_filters[] = {{"GoodBoy input movies", "gbmovie"}};
 	std::string dialog_path, dialog_error;
 	constexpr SDL_DialogFileFilter camera_filters[] = {
 #if SDL_VERSION_ATLEAST(3, 4, 0)
@@ -235,7 +237,7 @@ namespace
 
 	bool can_replace_rom()
 	{
-		return !dialog_open && !latest.busy && !settings_ui.active() && !about_ui.active() &&
+		return !latest.movie.active() && !dialog_open && !latest.busy && !settings_ui.active() && !about_ui.active() &&
 			latest.ir.state == link_ir_state::disconnected &&
 			(!latest.paused || latest.link.state == link_bgb_state::disconnected);
 	}
@@ -264,7 +266,8 @@ namespace
 			latest.fast_forward_requested = false;
 			latest.rewind_requested = false;
 			shown_worker_error.clear();
-			if (!frontend_is_state_action(action) && action != frontend_action::mobile_configure) core_frontend_input_release();
+			if (!frontend_is_state_action(action) && action != frontend_action::mobile_configure &&
+				!frontend_is_movie_start(action) && action != frontend_action::movie_stop) core_frontend_input_release();
 			return true;
 		}
 		return false;
@@ -274,7 +277,8 @@ namespace
 
 	void toggle_pause()
 	{
-		if (latest.loaded && !latest.busy && !settings_ui.active())
+		if (latest.loaded && !latest.busy && !settings_ui.active() &&
+			frontend_movie_allows(latest, latest.manual_paused ? frontend_action::resume : frontend_action::pause))
 			send(latest.manual_paused ? frontend_action::resume : frontend_action::pause);
 	}
 
@@ -302,7 +306,7 @@ namespace
 		if (!latest.loaded || latest.busy || dialog_open || settings_ui.active()) return;
 		if (!frontend_can_save_state(latest))
 		{
-			ui_error = "Disconnect the link device to use save states.";
+			ui_error = latest.movie.active() ? "Stop the input movie to use save states." : "Disconnect the link device to use save states.";
 			return;
 		}
 		send(load ? frontend_action::load_state : frontend_action::save_state, std::to_string(state_slot));
@@ -425,6 +429,23 @@ namespace
 			dialog_result = selection::pending;
 		}
 		dialog_open = false;
+		if (movie_dialog)
+		{
+			const auto action = *movie_dialog;
+			movie_dialog.reset();
+			if (result == selection::selected)
+			{
+				if (action == frontend_action::movie_record)
+				{
+					auto output = host_path_from_utf8(path);
+					if (output.extension().empty()) output += ".gbmovie";
+					path = host_path_to_utf8(output);
+				}
+				if (!send(action, std::move(path))) ui_error = "Input movie is not available in the current session.";
+			}
+			else if (result == selection::failed) ui_error = "Input movie selection failed: " + error;
+			return;
+		}
 		if (camera_save_dialog)
 		{
 			camera_save_dialog = false;
@@ -784,7 +805,7 @@ namespace
 		case hotkey::pause: toggle_pause(); break;
 		case hotkey::frame_advance: advance_frame(); break;
 		case hotkey::reset:
-			if (latest.loaded && !latest.busy && latest.ir.state == link_ir_state::disconnected &&
+			if (latest.loaded && !latest.busy && !latest.movie.active() && latest.ir.state == link_ir_state::disconnected &&
 				(!latest.paused || link_idle())) send(frontend_action::reset);
 			break;
 		case hotkey::fullscreen: toggle_fullscreen(); break;
@@ -832,7 +853,7 @@ namespace
 				ImGui::EndMenu();
 			}
 			if (ImGui::MenuItem("Save screenshot", hotkey_hint(hotkey::screenshot).c_str(), false, can_screenshot())) save_screenshot();
-			if (ImGui::MenuItem("Close ROM", nullptr, false, free && latest.loaded)) send(frontend_action::close);
+			if (ImGui::MenuItem("Close ROM", nullptr, false, free && latest.loaded && !latest.movie.active())) send(frontend_action::close);
 			ImGui::Separator();
 			if (ImGui::MenuItem("Exit")) core_request_quit();
 			ImGui::EndMenu();
@@ -843,7 +864,7 @@ namespace
 			if (latest.mobile.attached) ImGui::TextUnformatted("Disconnect Mobile Adapter for offline playback tools.");
 			if (latest.ir.state != link_ir_state::disconnected) ImGui::TextUnformatted("Disconnect infrared for offline playback tools.");
 			if (ImGui::MenuItem(latest.manual_paused ? "Resume" : "Pause", hotkey_hint(hotkey::pause).c_str(), false,
-				free && latest.loaded)) toggle_pause();
+				free && latest.loaded && frontend_movie_allows(latest, latest.manual_paused ? frontend_action::resume : frontend_action::pause))) toggle_pause();
 			const bool can_fast = free && !rewind_engaged() && frontend_can_fast_forward(latest);
 			if (ImGui::MenuItem("Fast-forward", hotkey_hint(hotkey::fast_forward).c_str(),
 				fast_forward_engaged(), can_fast))
@@ -863,7 +884,7 @@ namespace
 			if (ImGui::BeginMenu("Save states", free && latest.loaded))
 			{
 				const bool ready = frontend_can_save_state(latest);
-				if (!ready) ImGui::TextUnformatted("Disconnect the link to use save states.");
+				if (!ready) ImGui::TextUnformatted(latest.movie.active() ? "Stop the input movie to use save states." : "Disconnect the link to use save states.");
 				if (ImGui::MenuItem("Save state", hotkey_hint(hotkey::save_state).c_str(), false, ready)) request_state(false);
 				if (ImGui::MenuItem("Load state", hotkey_hint(hotkey::load_state).c_str(), false, ready)) request_state(true);
 				ImGui::Separator();
@@ -879,7 +900,44 @@ namespace
 				if (ImGui::MenuItem("Previous slot", hotkey_hint(hotkey::previous_slot).c_str())) dispatch_hotkey(hotkey::previous_slot, true);
 				ImGui::EndMenu();
 			}
-			if (ImGui::MenuItem("Cheats...", nullptr, cheat_ui.visible, free && latest.loaded)) cheat_ui.visible = !cheat_ui.visible;
+			if (ImGui::BeginMenu("Input movie", free && latest.loaded))
+			{
+				const bool ready = frontend_can_start_movie(latest) && !rtc_while_paused;
+				if (ImGui::MenuItem("Start recording...", nullptr, false, ready))
+				{
+					movie_dialog = frontend_action::movie_record;
+					note_cursor_activity();
+					dialog_open = true;
+					core_frontend_input_release();
+					SDL_ShowSaveFileDialog(rom_selected, nullptr, gfx_render_ctx->window, movie_filters, 1, nullptr);
+				}
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && ready)
+					ImGui::SetTooltip("Choose a new .gbmovie file; recording is saved when stopped.");
+				if (ImGui::MenuItem("Play recording...", nullptr, false, ready))
+				{
+					movie_dialog = frontend_action::movie_play;
+					note_cursor_activity();
+					dialog_open = true;
+					core_frontend_input_release();
+					SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window, movie_filters, 1, nullptr, false);
+				}
+				const auto mode = latest.movie.state;
+				if (ImGui::MenuItem(mode == input_movie::mode::recording ? "Stop and save recording" :
+					latest.movie.playback ? "Stop playback / return" : "Discard failed recording",
+					nullptr, false, latest.movie.active()))
+					send(frontend_action::movie_stop);
+				if (latest.movie.active())
+				{
+					if (mode == input_movie::mode::recording)
+						ImGui::Text("Recorded: %llu frames", static_cast<unsigned long long>(latest.movie.frames));
+					else ImGui::Text("Frame %llu / %llu", static_cast<unsigned long long>(latest.movie.frames),
+						static_cast<unsigned long long>(latest.movie.total));
+					if (mode == input_movie::mode::finished) ImGui::TextUnformatted("Verified; stop to return to original session.");
+				}
+				else if (!ready) ImGui::TextUnformatted("Requires a supported offline ROM, normal speed, cheats off and pause RTC disabled.");
+				ImGui::EndMenu();
+			}
+			if (ImGui::MenuItem("Cheats...", nullptr, cheat_ui.visible, free && latest.loaded && !latest.movie.active())) cheat_ui.visible = !cheat_ui.visible;
 			if (ImGui::MenuItem("Reset / power cycle", hotkey_hint(hotkey::reset).c_str(), false, replace_rom && latest.loaded))
 				send(frontend_action::reset);
 			ImGui::Separator();
@@ -914,7 +972,7 @@ namespace
 			}
 			ImGui::EndMenu();
 		}
-		if (ImGui::BeginMenu("Link"))
+		if (ImGui::BeginMenu("Link", !latest.movie.active()))
 		{
 			const bool serial_port = !latest.loaded || hardware_has_link_port(latest.model);
 			const bool ready = free && !frontend_cheats_active(latest) && !latest.paused && !fast_forward_engaged() && !rewind_engaged() &&
@@ -1086,7 +1144,7 @@ namespace
 		}
 		if (ImGui::BeginMenu("Settings", free))
 		{
-			if (ImGui::MenuItem("Preferences..."))
+			if (ImGui::MenuItem("Preferences...", nullptr, false, !latest.movie.active()))
 			{
 				read_window_size();
 				core_frontend_input_release();
@@ -1436,6 +1494,14 @@ namespace
 			ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus);
 		char state[128];
 		if (!latest.loaded) std::snprintf(state, sizeof(state), "No cartridge");
+		else if (latest.movie.active())
+			std::snprintf(state, sizeof(state), "%s | %s%s | Frame %llu",
+				hardware_model_name(latest.model),
+				latest.movie.state == input_movie::mode::recording ? "Recording" :
+				latest.movie.state == input_movie::mode::playing ? "Playback" :
+				latest.movie.state == input_movie::mode::finished ? "Playback verified" : "Movie failed",
+				latest.paused ? " (paused)" : "",
+				static_cast<unsigned long long>(latest.movie.frames));
 		else if (latest.rewinding)
 			std::snprintf(state, sizeof(state), "%s%s | Rewinding %ux (%.1fs history) | Slot %u",
 				hardware_model_name(latest.model), hardware_is_cgb(latest.model) ?

@@ -51,7 +51,10 @@ namespace
 bool frontend_session::submit(frontend_command command)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	if (snapshot_.busy || pending_ || core_quitting()) return false;
+	if (snapshot_.busy || pending_ || core_quitting() || !frontend_movie_allows(snapshot_, command.action)) return false;
+	if (frontend_is_movie_start(command.action) &&
+		(!frontend_can_start_movie(snapshot_) || preferences_requested_ || rtc_pause_requested_ ||
+		 fast_forward_requested_ > 1 || rewind_requested_)) return false;
 	if (command.action == frontend_action::camera_album_snapshot)
 	{
 		if (!frontend_can_read_camera_album(snapshot_) || preferences_requested_ ||
@@ -349,13 +352,13 @@ bool frontend_session::pause_changed() const
 {
 	return guest_.manual_paused != manual_requested_ ||
 		guest_.preferences_open != preferences_requested_ ||
-		rtc_pause_applied_ != rtc_pause_requested_;
+		rtc_pause_applied_ != (!guest_.movie.active() && rtc_pause_requested_);
 }
 
 void frontend_session::sync_pause()
 {
 	sync_fast_forward();
-	const bool rtc_policy = rtc_pause_requested_;
+	const bool rtc_policy = !guest_.movie.active() && rtc_pause_requested_;
 	if (rtc_policy != rtc_pause_applied_)
 	{
 		core_set_rtc_while_paused(rtc_policy);
@@ -440,6 +443,7 @@ void frontend_session::stop()
 
 void frontend_session::publish(bool instruction_boundary)
 {
+	guest_.movie = core_movie_status();
 	if (guest_.loaded)
 	{
 		guest_.double_speed = cgb_clock.native_mode && cgb_clock.double_speed;
@@ -552,7 +556,8 @@ void frontend_session::close(bool command_line)
 	queue_file_errors(errors);
 	command_line_cartridge_ = false;
 	manual_requested_ = false;
-	guest_.loaded = guest_.paused = guest_.manual_paused = guest_.mbc7 = guest_.camera = false;
+	guest_.loaded = guest_.paused = guest_.manual_paused = guest_.mbc7 = guest_.camera = guest_.movie_supported = false;
+	guest_.movie = {};
 	guest_.native_cgb = guest_.double_speed = false;
 	guest_.path.clear();
 	guest_.notice.clear();
@@ -634,6 +639,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	guest_.native_cgb = cgb_clock.native_mode;
 	guest_.mbc7 = !cartridge_gb_memory && cartridge_header->cartridge_type == 0x22;
 	guest_.camera = !cartridge_gb_memory && cartridge_header->cartridge_type == 0xFC;
+	guest_.movie_supported = !guest_.mbc7 && !guest_.camera && !cartridge_gb_memory && cartridge_header->cartridge_type != 0x20;
 	++guest_.generation;
 #ifdef DEBUG
 	const bool report_hardware = true;
@@ -656,6 +662,59 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 
 void frontend_session::execute(frontend_command command)
 {
+	guest_.movie = core_movie_status();
+	if (!frontend_movie_allows(guest_, command.action))
+	{
+		guest_.error = "Stop the input movie before using this control.";
+		return;
+	}
+	if (frontend_is_movie_start(command.action))
+	{
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		guest_.error.clear();
+		if (!frontend_can_start_movie(guest_) || rtc_pause_requested_ || preferences_requested_ ||
+			cpu_breakpoints_.armed() || memory_watches_.armed() || trace_capture_)
+		{
+			guest_.error = "Input movies require normal speed, frozen pause RTC, no link, supported cartridge, and disabled cheats/breakpoints/tracing.";
+			return;
+		}
+		// A recently changed pause preference may still be pending in
+		// the worker. Settle it through the ordinary pause-policy path
+		// before checking/capturing the movie's RTC state.
+		sync_pause();
+		const bool playback = command.action == frontend_action::movie_play;
+		const bool started = core_movie_start(host_path_from_utf8(command.value), playback, guest_.error);
+		guest_.movie = core_movie_status();
+		if (started)
+		{
+			guest_.notice = playback ? "Input movie playback started" : "Input movie recording started";
+			++guest_.notice_serial;
+			if (playback) manual_requested_ = false;
+		}
+		else if (guest_.movie.active()) manual_requested_ = true;
+		return;
+	}
+	if (command.action == frontend_action::movie_stop)
+	{
+		const bool playback = guest_.movie.playback;
+		// Stop playback (including a failed replay) while paused. The
+		// original guest state then resumes only at the user's request.
+		if (guest_.movie.state != input_movie::mode::recording)
+		{
+			manual_requested_ = true;
+			sync_pause();
+		}
+		if (core_movie_stop(guest_.error))
+		{
+			guest_.notice = playback ? "Original session restored" : "Input movie saved";
+			++guest_.notice_serial;
+		}
+		guest_.movie = core_movie_status();
+		return;
+	}
+
 	if (command.action == frontend_action::camera_album_snapshot)
 	{
 		// At a worker/frame boundary, SRAM is owned by this thread.
@@ -696,6 +755,9 @@ void frontend_session::execute(frontend_command command)
 		finish_debug_trace();
 	switch (command.action)
 	{
+	case frontend_action::movie_record:
+	case frontend_action::movie_play:
+	case frontend_action::movie_stop:
 	case frontend_action::camera_album_snapshot:
 		break; // handled above without changing guest notices or input
 	case frontend_action::load:
@@ -1218,7 +1280,17 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 			// A slice that started linked can end disconnected. Never
 			// record its state in the new offline history.
 			if (offline && !hit && !memory_hit) record_rewind();
+			guest_.movie = core_movie_status();
+			const bool finished_movie = guest_.movie.state == input_movie::mode::finished;
+			const bool failed_movie = guest_.movie.state == input_movie::mode::failed;
+			if (finished_movie || failed_movie) manual_requested_ = true;
 			sync_pause();
+			if (finished_movie)
+			{
+				guest_.notice = "Playback verified. Stop playback to return to the original session.";
+				++guest_.notice_serial;
+			}
+			else if (failed_movie) guest_.error = guest_.movie.error;
 			publish();
 		}
 		else if (!core_quitting() &&

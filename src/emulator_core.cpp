@@ -722,6 +722,29 @@ static bool core_cartridge_has_rumble = false;
 // Already counts the cartridge oscillator's T-clocks, independent of CPU
 // HALT/STOP. RTC and rumble sample it on demand, not on each scheduling window.
 static uint32_t frame_clock_counter = 0;
+// Worker-owned host stream; never part of a save-state/rewind payload.
+static input_movie::recording core_movie;
+static input_movie::mode core_movie_mode = input_movie::mode::idle;
+static std::filesystem::path core_movie_path;
+static std::vector<uint8_t> core_movie_return_state;
+static size_t core_movie_cursor = 0, core_movie_bytes = 0;
+static std::string core_movie_error;
+static bool core_movie_active() { return core_movie_mode != input_movie::mode::idle; }
+static bool core_movie_terminal()
+{
+	return core_movie_mode == input_movie::mode::finished || core_movie_mode == input_movie::mode::failed;
+}
+static void core_movie_finish_boundary();
+static void core_movie_fail(const char* error)
+{
+	core_movie_error = error;
+	core_movie_mode = input_movie::mode::failed;
+}
+input_movie::status core_movie_status()
+{
+	return {core_movie_mode, core_movie_cursor, core_movie.frames.size(), !core_movie_return_state.empty(), core_movie_error};
+}
+
 // Persistence only: wall-time coordinate of the last guest frame boundary.
 // The RTC already receives every completed T-clock directly.  This anchor
 // never feeds its divider, the scheduler, or the host frame pacer.
@@ -1103,7 +1126,7 @@ void core_handle_event(const SDL_Event& event)
 	}
 }
 
-static void core_apply_input()
+static void core_apply_input(bool movie_boundary = false)
 {
 	const bool motion_enabled = core_motion_enabled.load(std::memory_order_relaxed) && core_cartridge_has_mbc7;
 	host_motion_sample motion{};
@@ -1113,24 +1136,94 @@ static void core_apply_input()
 		if (motion_enabled) motion = core_pending_motion;
 	}
 	if (motion_enabled) mbc7_set_acceleration(motion.x, motion.y);
-	if (hardware_is_sgb())
+
+	// Timestamp the existing guest oscillator boundary, including the
+	// saved instruction phase. This ordinal is an input-stream index,
+	// not a timebase: no movie code advances or dispatches clocks.
+	const bool recording = movie_boundary && core_movie_mode == input_movie::mode::recording;
+	const bool playing = movie_boundary && core_movie_mode == input_movie::mode::playing;
+	input_movie::frame captured;
+	if (recording || playing)
+		captured.dots = (core_movie_cursor + uint64_t(1)) * host_frame_pacer::clocks_per_frame +
+			frame_clock_counter - core_movie.phase;
+	const auto remember = [&](uint8_t change) {
+		if (!recording || core_movie_mode != input_movie::mode::recording) return;
+		if (captured.changes.size() >= input_movie::max_changes)
+		{
+			core_movie_fail("Too many input changes at one movie boundary.");
+			return;
+		}
+		try { captured.changes.push_back(change); }
+		catch (const std::exception&) { core_movie_fail("Could not buffer input movie."); }
+	};
+	// Both sources deliver logical transitions through the same guest
+	// joypad calls, preserving short press/release pairs and JOYP edges.
+	const auto deliver = [&](unsigned action, bool down) {
+		if (action <= core_gb_action_count)
+		{
+			core_default_keys[action - 1].set_pressed(down);
+			remember(uint8_t((action - 1) | (down ? 8 : 0)));
+		}
+	};
+	const auto deliver_sgb = [&](const std::array<uint8_t, 4>& players) {
+		joypad_sgb_inputs(players);
+		if (recording) for (auto mask : players) remember(mask);
+	};
+
+	if (playing)
+	{
+		// Track physical held state without letting it reach the guest.
+		// On Stop, the ordinary state-restore resync reconciles it.
+		core_frame_input.apply(core_active_input, [](unsigned, bool) {});
+		const auto& frame = core_movie.frames[core_movie_cursor];
+		if (frame.dots != captured.dots)
+			core_movie_fail("Input movie guest-clock boundary mismatch.");
+		else
+		{
+			if (hardware_is_sgb())
+			{
+				if (!frame.changes.empty())
+					deliver_sgb({frame.changes[0], frame.changes[1], frame.changes[2], frame.changes[3]});
+			}
+			else for (uint8_t change : frame.changes) deliver((change & 7) + 1, (change & 8) != 0);
+			++core_movie_cursor;
+		}
+		core_state_input_resync = false;
+	}
+	else if (hardware_is_sgb())
 	{
 		const bool changed = !core_frame_input.events.empty() || core_state_input_resync;
 		core_frame_input.apply(core_active_input, [](unsigned, bool) {});
-		core_frame_input.clear();
-		if (changed) joypad_sgb_inputs(core_active_input.sgb_players());
+		if (changed) deliver_sgb(core_active_input.sgb_players());
 		core_state_input_resync = false;
-		return;
 	}
-	core_frame_input.apply(core_active_input, [](unsigned action, bool down) {
-		if (action <= core_gb_action_count) core_default_keys[action - 1].set_pressed(down);
-	});
-	core_frame_input.clear();
-	if (core_state_input_resync)
+	else
 	{
-		for (unsigned action = 1; action <= core_gb_action_count; ++action)
-			core_default_keys[action - 1].set_pressed(core_active_input.pressed(action));
-		core_state_input_resync = false;
+		core_frame_input.apply(core_active_input, deliver);
+		if (core_state_input_resync)
+		{
+			for (unsigned action = 1; action <= core_gb_action_count; ++action)
+				deliver(action, core_active_input.pressed(action));
+			core_state_input_resync = false;
+		}
+	}
+	core_frame_input.clear();
+	if (recording && core_movie_mode == input_movie::mode::recording)
+	{
+		const size_t bytes = input_movie::frame_header_size + captured.changes.size();
+		if (core_movie.frames.size() >= input_movie::max_frames ||
+			core_movie_bytes + bytes > input_movie::max_file_size - 128)
+			core_movie_fail("Input movie reached its size or duration limit.");
+		else
+		{
+			try
+			{
+				core_movie.frames.push_back(std::move(captured));
+				core_movie_bytes += bytes;
+				++core_movie_cursor;
+			}
+			catch (const std::exception&) { core_movie_fail("Could not buffer input movie."); }
+		}
 	}
 }
 
@@ -1273,7 +1366,7 @@ static void core_catch_up_paused_rtc()
 
 void core_set_rtc_while_paused(bool enabled)
 {
-	if (enabled == core_rtc_while_paused) return;
+	if (enabled == core_rtc_while_paused || (enabled && core_movie_active())) return;
 	core_catch_up_paused_rtc(); // settle the old policy before switching
 	core_rtc_while_paused = enabled;
 	if (enabled && core_guest_paused && core_cartridge_has_rtc)
@@ -1285,7 +1378,7 @@ void core_set_rtc_while_paused(bool enabled)
 bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed)
 {
 	if (speed != 1 && (speed < unsigned(host_fast_forward_pacer::min_speed) ||
-		speed > unsigned(host_fast_forward_pacer::max_speed) || core_guest_paused || core_rewinding ||
+		speed > unsigned(host_fast_forward_pacer::max_speed) || core_guest_paused || core_rewinding || core_movie_active() ||
 		link_bgb_get_state() != link_bgb_state::disconnected ||
 		link_ir_get_info().state != link_ir_state::disconnected || gb_mobile_attached() || core_quitting()))
 		return false;
@@ -1437,7 +1530,16 @@ static bool core_iterate_impl(cpu_debug_breakpoints* debugger, memory_watchpoint
 	return !core_quitting();
 }
 
-bool core_iterate() { return core_iterate_impl<false, false>(nullptr, nullptr); }
+bool core_iterate()
+{
+	// EOF/failure pauses at the completed CPU dispatch, never from a
+	// peripheral callback inside it. The frontend owns manual pause.
+	if (core_movie_terminal()) return !core_quitting();
+	const bool ok = core_iterate_impl<false, false>(nullptr, nullptr);
+	if (core_movie_mode == input_movie::mode::playing && core_movie_cursor == core_movie.frames.size())
+		core_movie_finish_boundary();
+	return ok;
+}
 
 static bool core_rewind_offline();
 
@@ -1454,7 +1556,7 @@ bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* wat
 {
 	if (debugger) debugger->hit.reset();
 	if (watches) watches->reset_stop();
-	if (!core_rewind_offline() || core_fast_forward_speed != 1) return core_iterate();
+	if (core_movie_active() || !core_rewind_offline() || core_fast_forward_speed != 1) return core_iterate();
 	instruction_trace_scope trace_scope(trace);
 	const bool execute = debugger && debugger->armed();
 	const bool memory = watches && watches->armed();
@@ -1525,7 +1627,7 @@ bool core_memory_debug_snapshot(memory_debug_snapshot& out)
 
 memory_debug_write_result core_memory_debug_write(uint16_t addr, uint8_t value, uint16_t bank)
 {
-	if (!core_can_debug_memory()) return memory_debug_write_result::rejected;
+	if (core_movie_active() || !core_can_debug_memory()) return memory_debug_write_result::rejected;
 	const auto result = memory_bus_debug_write(addr, value, bank);
 	if (result == memory_debug_write_result::changed) core_rewind_clear();
 	return result;
@@ -1552,7 +1654,7 @@ static void core_finish_paused_step()
 bool core_cpu_debug_step(bool& retired, debugger_trace* trace)
 {
 	retired = false;
-	if (!cartridge_loaded || !core_guest_paused || core_rewinding ||
+	if (!cartridge_loaded || !core_guest_paused || core_rewinding || core_movie_active() ||
 		core_fast_forward_speed != 1 || core_quitting() || !core_rewind_offline())
 		return false;
 	core_catch_up_paused_rtc();
@@ -1579,7 +1681,7 @@ bool core_advance_frame()
 {
 	// A listener, handshake or automatic reconnect is as ineligible as
 	// an established link. Do not disturb transport or its pause state.
-	if (!core_guest_paused || core_rewinding || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected ||
+	if (!core_guest_paused || core_rewinding || core_movie_active() || core_quitting() || link_bgb_get_state() != link_bgb_state::disconnected ||
 		link_ir_get_info().state != link_ir_state::disconnected || gb_mobile_attached())
 		return false;
 	core_catch_up_paused_rtc(); // idle time before, not during, this step
@@ -1592,6 +1694,18 @@ bool core_advance_frame()
 
 void core_shutdown(std::string* errors)
 {
+	// Recording finalizes on shutdown. Playback is a temporary view;
+	// return to the original session before the ordinary battery save.
+	bool persist = true;
+	if (core_movie_active())
+	{
+		std::string movie_error;
+		if (!core_movie_stop(movie_error))
+		{
+			persist = core_movie_return_state.empty();
+			report_file_error(errors, "Input movie: " + movie_error);
+		}
+	}
 	cheats::clear();
 	core_rewind_end();
 	core_rewind.clear();
@@ -1626,11 +1740,11 @@ void core_shutdown(std::string* errors)
 	link_bgb_set_local_running(false);
 	apu_shutdown();
 
-	if (cart_has_battery())
+	if (persist && cart_has_battery())
 	{
 		cart_save_sram(errors);
 	}
-	if (core_cartridge_has_rtc)
+	if (persist && core_cartridge_has_rtc)
 	{
 		// Usually audio/link/SRAM teardown has already covered this small
 		// interval.  Do not publish a future timestamp to an immediate
@@ -1642,6 +1756,12 @@ void core_shutdown(std::string* errors)
 	ppu_debug_clear_presentation();
 	apu_debug_clear_presentation();
 	cart_close(); // zeroes current_rom
+	core_movie = {};
+	core_movie_return_state = {};
+	core_movie_mode = input_movie::mode::idle;
+	core_movie_path.clear();
+	core_movie_cursor = core_movie_bytes = 0;
+	core_movie_error.clear();
 	core_cartridge_has_rtc = false;
 	core_cartridge_has_mbc7 = false;
 	core_cartridge_has_mbc6 = core_cartridge_has_flash = false;
@@ -1660,7 +1780,7 @@ void core_on_frame()
 	if (core_cartridge_has_rumble)
 		memory_bus_rumble_frame_boundary(host_frame_pacer::clocks_per_frame);
 	if (core_cartridge_has_rtc) rtc_checkpoint();
-	core_apply_input();
+	core_apply_input(true);
 	// MASK_EN and palette commands still affect the SGB display when
 	// the GB LCD is disabled. Publish the retained image, not new clocks.
 	if (hardware_is_sgb() && !LCDC_ENABLE_LCD) render_frame();
@@ -1961,7 +2081,7 @@ static bool core_rewind_offline()
 bool core_mobile_connect(const std::string& server, std::string& error)
 {
 	error.clear();
-	if (!cartridge_loaded || !cgb_clock.native_mode || core_quitting() || cheats::active ||
+	if (!cartridge_loaded || !cgb_clock.native_mode || core_quitting() || cheats::active || core_movie_active() ||
 		core_fast_forward_speed != 1 || core_rewinding || !core_rewind_offline())
 	{
 		error = "Mobile Adapter requires a native CGB ROM, disconnected link, normal speed and disabled cheats.";
@@ -1989,7 +2109,7 @@ unsigned core_rewind_available() { return core_rewind.available(); }
 
 bool core_rewind_record()
 {
-	if (!core_rewind.enabled() || core_rewinding || !core_frame_completed || core_quitting()) return true;
+	if (core_movie_active() || !core_rewind.enabled() || core_rewinding || !core_frame_completed || core_quitting()) return true;
 	if (!cartridge_loaded || !core_rewind_offline()) { core_rewind.clear(); return true; }
 	try
 	{
@@ -2020,7 +2140,7 @@ static void core_rewind_catch_up_rtc()
 
 bool core_rewind_begin(bool restore_rtc)
 {
-	if (core_rewinding || !cartridge_loaded || core_quitting() || !core_rewind_offline() ||
+	if (core_movie_active() || core_rewinding || !cartridge_loaded || core_quitting() || !core_rewind_offline() ||
 		core_fast_forward_speed != 1 || !core_rewind.available()) return false;
 	core_catch_up_paused_rtc();
 	core_rewind_restore_rtc = restore_rtc;
@@ -2068,6 +2188,7 @@ void core_rewind_end()
 bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& error)
 {
 	error.clear();
+	if (core_movie_active()) { error = "Stop the input movie before using save states."; return false; }
 	const auto link = link_bgb_get_info();
 	if (!cartridge_loaded || core_quitting() || core_frame_stepping || core_rewinding ||
 		gb_mobile_attached() || link_ir_get_info().state != link_ir_state::disconnected ||
@@ -2122,4 +2243,175 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 		error = std::string("Save state I/O failed: ") + e.what();
 		return false;
 	}
+}
+
+// The initial/final payload and the temporary return snapshot use exactly
+// the existing save-state serializer. Only playback requests live RTC
+// restoration; no offline catch-up or extra guest clock is introduced.
+static bool core_movie_capture(std::vector<uint8_t>& payload)
+{
+	payload.clear();
+	state_archive capture(state_archive::mode::write, payload);
+	core_state_fields(capture, false);
+	return capture.complete() && payload.size() <= state_storage::max_payload_size;
+}
+
+static void core_movie_finish_boundary()
+{
+	try
+	{
+		std::vector<uint8_t> final_state;
+		if (!core_movie_capture(final_state) ||
+			state_storage::hash(final_state.data(), final_state.size()) != core_movie.final_hash)
+			core_movie_fail("Input movie final guest state differs from recording.");
+		else core_movie_mode = input_movie::mode::finished;
+	}
+	catch (const std::exception&) { core_movie_fail("Could not verify final input movie state."); }
+}
+
+bool core_movie_start(const std::filesystem::path& path, bool playback, std::string& error)
+{
+	error.clear();
+	if (core_movie_active() || !cartridge_loaded || core_quitting() || core_frame_stepping ||
+		core_rewinding || core_fast_forward_speed != 1 || core_rtc_while_paused || cheats::active ||
+		!core_rewind_offline() || serial_host_device_attached() || core_cartridge_has_camera ||
+		core_cartridge_has_mbc7 || core_cartridge_has_flash)
+	{
+		error = "Input movies require normal speed, frozen pause RTC, disabled cheats, no link or live sensor/flash cartridge.";
+		return false;
+	}
+	if (!core_frame_completed && frame_clock_counter != 0)
+	{
+		error = "Advance to a complete frame before starting an input movie.";
+		return false;
+	}
+	try
+	{
+		input_movie::recording next;
+		const state_storage::rom_identity identity = {uint32_t(cartridge_rom_size),
+			state_storage::hash(cart_rom_data(), cartridge_rom_size)};
+		std::vector<uint8_t> prior;
+		if (playback)
+		{
+			if (!input_movie::load(path, next, error)) return false;
+			if (next.rom.size != identity.size || next.rom.hash != identity.hash ||
+				next.schema != state_version || next.model != uint8_t(current_hardware_model) ||
+				next.compatibility != uint8_t(current_compatibility_request) ||
+				next.mapper != cartridge_header->cartridge_type || next.sgb != hardware_is_sgb())
+			{
+				error = "Input movie belongs to a different ROM, hardware configuration or state version.";
+				return false;
+			}
+			// The phase is duplicated only to validate input timestamps.
+			// Reject disagreement with the actual serialized frame phase.
+			if (next.initial.size() < 4 ||
+				(uint32_t(next.initial[0]) | uint32_t(next.initial[1]) << 8 |
+				 uint32_t(next.initial[2]) << 16 | uint32_t(next.initial[3]) << 24) != next.phase)
+			{
+				error = "Invalid input movie initial clock phase.";
+				return false;
+			}
+			if (!core_movie_capture(prior)) { error = "Could not capture current session."; return false; }
+			// Preflight allocations and validation before changing the guest.
+			state_archive validate(state_archive::mode::validate, next.initial);
+			core_state_fields(validate, true);
+			if (!validate.complete()) { error = "Invalid input movie guest state."; return false; }
+		}
+		else
+		{
+			if (path.extension() != ".gbmovie" || std::filesystem::exists(path))
+			{
+				error = "Choose a new filename ending in .gbmovie.";
+				return false;
+			}
+			next.rom = identity;
+			next.schema = state_version;
+			next.model = uint8_t(current_hardware_model);
+			next.compatibility = uint8_t(current_compatibility_request);
+			next.mapper = cartridge_header->cartridge_type;
+			next.sgb = hardware_is_sgb();
+			next.phase = frame_clock_counter;
+			if (!core_movie_capture(next.initial)) { error = "Could not capture initial guest state."; return false; }
+		}
+		core_movie_path = path;
+		core_movie = std::move(next);
+		core_movie_return_state = std::move(prior);
+		core_movie_cursor = 0;
+		core_movie_bytes = core_movie.initial.size();
+		core_movie_error.clear();
+		// Start both modes from precisely the same restored boundary.
+		// The ordinary state restore clears host PCM integration and
+		// invalidates quiet certificates. If recording instead retained
+		// the old audio epoch, analog-run rounding could differ on replay.
+		// Restore the shared live RTC, including its fractional phase,
+		// without advancing a clock or changing the normal RTC policy.
+		const bool resync = core_state_input_resync;
+		core_movie_mode = playback ? input_movie::mode::playing : input_movie::mode::recording;
+		if (!core_restore_payload(core_movie.initial, true))
+		{
+			core_movie_fail("Could not restore initial input movie state.");
+			error = core_movie_error;
+			return false;
+		}
+		// Live recording preserves a pending physical-input resync;
+		// playback keeps the serialized guest latch until its first event.
+		core_state_input_resync = !playback && resync;
+		core_rewind_clear();
+		return true;
+	}
+	catch (const std::exception& e)
+	{
+		if (core_movie_active()) core_movie_fail("Could not initialize input movie.");
+		error = e.what();
+		return false;
+	}
+}
+
+bool core_movie_stop(std::string& error)
+{
+	error.clear();
+	if (!core_movie_active()) { error = "No input movie is active."; return false; }
+	bool ok = true;
+	try
+	{
+		if (!core_movie_return_state.empty())
+		{
+			if (!core_restore_payload(core_movie_return_state, true))
+			{
+				core_movie_fail("Could not restore pre-playback session; battery saves are protected.");
+				error = core_movie_error;
+				return false;
+			}
+		}
+		else if (core_movie_mode == input_movie::mode::recording)
+		{
+			std::vector<uint8_t> final_state;
+			if (!core_frame_completed || core_movie.frames.empty() || !core_movie_capture(final_state))
+			{
+				error = "Input movie needs at least one complete frame.";
+				ok = false;
+			}
+			else
+			{
+				core_movie.final_hash = state_storage::hash(final_state.data(), final_state.size());
+				// Exclusive output; report failure without altering existing files.
+				if (!input_movie::save(core_movie_path, core_movie, error)) ok = false;
+			}
+		}
+		else { error = core_movie_error; ok = false; }
+	}
+	catch (const std::exception& e)
+	{
+		error = e.what();
+		if (!core_movie_return_state.empty()) { core_movie_fail("Could not restore pre-playback session."); return false; }
+		ok = false;
+	}
+	core_movie = {};
+	core_movie_return_state = {};
+	core_movie_path.clear();
+	core_movie_error.clear();
+	core_movie_cursor = core_movie_bytes = 0;
+	core_movie_mode = input_movie::mode::idle;
+	core_rewind_clear();
+	return ok;
 }

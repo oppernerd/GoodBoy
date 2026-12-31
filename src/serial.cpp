@@ -69,6 +69,8 @@ void serial_set_control_callback(serial_control_callback callback, void* context
 	serial_control_context = callback ? context : nullptr;
 }
 
+bool serial_host_device_attached() { return serial_exchange || serial_control; }
+
 bool serial_get_external_byte(uint8_t* outgoing)
 {
 	if (!serial_transfer_active || (memory[serial_sc] & 1) || serial_bits_remaining != serial_byte_bits)

@@ -3693,7 +3693,7 @@ All 28,009 pinned endpoints and 30 three-way quiet-path cases matched
 exactly. The original, refreshed Mobile Adapter audit (including MBC3,
 HuC3 and TAMA5 offline/attached state comparisons), Mobile Adapter
 interoperability / BGB / IR, MMM01 and MBC6 audits passed.
-Windows builds and full native regression acceptance remain pending.
+The maintainer subsequently verified the full Windows regression suite.
 Source inspection additionally confirms that `rtc_advance_clocks_at()`,
 `rtc_apply_offline_elapsed()`, `rtc_halted()`,
 `rtc_sync_realtime_at()`, `rtc_pacing_complete()`, `rtc_latch()`,
@@ -3703,3 +3703,84 @@ validation and common register-access helpers are needed by TPP1's
 mapper-side encoding. No private TPP1 RTC storage exists.
 Physical rumble characteristics, TPP1 flash programming, undefined
 commands and sub-3-microsecond latch access behavior are not certified.
+
+
+## 1.6.0 deterministic input movies (development)
+
+The optional local audit add-on supplies `harness/input_movie_probe.cpp`
+and `input_movie_audit.py`. Use the latter standalone with a new output
+directory, or call it once with `--integrate` to append
+`--input-movie` to the existing full local runner. No existing harness
+or pinned reference is replaced.
+
+- Synthetic DMG-B, MGB, native double-speed CGB-C, SGB1 and SGB2 guests
+  record 140 boundaries; two replays compare their exact recorded
+  oscillator count, serialized final guest state, PCM buffer, LCD pixel
+  and color hashes per frame, and the same EOF behavior.
+- Ordered same-boundary button press/release, held input before
+  recording, SGB player-two input, live physical input suppression,
+  pause/resume, and input resynchronization after playback are checked.
+- MBC3, HuC3, TAMA5 and TPP1 (DMG, SGB1, native CGB) replay the shared
+  RTC and its fractional phase. The original guest is restored at Stop
+  and normal shutdown; persisted SRAM and all GBR clock/phase bytes
+  other than the normal wall timestamp are preserved.
+- Reject incompatible identities and configurations, truncated or
+  corrupt files, impossible timestamps even with a valid file checksum,
+  occupied output paths, cheats, link attachment and non-deterministic
+  controls. A deliberately incorrect final hash must pause with a
+  mismatch and leave the original guest recoverable.
+- The frontend-worker probe records from a paused guest, checks the
+  pause RTC preference/command ordering, rejects conflicting actions,
+  verifies automatic EOF pause and original-session restoration, then
+  uses ordinary save states and rewind again.
+
+Linux/GCC: full 1,992-case release reference suite (1,988 passes, four
+unchanged known failures, zero unexpected and zero XPASS), all 28,009
+pinned endpoints and all 30 exact quiet-count/state/PCM/LCD/debug
+comparisons passed against the accepted TPP1 snapshot. The nine TPP1
+checks, original 12-process Mobile Adapter audit (including MBC3/HuC3/
+TAMA5 offline/attached comparisons), Mobile interoperability / BGB /
+IR loopback checks and both debugger workflow groups also passed.
+The main UI was syntax-checked against the local SDL3/ImGui stubs.
+The maintainer subsequently confirmed the Windows build and full
+regression suite. The movie patch does not change `rtc.cpp`, `rtc.h`,
+`core_account_clocks()`, the scheduler dispatch or guest save-state
+schema.
+
+
+## 1.6.0 Camera exposure refinement (development)
+
+[Pan Docs' Camera timing notes](https://gbdev.io/pandocs/Gameboy_Camera.html#game-boy-camera-timings)
+document that CGB double speed doubles PHI and halves the exposure time
+for the same register value. The existing capture duration, measured in
+CPU clocks, remains `4 * (32446 + (N ? 0 : 512) + 16 * exposure)`.
+The simulated optical response now uses a nominal exposure of 0x0600
+rather than 0x0300 when the capture begins in native CGB double speed.
+The existing latch of image and capture parameters is preserved, including
+suspend/resume and state restore. This is a relative exposure correction,
+not physical sensor calibration or a simulation of mid-exposure speed
+changes.
+
+The existing local `--camera` option (and standalone `camera_audit.py`)
+now runs the added cases as part of `harness/camera.cpp` in DMG-B,
+CGB-C compatibility, native normal speed and native double speed. No new
+flag, integration script, ROM, reference or state schema is required.
+Each case checks the full 128x112 converted image at two exposure settings,
+a dark and a bright uniform input, and zero exposure with a spatially
+varying input and inversion. The busy flag must clear on the same precise
+CPU edge as before. Existing banking, RAM gating, progressive capture,
+suspend/resume, in-flight state restoration and SRAM checks remain.
+The updated harness fails against the previously accepted uncorrected
+double-speed implementation and passes with the correction.
+
+Linux/GCC: all four Camera modes passed; the standard 1,992-case fixture
+suite had 1,988 passes, four unchanged known failures, zero unexpected
+results and zero XPASS. The full existing local runner, with all 18
+feature options including `--camera`, passed all probes and matched all
+28,009 pinned endpoints (4,547 verified ROM hashes). Independent
+`--rescore` scoring was not repeated. All 30 quiet-interval three-way
+comparisons matched the Windows-accepted input movie snapshot. The refreshed original
+Mobile Adapter audit passed, including exact MBC3/HuC3/TAMA5 offline/attached
+state comparisons. No RTC, clock scheduler, serial, rewind, state schema,
+or non-Camera guest behavior code was changed. Native Windows and real
+camera testing of this refinement remain pending.

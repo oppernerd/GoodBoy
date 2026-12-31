@@ -2892,3 +2892,43 @@ References: [Pan Docs, SGB detection](https://gbdev.io/pandocs/SGB_Unlocking.htm
 [GB Complete Technical Reference, clocks](https://gekkio.fi/files/gb-docs/gbctr.pdf),
 [Game Boy Clock Accuracy Challenge](https://github.com/jkotlinski/gbchrono),
 [Super Game Boy hardware differences](https://consolemods.org/wiki/Game_Boy:Super_Game_Boy).
+
+
+### Deterministic offline input movies
+
+The movie is a host-owned source of logical input, not a guest device or
+new clock. `core_on_frame()` calls the existing `core_apply_input()`
+once at the already-accounted 70,224-oscillator-clock boundary. The
+ordinary scheduler dispatches all CPU/peripheral clocks, including
+`rtc_advance_clocks()`, exactly as before. The stream index and the
+existing serialized `frame_clock_counter` produce a relative oscillator
+timestamp (boundary index × 70,224 + boundary phase − captured initial
+phase); this coordinate never drives emulation or advances the RTC.
+SGB1 uses its existing physical oscillator rate; native CGB CPU double
+speed does not change the movie clock unit.
+
+Both recording and playback use the existing state archive and
+`core_restore_payload(..., true)` at their initial instruction boundary.
+Starting both with the same restored audio integration epoch avoids
+host PCM segmentation-dependent analog rounding. This is the ordinary
+save-state restoration, including the shared live RTC/fractional
+divider and normal quiet-certificate invalidation/reacquisition, not
+an alternative RTC or scheduler. Neither movie mode pays paused
+wall-clock time. At each frame the same logical delivery calls apply
+ordered joypad transitions (including press/release within a frame) or
+the existing four SGB player masks. Physical input continues through the
+normal mailbox during playback, but only updates host-held state;
+the normal state-restore input resync reconciles that state on return.
+
+The versioned, bounded, checksummed host archive stores ROM identity,
+mapper/header type, model and compatibility, state schema and initial
+payload, input boundaries and a final serialized guest-state hash.
+No movie state is serialized in save states, rewind, link packets or
+persistent RTC files. Playback validates identity, timing and payload
+before restoration. After the last input boundary, the ordinary CPU
+dispatch completes before final state verification and manual pause.
+The frontend excludes conflicting controls and external input sources.
+Playback snapshots the original guest, including live SRAM and RTC,
+and restores it on Stop or normal shutdown before the ordinary battery
+save. A failed return restore protects battery files. No movie-specific
+timing, RTC persistence, PPU/APU quiet or link transport path exists.

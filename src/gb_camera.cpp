@@ -55,6 +55,11 @@ namespace
 	{
 		const auto& r = capture.registers;
 		const unsigned exposure = unsigned(r[2]) * 256 + r[3];
+		// The sensor receives PHI/2. At CGB double speed an exposure step
+		// is half as long in real time; twice the register value gives
+		// the same optical exposure (Pan Docs, Game Boy Camera Timings).
+		// Sample the existing clock domain at capture start, like the image.
+		const int exposure_scale = hardware_is_cgb() && cgb_clock.double_speed ? 0x600 : 0x300;
 		const bool invert = (r[4] & 8) != 0;
 		const bool exclusive = (r[1] & 0x80) != 0;
 		const unsigned axes = (r[1] >> 5) & 3;
@@ -66,7 +71,7 @@ namespace
 		{
 			// A nominal indoor exposure of 0x0300; voltage swing
 			// is deliberately compressed around the ADC midpoint.
-			int v = std::clamp(128 + (int(image[i]) * int(exposure) / 0x300 - 128) / 8, 0, 255);
+			int v = std::clamp(128 + (int(image[i]) * int(exposure) / exposure_scale - 128) / 8, 0, 255);
 			sensor[i] = (invert ? 255 - v : v) - 128;
 		}
 		auto sample = [&](int x, int y) {

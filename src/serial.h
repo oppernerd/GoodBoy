@@ -36,6 +36,8 @@ using serial_exchange_bit_callback = bool (*)(bool outgoing, void* context);
 void serial_set_exchange_callback(serial_exchange_bit_callback callback,
 	void* context = nullptr);
 
+bool serial_host_device_attached(); // worker-owned callback attachment query
+
 // External clock: one completed incoming bit. Returns false if the port
 // isn't armed in external-clock mode; outgoing is untouched in that case.
 // The optional outgoing bit is captured before the same shift.
