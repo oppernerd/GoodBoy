@@ -11,18 +11,24 @@ struct gb_mobile_server
 {
 	std::array<uint8_t, 4> address{};
 	uint16_t port = 0;
+	std::string hostname; // optional explicit redirect name, resolved at guest login
+	bool direct = false; // explicit opt-in; honor guest IPv4 destinations
 };
 bool gb_mobile_parse_server(const std::string& value, gb_mobile_server& server);
+
+enum class gb_mobile_failure { none, dns, connection, transfer };
 
 struct gb_mobile_info
 {
 	bool attached = false, session = false, dialed = false, online = false;
 	unsigned sockets = 0;
+	bool resolving = false;
+	gb_mobile_failure failure = gb_mobile_failure::none;
 };
 
 gb_mobile_info gb_mobile_get_info();
 bool gb_mobile_attached();
-// Empty while disconnected; preserves the selected IPv4 address and port override.
+// Empty while disconnected; preserves the selected redirect hostname/address and port, or direct://.
 std::string gb_mobile_endpoint();
 bool gb_mobile_attach(const gb_mobile_server& server);
 void gb_mobile_detach();

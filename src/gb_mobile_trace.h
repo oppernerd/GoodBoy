@@ -20,7 +20,8 @@ namespace gb_mobile_trace
 		socket_open, socket_pending, socket_connected, socket_close,
 		socket_send, socket_receive, receive_empty, socket_failure,
 		reply_ack, serial_console_output, pop3_command, pop3_status,
-		pop3_progress, pop3_multiline_end, pop3_incomplete, pop3_observer_stop
+		pop3_progress, pop3_multiline_end, pop3_incomplete, pop3_observer_stop,
+		dns_start, dns_result, serial_rebind
 	};
 
 	// Only fixed, allowlisted command names and classifications are exposed.
@@ -74,7 +75,7 @@ namespace gb_mobile_trace
 	{
 		attach, detach, guest_reset, inactivity, end, reset, hangup,
 		logout, guest_close, open_error, connect_error, connect_timeout,
-		send_error, send_timeout, receive_error, remote_eof
+		send_error, send_timeout, receive_error, remote_eof, oversized_datagram
 	};
 
 	inline const char* reason_name(reason value)
@@ -97,6 +98,7 @@ namespace gb_mobile_trace
 		case reason::send_timeout: return "send_timeout";
 		case reason::receive_error: return "receive_error";
 		case reason::remote_eof: return "remote_eof";
+		case reason::oversized_datagram: return "oversized_datagram";
 		}
 		return "unknown";
 	}
@@ -170,7 +172,7 @@ namespace gb_mobile_trace
 			file_ << "seq=" << e.sequence << " frame=" << e.frame << ' ';
 			switch (e.type)
 			{
-			case kind::attach: file_ << "ATTACH port_override=" << e.a; break;
+			case kind::attach: file_ << "ATTACH port_override=" << e.a; if (e.b) file_ << " mode=direct"; break;
 			case kind::detach: file_ << "DETACH"; break;
 			case kind::reset: file_ << "RESET reason=" << reason_name(reason(e.a)); break;
 			case kind::idle_timeout: file_ << "IDLE_TIMEOUT idle_frames=" << e.a << " phase=" << e.b; break;
@@ -203,7 +205,7 @@ namespace gb_mobile_trace
 			case kind::reply_ack:
 				file_ << "REPLY_ACK cmd=0x" << std::hex << e.a << std::dec
 					<< " result=" << ack_name(reply_ack_class(e.b)) << " peer_device_expected=" << e.c; break;
-			case kind::serial_console_output: file_ << "SERIAL_CONSOLE_OUTPUT while_attached=1"; break;
+			case kind::serial_console_output: file_ << "SERIAL_CONSOLE_OUTPUT while_attached=" << e.a; break;
 			case kind::pop3_command:
 				file_ << "POP3_COMMAND slot=" << e.a << " command=" << pop3_name(pop3_verb(e.b))
 					<< " multiline_expected=" << e.c; break;
@@ -223,6 +225,9 @@ namespace gb_mobile_trace
 			case kind::pop3_observer_stop:
 				file_ << "POP3_OBSERVER_STOP slot=" << e.a << " reason="
 					<< (e.b == 1 ? "queue_full" : e.b == 2 ? "non_pop3_status" : "auth_or_tls"); break;
+			case kind::dns_start: file_ << "DNS_START mode=" << (e.a ? "direct" : "redirect"); break;
+			case kind::dns_result: file_ << "DNS_RESULT outcome=" << (e.a == 0 ? "success" : e.a == 1 ? "failed" : e.a == 2 ? "timeout" : "cancelled"); break;
+			case kind::serial_rebind: file_ << "SERIAL_REBIND while_attached=1"; break;
 			case kind::socket_failure:
 				file_ << "SOCKET_FAILURE slot=" << e.a << " reason=" << reason_name(reason(e.b)) << " os_error=" << e.c; break;
 			}

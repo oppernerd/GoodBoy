@@ -38,6 +38,8 @@ static void close_socket(socket_handle s) { close(s); }
 static bool nonblocking(socket_handle s) { int flags = fcntl(s, F_GETFL, 0); return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0; }
 #endif
 
+#include "host_socket_address.h"
+
 namespace
 {
 	using clock_type = std::chrono::steady_clock;
@@ -52,6 +54,10 @@ namespace
 	enum : uint8_t { hello = 1, progress = 2, edge = 3, pause_record = 4 };
 	struct light_edge { uint64_t tick; bool light; };
 	socket_handle sock = bad_socket;
+	host_lookup::request lookup;
+	host_lookup::addresses candidates;
+	unsigned next_candidate = 0;
+	uint16_t destination_port = 0;
 	link_ir_info info;
 	std::string error;
 	clock_type::time_point deadline;
@@ -267,6 +273,35 @@ namespace
 		queue(progress, 0, tick);
 	}
 
+	// Shared connect path for numeric endpoints and resolved candidates.
+	bool try_candidates()
+	{
+		while (next_candidate < candidates.count)
+		{
+			if (sock != bad_socket) close_socket(sock);
+			const host_socket_address addr(candidates.values[next_candidate++], destination_port);
+			sock = socket(addr.family, SOCK_STREAM, IPPROTO_TCP);
+			if (sock == bad_socket || !nonblocking(sock)) continue;
+			if (connect(sock, addr.data(), addr.length) == 0) return setup_peer();
+			const int e = socket_error();
+			if (pending(e) || interrupted(e)) return true;
+		}
+		fail("Could not connect to infrared peer.");
+		return false;
+	}
+	bool poll_lookup()
+	{
+		const auto result = lookup.poll(candidates);
+		if (result == host_lookup::status::waiting) return true;
+		lookup.cancel();
+		if (result != host_lookup::status::found)
+		{
+			fail("Could not resolve infrared hostname.");
+			return false;
+		}
+		return try_candidates();
+	}
+
 	void sync_optical()
 	{
 		if (!connected()) return;
@@ -326,18 +361,24 @@ bool link_ir_open(const char* address, uint16_t port, bool listen)
 	if (WSAStartup(MAKEWORD(2, 2), &data) != 0) { error = "Could not initialize infrared networking."; return false; }
 	winsock = true;
 #endif
-	sockaddr_in addr{};
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons(port);
-	if (inet_pton(AF_INET, address, &addr.sin_addr) != 1)
-	{
-		fail("Invalid infrared IPv4 address.");
-		return false;
-	}
-	sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	if (sock == bad_socket || !nonblocking(sock)) { fail("Could not open infrared socket."); return false; }
+	if (!address || !port) { fail("Invalid infrared endpoint."); return false; }
 	if (listen)
 	{
+		host_lookup::address literal;
+		if (!host_lookup::numeric(address, literal))
+		{
+			fail("Invalid numeric infrared listening address.");
+			return false;
+		}
+		const host_socket_address addr(literal, port);
+		sock = socket(addr.family, SOCK_STREAM, IPPROTO_TCP);
+		if (sock == bad_socket || !nonblocking(sock)) { fail("Could not open infrared socket."); return false; }
+		if (literal.ipv6)
+		{
+			const int only = 1;
+			if (setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&only), sizeof(only)) != 0)
+			{ fail("Could not configure IPv6-only infrared listener."); return false; }
+		}
 #ifndef _WIN32
 		// Permit another explicit listen after an accepted socket closes.
 		int one = 1;
@@ -347,7 +388,7 @@ bool link_ir_open(const char* address, uint16_t port, bool listen)
 			return false;
 		}
 #endif
-		if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(sock, 1) != 0)
+		if (bind(sock, addr.data(), addr.length) != 0 || ::listen(sock, 1) != 0)
 		{
 			fail("Could not listen for infrared peers.");
 			return false;
@@ -357,13 +398,15 @@ bool link_ir_open(const char* address, uint16_t port, bool listen)
 	}
 	info.state = link_ir_state::connecting;
 	deadline = clock_type::now() + timeout;
-	if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) return setup_peer();
-	if (!pending(socket_error())) { fail("Could not connect to infrared peer."); return false; }
-	return true;
+	destination_port = port;
+	candidates = {}; next_candidate = 0;
+	if (!lookup.start(address, true)) { fail("Invalid infrared hostname or resolver busy."); return false; }
+	return poll_lookup();
 }
 
 void link_ir_close()
 {
+	lookup.cancel(); candidates = {}; next_candidate = 0;
 	if (received_hello)
 	{
 		memory_bus_set_infrared_sync_callback(nullptr);
@@ -389,7 +432,7 @@ void link_ir_close()
 
 void link_ir_poll()
 {
-	if (sock == bad_socket) return;
+	if (sock == bad_socket && !lookup.active()) return;
 	if (!alive()) { link_ir_close(); return; }
 	if (info.state == link_ir_state::listening)
 	{
@@ -404,6 +447,8 @@ void link_ir_poll()
 	}
 	else if (info.state == link_ir_state::connecting)
 	{
+		if (clock_type::now() >= deadline) { fail("Infrared connection timed out."); return; }
+		if (lookup.active()) { poll_lookup(); return; }
 		if (ready(true) > 0 && sock != bad_socket)
 		{
 			int e = 0;
@@ -413,7 +458,7 @@ void link_ir_poll()
 			socklen_t size = sizeof(e);
 #endif
 			if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&e), &size) != 0 || e)
-				fail("Could not connect to infrared peer.");
+				try_candidates();
 			else setup_peer();
 		}
 	}

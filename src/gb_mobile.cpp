@@ -3,6 +3,7 @@
 #include "gb_mobile_pop3_trace.h"
 #include "options.h"
 #include "serial.h"
+#include "host_lookup.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -51,7 +52,7 @@ namespace
 	constexpr uint8_t idle_byte = 0xD2, adapter_id = 0x88;
 	enum class phase { magic1, magic2, header, body, checksum_hi, checksum_lo,
 		device, acknowledge, working, reply };
-	enum class work { command, connecting, transfer };
+	enum class work { command, resolving, connecting, transfer };
 	using trace_kind = gb_mobile_trace::kind;
 	using trace_reason = gb_mobile_trace::reason;
 
@@ -70,7 +71,7 @@ namespace
 	// No blocking connect, select, receive or send. Poll only on a host
 	// frame boundary, with an explicit zero timeout. On POSIX, poll also
 	// avoids FD_SETSIZE assumptions for high numbered descriptors.
-	int connection_ready(socket_handle s)
+	int connection_ready(socket_handle s, int& error)
 	{
 #ifdef _WIN32
 		fd_set write_set, errors;
@@ -82,15 +83,15 @@ namespace
 		pollfd pfd{s, POLLOUT, 0};
 		const int result = poll(&pfd, 1, 0);
 #endif
-		if (result < 0) return would_wait(socket_error()) ? 0 : -1;
+		if (result < 0) { error = socket_error(); return would_wait(error) ? 0 : -1; }
 		if (!result) return 0;
-		int error = 0;
+		error = 0;
 #ifdef _WIN32
 		int length = sizeof(error);
-		if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0) return -1;
+		if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0) { error = socket_error(); return -1; }
 #else
 		socklen_t length = sizeof(error);
-		if (getsockopt(s, SOL_SOCKET, SO_ERROR, &error, &length) != 0) return -1;
+		if (getsockopt(s, SOL_SOCKET, SO_ERROR, &error, &length) != 0) { error = socket_error(); return -1; }
 #endif
 		return error ? -1 : 1;
 	}
@@ -102,19 +103,26 @@ namespace
 		{
 			unsigned count = 0;
 			for (const auto& c : sockets_) if (c.socket != no_socket) ++count;
-			return {attached_, session_, dialed_, online_, count};
+			return {attached_, session_, dialed_, online_, count, phase_ == phase::working && work_ == work::resolving, last_failure_};
 		}
 		bool attached() const { return attached_; }
 		bool tracing() const { return trace_.enabled(); }
+		void serial_rebind() { trace_.record(trace_kind::serial_rebind); }
 		void console_output()
 		{
-			if (attached_) trace_.record(trace_kind::serial_console_output);
+			if (attached_) trace_.record(trace_kind::serial_console_output, 1);
+			else if (watch_detached_console_)
+			{
+				watch_detached_console_ = false;
+				trace_.record(trace_kind::serial_console_output, 0);
+			}
 		}
 		std::string endpoint() const
 		{
 			if (!attached_) return {};
-			std::string result;
-			for (uint8_t octet : server_.address)
+			if (server_.direct) return "direct://";
+			std::string result = server_.hostname;
+			if (result.empty()) for (uint8_t octet : server_.address)
 			{
 				if (!result.empty()) result += '.';
 				result += std::to_string(octet);
@@ -201,8 +209,10 @@ namespace
 			if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
 #endif
 			server_ = server;
+			watch_detached_console_ = false;
 			if (!configured_) init_config();
-			trace_.record(trace_kind::attach, server.port);
+			trace_.record(trace_kind::attach, server.port, unsigned(server.direct));
+			redirect_ready_ = server.hostname.empty();
 			reset_guest(trace_reason::attach);
 			attached_ = true;
 			return true;
@@ -214,6 +224,7 @@ namespace
 			trace_.record(trace_kind::detach);
 			reset_guest(trace_reason::detach);
 			attached_ = false;
+			watch_detached_console_ = trace_.enabled();
 #ifdef _WIN32
 			WSACleanup();
 #endif
@@ -222,6 +233,9 @@ namespace
 		void reset_guest(trace_reason why = trace_reason::guest_reset)
 		{
 			trace_.record(trace_kind::reset, uint32_t(why));
+			if (resolver_.active()) trace_.record(trace_kind::dns_result, 3);
+			resolver_.cancel();
+			last_failure_ = gb_mobile_failure::none;
 			close_connections(why);
 			session_ = dialed_ = online_ = false;
 			reset_packet();
@@ -277,6 +291,7 @@ namespace
 			switch (work_)
 			{
 			case work::command: execute(); break;
+			case work::resolving: poll_dns(); break;
 			case work::connecting: poll_connect(); break;
 			case work::transfer: poll_transfer(); break;
 			}
@@ -304,11 +319,13 @@ namespace
 		}
 		void socket_failure(trace_reason why, int os_error = 0)
 		{
+			last_failure_ = command_ == 0x15 ? gb_mobile_failure::transfer : gb_mobile_failure::connection;
 			trace_.record(trace_kind::socket_failure, slot_, uint32_t(why), uint32_t(os_error));
 			close_slot(slot_, why);
 		}
 		void reset_packet()
 		{
+			resolver_.cancel();
 			phase_ = phase::magic1;
 			header_pos_ = body_pos_ = length_ = checksum_ = supplied_ = 0;
 			ack_ = 0xF0;
@@ -452,6 +469,64 @@ namespace
 			reply(0x6E, {command_, code});
 		}
 
+		void finish_login()
+		{
+			// PPP is virtual in both modes. DNS server fields are informational;
+			// direct mode consults the host resolver, not guest-provided DNS.
+			std::array<uint8_t, 12> result{127, 0, 0, 1};
+			std::copy(server_.address.begin(), server_.address.end(), result.begin() + 4);
+			std::copy(server_.address.begin(), server_.address.end(), result.begin() + 8);
+			online_ = true;
+			last_failure_ = gb_mobile_failure::none;
+			reply(command_, result.data(), unsigned(result.size()));
+		}
+
+		void dns_failure(bool timed_out = false)
+		{
+			resolver_.cancel();
+			last_failure_ = gb_mobile_failure::dns;
+			trace_.record(trace_kind::dns_result, timed_out ? 2 : 1);
+			fail(command_ == 0x21 ? (timed_out ? 2 : 3) : 2);
+		}
+
+		void poll_dns()
+		{
+			host_lookup::addresses answers;
+			const auto status = resolver_.poll(answers);
+			if (status == host_lookup::status::waiting)
+			{
+				if (++job_frames_ >= connect_limit) dns_failure(true);
+				return;
+			}
+			resolver_.cancel();
+			if (status != host_lookup::status::found) { dns_failure(); return; }
+			for (unsigned i = 0; i < answers.count; ++i)
+			{
+				const auto& addr = answers.values[i];
+				if (!host_lookup::mobile_unicast(addr)) continue;
+				trace_.record(trace_kind::dns_result, 0);
+				last_failure_ = gb_mobile_failure::none;
+				if (command_ == 0x21)
+				{
+					std::copy_n(addr.bytes.begin(), 4, server_.address.begin());
+					redirect_ready_ = true; // pin for the life of this attachment
+					finish_login();
+				}
+				else reply(command_, addr.bytes.data(), 4);
+				return;
+			}
+			dns_failure();
+		}
+
+		void start_dns(std::string_view host)
+		{
+			trace_.record(trace_kind::dns_start, unsigned(server_.direct));
+			if (!resolver_.start(host, false)) { dns_failure(); return; }
+			job_frames_ = 0;
+			work_ = work::resolving;
+			poll_dns();
+		}
+
 		void execute()
 		{
 			trace_.record(trace_kind::execute, command_, length_);
@@ -535,13 +610,10 @@ namespace
 				if (login > 32 || login + 1 >= length_) { fail(2); break; }
 				const unsigned password = body_[login + 1];
 				if (password > 32 || login + password + 10 != length_) { fail(2); break; }
-				// A virtual local PPP connection; never forward credentials
-				// or query the DNS servers supplied by the cartridge.
-				std::array<uint8_t, 12> result{127, 0, 0, 1};
-				std::copy(server_.address.begin(), server_.address.end(), result.begin() + 4);
-				std::copy(server_.address.begin(), server_.address.end(), result.begin() + 8);
-				online_ = true;
-				reply(command_, result.data(), unsigned(result.size()));
+				// Never forward ISP credentials. Resolve the explicitly chosen
+				// redirect server once, asynchronously, before successful login.
+				if (!redirect_ready_) start_dns(server_.hostname);
+				else finish_login();
 				break;
 			}
 			case 0x22:
@@ -551,11 +623,18 @@ namespace
 				reply(command_);
 				break;
 			case 0x28:
+			{
 				if (!online_) { fail(1); break; }
-				if (!length_ || !body_[0]) { fail(2); break; }
-				// Deliberate one-server DNS redirection; no host lookup.
-				reply(command_, server_.address.data(), 4);
+				// The protocol carries an ASCII name, terminated by the
+				// declared length or the first NUL. No guest DNS traffic
+				// escapes explicit redirect mode.
+				const auto end = std::find(body_.begin(), body_.begin() + length_, uint8_t(0));
+				const std::string_view name(reinterpret_cast<const char*>(body_.data()), size_t(end - body_.begin()));
+				if (!host_lookup::valid_host(name, false)) { dns_failure(); break; }
+				if (server_.direct) start_dns(name);
+				else { last_failure_ = gb_mobile_failure::none; reply(command_, server_.address.data(), 4); }
 				break;
+			}
 			case 0x23: case 0x25: start_connect(); break;
 			case 0x24: case 0x26:
 				if (!online_) { fail(1); break; }
@@ -583,7 +662,9 @@ namespace
 			if (!online_) { fail(1); return; }
 			if (length_ != 6) { fail(3); return; }
 			const uint16_t port = server_.port ? server_.port : uint16_t(unsigned(body_[4]) << 8 | body_[5]);
-			if (!port) { fail(3); return; }
+			host_lookup::address target;
+			std::copy_n(server_.direct ? body_.data() : server_.address.data(), 4, target.bytes.begin());
+			if (!port || !host_lookup::mobile_unicast(target)) { last_failure_ = gb_mobile_failure::connection; fail(3); return; }
 			slot_ = 0;
 			while (slot_ < sockets_.size() && sockets_[slot_].socket != no_socket) ++slot_;
 			if (slot_ == sockets_.size()) { fail(0); return; }
@@ -608,10 +689,11 @@ namespace
 			sockaddr_in address{};
 			address.sin_family = AF_INET;
 			address.sin_port = htons(port);
-			std::memcpy(&address.sin_addr, server_.address.data(), 4);
+			std::memcpy(&address.sin_addr, target.bytes.data(), 4);
 			const int result = connect(c.socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
 			if (!result)
 			{
+				last_failure_ = gb_mobile_failure::none;
 				trace_.record(trace_kind::socket_connected, slot_);
 				reply(command_, {uint8_t(slot_)}); return;
 			}
@@ -624,15 +706,17 @@ namespace
 		void poll_connect()
 		{
 			auto& c = sockets_[slot_];
-			const int ready = connection_ready(c.socket);
+			int error = 0;
+			const int ready = connection_ready(c.socket, error);
 			if (ready > 0)
 			{
+				last_failure_ = gb_mobile_failure::none;
 				trace_.record(trace_kind::socket_connected, slot_);
 				reply(command_, {uint8_t(slot_)});
 			}
 			else if (ready < 0 || ++job_frames_ >= connect_limit)
 			{
-				socket_failure(ready < 0 ? trace_reason::connect_error : trace_reason::connect_timeout);
+				socket_failure(ready < 0 ? trace_reason::connect_error : trace_reason::connect_timeout, error);
 				fail(3);
 			}
 		}
@@ -655,6 +739,7 @@ namespace
 					if (trace_.enabled()) pop3_[slot_].sent(trace_, slot_, body_.data() + 1 + sent_, unsigned(n));
 					sent_ += unsigned(n);
 				}
+				else if (n == 0) { socket_failure(trace_reason::send_error); fail(0); return; }
 				else if (n < 0)
 				{
 					const int e = socket_error();
@@ -678,9 +763,17 @@ namespace
 			if (n > 0 || (n == 0 && c.udp))
 				trace_.record(trace_kind::socket_receive, slot_, unsigned(n));
 			if (n > 0 && trace_.enabled()) pop3_[slot_].received(trace_, slot_, result.data() + 1, unsigned(n));
-			if (c.udp && n == int(max_body)) fail(0);
+			if (c.udp && n == int(max_body))
+			{
+				last_failure_ = gb_mobile_failure::transfer;
+				trace_.record(trace_kind::socket_failure, slot_, uint32_t(trace_reason::oversized_datagram));
+				fail(0);
+			}
 			else if (n > 0 || (n == 0 && c.udp))
+			{
+				last_failure_ = gb_mobile_failure::none;
 				reply(command_, result.data(), unsigned(n) + 1);
+			}
 			else if (n == 0)
 			{
 				close_slot(slot_, trace_reason::remote_eof);
@@ -692,7 +785,12 @@ namespace
 #ifdef _WIN32
 				// A datagram bigger than the protocol payload is discarded,
 				// not misreported as a partial TCP stream.
-				if (c.udp && e == WSAEMSGSIZE) { fail(0); return; }
+				if (c.udp && e == WSAEMSGSIZE)
+				{
+					last_failure_ = gb_mobile_failure::transfer;
+					trace_.record(trace_kind::socket_failure, slot_, uint32_t(trace_reason::oversized_datagram), uint32_t(e));
+					fail(0); return;
+				}
 #endif
 				if (!would_wait(e)) { socket_failure(trace_reason::receive_error, e); fail(0); }
 				else if (payload || ++job_frames_ >= receive_limit)
@@ -703,10 +801,14 @@ namespace
 			}
 		}
 
+		bool watch_detached_console_ = false;
 		gb_mobile_trace::capture trace_;
 		std::array<gb_mobile_trace::pop3_observer, 2> pop3_{};
 		bool reply_peer_device_ = false;
 		gb_mobile_server server_{};
+		host_lookup::request resolver_;
+		bool redirect_ready_ = false;
+		gb_mobile_failure last_failure_ = gb_mobile_failure::none;
 		bool attached_ = false, configured_ = false, session_ = false, dialed_ = false, online_ = false;
 		std::array<connection, 2> sockets_{};
 		gb_mobile_eeprom::image config_{};
@@ -728,45 +830,66 @@ namespace
 
 bool gb_mobile_parse_server(const std::string& value, gb_mobile_server& server)
 {
+	gb_mobile_server next;
+	next.address = {127,0,0,1}; // virtual DNS placeholder until a name resolves
+	if (value == "direct://")
+	{
+		next.direct = true;
+		server = std::move(next);
+		return true;
+	}
 	options::endpoint endpoint;
 	const bool port_given = value.find(':') != std::string::npos;
 	if (!options::parse_endpoint((port_given ? value : value + ":1").c_str(), endpoint)) return false;
-	gb_mobile_server next;
 	next.port = port_given ? endpoint.port : 0;
-	unsigned index = 0, octet = 0;
-	for (char c : endpoint.address)
+	host_lookup::address addr;
+	if (host_lookup::numeric(endpoint.address, addr))
 	{
-		if (c == '.') { next.address[index++] = uint8_t(octet); octet = 0; }
-		else octet = octet * 10 + unsigned(c - '0');
+		if (!host_lookup::mobile_unicast(addr)) return false;
+		std::copy_n(addr.bytes.begin(), 4, next.address.begin());
 	}
-	next.address[3] = uint8_t(octet);
-	if (next.address[0] == 0 || next.address[0] >= 224) return false;
-	server = next;
+	else next.hostname = endpoint.address;
+	server = std::move(next);
 	return true;
 }
 
 gb_mobile_info gb_mobile_get_info() { return mobile.info(); }
 bool gb_mobile_attached() { return mobile.attached(); }
 std::string gb_mobile_endpoint() { return mobile.endpoint(); }
+namespace
+{
+	void bind_mobile_serial()
+	{
+		serial_set_console_output(false);
+		if (mobile.tracing()) serial_set_console_observer([] { mobile.console_output(); });
+		serial_set_control_callback([](uint8_t control, uint8_t, void*) { mobile.control(control); });
+		serial_set_exchange_callback([](bool outgoing, void*) { return mobile.exchange_bit(outgoing); });
+	}
+}
+
 bool gb_mobile_attach(const gb_mobile_server& server)
 {
 	if (!mobile.attach(server)) return false;
-	serial_set_console_output(false);
-	if (mobile.tracing()) serial_set_console_observer([] { mobile.console_output(); });
-	serial_set_control_callback([](uint8_t control, uint8_t, void*) { mobile.control(control); });
-	serial_set_exchange_callback([](bool outgoing, void*) { return mobile.exchange_bit(outgoing); });
+	bind_mobile_serial();
 	return true;
 }
+
 void gb_mobile_detach()
 {
 	if (!mobile.attached()) return;
 	serial_set_control_callback(nullptr);
 	serial_set_exchange_callback(nullptr);
-	serial_set_console_observer(nullptr);
+	// The opt-in observer stays armed for the first detached console byte.
 	serial_set_console_output(true);
 	mobile.detach();
 }
-void gb_mobile_reset_guest() { if (mobile.attached()) mobile.reset_guest(); }
+void gb_mobile_reset_guest()
+{
+	if (!mobile.attached()) return;
+	mobile.reset_guest();
+	bind_mobile_serial();
+	mobile.serial_rebind();
+}
 void gb_mobile_frame() { mobile.frame(); }
 
 bool gb_mobile_open_profile(const std::filesystem::path& path, std::string& error) { return mobile.open_profile(path, error); }
@@ -778,4 +901,8 @@ bool gb_mobile_set_profile(const gb_mobile_profile& profile, bool reset, std::st
 bool gb_mobile_flush_profile(std::string& error) { return mobile.flush_profile(error); }
 
 bool gb_mobile_open_trace(const std::filesystem::path& path, std::string& error) { return mobile.open_trace(path, error); }
-bool gb_mobile_finish_trace(std::string& error) { return mobile.finish_trace(error); }
+bool gb_mobile_finish_trace(std::string& error)
+{
+	if (!mobile.attached()) serial_set_console_observer(nullptr);
+	return mobile.finish_trace(error);
+}

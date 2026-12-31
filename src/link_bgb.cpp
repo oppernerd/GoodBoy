@@ -47,6 +47,7 @@ static bool nonblocking(socket_handle s) { int flags = fcntl(s, F_GETFL, 0); ret
 #endif
 
 #include "host_wait.h"
+#include "host_socket_address.h"
 
 namespace {
 using clock_type = std::chrono::steady_clock;
@@ -349,6 +350,10 @@ struct tcp_stream
 	size_t used = 0;
 	size_t sent = 0;
 	socket_failure failure{};
+	host_lookup::request lookup;
+	host_lookup::addresses candidates;
+	unsigned next_candidate = 0;
+	uint16_t destination_port = 0;
 
 	// Established connection only. A packet owns its original wire
 	// timestamp, even if TCP cannot accept it immediately.
@@ -414,6 +419,7 @@ struct tcp_stream
 	}
 	void close()
 	{
+		lookup.cancel(); candidates = {}; next_candidate = 0;
 		close_peer();
 		if (listener != bad_socket) close_socket(listener);
 		listener = bad_socket;
@@ -422,17 +428,10 @@ struct tcp_stream
 #endif
 		initialized = false;
 	}
-	bool prepare_socket(const char* ip, uint16_t port, sockaddr_in& addr)
+	bool prepare_socket(const host_socket_address& addr)
 	{
 		failure = {};
-		if (!initialize()) return false;
-		addr = {};
-		addr.sin_family = AF_INET;
-		addr.sin_port = htons(port);
-		int address_result = inet_pton(AF_INET, ip, &addr.sin_addr);
-		if (address_result != 1)
-			return fail("inet_pton", "invalid IPv4 endpoint", address_result < 0 ? socket_error() : 0);
-		socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		socket = ::socket(addr.family, SOCK_STREAM, IPPROTO_TCP);
 		if (socket == bad_socket) return fail("socket", "creation failed", socket_error());
 		if (!nonblocking(socket)) return fail("nonblocking", "configuration failed", socket_error());
 		return true;
@@ -450,8 +449,18 @@ struct tcp_stream
 
 	bool start_listener(const char* ip, uint16_t port)
 	{
-		sockaddr_in addr{};
-		if (!prepare_socket(ip, port, addr)) return false;
+		host_lookup::address literal;
+		failure = {};
+		if (!host_lookup::numeric(ip, literal)) return fail("bind", "invalid numeric IP endpoint");
+		if (!initialize()) return false;
+		const host_socket_address addr(literal, port);
+		if (!prepare_socket(addr)) return false;
+		if (literal.ipv6)
+		{
+			const int only = 1;
+			if (setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&only), sizeof(only)) != 0)
+				return fail("setsockopt(IPV6_V6ONLY)", "failed", socket_error());
+		}
 #ifndef _WIN32
 		// A deliberate close may leave an accepted connection in TIME_WAIT.
 		// Let the user explicitly listen again on the same address/port;
@@ -460,7 +469,7 @@ struct tcp_stream
 		if (setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0)
 			return fail("setsockopt(SO_REUSEADDR)", "failed", socket_error());
 #endif
-		if (::bind(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+		if (::bind(socket, addr.data(), addr.length) != 0)
 			return fail("bind", "failed", socket_error());
 		if (::listen(socket, 1) != 0)
 			return fail("listen", "failed", socket_error());
@@ -493,18 +502,48 @@ struct tcp_stream
 		return 1;
 	}
 
-	// Start one numeric IPv4 connection attempt on a nonblocking socket.
-	// 1 = immediately connected, 0 = pending, -1 = error.
+	// Try each resolved address at most once under the original connect
+	// deadline. Numeric endpoints take the existing immediate path.
+	int try_candidates()
+	{
+		while (next_candidate < candidates.count)
+		{
+			close_peer();
+			const host_socket_address addr(candidates.values[next_candidate++], destination_port);
+			if (!prepare_socket(addr)) continue;
+			if (::connect(socket, addr.data(), addr.length) == 0) return 1;
+			const int e = socket_error();
+			if (pending(e) || interrupted(e)) return 0;
+			fail("connect", "failed", e);
+		}
+		return -1;
+	}
+
+	int poll_lookup()
+	{
+		const auto result = lookup.poll(candidates);
+		if (result == host_lookup::status::waiting) return 0;
+		lookup.cancel();
+		if (result != host_lookup::status::found)
+		{
+			fail("getaddrinfo", "hostname could not be resolved");
+			return -1;
+		}
+		return try_candidates();
+	}
+
 	int start_connect(const char* ip, uint16_t port)
 	{
-		sockaddr_in addr{};
-		if (!prepare_socket(ip, port, addr)) return -1;
-		if (::connect(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0)
-			return 1;
-		int e = socket_error();
-		if (pending(e) || interrupted(e)) return 0;
-		fail("connect", "failed", e);
-		return -1;
+		failure = {};
+		if (!initialize()) return -1;
+		destination_port = port;
+		next_candidate = 0; candidates = {};
+		if (!lookup.start(ip, true))
+		{
+			fail("getaddrinfo", "invalid endpoint or resolver busy");
+			return -1;
+		}
+		return poll_lookup();
 	}
 
 	// Only poll writability/exceptional status; a writable socket alone
@@ -512,8 +551,10 @@ struct tcp_stream
 	// the protocol handshake. No positive select timeout is used.
 	int poll_connect()
 	{
+		if (lookup.active()) return poll_lookup();
 		failure = {};
 		int r = ready(socket, true, clock_type::now(), failure);
+		if (r < 0 && next_candidate < candidates.count) return try_candidates();
 		if (r != 1) return r;
 		int error = 0;
 #ifdef _WIN32
@@ -525,12 +566,12 @@ struct tcp_stream
 			reinterpret_cast<char*>(&error), &len) != 0)
 		{
 			fail("getsockopt(SO_ERROR)", "failed", socket_error());
-			return -1;
+			return next_candidate < candidates.count ? try_candidates() : -1;
 		}
 		if (error)
 		{
 			fail("connect", "asynchronous connect failed", error);
-			return -1;
+			return next_candidate < candidates.count ? try_candidates() : -1;
 		}
 		return 1;
 	}
@@ -2145,7 +2186,7 @@ bool link_bgb_open_from_options()
 		return false;
 	}
 	options::endpoint ep;
-	if (!options::parse_endpoint(server ? server : client, ep))
+	if (!options::parse_endpoint(server ? server : client, ep, server != nullptr))
 	{
 		errorprintf("[BGB link] invalid endpoint.\n");
 		return false;

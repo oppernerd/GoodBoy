@@ -3532,5 +3532,41 @@ state, PCM, LCD and diagnostic hashes. SGB1/SGB2 132/132 and MGB 66/66
 reference tests, five MGB BGB transfers, Camera album/capture, printer,
 infrared, Mobile Adapter profile/packet/mail and cheat probes passed.
 Both ImGui viewer headers passed a headless C++ syntax check. Native
-Windows GUI and regression acceptance of this debugger patch remain
-pending.
+Windows regression acceptance of the debugger patch was subsequently
+reported passing by the maintainer.
+
+
+## 1.5.0 Mobile Adapter interoperability
+
+The optional local `--mobile-interop` audit uses the standard harness
+directory and private TCP/UDP loopback fixtures, without new ROMs or
+reference data. It covers endpoint parsing, resolver cancellation,
+IPv4 hostname-based redirect with forced port, explicit direct guest DNS
+and TCP/UDP, NUL-terminated DNS names, invalid destination/error
+recovery, EEPROM retention and serial rebind with live sockets.
+The latter verifies that physically attached serial reinitialization
+closes sockets and restarts the protocol, then another Nintendo
+handshake completes without falling through to the console. Deliberate
+detached serial writes generate exactly one payload-free trace marker.
+BGB hostname/IPv6 connections exchange an actual clocked serial byte;
+IR hostname/IPv6 connections reproduce the existing timestamped optical
+edges. IPv6 loopback is skipped only if the host cannot bind it.
+
+Linux/GCC headless verification against the Windows-accepted debugger
+snapshot: 1,992 standard fixture cases (1,988 passes, four known
+failures, zero unexpected and zero XPASS); all 28,009 pinned endpoints
+exact; 30 three-way quiet-path cases exact (state, guest, PCM, LCD,
+scheduler/diagnostics counters with instruction trace off/on). Existing
+Mobile Adapter profile, packet and mail trace checks, all three Mobile
+Adapter RTC hardware-state comparisons (MBC3, HuC3 and TAMA5), printer
+and IR RTC comparisons, SGB/SGB2, MGB, Camera and cheat/debugger audits
+passed. The main desktop translation unit also passed a C++ syntax check
+with existing SDL/ImGui stubs. All nine new synthetic groups passed, including hostname
+fallback to IPv6-only listeners. No fixture or save-state format changed.
+
+Native Windows regression, the desktop dialog, and live REON follow-up
+remain to be verified by the maintainer. The reported post-mail
+Nintendo-like console signature is not yet locally reproduced with
+Mobile Trainer; the new trace distinguishes attached console fallback
+from output following a traced detach, rather than attributing either
+to a specific ROM, server or timing defect without evidence.

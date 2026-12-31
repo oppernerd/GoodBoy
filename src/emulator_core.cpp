@@ -1970,7 +1970,7 @@ bool core_mobile_connect(const std::string& server, std::string& error)
 	gb_mobile_server target;
 	if (!gb_mobile_parse_server(server, target))
 	{
-		error = "Use a numeric IPv4 server address, optionally followed by :port.";
+		error = "Use an IPv4 address or server hostname, optionally followed by :port, or explicit direct mode.";
 		return false;
 	}
 	if (!gb_mobile_attach(target))

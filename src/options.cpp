@@ -1,6 +1,7 @@
 #include "host_console.h"
 #include "options.h"
 #include "hardware_model.h"
+#include "host_lookup.h"
 
 #include <cstdio>
 #include <cstring>
@@ -28,7 +29,7 @@ namespace
 		{"motion", "auto|sensor|stick|off", kind::motion, 0, 0, "MBC7 tilt input (default auto: prefer accelerometer, otherwise stick)."},
 		{"max-recovery-overspeed", "PERCENT", kind::decimal, 0, 0, "Override saved maximum recovery percentage above 100% (default 15)."},
 		{"bgb-listen", "IP:PORT", kind::address, 0, 0, "Listen for a BGB-compatible link peer."},
-		{"bgb-connect", "IP:PORT", kind::address, 0, 0, "Connect to a BGB-compatible listener."},
+		{"bgb-connect", "HOST:PORT", kind::address, 0, 0, "Connect to a BGB-compatible listener."},
 		{"bgb-trace", "LEVEL", kind::bounded, 0, 3, "Link logging level (default 0)."},
 		{"bgb-wire-offset-512", "0|1", kind::bounded, 0, 1, "Diagnostic wire-clock offset (default 0)."},
 		{"bgb-lead-ms", "MS", kind::bounded, 0, 5000, "Catch-up lead allowance (default two frames)."},
@@ -65,28 +66,22 @@ namespace
 	}
 }
 
-bool parse_endpoint(const char* value, endpoint& result)
+bool parse_endpoint(const char* value, endpoint& result, bool numeric_only)
 {
 	if (!value) return false;
 	const std::string text(value);
-	const auto colon = text.find(':');
+	if (text.empty() || text.size() > 262) return false;
+	const bool bracketed = text.front() == '[';
+	const auto colon = bracketed ? text.find(']') : text.find(':');
 	if (colon == std::string::npos || colon == 0) return false;
-	const auto address = text.substr(0, colon);
+	if (bracketed && (colon + 1 >= text.size() || text[colon + 1] != ':')) return false;
+	const auto address = bracketed ? text.substr(1, colon - 1) : text.substr(0, colon);
 	unsigned port;
-	if (!bounded(text.substr(colon + 1), 1, 65535, port)) return false;
-
-	// Match inet_pton's dotted-decimal IPv4 syntax on all platforms.
-	size_t start = 0;
-	for (unsigned i = 0; i < 4; ++i)
-	{
-		const size_t end = address.find('.', start);
-		if ((i < 3) != (end != std::string::npos)) return false;
-		const auto part = address.substr(start, end == std::string::npos ? end : end - start);
-		unsigned octet;
-		if (part.size() > 3 || (part.size() > 1 && part[0] == '0') ||
-			!bounded(part, 0, 255, octet)) return false;
-		if (end != std::string::npos) start = end + 1;
-	}
+	if (!bounded(text.substr(colon + (bracketed ? 2 : 1)), 1, 65535, port)) return false;
+	host_lookup::address numeric;
+	const bool is_numeric = host_lookup::numeric(address, numeric);
+	if (bracketed ? (!is_numeric || !numeric.ipv6) : (is_numeric ? numeric.ipv6 :
+		(numeric_only || !host_lookup::valid_hostname(address)))) return false;
 	result = {address, static_cast<uint16_t>(port)};
 	return true;
 }
@@ -134,8 +129,8 @@ bool parse(int argc, const char* const* argv, std::string& error)
 		if (def->type == kind::address)
 		{
 			endpoint ep;
-			if (!parse_endpoint(value.c_str(), ep))
-			{ error = "Invalid numeric IPv4 endpoint for " + arg; return false; }
+			if (!parse_endpoint(value.c_str(), ep, name == "bgb-listen"))
+			{ error = "Invalid network endpoint for " + arg; return false; }
 		}
 		else if (def->type == kind::model)
 		{

@@ -17,5 +17,5 @@ namespace options
 		std::string address;
 		uint16_t port = 0;
 	};
-	bool parse_endpoint(const char* value, endpoint& result);
+	bool parse_endpoint(const char* value, endpoint& result, bool numeric_only = false);
 }

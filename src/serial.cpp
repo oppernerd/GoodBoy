@@ -7,6 +7,7 @@
 #include "memory_bus.h"
 #include "interrupts.h"
 #include "timer.h"
+#include "gb_mobile.h"
 
 static constexpr uint16_t serial_sb = 0xFF01;
 static constexpr uint16_t serial_sc = 0xFF02;
@@ -43,6 +44,11 @@ void serial_reset_guest()
 void serial_init()
 {
 	serial_reset_guest();
+	// Physical attachment is host state, independent of the guest's
+	// serial registers. Reinitialize its protocol and bind it before
+	// returning; a guest reboot must not fall through to console I/O.
+	// Ordinary cartridge replacement explicitly detaches first.
+	if (gb_mobile_attached()) { gb_mobile_reset_guest(); return; }
 	serial_exchange = nullptr;
 	serial_exchange_context = nullptr;
 	serial_console_output = true;

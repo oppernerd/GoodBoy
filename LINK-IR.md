@@ -23,8 +23,9 @@ a specification of the physical Game Boy Color infrared electronics.
 - One participant listens and the other connects. The transport roles
   have no bearing on the roles chosen by the game: either participant
   can emit or receive light at any time.
-- GoodBoy currently uses IPv4. Its default infrared endpoint is
-  `127.0.0.1:8766`; the address and port are configurable.
+- GoodBoy supports IPv4 and IPv6 TCP. Its default infrared endpoint is
+  `127.0.0.1:8766`; listeners require a numeric address, and connecting
+  peers may use DNS names or bracketed IPv6 literals.
 - Both participants send and receive the same record types.
 - Disable the TCP Nagle algorithm using `TCP_NODELAY` to minimize delay
   during fine-grained optical synchronization.

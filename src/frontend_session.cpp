@@ -992,7 +992,7 @@ void frontend_session::execute(frontend_command command)
 		gb_mobile_server target;
 		if (!gb_mobile_parse_server(command.value, target))
 		{
-			guest_.error = "Use a numeric IPv4 server address, optionally followed by :port.";
+			guest_.error = "Use an IPv4 address or server hostname, optionally followed by :port, or explicit direct mode.";
 			break;
 		}
 		if (command.mobile_profile &&
@@ -1030,8 +1030,8 @@ void frontend_session::execute(frontend_command command)
 		cpu_breakpoints_.reset_stop();
 		memory_watches_.reset_stop();
 		options::endpoint endpoint;
-		if (!options::parse_endpoint(command.value.c_str(), endpoint))
-			guest_.error = "Enter a numeric IPv4 address and port (e.g. 127.0.0.1:8765).";
+		if (!options::parse_endpoint(command.value.c_str(), endpoint, command.action == frontend_action::listen))
+			guest_.error = "Enter host:port (e.g. localhost:8765) or [IPv6]:port; listening requires an IP literal.";
 		else if (!(command.action == frontend_action::listen
 			? link_bgb_listen(endpoint.address.c_str(), endpoint.port)
 			: link_bgb_connect(endpoint.address.c_str(), endpoint.port)))
@@ -1052,8 +1052,8 @@ void frontend_session::execute(frontend_command command)
 		cpu_breakpoints_.reset_stop();
 		memory_watches_.reset_stop();
 		options::endpoint endpoint;
-		if (!options::parse_endpoint(command.value.c_str(), endpoint))
-			guest_.error = "Enter a numeric IPv4 address and port (e.g. 127.0.0.1:8766).";
+		if (!options::parse_endpoint(command.value.c_str(), endpoint, command.action == frontend_action::ir_listen))
+			guest_.error = "Enter host:port (e.g. localhost:8766) or [IPv6]:port; listening requires an IP literal.";
 		else if (!link_ir_open(endpoint.address.c_str(), endpoint.port, command.action == frontend_action::ir_listen))
 			guest_.error = "Could not start infrared communication.";
 		break;

@@ -138,9 +138,10 @@ namespace
 	constexpr SDL_DialogFileFilter filters[] = {
 		{"Game Boy ROMs", "gb;gbc"}, {"All files", "*"}
 	};
-	char endpoint[96] = "127.0.0.1:8765";
-	char ir_endpoint[96] = "127.0.0.1:8766";
-	char mobile_endpoint[96] = "127.0.0.1";
+	char endpoint[264] = "127.0.0.1:8765";
+	char ir_endpoint[264] = "127.0.0.1:8766";
+	char mobile_endpoint[264] = "127.0.0.1";
+	bool mobile_direct = false;
 	gb_mobile_profile mobile_draft;
 	bool mobile_restore_defaults = false;
 	frontend_action endpoint_action = frontend_action::connect;
@@ -447,7 +448,18 @@ namespace
 	const char* link_label()
 	{
 		if (latest.printer_connected) return "Printer";
-		if (latest.mobile.attached) return latest.mobile.online ? "Mobile online" : "Mobile Adapter";
+		if (latest.mobile.attached)
+		{
+			if (latest.mobile.resolving) return "Mobile resolving";
+			switch (latest.mobile.failure)
+			{
+			case gb_mobile_failure::dns: return "Mobile DNS failed";
+			case gb_mobile_failure::connection: return "Mobile connection failed";
+			case gb_mobile_failure::transfer: return "Mobile transfer error";
+			default: break;
+			}
+			return latest.mobile.online ? "Mobile online" : "Mobile Adapter";
+		}
 		switch (latest.ir.state)
 		{
 		case link_ir_state::listening: return "IR listening";
@@ -1133,6 +1145,7 @@ namespace
 			{
 				mobile_draft = latest.mobile_profile;
 				mobile_restore_defaults = false;
+				mobile_direct = false;
 			}
 			ImGui::OpenPopup(popup);
 			request_endpoint = false;
@@ -1141,11 +1154,19 @@ namespace
 		{
 			if (!configuring_mobile)
 			{
-				ImGui::TextUnformatted(mobile ? "Replacement server IPv4 address (optional :port)" :
-					listening ? "Listen on IPv4 address and port" : "Connect to IPv4 address and port");
-				if (mobile) ImGui::TextUnformatted("All guest connections use this address; no original service is contacted.");
-				ImGui::SetNextItemWidth(280);
-				ImGui::InputText("##endpoint", address, sizeof(endpoint));
+				if (mobile)
+				{
+					ImGui::Checkbox("Use guest DNS and destinations (direct mode)", &mobile_direct);
+					if (mobile_direct) ImGui::TextWrapped("The game can contact its requested hosts, including the original service. Use only a trusted ROM and DNS configuration; ISP login is still virtual.");
+					else ImGui::TextUnformatted("All guest connections use the selected replacement server.");
+				}
+				if (!mobile || !mobile_direct)
+				{
+					ImGui::TextUnformatted(mobile ? "Replacement server hostname or IPv4 (optional :port)" :
+						listening ? "Listen on IP:port or [IPv6]:port" : "Connect to host:port or [IPv6]:port");
+					ImGui::SetNextItemWidth(320);
+					ImGui::InputText("##endpoint", address, sizeof(endpoint));
+				}
 			}
 			if (mobile)
 			{
@@ -1181,16 +1202,15 @@ namespace
 				gb_mobile_server mobile_server;
 				if (profile_changed && !gb_mobile_eeprom::valid(mobile_draft))
 					ui_error = "Adapter fields must be nonempty ASCII without spaces.";
-				else if (configuring_mobile || (mobile ? gb_mobile_parse_server(address, mobile_server) : options::parse_endpoint(address, parsed)))
+				else if (configuring_mobile || (mobile ? (mobile_direct || (gb_mobile_parse_server(address, mobile_server) && !mobile_server.direct)) : options::parse_endpoint(address, parsed, listening)))
 				{
-					if (send(endpoint_action, configuring_mobile ? std::string{} : std::string(address),
+					if (send(endpoint_action, configuring_mobile ? std::string{} : mobile && mobile_direct ? std::string("direct://") : std::string(address),
 						profile_changed ? std::optional<gb_mobile_profile>{mobile_draft} : std::nullopt, mobile_restore_defaults))
 						ImGui::CloseCurrentPopup();
 					else ui_error = "The emulator is busy or a link device is attached.";
 				}
-				else ui_error = mobile ? "Use a numeric IPv4 address, optionally with a port, e.g. 127.0.0.1:8080." :
-					infrared ? "Use a numeric IPv4 address and port, e.g. 127.0.0.1:8766." :
-					"Use a numeric IPv4 address and port, e.g. 127.0.0.1:8765.";
+				else ui_error = mobile ? "Use an IPv4 address or hostname, optionally with :port, e.g. localhost:8080." :
+					"Use host:port or [IPv6]:port (numeric IP only when listening).";
 			}
 			if (cancel) ImGui::CloseCurrentPopup();
 			ImGui::EndPopup();

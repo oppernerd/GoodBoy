@@ -639,12 +639,16 @@ while the other waits at the menu, then complete setup on both.
 
 ### Linking over a local network
 
-Use the listener computer's reachable numeric IPv4 address and a free
-TCP port (1–65535). In **Listen...**, enter its LAN address or
-`0.0.0.0:8765` to listen on all IPv4 interfaces. In **Connect...**, use the
-listener's actual address, for example `192.168.1.50:8765`. Allow the chosen
-inbound port through the listener's firewall if needed. Only expose the
-link on trusted networks and to trusted peers.
+Use a reachable address and a free TCP port (1–65535). In
+**Listen...**, enter a local IPv4 address or `0.0.0.0:8765` for all IPv4
+interfaces. IPv6 literals use brackets, for example `[::1]:8765` for
+loopback or `[::]:8765` for all IPv6 interfaces (IPv6 only).
+In **Connect...**, enter the listener's actual address or a hostname,
+such as `localhost:8765` or `gameboy.example.net:8765`. Hostnames use
+the operating system's resolver; IPv4 candidates are tried before IPv6.
+Interface-scoped IPv6 addresses are not supported. Allow the chosen port
+through the listener's firewall if needed. Only expose the link on trusted
+networks and to trusted peers.
 
 ### Linking with BGB
 
@@ -693,10 +697,11 @@ on another trusted machine.
 
 1. Load a native CGB ROM and disconnect any existing link device.
 2. Select **Link → Mobile Adapter GB → Connect...**.
-3. Enter the replacement server's numeric IPv4 address, for example
-   `127.0.0.1` for a local server. An optional port, such as
-   `127.0.0.1:8080`, overrides all guest-requested destination ports;
-   without it the game chooses the port.
+3. Enter the replacement server's IPv4 address or hostname, for example
+   `127.0.0.1` or `localhost` for a local REON server. An optional port,
+   such as `localhost:8080`, overrides all guest-requested destination
+   ports; without it the game chooses the port. Leave **Use guest DNS
+   and destinations (direct mode)** unchecked for REON redirection.
 4. Set the DION login ID, email address, SMTP and POP3 server names
    to match your replacement-service profile, if needed. Choose
    **Save & Connect** if you changed the fields, or **Connect** to use
@@ -710,14 +715,33 @@ on another trusted machine.
    ISP; it does not guarantee that the replacement server is reachable.
 7. Choose **Link → Mobile Adapter GB → Disconnect** when finished.
 
-All guest DNS answers and TCP/UDP destinations are redirected to the
-explicitly selected IPv4 address. The virtual ISP login does not contact
-a telephone network, forward ISP credentials or perform real DNS
-lookups. A game may still send its own application data to the selected
-server, so use only a trusted replacement service. Enter passwords in
-the game; the GoodBoy dialog configures EEPROM fields, not application
-authentication. The virtual ISP itself does not validate the credentials
-against the replacement server.
+**Redirect mode (default):** all valid guest DNS requests and TCP/UDP
+destinations are redirected to the explicitly selected IPv4 address.
+When a hostname is entered, GoodBoy resolves it during the guest's first
+ISP login and pins the IPv4 result for that attachment. Reset/reconnect
+starts a new attachment. Guest-supplied DNS names are not sent to the
+host resolver in redirect mode. An unavailable hostname reports a DNS
+error without detaching the adapter; another guest login can retry.
+
+**Direct mode (explicit opt-in):** enable the checkbox in the Connect
+dialog to resolve guest DNS names using the operating system's IPv4
+resolver and to honor guest TCP/UDP destination addresses and ports.
+Use this only with a trusted ROM and DNS/hosts configuration: a game
+can contact its originally requested services or other reachable IPv4
+hosts. No port override applies. GoodBoy never automatically falls back
+from redirect mode to direct mode; the choice is not saved across
+new connections. The adapter protocol carries four-byte IPv4 addresses,
+so IPv6 is available for BGB and IR connections, not Mobile Adapter.
+
+In either mode the virtual ISP login does not contact a telephone network
+or forward ISP credentials. A game may still send its own application
+data to the contacted server; enter passwords in the game. The GoodBoy
+dialog configures EEPROM fields, not application authentication. The
+virtual ISP itself does not validate login credentials against a server.
+Actual DNS queries use the host's configured resolver, not the DNS
+server addresses in the adapter's EEPROM. DNS failures, invalid
+destinations and connection errors leave the adapter attached; status
+messages distinguish DNS resolution, connection and transfer failures.
 
 Use **Link → Mobile Adapter GB → Configure...** when no link device is
 attached to edit the profile independently of any ROM. The full 256-byte
@@ -732,9 +756,10 @@ the entire EEPROM. Cancel keeps the previous profile.
 Keep this file private: guest software may store personal information in
 the EEPROM. An unreadable or concurrently modified file is never silently
 overwritten. If a damaged file is reported, back it up or rename it and
-restart GoodBoy before saving a new profile. No server address or port is
-saved by the dialog. If the configuration directory is unavailable, the
-adapter continues to work with session-only memory.
+restart GoodBoy before saving a new profile. No server address, port or
+direct-mode choice is saved by the dialog. Hostname resolution never
+rewrites an existing EEPROM. If the configuration directory is unavailable,
+the adapter continues to work with session-only memory.
 
 The adapter cannot coexist with BGB, infrared or the printer. Save/load
 state, rewind, fast-forward, frame advance and CPU/memory execution
@@ -747,9 +772,8 @@ reset, or a G-MMC1 guest reset-select disconnects the adapter.
 
 This is a guest protocol and network bridge, not a cellular/PPP or
 original service emulator. Direct phone-to-phone calls, incoming calls,
-the GBA 32-bit transfer mode, and actual DNS resolution are not
-implemented. Commercial game/service interoperability and modem
-timing are not yet fully validated.
+and the GBA 32-bit transfer mode are not implemented. Commercial
+game/service interoperability and modem timing are not yet fully validated.
 
 #### REON and Mobile Trainer email compatibility
 
@@ -781,6 +805,19 @@ to finish retrieval and issue `DELE` and `QUIT`. The SMTP ingress
 correction was then verified with REON on Windows. This is a guest/mail
 format compatibility issue, not an emulated RTC or link timing error.
 GoodBoy intentionally does not rewrite SMTP or POP3 application data.
+
+If a Nintendo-like handshake appears on the desktop console, it means
+a raw serial byte reached the console-output path; it does not by itself
+identify whether sockets, the protocol session or the physical adapter
+were reset. To capture the distinction, start GoodBoy with a fresh
+`GOODBOY_MOBILE_TRACE` output filename, reproduce the issue and exit.
+In the metadata-only trace, look for `DETACH`, `ATTACH`, `RESET`,
+`SERIAL_REBIND`, and `SERIAL_CONSOLE_OUTPUT while_attached=0/1`.
+The observer records only the first detached console event per detach;
+it never records raw serial bytes, names, credentials or email text.
+`DNS_START` / `DNS_RESULT` distinguish resolver outcomes from socket
+errors. Do not share private EEPROM files. A trace path must be unused;
+unset the environment variable when finished.
 
 ### Super Game Boy
 
@@ -935,8 +972,8 @@ the built-in optical port, or a HuC1/HuC3 cartridge for cartridge IR.
 1. In one instance, choose **Link → Infrared → Listen...** and use
    `127.0.0.1:8766` for local play.
 2. In the other instance, choose **Link → Infrared → Connect...** with
-   the same address and port. For LAN play, listen on the host's LAN
-   IPv4 address and connect to that address from the other computer.
+   the same address and port. For LAN play, listen on the host's numeric
+   IPv4 or bracketed IPv6 address and connect to that address or its hostname.
 3. Wait until both status bars say **IR connected**, then use the
    game's infrared communication feature. Do not select the ordinary
    serial link option.
@@ -968,7 +1005,7 @@ requirements.
 | Playback controls | Linked pause/resume, offline frame advance, muted 2×–16× fast-forward, bounded in-memory 2×–16× rewind, screenshot capture, nine save-state slots and configurable RTC pause/restore/fast-forward policy |
 | Diagnostics | CPU register inspection, disassembly, address breakpoints and instruction stepping; bank-selectable hex/ASCII memory viewer, paused RAM editing and read/write watchpoints; independent PPU/APU viewers with CGB VRAM bank selection, game palettes, highlighted FIFO sources and per-channel audio monitor mute |
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
-| Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export; Mobile Adapter GB (virtual ISP and redirected TCP/UDP) |
+| Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export; Mobile Adapter GB (virtual ISP, redirected or opt-in direct IPv4 TCP/UDP) |
 | Hardware | SGB1 (NTSC) and SGB2 command-level modes; DMG-0/A/B/C and Game Boy Pocket (MGB) selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
 | Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC6, MBC7, MMM01, HuC1, HuC3, TAMA5, Nintendo Power GB Memory (G-MMC1), and Game Boy Camera (type 0xFC) |
 | Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30, HuC3 and TAMA5), ROM-specific nine-slot save-state archive with hardware-model validation |
@@ -2453,8 +2490,8 @@ Larger values may require more noticeable audio recovery splices.
 
 | Switch | Default | Accepted values / purpose |
 | --- | --- | --- |
-| `-bgb-listen IP:PORT` | Unset | Local IPv4 address and port, e.g. `127.0.0.1:8765`. |
-| `-bgb-connect IP:PORT` | Unset | Remote IPv4 address and port. Mutually exclusive with `-bgb-listen`. |
+| `-bgb-listen IP:PORT` | Unset | Local IPv4 or bracketed IPv6 literal and port, e.g. `127.0.0.1:8765` or `[::1]:8765`. |
+| `-bgb-connect HOST:PORT` | Unset | Remote hostname, IPv4 or bracketed IPv6 address and port. Mutually exclusive with `-bgb-listen`. |
 | `-bgb-trace LEVEL` | `0` | 0 = off; 1 = link diagnostics and summaries; 2 = detailed serial/protocol events (omits routine continuous-clock packets); 3 = all packet tracing. |
 | `-bgb-wire-offset-512 0 or 1` | `0` | 0 = ordinary wire timestamp origin; 1 = add a 512-second offset to the wire timestamp origin for rollover experiments. Does not advance or change the guest hardware clock. |
 
@@ -2463,8 +2500,10 @@ and handshake have separate 10-second deadlines; the listener itself has no
 accept deadline.
 
 For normal play, leave `-bgb-trace` and `-bgb-wire-offset-512` at their defaults.
-Endpoints must contain a numeric IPv4 address and a port from 1 to 65535;
-hostnames such as `localhost` and IPv6 addresses are not currently accepted.
+Endpoints must contain a port from 1 to 65535. Listeners bind to a numeric
+IPv4 or bracketed IPv6 address; connections also accept hostnames such
+as `localhost:8765`. Hostname resolution takes place off the emulation
+thread within the existing connection deadline.
 To capture a detailed link trace, set the relevant link endpoint and run:
 
 ```sh

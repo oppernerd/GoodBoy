@@ -2599,18 +2599,32 @@ are discarded rather than truncated into successful replies.
 
 The virtual blue adapter exposes 256 bytes of configuration memory,
 a synthetic dial-up profile, virtual ISP login/logout, DNS answers and
-two TCP/UDP connection slots. Its host transport deliberately redirects
-guest destinations to a user-selected numeric IPv4 address (with an
-optional port override). There is no real telephone network, PPP stack,
-original service implementation or arbitrary guest-controlled DNS
-lookup. The packet format follows
+two TCP/UDP connection slots. Its default host transport deliberately
+redirects guest destinations to a user-selected IPv4 address or hostname
+(with an optional port override). For a hostname, the virtual ISP login
+resolves and pins an IPv4 address for the attachment. Explicit direct
+mode instead resolves the ASCII hostname of command 0x28 up to the
+first NUL or declared length and honors the guest IPv4 address and port
+from commands 0x23/0x25. Neither mode implements a real telephone
+network, PPP stack or original service; no ISP credentials are forwarded.
+The OS resolver, not guest-provided DNS-server fields, is authoritative. The packet format follows
 [Dan Docs](https://shonumi.github.io/dandocs.html) and the documented
 [libmobile](https://github.com/REONTeam/libmobile) protocol behavior.
 
 Socket creation, nonblocking connect, readiness polling, send and receive
 run only from the completed-frame service hook. No host socket call is
 made by the bit callback; bounded jobs return pending/idle bytes until a
-response is ready. Transfer and connection timeouts advance in guest
+response is ready. The shared [host resolver](src/host_lookup.cpp) keeps
+numeric literals synchronous and performs getaddrinfo on a background
+thread for DNS names, with at most four outstanding OS queries across
+all links. Workers see only completed fixed-size address results;
+abandoned lookups own their own data so cancellation never joins an OS
+call or accesses destroyed guest state. Mobile Adapter DNS uses at most
+120 attached guest frames; BGB/IR use their existing host connection
+deadlines. DNS failure is a command error, not a physical detach.
+BGB/IR try up to 16 distinct addresses in IPv4-first order, including
+IPv6 candidates, and keep their original wire protocols. Listeners bind
+explicit numeric address families; IPv6 listeners are IPv6-only. Transfer and connection timeouts advance in guest
 frames and stop while paused. They are nominal, not measured physical
 modem timings. No RTC calculations, DIV phases, quiet-interval admission
 or existing BGB/IR packet formats are changed.
@@ -2622,7 +2636,10 @@ ends the existing protocol session and closes the sockets. For an
 explicit hardware power cycle, the worker captures the selected endpoint
 before the ordinary cartridge shutdown and restores it after
 `serial_init` and core startup, before any guest instruction executes.
-The physical adapter's configuration memory is retained across the reset;
+A serial initialization while the adapter remains attached reinitializes
+its protocol and immediately rebinds its serial callbacks, rather than
+falling through to the raw console output path. The physical adapter's
+configuration memory is retained across the reset;
 attachment is restored only in native CGB mode. Explicit ROM replacement
 or close, and G-MMC1 reset-select, still disconnect the adapter.
 External adapter memory, packet state and sockets are not serialized.
@@ -2664,8 +2681,12 @@ acknowledgment bytes. Unsupported authentication/TLS, unknown response
 framing or queue overflow stops only the observer. It never changes
 transport data, connection decisions or guest replies. A host-only
 console observer records a payload-free event if serial output is
-printed while the traced adapter is attached. It survives serial
-initialization and is removed on detach; no serial clocks, IRQs,
+printed while the traced adapter is attached, and the first raw console
+byte after each traced detach. The event records only the attachment
+state, not the byte. The observer survives serial initialization and
+is removed when the trace ends. DNS outcomes, serial rebinding and
+socket failure reasons are additional metadata; no hostnames, resolved
+addresses or application bytes are recorded. No serial clocks, IRQs,
 hardware state, save-state fields or quiet intervals are altered.
 
 ### Network infrared
