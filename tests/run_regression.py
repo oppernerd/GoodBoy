@@ -61,7 +61,7 @@ def load_cases(fixture_dir):
             data = archive.read(name)
             if hashlib.sha256(data).hexdigest() != spec["sha256"]:
                 raise ValueError(f"{name}: ROM checksum mismatch")
-            if spec["protocol"] not in ("register", "micro") or not spec["models"]:
+            if spec["protocol"] not in ("register", "register-serial", "micro") or not spec["models"]:
                 raise ValueError(f"{name}: invalid test specification")
             if set(spec["models"]) != {str(i) for i in range(len(MODELS))}:
                 raise ValueError(f"{name}: incomplete hardware matrix")
@@ -117,11 +117,18 @@ def run_case(exe, case):
             proc = subprocess.run(
                 command,
                 cwd=directory, env=env, capture_output=True, timeout=60, check=False)
-            matches = RESULT.findall(proc.stdout)
+            matches = list(RESULT.finditer(proc.stdout))
             if len(matches) == 1:
-                verdict, elapsed, actual, oracle_byte = matches[0]
+                verdict, elapsed, actual, oracle_byte = matches[0].groups()
                 result.update(result=verdict.decode(), dots=int(elapsed),
                               actual=int(actual), oracle=int(oracle_byte))
+                if result["result"] == "serial_terminal":
+                    # The headless runner reached the legacy terminal
+                    # instruction sequence, not a timeout. Require the
+                    # complete explicitly transmitted failure tuple.
+                    preceding = proc.stdout[:matches[0].start()]
+                    result["result"] = ("fail" if protocol == "register-serial" and
+                        re.search(rb"(?:^|\n)BBBBBB\r?\n\Z", preceding) else "error")
             if readback:
                 dumps = WRAM.findall(proc.stdout)
                 if len(dumps) != 1:

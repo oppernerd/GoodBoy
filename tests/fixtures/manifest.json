@@ -58695,7 +58695,7 @@
   },
   "mooneye/acceptance/ppu/stat_irq_blocking.gb": {
     "sha256": "4e061537ea80148b99bf70fdb9a22b44aec921cbbe4477b6249b2bccee97e0ec",
-    "protocol": "register",
+    "protocol": "register-serial",
     "dots": 32000000,
     "models": {
       "0": "fail",
@@ -58729,9 +58729,9 @@
     },
     "reference_results": {
       "0": {
-        "verdict": "pass",
-        "actual": 0,
-        "oracle": 0
+        "verdict": "fail",
+        "actual": 32,
+        "oracle": 254
       },
       "1": {
         "verdict": "pass",
@@ -66073,9 +66073,9 @@
     },
     "reference_results": {
       "0": {
-        "actual": 0,
-        "oracle": 0,
-        "verdict": "pass"
+        "verdict": "fail",
+        "actual": 32,
+        "oracle": 254
       },
       "1": {
         "actual": 0,

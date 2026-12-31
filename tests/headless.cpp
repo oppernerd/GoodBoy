@@ -21,7 +21,7 @@ int main(int argc, char** argv)
 	// One ROM in a fresh process, with a scratch working directory.
 	if (argc != 5 && argc != 6)
 	{
-		std::cerr << "Usage: GoodBoyRegression ROM MODEL(0-12) DOTS register|micro [wram]\n";
+		std::cerr << "Usage: GoodBoyRegression ROM MODEL(0-12) DOTS register|register-serial|micro [wram]\n";
 		return 2;
 	}
 	char* end = nullptr;
@@ -30,7 +30,8 @@ int main(int argc, char** argv)
 	const auto budget = std::strtoull(argv[3], &end, 10);
 	if (*end || !budget || budget > 1000000000ULL) return 2;
 	const std::string_view protocol = argv[4];
-	if (protocol != "register" && protocol != "micro") return 2;
+	const bool serial_terminal = protocol == "register-serial";
+	if (protocol != "register" && !serial_terminal && protocol != "micro") return 2;
 	const bool readback = argc == 6 && std::string_view(argv[5]) == "wram";
 	if (argc == 6 && !readback) return 2;
 
@@ -65,7 +66,7 @@ int main(int argc, char** argv)
 	uint64_t stagnant = 0;
 	while (dots < budget && !cpu_crashed)
 	{
-		if (protocol == "register" && !cpu_halt_count)
+		if ((protocol == "register" || serial_terminal) && !cpu_halt_count)
 		{
 			// A mapped, side-effect-free opcode peek also handles banked
 			// ROMs. Do not equate an arbitrary LD B,B with a verdict.
@@ -76,6 +77,22 @@ int main(int argc, char** argv)
 			{
 				if (registers == passed) { result = "pass"; break; }
 				if (registers == failed) { result = "fail"; break; }
+				// Old Mooneye's failure routine transmits the six result
+				// bytes, then executes LD B,B; NOP; JR back to NOP.
+				// The register tuple has been clobbered by serial I/O.
+				// Only the explicitly selected legacy protocol may
+				// report this terminal marker; Python checks the bytes.
+				if (serial_terminal && c.pc <= 0xFFFC)
+				{
+					uint8_t nop = 0, jr = 0, offset = 0;
+					if (memory_bus_debug_peek(c.pc + 1, nop) && nop == 0x00 &&
+						memory_bus_debug_peek(c.pc + 2, jr) && jr == 0x18 &&
+						memory_bus_debug_peek(c.pc + 3, offset) && offset == 0xFD)
+					{
+						result = "serial_terminal";
+						break;
+					}
+				}
 			}
 		}
 		else if (protocol == "micro" && dots > 1000)
@@ -119,5 +136,5 @@ int main(int argc, char** argv)
 		std::cerr << errors << '\n';
 		return 2;
 	}
-	return result == "pass" || result == "fail" ? 0 : 1;
+	return result == "pass" || result == "fail" || result == "serial_terminal" ? 0 : 1;
 }
