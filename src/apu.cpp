@@ -2201,14 +2201,21 @@ static bool apu_length_clock_low()
 	return !(apu_frame_ripple & 1);
 }
 
-// The early-CGB write-clock gate sees the incoming divider edge
-// before the common 2 MHz frame-stage latch has sampled it. Only use
-// this projection for an unenabled, non-triggering NRx4 write; the
-// ordinary length clock and frame sequencer retain their existing phases.
+// Project the shared frame-stage input at the disabled-length write
+// receiver. CGB-A retains the outgoing stage across the sampled edge;
+// the other revisions using this gate see the incoming divider edge.
+// Ordinary length clocks and the frame sequencer remain unchanged.
 static bool apu_cgb_extra_clock_low()
 {
 	const bool div_falling_pending = !apu_div_latched &&
 		!(timer_internal_sysclk & cgb_clock.apu_div_mask());
+	if (current_hardware_model == hardware_model::cgb_a)
+	{
+		const uint16_t mask = cgb_clock.apu_div_mask();
+		const bool just_sampled_fall = apu_div_latched && !(timer_internal_sysclk & mask)
+			&& (timer_internal_sysclk & (mask - 1)) < (3u << unsigned(cgb_clock.double_speed));
+		return apu_length_clock_low() != just_sampled_fall;
+	}
 	return apu_length_clock_low() != div_falling_pending;
 }
 

@@ -345,15 +345,14 @@ static bool cgb_mode0_irq_ready = false;
 // to the oscillator reset on LCDC enable, including across KEY1.
 static bool cgb_mode2_irq_lead = false;
 static uint8_t cgb_stat_line_tail = 0;
-// CGB-D/E normal-speed compatibility-mode STAT.2 read driver.
+// CGB normal-speed compatibility-mode STAT.2 read driver.
 // Capture the outgoing sampled coincidence before the vertical
 // comparison input changes; the IRQ comparator is independent.
 static bool cgb_compat_stat_coincidence_tail = false;
 
-static inline bool cgb_late_compat_stat_read()
+static inline bool cgb_compat_stat_read()
 {
-	return hardware_is_cgb() && current_hardware_model >= hardware_model::cgb_d &&
-		!cgb_clock.native_mode && !cgb_clock.double_speed;
+	return hardware_is_cgb() && !cgb_clock.native_mode && !cgb_clock.double_speed;
 }
 // A short-lived fine-comparator input, independent of SCX storage
 // and of the tile-map address input. The first-line retention and
@@ -1530,7 +1529,7 @@ void ppu_check_ly_compare()
 
 static void ppu_set_ly_compare_input(int16_t value)
 {
-	if (value != ppu_ly_compare_input && cgb_late_compat_stat_read())
+	if (value != ppu_ly_compare_input && cgb_compat_stat_read())
 		cgb_compat_stat_coincidence_tail = ppu_clocks.lyc_source;
 	ppu_ly_compare_input = value;
 	ppu_check_ly_compare();
@@ -1614,13 +1613,14 @@ static uint8_t ppu_read_stat_driver()
 uint8_t ppu_read_stat()
 {
 	uint8_t value = ppu_read_stat_driver();
-	// In the late CGB compatibility-mode read aperture, a previous
-	// high coincidence survives the first dot of the following line,
-	// or the first sampled dot of final-VBlank's 153->0 comparison.
-	// The following read sees the new flag; IRQ timing, raster and
-	// the CGB native-mode and early-model drivers remain unchanged.
-	if (cgb_late_compat_stat_read() && LCDC_ENABLE_LCD &&
+	// Compatibility-mode STAT.2 retains the outgoing coincidence on
+	// the first dot of an ordinary LY increment. Only the late revisions
+	// also retain it across the line-zero exit and final-VBlank clear.
+	// This read aperture does not change the IRQ or raster sources.
+	if (cgb_compat_stat_read() && LCDC_ENABLE_LCD &&
 		cgb_compat_stat_coincidence_tail &&
+		(current_hardware_model >= hardware_model::cgb_d ||
+		 (!ppu_final_vblank_line && ppu_lcd_registers->ly > 1)) &&
 		((!ppu_final_vblank_line && ppu_lcd_registers->ly != 0 && ppu_scanline_dot == 0) ||
 		 (ppu_final_vblank_line && ppu_scanline_dot == 8)))
 		value |= 4;
