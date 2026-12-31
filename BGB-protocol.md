@@ -1147,7 +1147,7 @@ builds, test programs or raw result tables. Use the procedures below to
 record new observations independently rather than looking for a bundled
 conformance suite.
 
-Build GoodBoy with CMake as described in [README.md](README.md#getting-started).
+Build GoodBoy with CMake as described in [README.md](README.md#building-from-source).
 For example, start a listener using your own multiplayer ROM and full
 packet logging (from the directory containing the built executable):
 

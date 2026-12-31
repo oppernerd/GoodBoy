@@ -2542,7 +2542,7 @@ error of up to 14.199 ms to below 2 ns. Real Linux restarts show
 small remaining host timing variation rather than the previous
 systematic overcount. Repeated Pokémon Gold restarts under Windows
 also maintained synchronization in manual use, with minor
-bidirectional variation. See [the RTC shutdown tests](TESTING.md#rtc-shutdown-checkpoint-and-frame-pacing)
+bidirectional variation. See [the RTC shutdown tests](TESTING.md#integration-and-native-verification)
 for the separate lifecycle, real-host and regression results.
 
 ### Audio delivery
@@ -2807,7 +2807,7 @@ particular:
   extended-budget repeats) and every independent reference score against
   the pinned audit. Printer, IR, quiet paths and BGB protocol checks
   passed separately. This is evidence of no new differential regressions,
-  not a claim of hardware perfection. See [TESTING.md](TESTING.md#current-release-test-matrix)
+  not a claim of hardware perfection. See [TESTING.md](TESTING.md#4-full-test-matrix)
   for the release matrix, reference results and focused tests. The final
   1.4.0 feature snapshot reproduced the 1,992-case fixture report and 18
   instrumented quiet-path comparisons; RTC, link and cheat checks passed,
