@@ -77,6 +77,10 @@ ipch/
 *.flash.inferred
 *.map
 *.cheats
+*.instruction-trace-*.txt
+*.photo-[0-9][0-9]-*.png
+*.photo-sheet-*.png
+goodboy.ini
 goodboy.conf
 goodboy.keys
 goodboy.pad

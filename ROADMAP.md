@@ -10,17 +10,18 @@ the shared handoff using documented hardware references instead.
 
 ## 1.5.0 — hardware fidelity and everyday usability
 
-**Status:** In development. Development starts from the published [1.4.0
-release](https://github.com/oppernerd/GoodBoy/releases/tag/1.4.0). The
-items below are proposals in implementation order, not claims of support
-or a promise that every stretch item will ship in 1.5.0.
+**Status:** Feature freeze / release preparation. All targeted items
+are implemented and accepted by the maintainer after native Windows
+regression and local audit verification. The source version is 1.5.0;
+tagged platform packaging and release publication remain separate gates.
+Development began from the published [1.4.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.4.0).
 
 1.4.0 introduced Game Boy Camera, SGB2 and extended controllers, MMM01,
 MBC6, TAMA5, Nintendo Power GB Memory with automatic mapping, Mobile
 Adapter GB with persistent configuration, and Game Genie/GameShark.
 Those features are the baseline to preserve, not new roadmap tasks.
 
-### Targeted features, in order
+### Completed targeted features
 
 | Priority | Feature | Scope and acceptance criteria |
 | --- | --- | --- |
@@ -29,9 +30,9 @@ Those features are the baseline to preserve, not new roadmap tasks.
 | 3 — implemented; Windows regression passed | Game Boy Camera photo export | Read-only album viewer for a current cartridge snapshot or standalone raw SRAM file, selected native 128 × 112 PNG and contact sheet export. Synthetic checks cover decoding, album order, checksums, malformed inputs, file preservation and capture/state isolation. Native Windows regression passed; continue to use real Camera saves for visual smoke tests. |
 | 3a — implemented; Windows regression passed | SGB1/SGB2 startup timing fidelity | Model the header-packet-dependent divider handoff and common SGB startup I/O without executing firmware. Both SGB models must pass both startup-divider references and the full SGB reference selection. Preserve oscillator rates, scheduler/quiet intervals, RTC, existing save-state layout, rewind and link behavior. |
 | 4 — implemented; Windows regression passed | Debugger workflow improvements | Load optional user-provided RGBDS-style symbol files for named addresses and banks; add bounded, opt-in instruction trace export and breakpoint/watchpoint organization. Trace only observed execution, never read side-effectful guest registers to populate the UI. With tracing disabled, quiet-path counters, timing, audio/video and state hashes must remain unchanged; preserve all existing online debugging restrictions. |
-| 5 — implemented; Windows validation pending | Mobile Adapter GB interoperability improvements | Hostname-based explicit redirection, opt-in direct IPv4 DNS and TCP/UDP, bounded asynchronous resolution, recoverable errors and payload-free serial/connection diagnostics. BGB and IR add hostname and IPv6 TCP endpoints without changing their wire formats. Synthetic loopback and serial rebind tests pass; repeat Mobile Trainer browsing/SMTP/POP3, Net de Get and Windows regression against the local replacement service before acceptance. No automatic direct fallback or application-data rewriting. |
+| 5 — implemented; Windows regression passed | Mobile Adapter GB interoperability improvements | Hostname-based explicit redirection, opt-in direct IPv4 DNS and TCP/UDP, bounded asynchronous resolution, recoverable errors and payload-free serial/connection diagnostics. BGB and IR add hostname and IPv6 TCP endpoints without changing their wire formats. Synthetic loopback and serial rebind tests passed; the maintainer confirmed Mobile Trainer HTTP/SMTP/POP3 through localhost and full Windows/local regression success. Net de Get catalogue access was previously verified; a fresh minigame download is not claimed. No automatic direct fallback or application-data rewriting. |
 
-### Stretch goals and research
+### Deferred stretch goals and research (future releases)
 
 - [ ] TPP1 homebrew cartridge controller — evaluate the published mapper
   specification and synthetic test coverage. If implemented, reuse the
@@ -51,8 +52,9 @@ Those features are the baseline to preserve, not new roadmap tasks.
   for remaining DMG/CGB bus, LCD, timer and APU differences rather than
   forcing an existing hardware model to match another model's oracle.
 
-Stretch work is optional. Reassessment at feature freeze determines
-whether it belongs in 1.5.0 or a later cycle.
+All stretch work is deferred beyond 1.5.0 at the maintainer's request
+to complete the release with the existing feature set. These are future
+research candidates, not promises for a particular version.
 
 ### Non-regression requirements
 
@@ -81,20 +83,22 @@ For every feature:
 
 ### Release gate
 
-- [ ] All targeted features accepted or explicitly deferred; existing
+- [x] All targeted features accepted; stretch features deferred; existing
   documented limitations and user-facing instructions updated.
-- [ ] Full local regression audit and focused feature tests passed, with
+- [x] Full local regression audit and focused feature tests passed, with
   no new unexpected hardware-reference regressions. Use the 1.4.0
   accepted baseline (1,992 pinned fixture cases, including four known
   failures); retain any historical test counts with their original scope.
-- [ ] Native Windows smoke tests and representative Linux desktop tests;
-  check hardware selection, audio/video, input, persistence and packaging.
+- [x] Native Windows feature regression and local audit confirmed; real
+  Mobile Trainer hostname-redirection session inspected.
+- [ ] Native packaged Windows smoke tests and representative Linux desktop
+  tests; check hardware selection, audio/video, input, persistence and packaging.
 - [ ] Windows x86, Windows x64 and Linux amd64 release-infrastructure
   verification passed on the actual release tag. Keep the infrastructure
   branch separate from production source.
-- [ ] Release notes, version number, packaged-binary checks, and draft
-  assets reviewed before publication. Do not bump the build version or
-  create the 1.5.0 tag until feature freeze and release preparation.
+- [x] Prepare source version 1.5.0 and release documentation.
+- [ ] Review release notes, generated application versions, installed package
+  smoke tests and draft assets before manual publication.
 
 ### Out of scope for 1.5.0
 

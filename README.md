@@ -1,6 +1,6 @@
 # GoodBoy
 
-> **Development documentation:** You are reading the documentation for the `master` branch. For released versions, see the corresponding README: [1.4.0](https://github.com/oppernerd/GoodBoy/blob/1.4.0/README.md) · [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
+> **Release documentation — GoodBoy 1.5.0.** See the [release notes and packages](https://github.com/oppernerd/GoodBoy/releases/tag/1.5.0) for this version. For previous releases, use their tagged documentation.
 
 GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear
@@ -9,7 +9,7 @@ select a Game Boy hardware revision, play using a keyboard or gamepad,
 use save states, fast-forward, rewind, CPU and memory debugging, and runtime
 diagnostics, connect a link cable or infrared over the network, or attach a
 virtual Game Boy Printer, use a Mobile Adapter GB replacement server,
-take photos using a Game Boy Camera cartridge, or configure Game Genie
+take and export photos using a Game Boy Camera cartridge, or configure Game Genie
 and GameShark cheats —
 no command-line options are required for ordinary gameplay.
 
@@ -1332,7 +1332,7 @@ For the amd64 Debian package downloaded from Releases, run from its
 download directory:
 
 ```sh
-sudo apt install ./goodboy_1.4.0_amd64.deb
+sudo apt install ./goodboy_1.5.0_amd64.deb
 GoodBoy
 ```
 
@@ -1623,6 +1623,38 @@ from source: some of the distributed compiled ROMs are stale or defective.
 
 ### Test suite results
 
+#### 1.5.0 release verification (31 December 2026)
+
+The maintainer confirmed the full native Windows regression and local
+audit passed at feature freeze, including the MGB, SGB1/SGB2 startup
+timing, Camera album, debugger and Mobile Adapter improvements.
+The local REON test using `localhost` successfully completed HTTP,
+SMTP and POP3 sessions; the full metadata trace recorded no socket,
+protocol or serial-console fallback errors. Independent Linux/GCC
+headless checks of the accepted feature snapshot reported:
+
+| Local check | Result |
+| --- | ---: |
+| Release-infrastructure fixtures | **1,988 passes, four known failures, zero unexpected and zero XPASS** (1,992 cases) |
+| Pinned ROM/model endpoints | **28,009/28,009 exact** |
+| Instrumented quiet paths | **30/30 exact** (guest state, scheduler/diagnostic counts, PCM and LCD; instruction trace off/on) |
+| MGB / SGB1 / SGB2 hardware references | **66/66 each** |
+| Mobile Adapter detached/attached RTC hardware-state comparisons | **3/3 exact pairs** (MBC3, HuC3 and TAMA5) |
+| Mobile Adapter interoperability and hostname/IPv6 cable/IR probes | **9/9 groups passed** |
+| Camera album export and debugger synthetic audits | **PASS** |
+
+The local audit also covers the existing RTC, save-state, rewind,
+cartridge persistence, printer, infrared, BGB, SGB controllers,
+Mobile Adapter EEPROM and mail/packet diagnostics, and cheats.
+See [TESTING.md](TESTING.md#current-release-test-matrix) for detailed scope,
+including the historical SGB startup discrepancies corrected in this
+release. These headless counts refer to the accepted feature snapshot; the
+fresh version-bumped Linux headless fixture run again reproduced the
+identical ordered 1,992-case result. The Windows result is
+maintainer-reported; tagged package builds,
+native packaged-desktop smoke tests and physical-hardware validation
+remain distinct release checks.
+
 #### 1.4.0 release verification (30 December 2026)
 
 The maintainer reported the full Windows regression suite passed on the
@@ -1646,8 +1678,9 @@ GB Memory and Mobile Adapter development checks are described in
 audit result is maintainer-reported; its detailed endpoint/rescore files
 were not independently inspected in this workspace. The 28,009-case
 Linux reference replay below is historical (1.3.0), not a newly measured
-1.4.0 result. Final tagged CI, packaging and physical-hardware validation
-remain distinct release checks.
+1.4.0 result. The maintainer subsequently reported passing all three tagged 1.4.0
+platform builds and regressions before publication; physical-hardware
+validation remains a separate check.
 
 #### 1.3.0 release regression (29 December 2026)
 

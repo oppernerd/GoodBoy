@@ -2767,6 +2767,14 @@ particular:
   1.4.0 feature snapshot reproduced the 1,992-case fixture report and 18
   instrumented quiet-path comparisons; RTC, link and cheat checks passed,
   and the maintainer reported the full Windows regression passed.
+  The accepted 1.5.0 feature snapshot again reproduced the 1,992-case
+  fixture selection (four established failures), all 28,009 differential
+  endpoints and 30 instrumented quiet-path cases; the MGB/SGB model,
+  RTC, Camera, debugger, Mobile Adapter, BGB and IR probes passed.
+  The maintainer confirmed the complete Windows/local regression audit
+  and a real REON Mobile Trainer session through hostname redirection.
+  Feature freeze changes only release version and documentation;
+  production guest and host C++ behavior is unchanged by the release bump.
 - Keep release automation and redistributable fixtures isolated on the
   [release-infrastructure branch](https://github.com/oppernerd/GoodBoy/tree/release-infrastructure).
   Its workflow checks out the selected production source tag separately,

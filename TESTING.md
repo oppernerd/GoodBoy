@@ -2,7 +2,8 @@
 
 GoodBoy targets the original monochrome Game Boy (**DMG-CPU 0, A, B and C**)
 and the Game Boy Color (**CPU-CGB 0, A, B, C, D and E**), with DMG-B and
-CGB-C as the respective defaults. DMG-0 uses a separate launch-firmware
+CGB-C as the respective defaults. Explicit MGB (Game Boy Pocket), SGB1
+and SGB2 hardware selection uses the shared monochrome guest core. DMG-0 uses a separate launch-firmware
 handoff derived from boot ROM replay and hardware-specific tests;
 all four revisions share the established DMG timing core. DMG-C adds
 revision-specific OAM overlap and first-pixel BGP behavior constrained
@@ -16,6 +17,79 @@ complete hardware accuracy. Tests written for other hardware revisions may
 legitimately produce different results.
 
 ## Current release test matrix
+
+### 1.5.0 release verification — 31 December 2026
+
+The final accepted feature snapshot adds explicit MGB and SGB1 hardware
+selection, SGB1/SGB2 startup timing corrections, Game Boy Camera album
+export, debugger symbols and instruction tracing, and Mobile Adapter GB
+interoperability with asynchronous hostname resolution. BGB and IR
+connections now accept hostnames and IPv6 endpoints. The complete 
+Windows regression and full local audit passed
+following all feature patches. Stretch features were deferred at feature
+freeze; this release preparation changes the application version and
+documentation only, not production C++ or fixtures.
+
+The independently recorded Linux/GCC headless fixture matrix on the
+accepted feature snapshot is:
+
+| Suite | Passed | Known failures | Unexpected | Unexpected passes |
+| --- | ---: | ---: | ---: | ---: |
+| AGE | 57 | 0 | 0 | 0 |
+| GBMicrotest | 960 | 4 | 0 | 0 |
+| Mooneye | 651 | 0 | 0 | 0 |
+| SameSuite | 320 | 0 | 0 | 0 |
+| **Total** | **1,988** | **4** | **0** | **0** |
+
+| Focused comparison | Linux headless result |
+| --- | --- |
+| Pinned DMG/CGB ROM/model endpoints | **28,009/28,009 exact**, unchanged against existing references |
+| Instrumented quiet paths | **30/30 exact three-way comparisons**: DMG-B, native CGB-C, MGB, SGB1 and SGB2 with instruction trace off/on against accepted debugger tree; guest/PCM/LCD/counts and diagnostic hashes |
+| MGB acceptance | **66/66**, synthetic core/worker and five BGB serial transfers |
+| SGB1 and SGB2 acceptance | **132/132** total (66 each), including both startup-divider references per model and synthetic command/controller/link/RTC checks |
+| Camera album export | **3 synthetic groups** plus independent PNG decoding |
+| Debugger workflow | **2 synthetic groups** (core and frontend worker) |
+| Mobile Adapter interoperability | **9 synthetic groups** (endpoint syntax, redirect/direct modes, hostname and IPv6 BGB/IR including fallback) |
+| Mobile Adapter EEPROM, mail trace, packet boundaries | **10, 3 and 3 process runs passed**, respectively |
+| Mobile Adapter RTC comparisons | **3/3 exact detached/attached hardware-state pairs** (MBC3, HuC3, TAMA5) |
+| Printer and IR RTC comparisons | **6/6 and 2/2 exact** pairs, respectively |
+| Existing Camera capture, SGB controllers, printer, IR, and cheats | **PASS** |
+
+A fresh GCC headless build of the 1.5.0 version-bumped release
+preparation tree reran all 1,992 fixture cases and reproduced the
+accepted feature snapshot's ordered JSON report exactly (including
+dot counts and known-failure bytes). All 52 existing release-automation
+unit tests passed. The version selector accepts both `Verify release
+1.5.0` and `Release 1.5.0`; the generated header defines version string
+1.5.0 and numeric Windows resource version 1.5.0.0. Native package
+generation and installed-version inspection are separate checks.
+
+Confirmed SGB1/SGB2 identity and startup timing with WHICHBOOT and 
+reported success for all Windows feature regressions. On the final 
+Mobile Adapter build, a real local REON Mobile Trainer session 
+using `localhost` yielded a complete 1,449-event trace with no dropped 
+events. All 252 protocol replies completed, seven TCP connections were
+established and closed (HTTP four, SMTP one, POP3 two), and the three 
+multiline POP3 responses (two TOP, one RETR) terminated correctly. 
+The final DELE and QUIT succeeded. There were no protocol errors, socket 
+failures, exhausted checksum retries or serial console fallback events; 
+all inactivity resets occurred while offline with no sockets. 
+The previously suspected console signature was traced
+to earlier console output, not a new dropout during that run. The
+documented REON Date-header server correction remains applicable.
+This does not establish direct-mode interoperability with every server
+or a fresh Net de Get minigame download test.
+
+The original local reference files remain unchanged, compressed under
+`reference/`; added feature-specific C++ harnesses belong in `harness/`.
+The standard CI fixture count remains 1,992, distinct from the separate
+28,009-differential-endpoint audit and additional model/feature probes.
+Stage-local pending platform tests below reflect their original timing;
+the maintainer's final Windows acceptance is summarized here. The
+detailed native Windows endpoint/rescore files were not supplied here.
+Fresh tagged Windows x86/x64 and Linux amd64 packaging and installed
+desktop checks remain required before publication. No physical-hardware
+or full SNES-side accuracy claims are made.
 
 ### 1.4.0 release verification — 30 December 2026
 
@@ -797,15 +871,19 @@ For release packaging, also verify the following on the native desktop:
   not mandatory. On Windows check both x86/x64 packages, their executable
   version, SDL runtime/license files and file associations.
 
-For 1.4.0, also smoke-test the new feature paths on the packaged binaries:
-camera source selection and shutdown, SGB2 border/controller selection,
-persistent special-cartridge data, Mobile Adapter attach/reset/disconnect
-with a trusted local replacement server, and the per-ROM cheat list and
-master switch. Save states/rewind and link attachment should remain
-mutually guarded exactly as described in the README. Check that the
-About dialog and Windows executable version strings report 1.4.0
-(the numeric Windows File/Product version is 1.4.0.0). Keep all user ROMs and private adapter configuration out
-of the packages.
+For 1.5.0, also smoke-test MGB and both SGB hardware selections,
+SGB startup identity/timing, Camera album viewing and PNG export,
+debugger symbol loading and manual instruction trace export, and Mobile
+Adapter attach/reset/disconnect with a trusted local replacement server
+using an IPv4 address or `localhost`. Check hostname and IPv6 BGB/IR
+connections on a host with IPv6 enabled. Retain the previous tests of
+Camera source selection, extended controllers, persistent special
+cartridges and cheat master-switch behavior. Save states/rewind and link
+attachment should remain mutually guarded as documented. Verify that
+Help → About and Windows executable File/Product version strings report
+1.5.0 (numeric resource version 1.5.0.0); the Linux package version must
+also be 1.5.0. Keep all user ROMs, private EEPROM, saves, maps, symbol
+files and traces out of the packages.
 
 The unified configuration update was exercised with SDL 3.4.0 on Linux.
 The existing virtual-controller host-input harnesses passed 79 mapping
@@ -3564,9 +3642,11 @@ passed. The main desktop translation unit also passed a C++ syntax check
 with existing SDL/ImGui stubs. All nine new synthetic groups passed, including hostname
 fallback to IPv6-only listeners. No fixture or save-state format changed.
 
-Native Windows regression, the desktop dialog, and live REON follow-up
-remain to be verified by the maintainer. The reported post-mail
-Nintendo-like console signature is not yet locally reproduced with
-Mobile Trainer; the new trace distinguishes attached console fallback
-from output following a traced detach, rather than attributing either
-to a specific ROM, server or timing defect without evidence.
+The maintainer subsequently confirmed the Windows regression and full
+local audit passed. The real Mobile Trainer REON test via `localhost`
+completed normally, as documented in the 1.5.0 release matrix above.
+The earlier reported console signature was clarified as output from
+before a reset, and no new occurrence was observed in the final test.
+The new metadata trace still distinguishes attached console fallback
+from output following a traced detach; it does not establish the cause
+of any prior independent incident.
