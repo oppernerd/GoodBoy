@@ -4236,3 +4236,225 @@ Linux/GCC full local audit with all twenty feature options: 28,009/28,009
 pinned endpoints matched; 4,547 inputs verified and all feature
 harnesses passed. Including the unchanged 420 APU comparisons and
 the new 48 STAT guests within the main run avoids separate audit paths.
+
+### Shared NRx2 write receiver and envelope stop latch candidate
+
+Baseline: the shared CPU read-bus candidate immediately above, subsequently
+verified on Windows. The source change here is exclusively in the
+existing APU envelope write receiver. No new clock, bus scheduler,
+write phase, RTC path, save-state field, or rewind format is introduced.
+
+First, the four remaining generic NRx2/volume failures on each of
+CGB-0/A/B/C were traced at the actual guest NRx2 write and PCM read.
+All 216 mismatching result bytes (54 per model: 6 CH1 glitch, 36 CH1
+volume, 6 CH2 glitch, 6 CH2 volume) had the following receiver inputs:
+normal speed, restart=0, EG_TICK=0, EG_STOP=0. The remaining 60 PWM
+failure cases are a separate issue. The stop latch cannot explain the
+216 differences in these particular executions. The pinned SameSuite
+APU README identifies its generic NRx2 expectations as CGB-E
+measurements, not early hardware captures. Moving T2/T3/T4 or making
+early parts use the late receiver merely to match that oracle is not
+a supported correction.
+
+The relevant common signal topology is APU_WR, address-selected NRx2
+latches, complemented period reload, the first volume clock gate
+(EG_TICK OR EG_STOP OR period-zero), and the direction muxes for the
+higher volume TFFs. The DMG-CPU B schematics by R. Galland and M.
+Singer (sheets APU decode and channels 1, 2, 4,
+https://iceboy.a-singer.de/doc/dmg_cpu_b_sch.pdf) are a structural
+reference, not proof of CGB gate propagation delays. They show three
+copies of the envelope mechanism. GoodBoy already schedules NR12,
+NR22 and NR42 at the same T2 write aperture using the common
+`apu_plan_cpu_write` and CPU event dispatcher. The current model
+represents the receiver's precharged and settled data observations
+inside that aperture; do not model those as extra machine cycles.
+The existing DMG DAC/polynomial paths and CGB noise oscillator/PCM
+logic are separate consumers of those same writes and are unchanged.
+
+Following the shared receiver exposed an accidental per-port difference:
+NR12 and NR22 explicitly selected `apu_square_envelope_write_path()`,
+but NR42 relied on the default `precharged` argument, even on CGB.
+This is not a physically established CH4 exception. The early CGB
+square receiver already retains the first TFF clock during a falling
+direction select while EG_STOP is high; later D/E use settled-data
+write behavior instead of the full precharged-high observation.
+Published SameBoy NRx2 behavior (https://github.com/LIJI32/SameBoy/blob/master/Core/apu.c)
+also separates the pre-CGB-D and D/E write observations, with a common
+envelope write algorithm for pulse and noise. This is corroborating
+implementation evidence only, not a CGB netlist or fresh hardware
+capture.
+
+The candidate makes the existing model selection inside the single
+`apu_envelope_write` receiver and removes the optional per-port
+selector. CH1 and CH2 retain exactly their prior behavior. DMG, MGB,
+SGB etc. continue using the precharged receiver. CH4 now uses the same
+CGB revision-specific envelope receiver as its siblings, in both
+native and compatibility modes. This resolves the accidental default
+without changing APU_WR timing, DAC power gating, noise LFSR, stop-latch
+sampling, restart, or envelope/frame clocks.
+
+#### Generated receiver discriminator
+
+Original guests exercise nine old/new NRx2 combinations, with natural
+divider edges, independent channel setup, real speed selection and a
+short maximum-PCM sampling window (64 samples) to separate envelope
+volume from square PWM/noise LFSR gating. For each combination, they
+record five settled volume observations: before write, after write,
+after a natural envelope period, after retrigger, and after another
+natural envelope period. Terminal stop is acquired by a real
+period-one envelope; the harness does not assign private latch state.
+
+For example, the upper-terminal case starts with F9 and waits before
+writing F1. Inspection of the baseline trace at that write on CGB-B
+found exactly the same receiver state and clock coordinate in CH2 and
+CH4: vol=15, count=6, tick=0, stop=1, restart=0; normal-speed phase=2,
+DIV=3430, frame-stage=2. At double speed, phase=1, DIV=5934,
+frame-stage=3, also identical. Nevertheless CH2 retained volume 1
+while CH4 fell to 0. Both remained stopped. There was no oscillator
+offset that could account for the difference between these receivers.
+The corresponding write before acquisition of EG_STOP does not
+differ across channels. The following natural frame edge distinguishes
+the unblocked volume (decrements) from stopped volume (holds).
+Retrigger loads the new initial volume and releases EG_STOP.
+
+| Guest observation | CH1/2 accepted | Old CH4 | Candidate CH4 |
+| --- | --- | --- | --- |
+| 0/A/B/C: F9 -> F1 at upper stop, after write / next tick | 1 / 1 | 0 / 0 | 1 / 1 |
+| D/E: F9 -> F1 at upper stop, after write / next tick | 1 / 1 | 0 / 0 | 1 / 1 |
+| 0/A/B/C: running 82 -> 82, after write / next tick | A / A | A / A | A / A |
+| D/E: running 82 -> 82, after write / next tick | 8 / 8 | A / A | 8 / 8 |
+| All: after upper-stop F1 retrigger / next tick | F / E | F / E | F / E |
+
+Values are hexadecimal envelope nibbles (not signed audio amplitudes).
+The accepted source passes all 24 CH1/CH2 controls, but fails all
+12 CH4 guest cases. The candidate passes 36/36 guest cases, 1,620
+observations, with 32 intentional CH4 observation changes (16 on
+0/A/B/C and 16 on D/E). All 36 completion coordinates are identical.
+This is a candidate projection based on the already accepted sibling
+receiver, not a new independent physical NR42 measurement. Real
+revision-labelled stopped NR42 writes remain a useful hardware
+validation target.
+
+The new guest marks the interval following the upper-terminal
+direction change. The existing `cgb_apu_timing_probe` additionally
+uses that original CH4 guest to save and rewind during the stopped
+interval, replay across its retrigger, and compare state, PCM and
+LCD under the same existing snapshot/rewind contract. There are 12
+new replay runs (six revisions, two speeds), in addition to the prior
+six cross-domain replays. All prior checks are retained; no additional
+main-run flag, reference regeneration, test ROM distribution, or
+audit-root JSON files. The new generated images are in the chosen
+output run directory.
+
+Linux/GCC: all twenty feature options, 4,547 verified inputs,
+28,009/28,009 pinned endpoints, 420/420 exact APU result arrays and
+terminal dots, 24/24 prior envelope-edge guests, 24/24 STAT comparisons,
+36/36 new NRx2 guests, 6/6 original and 12/12 new state/rewind replays
+(the final focused audit also ran the new stopped-state replay hook).
+The native standard 1,992-case regression retains its four known
+failures, zero unexpected; original Mobile Adapter 12/12 processes,
+including exact offline/attached MBC3/HuC3/TAMA5 hardware state.
+The scalar and optimized comparison matched all 420 APU endpoints
+and 108 generated guest readbacks/completion coordinates (24 envelope,
+48 STAT and 36 receiver). All 76 eligible early-CGB SameSuite
+differences remain as previously documented. Neither the accepted
+expectations nor any existing revision timing rule has been removed.
+Windows and direct silicon validation of this candidate remain pending.
+
+### NRx2 precharge and direction-selection propagation study
+
+The next baseline is the maintainer's Windows-verified shared NRx2
+receiver candidate above. The existing `APU_WR` aperture, frame
+sequencer, divider and quiet-interval scheduler are unchanged.
+
+The candidate expresses the two direction-select pins of the envelope
+AO22 explicitly: either pin can enable its input, both disabled yield
+zero, and both enabled OR the inputs. The first stage uses the same
+period/tick/stop gate on both sides; the following stages use the
+preceding TFF's Q and QN outputs. The ordinary precharge/settle
+projection and existing local NR52 restart-load closure use the same
+AO22 truth table. Falling direction observes the disconnected selects
+before reconnecting; rising direction projects their overlap. The
+existing held-first-clock exception remains exactly where it was.
+No extra cycle, independent scheduler, or serialized latch is added.
+This is an observation-equivalent structural change, not a new
+revision-specific delay.
+
+The already implemented DMG-B reset model gives a useful constraint,
+not a CGB NRx2 timing measurement: D3 clears before DN asserts by
+556/476/509 ps (CH1/2/4). Across four stages the model's select
+reconnection after the falling clock is 495–612, 423–429 and 457–471
+ps respectively, shorter than the model's TFF clock-to-output delays.
+That supports the existing ordering assumption when the TFFs are not
+being loaded. It does not identify the actual direction-rise ordering,
+CPU write pin delay, or the precharge pulse width on early CGB silicon.
+The existing independent Q/QN propagation during NR52 restart-load
+closure is still needed and is not replaced with the settled model.
+
+Exhaustive arithmetic comparison of settled volume predictions:
+16 volumes x 16 old low nibbles x 16 new low nibbles x two receiver
+profiles x stop clear/set = 16,384 combinations, zero differences.
+The stopped comparison disables first-clock period-release steps.
+These comparisons are algebraic equivalence, not hardware results.
+All 216 previously traced unresolved NRx2 write observations have
+tick, stop and restart clear; the remaining PWM failures are likewise
+not established by settled-write arithmetic.
+
+Four counterfactuals were tested privately, each on all 420 existing
+SameSuite APU cases, then on the held-tick CH2 guest with CGB-B and E
+at both speeds. The final column is changed PCM observations per
+CGB-B speed, out of 36; all CGB-E controls match.
+
+| Counterfactual | Changed arrays | Changed completion dots | Raw/eligible pass gain | Held tick |
+| --- | ---: | ---: | ---: | ---: |
+| No direction-select gap | 0 | 0 | 0 | 6 |
+| Gap in both directions | 0 | 0 | 0 | 4 |
+| Hold first clock for every early-CGB write | 0 | 0 | 0 | 6 |
+| Keep old period gate through early precharge | 12 | 12 | 0 | 0 |
+
+The final counterfactual changes 92 result bytes. None is retained.
+In particular, the first three demonstrate that the pinned suite
+alone cannot distinguish relevant propagation behavior.
+
+The extended local audit now generates two additional guest families:
+
+- Direct writes and real guest `$FF` intermediate writes, equal guest
+  instruction time, after trigger settling and before the natural
+  envelope edge. CH1/2/4, normal/double speed and all six CGB models,
+  72 sweeps of 4,096 positions. 285,696 active write observations
+  match the independent settled arithmetic; 9,216 DAC-off positions
+  are explicitly excluded. Early direct and staged observations agree,
+  whereas D/E direct and staged differ at 976 active positions per
+  paired sweep. No private latch manipulation or guest-ROM fixture
+  change is involved.
+- Natural envelope tick before/held/after alignments at nominal
+  57,000, 62,500 and 68,000 dots after trigger. Six period/direction
+  combinations per channel with PCM maxima immediately after the write
+  and after the next tick, yielding 36 guests and 1,296 observations.
+  A private CH2 CGB-B trace at both speeds confirmed tick=0/1/0 at
+  the three write positions, with stop and restart clear. The accepted
+  output is distinct between 0/A/B/C and D/E, consistent across channels
+  and speeds. The result is a baseline-consistency projection, not a
+  new physical oracle. The previous stopped-state and cross-domain
+  snapshot/rewind probes are still run.
+
+Linux/GCC: full twenty-option local run verified 4,547 input hashes
+and matched 28,009/28,009 pinned endpoints. The final focused audit
+also ran the two newly integrated guest families, all 420 pinned APU
+tables and dots, 24 original envelope, 48 STAT, 36 receiver, 72
+precharge and 36 held-tick guests, and 12 stopped plus six cross-domain
+state/rewind replays. The Windows-accepted baseline and candidate
+match the complete output and completion dots of all 108 new guest
+runs. Scalar and optimized builds match 636 complete readbacks and
+completion coordinates (420 pinned and 216 generated). The native
+1,992-case regression retains its four known failures, zero
+unexpected. All 12 original Mobile Adapter processes pass, including
+exact offline/attached MBC3/HuC3/TAMA5 hardware state.
+
+All 76 previously documented eligible early-CGB SameSuite failures
+remain. No new pass is claimed; no pinned reference is regenerated.
+The next evidence needed is a revision-labelled real-hardware sweep
+of NRx2 writes around natural EG_TICK and EG_STOP transitions and
+possibly overlapping precharge/settled phase changes, rather than
+assuming DMG-B reset propagation delays also apply to early CGB writes.
+Windows and physical-silicon validation of this candidate are pending.

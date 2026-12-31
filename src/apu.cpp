@@ -1910,29 +1910,59 @@ static void apu_tick_sweep_shifter(bool sweep_ripple)
 // cell in each envelope. The first clock is the OR of tick,
 // period-disabled and stop. Each higher clock selects Q or ~Q
 // from the preceding bit via the direction-controlled AO22.
-static uint8_t apu_envelope_clocks(uint8_t volume, bool gate, bool add)
+// The AO22 has two real select inputs, not an ideal direction bit.
+// Its same truth table is used for the settled ripple bank and for
+// the independent Q/QN pin transitions during restart-load release.
+static constexpr uint8_t apu_envelope_direction_mux(uint8_t up, uint8_t down,
+	bool select_up, bool select_down)
 {
-	return uint8_t(gate) | (((add ? volume : ~volume) & 7) << 1);
+	return uint8_t((select_up ? up : 0) | (select_down ? down : 0));
+}
+
+static uint8_t apu_envelope_clocks(uint8_t volume, bool gate,
+	bool select_up, bool select_down)
+{
+	// The first stage sees the same gate on both sides. Higher
+	// stages see separate Q/QN outputs of the preceding TFF.
+	const uint8_t up = uint8_t(gate) | ((volume & 7) << 1);
+	const uint8_t down = uint8_t(gate) | ((~volume & 7) << 1);
+	return apu_envelope_direction_mux(up, down, select_up, select_down);
 }
 
 template<bool PreserveFirstGate = false>
 static void apu_envelope_drive_volume(uint8_t& volume, bool old_gate,
 	bool old_add, bool gate, bool add)
 {
-	uint8_t clocks = apu_envelope_clocks(volume, old_gate, old_add);
-	uint8_t next = apu_envelope_clocks(volume, gate, add);
-	// When direction falls, Q drops before ~Q rises. Both AO22
-	// enables are briefly low, so even the first clock can fall
-	// while the input gate is held high. Restore the selected
-	// clocks before the TFF outputs propagate.
-	uint8_t falling = old_add && !add
-		? (PreserveFirstGate ? uint8_t((clocks & 0x0e) | (clocks & ~next & 1)) : clocks)
-		: uint8_t(clocks & ~next);
+	uint8_t clocks = apu_envelope_clocks(volume, old_gate, old_add, !old_add);
+	uint8_t next = apu_envelope_clocks(volume, gate, add, !add);
+	uint8_t falling;
+	// Project the true/complement select handoff before the TFF
+	// outputs propagate. These are local pin observations within
+	// the existing aperture, not elapsed oscillator clocks.
+	if (old_add && !add)
+	{
+		// Break before make: both direction enables are low.
+		// A revision-specific held first gate can bypass that gap.
+		const uint8_t disconnected = apu_envelope_clocks(volume, gate, false, false);
+		const uint8_t observed = disconnected | (PreserveFirstGate ? next & 1 : 0);
+		falling = clocks & ~observed;
+	}
+	else if (!old_add && add)
+	{
+		// Make before break: the complementary inputs overlap.
+		// Any old high that is not retained by the final select
+		// falls when the old path releases.
+		const uint8_t overlap = apu_envelope_clocks(volume, gate, true, true);
+		falling = (clocks | overlap) & ~next;
+	}
+	else
+		falling = clocks & ~next;
+
 	while (falling)
 	{
 		volume ^= falling;
 		clocks = next;
-		next = apu_envelope_clocks(volume, gate, add);
+		next = apu_envelope_clocks(volume, gate, add, !add);
 		falling = clocks & ~next;
 	}
 }
@@ -2044,7 +2074,7 @@ static uint8_t apu_envelope_close_restart(unsigned channel, uint8_t reg,
 		{
 			const bool a = i == 0 ? w[GATE].pin : w[Q0 + i - 1].pin;
 			const bool b = i == 0 ? w[GATE].pin : w[QN0 + i - 1].pin;
-			const bool v = (w[D3].pin && a) || (w[DN].pin && b);
+			const bool v = apu_envelope_direction_mux(a, b, w[D3].pin, w[DN].pin) != 0;
 			drive(C0 + i, v, p.bits[i].mux[!v]);
 		}
 	};
@@ -2534,7 +2564,9 @@ static void apu_restart_wave_ram()
 
 enum class envelope_write_path : uint8_t { precharged, cgb_early, cgb_late };
 
-static envelope_write_path apu_square_envelope_write_path()
+// NRx2 uses the common envelope receiver for CH1, CH2 and CH4.
+// Keep the receiver's revision selection here, not at each channel port.
+static envelope_write_path apu_envelope_write_path()
 {
 	if (!hardware_is_cgb()) return envelope_write_path::precharged;
 	return current_hardware_model == hardware_model::cgb_d ||
@@ -2544,8 +2576,9 @@ static envelope_write_path apu_square_envelope_write_path()
 
 static void apu_envelope_write(apu_envelope_latch& latch,
 	uint8_t& reg, uint8_t value, uint8_t& count, uint8_t& volume,
-	bool restart, envelope_write_path path = envelope_write_path::precharged)
+	bool restart)
 {
+	const auto path = apu_envelope_write_path();
 	// The restart FF holds both TFF banks transparent. The period
 	// bank also loads while EG_TICK is high, including bus writes.
 	if (restart)
@@ -3120,8 +3153,7 @@ void apu_write(uint16_t addr, uint8_t value)
 	else if (addr == 0xFF12)
 	{
 		apu_envelope_write(env1_latch, audio_registers->nr1[2], value,
-			sq1_env_counter, sq1_env_volume, apu_restart_high & 1,
-			apu_square_envelope_write_path());
+			sq1_env_counter, sq1_env_volume, apu_restart_high & 1);
 
 		if (!SQ1_DAC_POWER)
 		{
@@ -3141,8 +3173,7 @@ void apu_write(uint16_t addr, uint8_t value)
 	else if (addr == 0xFF17)
 	{
 		apu_envelope_write(env2_latch, audio_registers->nr2[2], value,
-			sq2_env_counter, sq2_env_volume, apu_restart_high & 2,
-			apu_square_envelope_write_path());
+			sq2_env_counter, sq2_env_volume, apu_restart_high & 2);
 
 		if (!SQ2_DAC_POWER)
 		{
