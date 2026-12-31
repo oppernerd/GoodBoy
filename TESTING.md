@@ -3650,3 +3650,56 @@ before a reset, and no new occurrence was observed in the final test.
 The new metadata trace still distinguishes attached console fallback
 from output following a traced detach; it does not establish the cause
 of any prior independent incident.
+
+## 1.6.0 TPP1 cartridge controller (development)
+
+The optional `--tpp1` local audit compiles
+`harness/tpp1_probe.cpp` with the same production translation units as
+the existing kit. The standalone `tpp1_audit.py` runner is also supported.
+It generates every ROM inside the chosen audit output directory; no
+new or rewritten pinned reference files are necessary.
+
+- Extended header validation, full bank-latch readback, mirrors, bank
+  zero, the highest available bank, undriven banks, ROM-write isolation,
+  all 256 SRAM banks, read-only SRAM and debugger access. A 16 MiB image
+  and 2 MiB SRAM exercise storage beyond the legacy mapper buffers.
+- Optional SRAM battery, RTC and single/multiple-speed rumble flags;
+  reopen resets mapping, and only the declared nonvolatile data is saved.
+- RTC second/minute/hour/day/week rollover, sticky wrap flag, latch
+  isolation, set/stop/start, partial divider preservation, offline
+  catch-up, corrupted RTC protection and SGB1 oscillator conversion.
+- Native CGB state save/load with and without live-RTC restore, both
+  rewind policies, restore rebind and reopen of a state containing the
+  full 2 MiB SRAM. Opening legacy MBC3 after TPP1 preserves the original
+  RTC disk format and register behavior.
+- Shared RTC equivalence: program the same time and halt/divider phase
+  using both MBC3 and TPP1 mapper commands. Compare the complete
+  `rtc_state()` payload and all non-wall-timestamp bytes in the original
+  31-byte GBR record. Verify TPP1 days above 511 survive reopen and
+  subsequently advance using the existing RTC. The unaccepted 32-byte
+  development-only record is rejected without being overwritten.
+- Two runs of an identical 120-frame native CGB TPP1 RTC guest, offline
+  and with the Mobile Adapter attached, compare serialized hardware
+  byte-for-byte; attached save-state and rewind restrictions still apply.
+- Optional standalone `--max-rom` tests loading all 65,536 ROM banks and
+  selecting FFFF. It needs a 64-bit host with sufficient memory and disk
+  space; it is deliberately not part of the default regression command.
+
+Linux/GCC headless verification: all nine default TPP1 process runs and
+the optional 1 GiB test passed, including an exact offline/attached state
+comparison. The 1,992 standard fixture cases matched 1.5.0 exactly
+(1,988 passes, four known failures, zero unexpected and zero XPASS).
+All 28,009 pinned endpoints and 30 three-way quiet-path cases matched
+exactly. The original, refreshed Mobile Adapter audit (including MBC3,
+HuC3 and TAMA5 offline/attached state comparisons), Mobile Adapter
+interoperability / BGB / IR, MMM01 and MBC6 audits passed.
+Windows builds and full native regression acceptance remain pending.
+Source inspection additionally confirms that `rtc_advance_clocks_at()`,
+`rtc_apply_offline_elapsed()`, `rtc_halted()`,
+`rtc_sync_realtime_at()`, `rtc_pacing_complete()`, `rtc_latch()`,
+`rtc_v3_size()`, `rtc_save()`, `rtc_state()` and `rtc_state_reanchor()`
+are identical to 1.5.0. Only the day-counter capacity, register-mask
+validation and common register-access helpers are needed by TPP1's
+mapper-side encoding. No private TPP1 RTC storage exists.
+Physical rumble characteristics, TPP1 flash programming, undefined
+commands and sub-3-microsecond latch access behavior are not certified.

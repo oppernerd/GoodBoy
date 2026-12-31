@@ -1,6 +1,6 @@
 # GoodBoy
 
-> **Release documentation — GoodBoy 1.5.0.** See the [release notes and packages](https://github.com/oppernerd/GoodBoy/releases/tag/1.5.0) for this version. For previous releases, use their tagged documentation.
+> **Development documentation:** You are reading the documentation for the `master` branch. For released versions, see the corresponding README: [1.5.0](https://github.com/oppernerd/GoodBoy/blob/1.5.0/README.md) · [1.4.0](https://github.com/oppernerd/GoodBoy/blob/1.4.0/README.md) · [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
 
 GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear
@@ -1007,7 +1007,7 @@ requirements.
 | Input | Keyboard, SDL3 gamepads, optional custom controller database, live configurable bindings and emulator hotkeys, accelerometer and configurable analog-stick tilt for MBC7 |
 | Serial | Internal and external clocks, serial IRQs, CGB fast serial and double-speed timing; networked link cable using the BGB protocol; Game Boy Printer with grayscale preview and PNG export; Mobile Adapter GB (virtual ISP, redirected or opt-in direct IPv4 TCP/UDP) |
 | Hardware | SGB1 (NTSC) and SGB2 command-level modes; DMG-0/A/B/C and Game Boy Pocket (MGB) selection, DMG-0 launch-firmware handoff, shared DMG timing core; CGB-0/A/B/C/D/E selection, native Color and CGB compatibility modes, automatic ROM-header detection |
-| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC6, MBC7, MMM01, HuC1, HuC3, TAMA5, Nintendo Power GB Memory (G-MMC1), and Game Boy Camera (type 0xFC) |
+| Cartridges | ROM-only, ROM + RAM, MBC1 (including MBC1M multicarts), MBC2, MBC3, MBC30, MBC5, MBC6, MBC7, MMM01, HuC1, HuC3, TAMA5, TPP1 1.0, Nintendo Power GB Memory (G-MMC1), and Game Boy Camera (type 0xFC) |
 | Persistence | Battery-backed cartridge RAM, serial EEPROM, versioned persistent RTC state (MBC3/MBC30, HuC3 and TAMA5), ROM-specific nine-slot save-state archive with hardware-model validation |
 | Rumble | MBC5 rumble cartridges, with output to compatible SDL gamepads |
 | PPU | 160 × 144 LCD, background/window/sprites, pixel FIFO, variable mode lengths, STAT/LY/LYC phases; CGB 15-bit RGB, 8 BG + 8 OBJ palettes, automatic boot-ROM compatibility colorization, tile attributes, priority, flips and VRAM banking |
@@ -1059,6 +1059,32 @@ The mapper supports up to 8 MiB ROM and 128 KiB SRAM, including battery-backed
 SRAM where indicated by the menu header. Reset returns to the menu;
 save states and rewind retain the selected game and mapper registers.
 Unusual mapper configurations still need verification on physical hardware.
+
+**TPP1 1.0** homebrew cartridges (type `0xBC` with the extended TPP1
+header) load through the normal ROM chooser. The
+[published mapper specification](https://github.com/aaaaaa123456789/tpp1/blob/master/specification.md)
+defines up to 1 GiB of ROM (65,536 banks), 2 MiB of SRAM (256 banks),
+optional battery-backed SRAM, a week-based RTC and rumble. GoodBoy validates
+the identification bytes, revision and declared ROM size before loading.
+SRAM is stored in the normal `.sav` file only if the battery flag is set;
+RTC-equipped cartridges use the existing 31-byte GBR v3
+`<ROM filename>.rtc` record even without battery-backed SRAM. TPP1
+registers are a view of the shared RTC's live and latched day count;
+the original clock advancement and state paths are unchanged. Rumble uses the existing controller setting,
+with three distinct guest speeds on cartridges declaring multiple speeds.
+Reset/reopen restores the mapper's power-on mapping, while save states
+and rewind retain its bank registers, SRAM, latch and motor state.
+The existing RTC restore policy controls whether the live clock follows
+a save/rewind or keeps elapsed time. The shared 128 MiB rewind budget
+retains less history for large SRAM cartridges. Maximum-size ROMs
+require sufficient contiguous host memory (especially on 32-bit Windows).
+Physical debugger bank `FFFF` is reserved for mapped inspection; the CPU
+and mapped debugger view can still access that ROM bank.
+Only TPP1 revision 1.0 and ROM reads are supported, not writable flash
+programming. Unspecified commands are ignored and unavailable windows
+read as open bus. The RTC latch/set transfer completes immediately in
+emulation; software must still respect the specification's access wait.
+See [TPP1 validation](TESTING.md#160-tpp1-cartridge-controller-development).
 
 MBC6 cartridges (type `0x20`) provide two independently banked 8 KiB
 ROM/flash windows and two 4 KiB SRAM windows. Load the ROM normally.

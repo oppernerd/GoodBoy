@@ -14,11 +14,13 @@
 #include "macronix_flash.h"
 #include "gb_memory.h"
 #include "tama5.h"
+#include "tpp1.h"
 #include "mmm01.h"
 #include "gb_camera.h"
 #include "huc1.h"
 #include "huc3.h"
 
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <cstdio>
@@ -34,9 +36,14 @@ bool cartridge_loaded = false;
 bool cartridge_mbc1_multicart = false;
 bool cartridge_mbc30 = false;
 bool cartridge_gb_memory = false;
+bool cartridge_tpp1 = false;
+static std::vector<uint8_t> tpp1_rom, tpp1_sram;
+const uint8_t* cart_rom_data() { return cartridge_tpp1 ? tpp1_rom.data() : cartridge_data; }
+uint8_t* cart_sram_data() { return cartridge_tpp1 && !tpp1_sram.empty() ? tpp1_sram.data() : eram; }
+static size_t cart_sram_capacity() { return cartridge_tpp1 ? tpp1_sram.size() : ERAM_SIZE; }
 
 size_t cartridge_rom_size = 0;
-uint16_t cartridge_rom_bank_count = 0;
+uint32_t cartridge_rom_bank_count = 0;
 
 size_t cartridge_ram_size = 0;
 uint16_t cartridge_ram_bank_count = 0;
@@ -72,7 +79,7 @@ static uint16_t rom_banks_from_size_code(uint8_t code)
 	}
 }
 
-uint16_t cart_get_rom_bank_count()
+uint32_t cart_get_rom_bank_count()
 {
 	return cartridge_loaded ? cartridge_rom_bank_count : 0;
 }
@@ -80,6 +87,7 @@ uint16_t cart_get_rom_bank_count()
 uint16_t cart_get_ram_bank_count()
 {
 	if (cartridge_loaded && cartridge_gb_memory) return 16;
+	if (cartridge_loaded && cartridge_tpp1) return tpp1_ram_banks(tpp1_rom[0x152]);
 	if (!cartridge_loaded || cartridge_header->cartridge_type == 0x22 || cartridge_header->cartridge_type == 0xFD)
 		return 0; // MBC7 EEPROM and TAMA5 mailbox RAM are not banked SRAM.
 
@@ -103,6 +111,7 @@ bool cart_has_battery()
 {
 	if (!cartridge_loaded) return false;
 	if (cartridge_gb_memory) return true;
+	if (cartridge_tpp1) return (tpp1_features() & 8) != 0;
 	uint8_t t = cartridge_header->cartridge_type;
 	return t == 0x03 || t == 0x06 || t == 0x09 || t == 0x0D ||
 		t == 0x0F || t == 0x10 || t == 0x13 || t == 0x1B ||
@@ -119,7 +128,7 @@ void cart_load_sram(std::string* errors)
 		if (macronix_flash_alias(current_rom)) return;
 	}
 	if (cartridge_ram_size == 0 ||
-		cartridge_ram_size > ERAM_SIZE  ||
+		cartridge_ram_size > cart_sram_capacity() ||
 		current_rom.empty())
 	{
 		return;
@@ -168,7 +177,7 @@ void cart_load_sram(std::string* errors)
 
 	file.seekg(0, std::ios::beg);
 
-	if (!file.read(reinterpret_cast<char*>(eram),
+	if (!file.read(reinterpret_cast<char*>(cart_sram_data()),
 		static_cast<std::streamsize>(cartridge_ram_size)))
 	{
 		report_file_error(errors, "Could not read SRAM file: " + host_path_to_utf8(sav_path));
@@ -191,7 +200,7 @@ void cart_save_sram(std::string* errors)
 	if (!cartridge_gb_memory && cartridge_header->cartridge_type == 0xFC) gb_camera_synchronize();
 
 	if (cartridge_ram_size == 0 ||
-		cartridge_ram_size > ERAM_SIZE ||
+		cartridge_ram_size > cart_sram_capacity() ||
 		current_rom.empty())
 		return;
 
@@ -214,7 +223,7 @@ void cart_save_sram(std::string* errors)
 		return;
 	}
 
-	if (!file.write(reinterpret_cast<const char*>(eram),
+	if (!file.write(reinterpret_cast<const char*>(cart_sram_data()),
 		static_cast<std::streamsize>(cartridge_ram_size)))
 	{
 		report_file_error(errors, "Could not write SRAM file: " + host_path_to_utf8(sav_path));
@@ -247,6 +256,7 @@ bool cart_has_rtc()
 	if (!cartridge_loaded || cartridge_gb_memory)
 		return false;
 
+	if (cartridge_tpp1) return (tpp1_features() & 4) != 0;
 	const uint8_t type = cartridge_header->cartridge_type;
 
 	return type == 0x0F || type == 0x10 || type == 0xFD || type == 0xFE;
@@ -622,8 +632,12 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 		return false;
 	}
 
-	const size_t size =
-		static_cast<size_t>(file_size);
+	if (file_size > std::streamoff(tpp1_max_rom_size))
+	{
+		report_file_error(errors, "ROM exceeds maximum supported size: " + std::string(filename));
+		return false;
+	}
+	const size_t size = static_cast<size_t>(file_size);
 
 	// Minimum size required to contain the cartridge header.
 	if (size < 0x150)
@@ -632,7 +646,24 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 		return false;
 	}
 
-	if (size > MAX_CART_SIZE)
+	// Check the extended header before allocating a potentially large ROM.
+	// Ordinary cartridges retain the original limit; a diagnostic override
+	// cannot turn a malformed or unknown TPP1 header into hardware.
+	uint8_t prefix[0x154]{};
+	file.seekg(0, std::ios::beg);
+	const auto prefix_size = (std::min)(size, sizeof prefix);
+	if (!file.read(reinterpret_cast<char*>(prefix), std::streamsize(prefix_size)))
+	{
+		report_file_error(errors, "Could not read ROM header: " + std::string(filename));
+		return false;
+	}
+	const bool is_tpp1 = tpp1_signature(prefix);
+	if (is_tpp1 && !tpp1_header_valid(prefix, size))
+	{
+		report_file_error(errors, "Invalid or unsupported TPP1 1.0 header/ROM size: " + std::string(filename));
+		return false;
+	}
+	if (!is_tpp1 && size > MAX_CART_SIZE)
 	{
 		report_file_error(errors, std::string("ROM exceeds maximum supported size: ") + filename);
 		return false;
@@ -640,12 +671,23 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 
 	// The old session is still intact, including battery-backed data.
 	prepared_cartridge next;
-	next.bytes.resize(size);
+	try { next.bytes.resize(size); }
+	catch (const std::exception&)
+	{
+		report_file_error(errors, "Insufficient memory for ROM: " + std::string(filename));
+		return false;
+	}
 	file.seekg(0, std::ios::beg);
 	file.read(reinterpret_cast<char*>(next.bytes.data()), static_cast<std::streamsize>(size));
 	if (!file || static_cast<size_t>(file.gcount()) != size)
 	{
 		report_file_error(errors, std::string("Could not read complete ROM: ") + filename);
+		return false;
+	}
+	if (tpp1_signature(next.bytes.data()) != is_tpp1 ||
+		(is_tpp1 && !tpp1_header_valid(next.bytes.data(), size)))
+	{
+		report_file_error(errors, "ROM header changed while reading: " + std::string(filename));
 		return false;
 	}
 	if (std::memcmp(next.bytes.data(), "GBSA", 4) == 0 ||
@@ -655,9 +697,10 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 		return false;
 	}
 	// Real hidden-sector dumps always take precedence over inference.
-	const auto stride = gb_memory_menu_stride(next.bytes.data());
-	const bool np_hint = gb_memory_filename_hint(rom_path) || stride != 0;
-	if (size == macronix_flash_size || np_hint)
+	// TPP1 explicitly identifies its mapper, never infer a GB Memory map.
+	const auto stride = is_tpp1 ? 0 : gb_memory_menu_stride(next.bytes.data());
+	const bool np_hint = !is_tpp1 && (gb_memory_filename_hint(rom_path) || stride != 0);
+	if (!is_tpp1 && (size == macronix_flash_size || np_hint))
 	{
 		auto map_path = rom_path;
 		map_path.replace_extension(".map");
@@ -708,14 +751,25 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 		}
 		dbgprintf("GB Memory mapping generated from %s.\n", stride ? "menu table" : "game header");
 	}
-	const size_t menu_base = next.gb_memory_map.empty() ? mmm01_menu_base(next.bytes) : gb_memory_boot_offset(next.gb_memory_map.data());
+	const size_t menu_base = is_tpp1 ? 0 : next.gb_memory_map.empty() ? mmm01_menu_base(next.bytes) : gb_memory_boot_offset(next.gb_memory_map.data());
+	// A genuine GB Memory map or a validated MMM01 menu must not be
+	// mistaken for an extended header merely because bank zero contains BC.
+	if (!is_tpp1 && next.gb_memory_map.empty() && next.bytes[menu_base + 0x147] == tpp1_type)
+	{
+		report_file_error(errors, "Invalid TPP1 identification bytes: " + std::string(filename));
+		return false;
+	}
 	if (next.gb_memory_map.empty() && mmm01_type(next.bytes[menu_base + 0x147]) && !mmm01_rom_size_valid(size))
 	{
 		report_file_error(errors, std::string("Invalid MMM01 ROM size: ") + filename +
 			" (expected a power of two, at least 32 KiB).");
 		return false;
 	}
-	if (!cartridge_header_plausible(next.bytes.data() + menu_base) && !options::get("allow-invalid-header"))
+	uint8_t tpp1_checksum = 0;
+	if (is_tpp1)
+		for (size_t i = 0x134; i <= 0x14C; ++i) tpp1_checksum = uint8_t(tpp1_checksum - next.bytes[i] - 1);
+	if ((is_tpp1 ? tpp1_checksum != next.bytes[0x14D] :
+		!cartridge_header_plausible(next.bytes.data() + menu_base)) && !options::get("allow-invalid-header"))
 	{
 		report_file_error(errors, std::string("Invalid Game Boy cartridge header: ") + filename);
 		return false;
@@ -739,19 +793,41 @@ bool cart_load(const char* filename, hardware_request request, compatibility_req
 bool cart_commit(prepared_cartridge&& next, std::string* errors)
 {
 	const size_t size = next.bytes.size();
-	if (size < 0x150 || size > MAX_CART_SIZE ||
+	if (size < 0x150 || size > tpp1_max_rom_size ||
 		!valid_hardware_request(next.model, next.compatibility))
 	{
 		report_file_error(errors, "Invalid prepared ROM: " + next.filename);
 		return false;
 	}
 	const bool is_gb_memory = !next.gb_memory_map.empty();
+	const bool is_tpp1 = !is_gb_memory && tpp1_signature(next.bytes.data());
+	if ((is_tpp1 && !tpp1_header_valid(next.bytes.data(), size)) ||
+		(!is_tpp1 && size > MAX_CART_SIZE))
+	{
+		report_file_error(errors, "Invalid prepared TPP1/ROM size: " + next.filename);
+		return false;
+	}
+	std::vector<uint8_t> new_tpp1_sram;
+	if (is_tpp1)
+	{
+		try { new_tpp1_sram.resize(size_t(tpp1_ram_banks(next.bytes[0x152])) * 0x2000); }
+		catch (const std::exception&)
+		{
+			report_file_error(errors, "Insufficient memory for TPP1 SRAM.");
+			return false;
+		}
+	}
 	if (is_gb_memory && (size != macronix_flash_size || next.gb_memory_map.size() != macronix_hidden_size))
 	{
 		report_file_error(errors, "Invalid prepared GB Memory cartridge.");
 		return false;
 	}
-	const size_t menu_base = is_gb_memory ? gb_memory_boot_offset(next.gb_memory_map.data()) : mmm01_menu_base(next.bytes);
+	const size_t menu_base = is_tpp1 ? 0 : is_gb_memory ? gb_memory_boot_offset(next.gb_memory_map.data()) : mmm01_menu_base(next.bytes);
+	if (!is_tpp1 && !is_gb_memory && next.bytes[menu_base + 0x147] == tpp1_type)
+	{
+		report_file_error(errors, "Invalid prepared TPP1 identification bytes: " + next.filename);
+		return false;
+	}
 	const bool is_mmm01 = !is_gb_memory && mmm01_type(next.bytes[menu_base + 0x147]);
 	if (is_mmm01 && !mmm01_rom_size_valid(size))
 	{
@@ -767,13 +843,28 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	cartridge_mbc1_multicart = false;
 	cartridge_mbc30 = false;
 	cartridge_gb_memory = is_gb_memory;
+	cartridge_tpp1 = is_tpp1;
 	mbc7_detach();
 	mbc6_detach();
 	gb_camera_detach();
 	memset(cartridge_data, 0, MAX_CART_SIZE);
+	tpp1 = {};
+	// Move the exact TPP1 image rather than copying up to 1 GiB. Keep
+	// the legacy cartridge buffer and all other mapper paths unchanged.
+	if (is_tpp1)
+	{
+		tpp1_rom = std::move(next.bytes);
+		tpp1_sram = std::move(new_tpp1_sram);
+	}
+	else
+	{
+		std::vector<uint8_t>().swap(tpp1_rom);
+		std::vector<uint8_t>().swap(tpp1_sram);
+	}
 	// Normalize old menu-first dumps to physical bank order. The source
 	// file remains untouched and both layouts have the same state identity.
-	if (is_mmm01 && !menu_base && size > 0x8000)
+	if (is_tpp1) { /* Already moved, its exact size was validated. */ }
+	else if (is_mmm01 && !menu_base && size > 0x8000)
 	{
 		memcpy(cartridge_data, next.bytes.data() + 0x8000, size - 0x8000);
 		memcpy(cartridge_data + size - 0x8000, next.bytes.data(), 0x8000);
@@ -781,7 +872,8 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	else
 		memcpy(cartridge_data, next.bytes.data(), size);
 	cartridge_header = reinterpret_cast<cart_header_struct*>(
-		cartridge_data + (is_mmm01 ? size - 0x8000 : is_gb_memory ? menu_base : 0) + 0x100);
+		(is_tpp1 ? tpp1_rom.data() : cartridge_data) +
+		(is_mmm01 ? size - 0x8000 : is_gb_memory ? menu_base : 0) + 0x100);
 	if (is_gb_memory)
 		memcpy(cartridge_data + size, next.gb_memory_map.data(), macronix_hidden_size);
 	mmm01 = {};
@@ -798,9 +890,9 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 
 	// Use the file's actual bank count. The buffer is already zero-filled,
 	// so an incomplete final 16 KiB bank is safely padded.
-	cartridge_rom_bank_count = static_cast<uint16_t>((size + 0x3FFF) / 0x4000);
+	cartridge_rom_bank_count = static_cast<uint32_t>((size + 0x3FFF) / 0x4000);
 
-	const uint16_t declared_banks = rom_banks_from_size_code(cartridge_header->rom_size);
+	const uint32_t declared_banks = is_tpp1 ? (2u << cartridge_header->rom_size) : rom_banks_from_size_code(cartridge_header->rom_size);
 	const size_t declared_size = static_cast<size_t>(declared_banks) * 0x4000;
 
 	if (!is_gb_memory && declared_size != cartridge_rom_size)
@@ -832,6 +924,7 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 		cart_type_data[cartridge_header->cartridge_type];
 
 	if (is_gb_memory) cartridge_ram_size = gb_memory_sram_size;
+	else if (is_tpp1) cartridge_ram_size = tpp1_sram.size();
 	else if (cart_info.type == CART_TYPE::MBC2)
 	{
 		// 512 individually addressable 4-bit RAM cells.
@@ -861,7 +954,7 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 			cartridge_ram_bank_count * 0x2000u;
 	}
 
-	if (cartridge_ram_size > ERAM_SIZE)
+	if (cartridge_ram_size > cart_sram_capacity())
 	{
 		report_file_error(errors, "Cartridge RAM exceeds maximum supported size: " + next.filename);
 
@@ -929,7 +1022,11 @@ void cart_close()
 	current_rom.clear();
 	cartridge_loaded = false;
 	cartridge_gb_memory = false;
+	cartridge_tpp1 = false;
 	cartridge_header = reinterpret_cast<cart_header_struct*>(cartridge_data + 0x100);
+	tpp1 = {};
+	std::vector<uint8_t>().swap(tpp1_rom);
+	std::vector<uint8_t>().swap(tpp1_sram);
 	mmm01 = {};
 	cartridge_rom_size = cartridge_ram_size = 0;
 	cartridge_rom_bank_count = cartridge_ram_bank_count = 0;

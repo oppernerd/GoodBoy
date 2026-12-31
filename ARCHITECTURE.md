@@ -1640,7 +1640,7 @@ readouts and the console filter state remain unchanged.
 The memory bus owns address decoding and access rights; individual
 mapper implementations own their control registers and mapped
 device semantics. MBC1/MBC1M, MBC2, MBC3/MBC30, MBC5, MBC6, MBC7, MMM01,
-HuC1, HuC3, TAMA5 and Game Boy Camera share this pattern. Register writes that change
+HuC1, HuC3, TAMA5, TPP1 and Game Boy Camera share this pattern. Register writes that change
 mapping refresh derived windows; ordinary ROM reads can index
 the already mapped 8 KiB region rather than decoding cartridge
 type and bank selection repeatedly. For the other mappers, the two halves
@@ -1688,6 +1688,47 @@ the linked hardware investigation. Unmapped ROM windows remain fixed;
 RAM enable is honored before mapping, and a write setting the mapping
 latch also commits its RAM mask. These edge cases and multiplex mode
 still need physical-cartridge validation.
+
+### TPP1 cartridge controller
+
+[`tpp1.h`](src/tpp1.h) owns the private mapper latches and extended
+1.0 header interpretation. A complete image is validated before its
+ROM allocation or replacement of the current cartridge. The 16-bit
+ROM selection, 8-bit RAM selection and MR3 mapping mode feed the same
+decoded ROM/ERAM windows as other mappers; the lower ROM bank remains
+zero, and selecting bank zero above 4000 is permitted. Control and RTC
+latch registers mirror every four bytes. SRAM can be unmapped,
+read-only or read/write. Missing hardware and invalid selections are
+undriven, rather than wrapping into a different bank. Other mapper
+backing arrays keep their existing sizes; TPP1 alone allocates its
+actual ROM/SRAM sizes dynamically (up to 1 GiB/2 MiB).
+
+TPP1 is a register encoding of the existing day-based RTC, not a second
+RTC. The mapper translates weeks and weekdays into the shared
+`live[5]` and `latched[5]` day count and translates MR4 to/from the
+existing halt and sticky overflow bits. The original `advance()` uses
+the same seconds/minutes/hours/day carry operation with a cartridge-
+selected day period: 512 for MBC3/MBC30, 1792 for TPP1. No mapper owns
+an RTC counter, divider, wall timestamp or duplicate latch. Guest-clock
+and offline advancement, halt, latch, state and save entry points are
+unchanged. TPP1 uses the existing 31-byte GBR v3 clock record and common
+day-based RTC state layout; the wider day count fits in the existing
+day-high byte. The original MBC3 bit masks and record remain unchanged
+for MBC3. Invalid TPP1 clock fields are normalized when written to the
+latch; reserved commands do nothing. The sub-3-microsecond unspecified
+latch interval is not modeled.
+
+The motor status is a hardware latch. Host intensity integrates the
+selected speed on the existing frame-clock counter, carrying the
+weighted division remainder across transitions and frame boundaries.
+Restore rebinds derived windows and clears host duty accumulation.
+Only TPP1 serializes its private mapper and enlarged SRAM; the previous
+state schemas remain intact. The common host archive payload bound is
+raised to 3 MiB (previous reserve sizes are retained for existing
+mappers), and the unchanged rewind byte budget bounds large snapshots.
+No new scheduler domain, guest-clock hook, network operation or
+quiet-interval boundary is introduced. Writable flash and other TPP1
+revisions are outside the implemented scope.
 
 ### MBC6 flash cartridges
 
@@ -1952,8 +1993,8 @@ Core completed guest dots (4,194,304 Hz)
                        |
               generalized counter carry
              /           |           \
-       MBC3/MBC30    HuC3 calendar    TC8521 calendar
-       registers     <-> HuC3 MCU     <-> TAMA5 MCU
+       MBC3/MBC30/TPP1  HuC3 calendar    TC8521 calendar
+       registers       <-> HuC3 MCU     <-> TAMA5 MCU
                      / alarm events      register commands
 
            RTC checkpoint -> persistence timestamp
@@ -1968,6 +2009,10 @@ families at either CPU speed. The core's existing frame counter is
 consulted at persistence boundaries only to **label** an already
 advanced state with the correct host timestamp, not to advance it.
 MBC3 retains its halt/latch and invalid binary-counter behavior.
+TPP1 uses these same live and latched register arrays, the original
+halt, overflow and `advance()` operation, and its own day-counter
+period of 256 weeks. The mapper translates register encoding without
+introducing a new clock dispatch, state payload or save-file layout.
 For HuC3 the shared rollover logic produces minutes and 12-bit
 day carries. The MCU can submit a timestamp write; its own master
 timestamps order command/alarm

@@ -13,7 +13,8 @@ enum CART_TYPE {
 	BANDAI_TAMA5,
 	HUC3,
 	HUC1,
-	UNUSED
+	UNUSED,
+	TPP1
 };
 
 struct cart_type_info {
@@ -216,7 +217,7 @@ const cart_type_info cart_type_data[256] =
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0xB9
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0xBA
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0xBB
-	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0xBC
+	{ CART_TYPE::TPP1,	false,	false,	false,	false,	false,	"TPP1 1.0" },					// 0xBC
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0xBD
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0xBE
 	{ CART_TYPE::UNUSED,	false,	false,	false,	false,	false,	"Unused" },					// 0xBF

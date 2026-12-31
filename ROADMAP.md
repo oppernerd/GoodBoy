@@ -8,53 +8,34 @@ startup is a permanent project design choice. User-supplied boot ROM
 execution is not a planned or deferred feature for any release; improve
 the shared handoff using documented hardware references instead.
 
-## 1.5.0 — hardware fidelity and everyday usability
+## 1.6.0 — cartridge coverage, deterministic workflows and fidelity
 
-**Status:** Feature freeze / release preparation. All targeted items
-are implemented and accepted by the maintainer after native Windows
-regression and local audit verification. The source version is 1.5.0;
-tagged platform packaging and release publication remain separate gates.
-Development began from the published [1.4.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.4.0).
+**Status:** In development. Baseline is the published [1.5.0
+release](https://github.com/oppernerd/GoodBoy/releases/tag/1.5.0).
+The order below reflects the current development plan; unfinished
+features may be deferred if their evidence or test requirements are not met.
+The source version remains 1.5.0 until the next release preparation.
 
-1.4.0 introduced Game Boy Camera, SGB2 and extended controllers, MMM01,
-MBC6, TAMA5, Nintendo Power GB Memory with automatic mapping, Mobile
-Adapter GB with persistent configuration, and Game Genie/GameShark.
-Those features are the baseline to preserve, not new roadmap tasks.
-
-### Completed targeted features
+### Targeted features, in order
 
 | Priority | Feature | Scope and acceptance criteria |
 | --- | --- | --- |
-| 1 — implemented; Windows regression passed | Game Boy Pocket (MGB) hardware selection | Explicit firmware-free MGB handoff, shared monochrome core, model-tagged state, and MGB-labelled startup/acceptance tests. Existing grayscale presentation is optional. Game Boy Light remains separate research; no distinct MGL timing model is claimed. |
-| 2 — implemented; Windows regression passed | Original Super Game Boy (SGB1) model | Reuse the SGB2 command receiver, border compositor and controller protocol, with model-selected clock and pacing based on documented hardware behavior. Validate guest clocks, audio pitch/pacing, SGB transfers and multiplayer, the shared RTC's time policy, save states/rewind and compatible link behavior. NTSC only; original hardware has no cable socket. Keep the SGB2 and ordinary DMG/CGB paths unchanged. This is still command-level support, not a SNES emulator. |
-| 3 — implemented; Windows regression passed | Game Boy Camera photo export | Read-only album viewer for a current cartridge snapshot or standalone raw SRAM file, selected native 128 × 112 PNG and contact sheet export. Synthetic checks cover decoding, album order, checksums, malformed inputs, file preservation and capture/state isolation. Native Windows regression passed; continue to use real Camera saves for visual smoke tests. |
-| 3a — implemented; Windows regression passed | SGB1/SGB2 startup timing fidelity | Model the header-packet-dependent divider handoff and common SGB startup I/O without executing firmware. Both SGB models must pass both startup-divider references and the full SGB reference selection. Preserve oscillator rates, scheduler/quiet intervals, RTC, existing save-state layout, rewind and link behavior. |
-| 4 — implemented; Windows regression passed | Debugger workflow improvements | Load optional user-provided RGBDS-style symbol files for named addresses and banks; add bounded, opt-in instruction trace export and breakpoint/watchpoint organization. Trace only observed execution, never read side-effectful guest registers to populate the UI. With tracing disabled, quiet-path counters, timing, audio/video and state hashes must remain unchanged; preserve all existing online debugging restrictions. |
-| 5 — implemented; Windows regression passed | Mobile Adapter GB interoperability improvements | Hostname-based explicit redirection, opt-in direct IPv4 DNS and TCP/UDP, bounded asynchronous resolution, recoverable errors and payload-free serial/connection diagnostics. BGB and IR add hostname and IPv6 TCP endpoints without changing their wire formats. Synthetic loopback and serial rebind tests passed; the maintainer confirmed Mobile Trainer HTTP/SMTP/POP3 through localhost and full Windows/local regression success. Net de Get catalogue access was previously verified; a fresh minigame download is not claimed. No automatic direct fallback or application-data rewriting. |
+| 0 — complete | Local Mobile Adapter audit maintenance | Maintainer confirmed the full Windows regression passed after the harness-only fix. Reconcile the original protocol probe with the 1.5.0 hostname and explicit direct-mode endpoint contract. Retain strict rejection of malformed endpoints, IPv6 Mobile Adapter endpoints, invalid ports and disallowed IPv4 destinations. Preserve existing protocol, guest, worker, TCP/UDP, refused-connection and offline/attached RTC comparisons; the newer profile, packet, mail trace and interoperability audits complement rather than replace them. Keep harness sources under `harness/`, pinned references under `reference/`, and generated files under the selected output directory. Verify the complete audit on Windows; do not modify emulator behavior merely to satisfy stale assertions. |
+| 1 — implemented; Windows validation pending | TPP1 homebrew cartridge controller | TPP1 1.0 extended header validation, 16-bit ROM and 8-bit SRAM banking, battery persistence, week encoding of the existing shared day-based RTC (same 31-byte GBR and state layout) and optional rumble. Synthetic Linux/GCC audit includes the 1 GiB/2 MiB boundaries, latch/control behavior, RTC persistence, state/rewind and link isolation. The existing pinned regression and inactive timing comparisons remain exact. No writable flash or unspecified revisions. See [validation](TESTING.md#160-tpp1-cartridge-controller-development). |
+| 2 — next after TPP1 acceptance | Deterministic input recording and playback | Design a versioned offline input movie identified by ROM hash, mapper/model, compatibility mode, initial guest state and event timing. Record guest-clock input changes, not host frame or wall-clock timestamps. Specify RTC reproduction, cheat configuration and handling of reset, save-state restore and rewind before enabling playback. Initially reject incompatible movies and live camera/sensor or external network/link sessions unless their inputs are captured deterministically. Compare repeated playback and reference state, audio/video, clock counts and end-of-movie behavior; with recording disabled preserve the quiet path. |
+| 3 | Evidence-driven timing and peripheral refinement | Investigate the documented remaining DMG/CGB timer, LCD, bus and APU discrepancies and HuC3 custom alarm/tone, camera sensor response and optical receiver behavior. Prioritize individual findings with trustworthy model-labelled measurements or a documented specification and a repeatable failing test. Separate analog calibration from verified digital behavior. Accept only narrowly supported fixes, with unchanged-model and inactive-path comparisons; no blanket revision overrides or reference regeneration to hide mismatches. |
 
-### Deferred stretch goals and research (future releases)
+### Optional research / later scope
 
-- [ ] TPP1 homebrew cartridge controller — evaluate the published mapper
-  specification and synthetic test coverage. If implemented, reuse the
-  cartridge persistence, rumble and shared RTC facilities where applicable;
-  do not introduce a second RTC scheduler.
-- [ ] Deterministic input recording and playback — prototype an offline,
-  ROM- and model-identified input movie with reproducible guest-clock
-  events. Define the handling of RTC, live sensor/camera input, cheats,
-  states and rewind before enabling replay. External link/network
-  sessions are out of scope for the initial format.
-- [ ] Evidence-driven peripheral refinement — investigate HuC3 custom
-  alarm/tone handling, camera sensor response and optical receiver behavior
-  only when suitable hardware or documented reference measurements are
-  available. Distinguish calibration from verified digital behavior.
-- [ ] Hardware reference research — retain the raw known discrepancies
-  documented in [TESTING.md](TESTING.md); obtain model-labelled evidence
-  for remaining DMG/CGB bus, LCD, timer and APU differences rather than
-  forcing an existing hardware model to match another model's oracle.
-
-All stretch work is deferred beyond 1.5.0 at the maintainer's request
-to complete the release with the existing feature set. These are future
-research candidates, not promises for a particular version.
+- Game Boy Light: investigate display presentation and model-specific
+  cartridge-entry evidence separately. A backlit palette alone is not
+  a new CPU/timing model. Defer a distinct MGL model until independently
+  reproducible hardware evidence warrants it.
+- Reassess enhancements beyond the initial offline input movie only once
+  deterministic state and clock semantics are established.
+- Additional Mobile Adapter service interoperability and device refinements
+  are evidence-driven. Use local replacement services and synthetic peers;
+  do not rewrite application data or silently redirect traffic.
 
 ### Non-regression requirements
 
@@ -76,38 +57,64 @@ For every feature:
   explicitly extends that subsystem. Do not serialize socket connections,
   host controller identities, camera handles or other live host resources.
 - Keep feature-specific synthetic tests in the existing local audit, and
-  record native Windows verification. Run the full pinned fixture suite
-  and relevant RTC/quiet-path/state/rewind/link comparisons before each
+  record native Windows verification. Keep harnesses in `harness/` and
+  reference data in `reference/`; do not commit generated audit output.
+  Run the full pinned fixture suite and relevant RTC/quiet-path/state/rewind/link comparisons before each
   feature is accepted. Add new model-labelled expectations based on
   evidence, not by weakening the existing reference checks.
 
 ### Release gate
 
-- [x] All targeted features accepted; stretch features deferred; existing
-  documented limitations and user-facing instructions updated.
-- [x] Full local regression audit and focused feature tests passed, with
-  no new unexpected hardware-reference regressions. Use the 1.4.0
-  accepted baseline (1,992 pinned fixture cases, including four known
-  failures); retain any historical test counts with their original scope.
-- [x] Native Windows feature regression and local audit confirmed; real
-  Mobile Trainer hostname-redirection session inspected.
-- [ ] Native packaged Windows smoke tests and representative Linux desktop
-  tests; check hardware selection, audio/video, input, persistence and packaging.
+- [ ] Original and extended Mobile Adapter audit suites reconciled and
+  accepted; preserve existing reference and protocol coverage.
+- [ ] All targeted features accepted or explicitly deferred; existing
+  limitations and user-facing instructions updated.
+- [ ] Full local regression audit and focused feature tests passed, with
+  zero new unexpected hardware-reference regressions against 1.5.0.
+  Preserve the 1,992-case pinned suite (including four known failures),
+  28,009 endpoint comparisons, 30 quiet-path comparisons and model-specific
+  reference selections with their original scopes.
+- [ ] Native Windows smoke tests and representative Linux desktop tests;
+  verify hardware selection, audio/video, input, persistence and packaging.
+- [ ] Prepare source version 1.6.0 and release documentation.
 - [ ] Windows x86, Windows x64 and Linux amd64 release-infrastructure
   verification passed on the actual release tag. Keep the infrastructure
   branch separate from production source.
-- [x] Prepare source version 1.5.0 and release documentation.
-- [ ] Review release notes, generated application versions, installed package
-  smoke tests and draft assets before manual publication.
+- [ ] Review release notes, generated versions, package smoke tests and
+  draft assets before manual publication.
 
-### Out of scope for 1.5.0
+### Out of scope for 1.6.0
 
 - Full Game Boy Advance or SNES emulation, including a complete SNES-side
   audio/code execution environment for Super Game Boy.
-- Bundled commercial ROMs or built-in licensed border/art assets. Users
-  supply their own cartridge dumps and other private data.
+- Bundled commercial ROMs or built-in licensed border/art assets.
+- Network or live-peripheral capture/replay in the initial input movie.
 - A rewrite of the shared clock, RTC, serial, renderer or save-state
   architecture merely to accommodate a new feature.
+
+## Published releases
+
+### 1.5.0 — hardware fidelity and everyday usability
+
+**Status:** Published. The maintainer confirmed Windows version 1.5.0,
+local feature/regression verification and all three tagged GitHub
+verification builds and regression suites. The released feature set
+includes MGB hardware selection, NTSC SGB1 and SGB1/SGB2 startup timing,
+Game Boy Camera album/PNG export, debugger symbols and tracing/workflow,
+Mobile Adapter hostname redirection and direct IPv4 mode, and BGB/IR
+hostname and IPv6 endpoints. See the [1.5.0 release notes](https://github.com/oppernerd/GoodBoy/releases/tag/1.5.0)
+and [tagged roadmap](https://github.com/oppernerd/GoodBoy/blob/1.5.0/ROADMAP.md)
+for the full scopes and limitations. The newly reported legacy local audit
+assertion is tracked above; it is separate from the passing release CI
+suite and does not imply a failed emulator protocol transaction.
+
+### 1.4.0
+
+Game Boy Camera, SGB2 and extended controllers, MMM01, MBC6, TAMA5,
+Nintendo Power GB Memory with automatic mapping, Mobile Adapter GB and
+persistent configuration, and Game Genie/GameShark. See the
+[1.4.0 release notes](https://github.com/oppernerd/GoodBoy/releases/tag/1.4.0).
+These are established features to preserve, not new roadmap tasks.
 
 See [README.md](README.md) for implemented features, [ARCHITECTURE.md](ARCHITECTURE.md)
 for design constraints, and [TESTING.md](TESTING.md) for the recorded test

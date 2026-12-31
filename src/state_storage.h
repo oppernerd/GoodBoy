@@ -14,7 +14,9 @@ namespace state_storage
 	inline constexpr std::size_t legacy_max_payload_size = 1024 * 1024;
 	// MBC6 and GB Memory have 1 MiB of nonvolatile flash in addition to guest RAM.
 	// The archive directory and existing payload schemas are unchanged.
-	inline constexpr std::size_t max_payload_size = 2 * 1024 * 1024;
+	inline constexpr std::size_t flash_max_payload_size = 2 * 1024 * 1024;
+	// TPP1 can contain 2 MiB of SRAM plus the ordinary guest state.
+	inline constexpr std::size_t max_payload_size = 3 * 1024 * 1024;
 
 	struct rom_identity
 	{

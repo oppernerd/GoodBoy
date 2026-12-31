@@ -2090,7 +2090,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 	try
 	{
 		const state_storage::rom_identity identity = {uint32_t(cartridge_rom_size),
-			state_storage::hash(cartridge_data, cartridge_rom_size + (cartridge_gb_memory ? macronix_hidden_size : 0))};
+			state_storage::hash(cart_rom_data(), cartridge_rom_size + (cartridge_gb_memory ? macronix_hidden_size : 0))};
 		state_storage::slot_record record;
 		if (!load)
 		{
@@ -2098,7 +2098,8 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 			record.schema_version = state_version;
 			record.model = uint8_t(current_hardware_model);
 			record.compatibility = uint8_t(current_compatibility_request);
-			record.payload.reserve(core_cartridge_has_flash ? state_storage::max_payload_size : state_storage::legacy_max_payload_size);
+			record.payload.reserve(cartridge_tpp1 ? size_t(cart_get_ram_bank_count()) * 0x2000 + state_storage::legacy_max_payload_size :
+				core_cartridge_has_flash ? state_storage::flash_max_payload_size : state_storage::legacy_max_payload_size);
 			state_archive capture(state_archive::mode::write, record.payload);
 			core_state_fields(capture, false);
 			if (!capture.complete() || record.payload.size() > state_storage::max_payload_size)

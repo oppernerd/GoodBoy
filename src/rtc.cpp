@@ -24,6 +24,29 @@ static uint32_t fractional_clocks = 0;
 // The same RTC divider drives both calendars. HuC3 additionally
 // counts the whole seconds below its minute-resolution output.
 static bool rtc_is_huc3 = false;
+// Cartridge-defined width/period of the existing live/latched day counter.
+// TPP1 exposes weeks and weekdays rather than a 9-bit day number.
+static constexpr uint16_t mbc3_day_period = 512;
+static constexpr uint16_t tpp1_day_period = 256 * 7;
+static uint16_t rtc_day_period = mbc3_day_period;
+static uint8_t rtc_day_high_mask = 1;
+
+static uint8_t rtc_register_mask(unsigned reg)
+{
+	const uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, uint8_t(0xC0 | rtc_day_high_mask) };
+	return masks[reg];
+}
+
+static uint16_t rtc_days(const uint8_t* registers)
+{
+	return uint16_t(registers[3] | ((registers[4] & rtc_day_high_mask) << 8));
+}
+
+static void rtc_set_days(uint8_t* registers, uint16_t days)
+{
+	registers[3] = uint8_t(days);
+	registers[4] = uint8_t((registers[4] & 0xC0) | (days >> 8));
+}
 static rtc_calendar cartridge_calendar{};
 static uint8_t huc3_seconds = 0;
 constexpr uint32_t clocks_per_second = standard_clock_hz;
@@ -158,24 +181,14 @@ void advance(uint64_t elapsed)
 	// Advance hours, generating day increments.
 	elapsed = advance_counter(live[2], elapsed, 24, 32);
 
-	// Construct the current 9-bit day counter.
-	uint64_t days = live[3] | ((live[4] & 1u) << 8);
-
-	// Detect day counter overflow.
-	if (elapsed >= 512 ||
-		days + (elapsed % 512) >= 512)
-	{
+	// All day-based cartridges use this same carry operation. Only
+	// the hardware's day-counter period (512 or 256 weeks) differs.
+	const uint64_t days = rtc_days(live);
+	if (elapsed >= rtc_day_period ||
+		days + (elapsed % rtc_day_period) >= rtc_day_period)
 		live[4] |= 0x80;
-	}
 
-	// Advance and wrap the day counter.
-	days = (days + (elapsed % 512)) % 512;
-
-	live[3] = static_cast<uint8_t>(days);
-
-	// Preserve halt and carry flags.
-	live[4] = static_cast<uint8_t>(
-		(live[4] & 0xC0) | (days >> 8));
+	rtc_set_days(live, uint16_t((days + (elapsed % rtc_day_period)) % rtc_day_period));
 }
 
 
@@ -407,6 +420,9 @@ void rtc_init()
 	rtc_realtime_remainder = 0;
 	rtc_is_huc3 = cartridge_loaded && cartridge_header->cartridge_type == 0xFE;
 	rtc_is_tama5 = cartridge_loaded && cartridge_header->cartridge_type == 0xFD;
+	const bool tpp1_clock = cartridge_loaded && cartridge_tpp1 && cart_has_rtc();
+	rtc_day_period = tpp1_clock ? tpp1_day_period : mbc3_day_period;
+	rtc_day_high_mask = tpp1_clock ? 7 : 1;
 	std::memset(tama_pages, 0, sizeof tama_pages);
 	tama_pages[0][7] = tama_pages[0][9] = 1; // deterministic new calendar: 01/01/00
 	tama_pages[1][10] = 1; // 24-hour mode
@@ -414,6 +430,7 @@ void rtc_init()
 	cartridge_calendar = {};
 	huc3_seconds = 0;
 	std::memset(live, 0, sizeof(live));
+	if (tpp1_clock) live[4] = 0x40; // TPP1 starts stopped until commanded
 	std::memset(latched, 0, sizeof(latched));
 	previous_latch = 0xFF;
 	last_walltime = wall_time_now();
@@ -574,23 +591,29 @@ uint8_t rtc_read(uint8_t reg)
 
 	return latched[reg - 0x08];
 }
+static void rtc_reset_divider()
+{
+	fractional_clocks = 0;
+	rtc_guest_remainder = 0;
+	rtc_realtime_remainder = 0;
+}
+
+static void rtc_live_register_changed()
+{
+	// A live register write can reset the divider or change halt.
+	rtc_stamp_pending = true;
+	rtc_checkpoint();
+}
+
 void rtc_write(uint8_t reg, uint8_t value)
 { 
 	if (reg < 0x08 || reg > 0x0C) return;
 	if (rtc_fast_forward_realtime) rtc_checkpoint();
-	constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
-	live[reg - 0x08] = value & masks[reg - 0x08];
+	live[reg - 0x08] = value & rtc_register_mask(reg - 0x08);
 
 	// Only writing the seconds register resets the divider.
-	if (reg == 0x08)
-	{
-		fractional_clocks = 0;
-		rtc_guest_remainder = 0;
-		rtc_realtime_remainder = 0;
-	}
-	// A register write can reset the divider or change the halt state.
-	rtc_stamp_pending = true;
-	rtc_checkpoint();
+	if (reg == 0x08) rtc_reset_divider();
+	rtc_live_register_changed();
 }
 
 void rtc_latch(uint8_t value)
@@ -601,6 +624,38 @@ void rtc_latch(uint8_t value)
 		std::memcpy(latched, live, sizeof(live));
 	}
 	previous_latch = value;
+}
+
+// Command-driven mapper access to the same day-based RTC registers.
+// These helpers only manipulate existing storage and use the original
+// latch, divider reset and persistence checkpoint operations.
+void rtc_write_latched(uint8_t reg, uint8_t value)
+{
+	if (reg >= 0x08 && reg <= 0x0C)
+		latched[reg - 0x08] = value & rtc_register_mask(reg - 0x08);
+}
+
+uint8_t rtc_live_flags(bool observe)
+{
+	if (observe && rtc_fast_forward_realtime) rtc_checkpoint();
+	return live[4] & 0xC0;
+}
+
+void rtc_update_live_flags(uint8_t clear, uint8_t set)
+{
+	if (rtc_fast_forward_realtime) rtc_checkpoint();
+	live[4] = uint8_t((live[4] & ~(clear & 0xC0)) | (set & 0xC0));
+	rtc_live_register_changed();
+}
+
+void rtc_apply_latched_time()
+{
+	if (rtc_fast_forward_realtime) rtc_checkpoint();
+	// One atomic calendar write. Halt and overflow belong to live status.
+	std::memcpy(live, latched, 4);
+	rtc_set_days(live, rtc_days(latched));
+	rtc_reset_divider();
+	rtc_live_register_changed();
 }
 
 // TAMA6 commands use the already-settled guest RTC. Only the optional
@@ -892,11 +947,18 @@ bool rtc_load(std::string* errors)
 	}
 	else if (!rtc_is_huc3)
 	{
-		constexpr uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, 0xC1 };
 		for (unsigned i = 0; i < 5; ++i)
-			if ((data[4 + i] & ~masks[i]) || (data[9 + i] & ~masks[i]))
-				return reject("invalid bits in MBC3 RTC register " + std::to_string(8 + i) +
-					(data[4 + i] & ~masks[i] ? " (live)" : " (latched)"));
+		{
+			const auto mask = rtc_register_mask(i);
+			if ((data[4 + i] & ~mask) || (data[9 + i] & ~mask))
+				return reject(std::string(rtc_day_period == mbc3_day_period ?
+					"invalid bits in MBC3 RTC register " : "invalid bits in TPP1 RTC register ") + std::to_string(8 + i) +
+					(data[4 + i] & ~mask ? " (live)" : " (latched)"));
+		}
+		// The same live/latched day-count fields and GBR record are used.
+		// MBC3's mask already enforces its period; TPP1's is non-binary.
+		if (rtc_days(data + 4) >= rtc_day_period || rtc_days(data + 9) >= rtc_day_period)
+			return reject("RTC day counter exceeds the cartridge's calendar period");
 		memcpy(restored_live, data + 4, 5);
 		memcpy(restored_latched, data + 9, 5);
 		restored_latch = data[14];

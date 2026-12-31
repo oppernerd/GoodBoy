@@ -33,3 +33,10 @@ void rtc_tama_set_running(bool running);
 void rtc_tama_set_alarm(bool enabled);
 uint8_t rtc_tama_read_pair(unsigned reg);
 void rtc_tama_write_pair(unsigned reg, uint8_t value);
+
+// Command-driven access to the shared day-based RTC register bank.
+// The mapper owns its encoding; the RTC owns the only live/latch state.
+void rtc_write_latched(uint8_t reg, uint8_t value);
+uint8_t rtc_live_flags(bool observe);
+void rtc_update_live_flags(uint8_t clear, uint8_t set);
+void rtc_apply_latched_time();

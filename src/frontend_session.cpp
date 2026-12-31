@@ -580,7 +580,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	cheats::configuration cheat_config;
 	std::string cheat_error;
 	if (!cheat_storage_.open(cart_rom_path(), uint32_t(cartridge_rom_size),
-		state_storage::hash(cartridge_data, cartridge_rom_size), cheat_config, cheat_error))
+		state_storage::hash(cart_rom_data(), cartridge_rom_size), cheat_config, cheat_error))
 		append_file_error(errors, cheat_error);
 	guest_.cheat_config = std::make_shared<const cheats::configuration>(std::move(cheat_config));
 	core_prepare_new_session();

@@ -6,6 +6,7 @@
 #include "cheats.h"
 #include "cart.h"
 #include "cart_type.h"
+#include "tpp1.h"
 #include "mbc1.h"
 #include "mbc2.h"
 #include "mbc3.h"
@@ -39,6 +40,26 @@ static bool rumble_active = false;
 static uint32_t rumble_cursor = 0;
 static uint32_t rumble_on_clocks = 0;
 static uint32_t rumble_frames = 0;
+static unsigned tpp1_rumble_remainder = 0;
+static void tpp1_rumble_settle(uint32_t now)
+{
+	const unsigned maximum = tpp1_max_rumble();
+	if (maximum)
+	{
+		const auto weighted = uint64_t(now - rumble_cursor) * tpp1.rumble + tpp1_rumble_remainder;
+		rumble_on_clocks += uint32_t(weighted / maximum);
+		tpp1_rumble_remainder = unsigned(weighted % maximum);
+	}
+	rumble_cursor = now;
+}
+static void tpp1_rumble_set(unsigned requested)
+{
+	const auto maximum = tpp1_max_rumble();
+	const auto speed = uint8_t(requested < maximum ? requested : maximum);
+	if (rumble_frame_clock && speed != tpp1.rumble) tpp1_rumble_settle(*rumble_frame_clock);
+	tpp1.rumble = speed;
+	rumble_active = speed != 0;
+}
 
 // Publish both cumulative counters in one atomic operation. The host can
 // subtract two snapshots even when it misses intermediate publications.
@@ -57,6 +78,7 @@ void memory_bus_reset_rumble()
 	rumble_cursor = 0;
 	rumble_on_clocks = 0;
 	rumble_frames = 0;
+	tpp1_rumble_remainder = 0;
 	rumble_published.store(0, std::memory_order_relaxed);
 }
 
@@ -75,7 +97,8 @@ static void memory_bus_rumble_set(bool active)
 void memory_bus_rumble_frame_boundary(uint32_t frame_clocks)
 {
 	if (!rumble_frame_clock) return;
-	if (rumble_active) rumble_on_clocks += frame_clocks - rumble_cursor;
+	if (cartridge_tpp1) tpp1_rumble_settle(frame_clocks);
+	else if (rumble_active) rumble_on_clocks += frame_clocks - rumble_cursor;
 	rumble_cursor = 0;
 	++rumble_frames;
 	rumble_published.store((uint64_t(rumble_frames) << 32) | rumble_on_clocks,
@@ -180,6 +203,14 @@ static void memory_bus_refresh_rom_mapping()
 	map_rom_pair(0, cartridge_data);
 	map_rom_pair(2, type == CART_TYPE::NO_MBC ? cartridge_data + 0x4000 : nullptr);
 	rom_flash_windows[0] = rom_flash_windows[1] = rom_flash_windows[2] = rom_flash_windows[3] = false;
+	if (cartridge_tpp1)
+	{
+		const auto* rom = cart_rom_data();
+		map_rom_pair(0, rom);
+		map_rom_pair(2, tpp1.rom_bank < cart_get_rom_bank_count() ?
+			rom + uint32_t(tpp1.rom_bank) * 0x4000u : nullptr);
+		return;
+	}
 	if (cartridge_loaded && cartridge_gb_memory)
 	{
 		map_rom_pair(0, nullptr);
@@ -299,7 +330,7 @@ static inline bool memory_bus_oam_blocked()
 
 bool memory_bus_bind_rumble_clock(const uint32_t& counter)
 {
-	if (cartridge_gb_memory || !mbc5_has_rumble()) return false;
+	if (cartridge_gb_memory || (cartridge_tpp1 ? !tpp1_max_rumble() : !mbc5_has_rumble())) return false;
 	rumble_frame_clock = &counter;
 	rumble_cursor = counter;
 	return true;
@@ -325,6 +356,19 @@ static constexpr uint8_t gb_memory_ram_window = 0xF9;
 static void memory_bus_refresh_eram_window(eram_window_mapping& eram_window)
 {
 	eram_window = {};
+	if (cartridge_tpp1)
+	{
+		if (tpp1.mapping == 0 || (tpp1.mapping == 5 && cart_has_rtc()))
+			eram_window.device_register = tpp1_register_window;
+		else if ((tpp1.mapping == 2 || tpp1.mapping == 3) &&
+			tpp1.ram_bank < cart_get_ram_bank_count())
+		{
+			eram_window.base = cart_sram_data() + uint32_t(tpp1.ram_bank) * 0x2000u;
+			eram_window.limit = 0x2000;
+			eram_window.write_limit = tpp1.mapping == 3 ? 0x2000 : 0;
+		}
+		return;
+	}
 	const CART_TYPE type = cart_type_data[cartridge_header->cartridge_type].type;
 
 	if (type == CART_TYPE::BANDAI_TAMA5)
@@ -557,6 +601,17 @@ void memory_bus_close_cpu_read(uint16_t addr)
 		apu_close_wave_cpu_read();
 }
 
+static uint8_t tpp1_read_register(uint16_t addr, bool observe)
+{
+	if (tpp1.mapping == 5) return tpp1_rtc_read(addr & 3);
+	switch (addr & 3)
+	{
+	case 0: return uint8_t(tpp1.rom_bank);
+	case 1: return uint8_t(tpp1.rom_bank >> 8);
+	case 2: return tpp1.ram_bank;
+	default: return uint8_t(0xF0 | tpp1.rumble | (cart_has_rtc() ? tpp1_rtc_status(observe) : 0));
+	}
+}
 bool memory_bus_debug_peek(uint16_t addr, uint8_t& value)
 {
 	// Use precisely the same *decoded mapping* as the normal bus. Do not
@@ -583,6 +638,7 @@ bool memory_bus_debug_peek(uint16_t addr, uint8_t& value)
 			value = *cell;
 			return true;
 		}
+		if (eram_window.device_register == tpp1_register_window) { value = tpp1_read_register(addr, false); return true; }
 		if (eram_window.device_register == tama5_register_window) { value = tama5_read_register(addr); return true; }
 		if (eram_window.device_register == gb_camera_ram_window && gb_camera_busy()) { value = 0; return true; }
 		if ((eram_window.device_register && eram_window.device_register != gb_camera_ram_window) || offset >= eram_window.limit) return false;
@@ -622,8 +678,9 @@ memory_debug_banks memory_bus_debug_banks(uint16_t addr)
 			return {0, uint16_t(rom_count + 128), mapped};
 		}
 		const auto count = cart_get_rom_bank_count();
-		const auto mapped = window ? uint16_t((window - cartridge_data) / 0x4000) : memory_debug_mapped_bank;
-		return {0, count, mapped < count ? mapped : memory_debug_mapped_bank};
+		const auto mapped = window ? uint16_t((window - cart_rom_data()) / 0x4000) : memory_debug_mapped_bank;
+		// FFFF is reserved for mapped inspection by the debugger API.
+		return {0, uint16_t(count > 0xFFFF ? 0xFFFF : count), mapped < count ? mapped : memory_debug_mapped_bank};
 	}
 	case memory_debug_region::vram:
 		return {0, uint16_t(hardware_is_cgb() ? 2 : 1), uint16_t(cpu_vram_window == cgb_vram_bank1)};
@@ -636,6 +693,8 @@ memory_debug_banks memory_bus_debug_banks(uint16_t addr)
 			const auto* cell = gb_memory_ram_cell(addr);
 			return {0, 16, cell ? uint16_t((cell - eram) / 0x2000) : memory_debug_mapped_bank};
 		}
+		if (cartridge_tpp1)
+			return {0, cart_get_ram_bank_count(), eram_window.base ? uint16_t((eram_window.base - cart_sram_data()) / 0x2000) : memory_debug_mapped_bank};
 		if (type == CART_TYPE::MBC6)
 			return cartridge_loaded ? memory_debug_banks{0, 8, eram_window.base ? uint16_t((eram_window.base - eram) / 0x1000) : memory_debug_mapped_bank} : memory_debug_banks{};
 		// MBC7 EEPROM and unimplemented device types are not byte-addressed SRAM.
@@ -668,6 +727,7 @@ static uint8_t* memory_bus_debug_physical_ram(uint16_t addr, uint16_t bank)
 		// disabled it or mapped a peripheral instead. No device is read.
 		unsigned offset = unsigned(bank) * 0x2000 + (addr & 0x1FFF);
 		if (cartridge_gb_memory) return eram + offset;
+		if (cartridge_tpp1) return cart_sram_data() + offset;
 		if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC6)
 			offset = unsigned(bank) * 0x1000 + (addr & 0xFFF);
 		else if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC2)
@@ -726,7 +786,7 @@ bool memory_bus_debug_peek_bank(uint16_t addr, uint16_t bank, uint8_t& value)
 			value = bank < count ? cartridge_data[unsigned(bank) * 0x2000 + (addr & 0x1FFF)] :
 				mbc6_peek_physical_flash(uint32_t(bank - count) * 0x2000 + (addr & 0x1FFF));
 		}
-		else value = cartridge_data[unsigned(bank) * 0x4000 + (addr & 0x3FFF)];
+		else value = cart_rom_data()[unsigned(bank) * 0x4000 + (addr & 0x3FFF)];
 		return true;
 	}
 	const auto* cell = memory_bus_debug_physical_ram(addr, bank);
@@ -818,6 +878,7 @@ uint8_t memory_bus_read(
 				const auto* cell = gb_memory_ram_cell(addr);
 				return cell ? *cell : 0xFF;
 			}
+			if (eram_window.device_register == tpp1_register_window) return tpp1_read_register(addr, true);
 			if (eram_window.device_register == tama5_register_window) return tama5_read_register(addr);
 			if (eram_window.device_register == gb_camera_register_window) return gb_camera_read_register(addr);
 			if (eram_window.device_register == gb_camera_ram_window) return gb_camera_read_ram(eram_window.base + (addr & 0x1FFF));
@@ -922,6 +983,32 @@ void memory_bus_write(uint16_t addr,
 		const cart_type_info& cart_info = cart_type_data[cartridge_header->cartridge_type];
 		switch (cart_info.type)
 		{
+		case CART_TYPE::TPP1:
+			if (addr >= 0x4000) break;
+			switch (addr & 3)
+			{
+			case 0:
+				tpp1.rom_bank = uint16_t((tpp1.rom_bank & 0xFF00) | value);
+				memory_bus_refresh_rom_mapping(); break;
+			case 1:
+				tpp1.rom_bank = uint16_t((tpp1.rom_bank & 0x00FF) | (uint16_t(value) << 8));
+				memory_bus_refresh_rom_mapping(); break;
+			case 2: tpp1.ram_bank = value; memory_bus_refresh_eram_mapping(); break;
+			case 3:
+				switch (value)
+				{
+				case 0: case 2: case 3: case 5:
+					tpp1.mapping = value; memory_bus_refresh_eram_mapping(); break;
+				case 0x10: case 0x11: case 0x14: case 0x18: case 0x19:
+					if (cart_has_rtc()) tpp1_rtc_control(value);
+					break;
+				case 0x20: case 0x21: case 0x22: case 0x23:
+					tpp1_rumble_set(value - 0x20); break;
+				default: break; // undefined: leave hardware alone
+				}
+				break;
+			}
+			break;
 		case CART_TYPE::MBC1:
 			mbc1_write<memory_bus_refresh_rom_mapping, memory_bus_refresh_eram_mapping,
 				memory_bus_refresh_cartridge_mapping>(addr, value);
@@ -989,6 +1076,10 @@ void memory_bus_write(uint16_t addr,
 			if (eram_window.device_register == gb_memory_ram_window)
 			{
 				if (auto* cell = gb_memory_ram_cell(addr)) *cell = value;
+			}
+			else if (eram_window.device_register == tpp1_register_window)
+			{
+				if (tpp1.mapping == 5) tpp1_rtc_write(addr & 3, value);
 			}
 			else if (eram_window.device_register == tama5_register_window)
 			{
@@ -1143,6 +1234,7 @@ void memory_bus_write(uint16_t addr,
 void memory_bus_state(state_archive& ar)
 {
 	if (cartridge_gb_memory) gb_memory_state_fields(ar);
+	else if (cartridge_tpp1) ar(tpp1);
 	else if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MMM01)
 		ar(mmm01);
 	else if (cart_type_data[cartridge_header->cartridge_type].type == CART_TYPE::MBC6)
@@ -1163,7 +1255,7 @@ void memory_bus_state(state_archive& ar)
 		ar.bounded(cgb_svbk, uint8_t(7));
 		ar(infrared_receiver);
 	}
-	ar.ram(eram, cartridge_ram_size);
+	ar.ram(cart_sram_data(), cartridge_ram_size);
 	ar(huc1_rom_bank, huc1_ram_bank);
 	ar(huc1_ir_selected, rumble_active);
 }
@@ -1177,7 +1269,9 @@ void memory_bus_state_rebind()
 	memory_bus_refresh_eram_mapping();
 	// Reset host duty integration. Only the motor's hardware output latch
 	// is restored; replaying accumulated host vibration would be incorrect.
+	if (cartridge_tpp1) rumble_active = tpp1.rumble != 0;
 	rumble_cursor = rumble_frame_clock ? *rumble_frame_clock : 0;
 	rumble_on_clocks = rumble_frames = 0;
+	tpp1_rumble_remainder = 0;
 	rumble_published.store(0, std::memory_order_relaxed);
 }

@@ -14,7 +14,7 @@ extern uint8_t cartridge_data[MAX_CART_SIZE];
 extern bool cartridge_loaded;
 
 extern size_t cartridge_rom_size;
-extern uint16_t cartridge_rom_bank_count;
+extern uint32_t cartridge_rom_bank_count;
 
 struct cart_header_struct
 {
@@ -39,12 +39,17 @@ extern cart_header_struct* cartridge_header;
 extern bool cartridge_mbc1_multicart;
 extern bool cartridge_mbc30;
 extern bool cartridge_gb_memory;
+extern bool cartridge_tpp1;
+// Legacy backing arrays keep their original size and identity. TPP1 may
+// use larger storage allocated only for the loaded cartridge.
+const uint8_t* cart_rom_data();
+uint8_t* cart_sram_data();
 const std::filesystem::path& cart_rom_path();
 void cart_print_info();
 bool cart_load(const char* filename, hardware_request request = hardware_request::automatic,
 			   compatibility_request compatibility = compatibility_request::automatic);
 
-uint16_t cart_get_rom_bank_count();
+uint32_t cart_get_rom_bank_count();
 uint16_t cart_get_ram_bank_count();
 
 bool cart_has_rtc();
