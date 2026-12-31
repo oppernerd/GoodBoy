@@ -2207,6 +2207,14 @@ static void ppu_advance_mode_signals()
 	if (due[ppu_mode_event::nype_rise])
 	{
 		vblank_rise = !dmg_modes.mode1 && dmg_modes.vbl;
+		// On DMG-0, the enabled VBlank-to-OAM IRQ handover can
+		// release the retained coincidence input before its next
+		// HCLK sample. The CPU-facing ROPO flag is not reset here.
+		const uint8_t enables = ppu_stat_irq_enable_pins();
+		if (current_hardware_model == hardware_model::dmg_0 &&
+			dmg_modes.mode1 && !dmg_modes.vbl && dmg_modes.vclk &&
+			(enables & 0x10) && (enables & 0x20))
+			ppu_clocks.lyc_source = false;
 		dmg_modes.mode1 = dmg_modes.vbl;
 		if (cgb_stat_irq_boundary_pending)
 		{
