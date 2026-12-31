@@ -8,37 +8,27 @@ startup is a permanent project design choice. User-supplied boot ROM
 execution is not a planned or deferred feature for any release; improve
 the shared handoff using documented hardware references instead.
 
-## 1.6.0 — cartridge coverage, deterministic workflows and fidelity
+## 1.7.0 — desktop workflows and targeted hardware refinement
 
-**Status:** Feature freeze / release preparation. The baseline was the
-published [1.5.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.5.0).
-All included features and the final Windows regression run are accepted;
-1.6.0 source version and documentation are prepared. Tagged release
-builds, package checks and manual publication remain the release gate.
+**Status:** Initial draft; priorities and scope are proposed for maintainer
+review. Development starts from the published [1.6.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
+The source version remains 1.6.0 until release preparation. Existing hardware
+models, cartridge features and peripheral behavior are the baseline to preserve.
 
-### Completed features
+### Proposed features, in order
 
-| Feature | Scope |
-| --- | --- |
-| Mobile Adapter audit maintenance | Reconciled the existing local protocol probe with hostname/direct-mode behavior while preserving its existing checks. |
-| TPP1 1.0 cartridge controller | 16-bit ROM and 8-bit SRAM banking, battery persistence, week register encoding through the shared day-based RTC, and optional rumble; no writable flash. |
-| Deterministic input movies | Offline `.gbmovie` recording/playback with model and ROM identity, initial guest state, shared RTC phase, ordered guest-clock input and final-state verification; original battery data is isolated during playback. |
-| Peripheral fidelity | Camera capture-start speed normalization, bounded HuC3 programmable alarm patterns through shared RTC dispatch, and warmed CGB IR receiver short-pulse fidelity. Analog calibration and unmeasured tone behavior remain deferred. |
-| Hardware timing | Shared APU/bus/envelope fixes and revision-specific PPU/STAT, sweep, monochrome and SGB boundary corrections accepted against the full model matrix. No blanket model bypasses or separate scheduler. Physical measurements and remaining analog behavior are still evidence-driven. |
-| Regression classification | One primary post-rescore matrix including register, image, audio and numeric outcomes, with explicit model-specific negatives and exclusions. See [TESTING.md](TESTING.md#4-full-test-matrix). |
-| Serial monitor | Standalone serial output in a bounded host-only window with clear/copy/auto-scroll; all existing device endpoints retain their routing and guest timing. |
+| Priority | Feature | Scope and acceptance criteria |
+| --- | --- | --- |
+| 0 — bounds fix prepared | Disassembler bounds guarantee | Constrain the reported instruction length to the three-byte buffer before narrowing and use only the two valid operand slots. Verify identical disassembly, valid-byte masks, and memory-reader calls for existing instructions; reject out-of-range sampling even with malformed metadata. No changes to instruction execution or timing. Native Windows regression remains the acceptance gate. |
+| 1 | Save-state slot manager | Give the existing nine slots a useful overview with occupancy, timestamp and a preview where available. Reuse state validation, persistence and existing load/save operations. Treat preview and UI metadata as optional host data; maintain existing file compatibility and RTC restore policy. Test malformed states, empty slots, wrong ROM/model, and offline/online restrictions. |
+| 2 | Per-ROM preferences | Optional ROM-identity-based overrides for presentation, controls and hardware selection, with an explicit reset-to-global-defaults action. Model and compatibility changes apply only through the existing load/reset path; do not silently change RTC policy or battery data. Keep existing global configuration files valid. |
+| 3 | Debugger workflow refinements | Add named memory watches, value search and optional conditional breakpoints using the existing side-effect-free debug peek and breakpoint dispatch. Invalid/unobservable values remain unknown; armed execution debugging retains its current restrictions. Disabled tooling must not introduce guest bus reads, per-cycle work, or quiet-path changes. |
+| 4 | Game Boy Light presentation | Add an optional monochrome backlit presentation preset. Keep display styling separate from hardware selection. Only introduce a distinct MGL hardware model if model-specific cartridge-entry and timing behavior can be independently validated. |
+| 5 | Deterministic and peripheral refinements | Investigate reproducible input movies with explicitly captured MBC7 motion or imported static Camera images, and targeted Mobile Adapter, HuC3 and IR edge cases where a real failure or documented measurement exists. Preserve the existing movie isolation and RTC rules; no live-network replay or separate scheduler. Treat each extension as independently optional. |
 
-### Optional research / later scope
-
-- Game Boy Light: investigate display presentation and model-specific
-  cartridge-entry evidence separately. A backlit palette alone is not
-  a new CPU/timing model. Defer a distinct MGL model until independently
-  reproducible hardware evidence warrants it.
-- Reassess enhancements beyond the initial offline input movie only once
-  deterministic state and clock semantics are established.
-- Additional Mobile Adapter service interoperability and device refinements
-  are evidence-driven. Use local replacement services and synthetic peers;
-  do not rewrite application data or silently redirect traffic.
+These are candidates, not promises. Accept small, independently verifiable
+changes in order; defer any feature that needs unsupported assumptions or
+introduces a regression.
 
 ### Non-regression requirements
 
@@ -49,7 +39,7 @@ For every feature:
   accepted snapshot. A faster host or a new model must not weaken existing
   timing guarantees.
 - Preserve the shared RTC architecture and wall-clock/guest-time policies,
-  offline catch-up and battery persistence for MBC3/MBC30, HuC3 and TAMA5.
+  offline catch-up and battery persistence for MBC3/MBC30, HuC3, TAMA5 and TPP1.
   Any additional mapper RTC uses that same architecture.
 - Exercise save states, rewind, reset, cartridge persistence, and relevant
   version/model/ROM checks. Explicitly document any required state-format
@@ -63,35 +53,51 @@ For every feature:
   record native Windows verification. Keep harnesses in `harness/` and
   reference data in `reference/`; do not commit generated audit output.
   Run the full pinned fixture suite and relevant RTC/quiet-path/state/rewind/link comparisons before each
-  feature is accepted. Add new model-labelled expectations based on
-  evidence, not by weakening the existing reference checks.
+  feature is accepted.
+- Retain the single primary local classification after image/audio/numeric
+  rescore. Test every runnable ROM/model combination, preserve pinned
+  non-runnable exclusions, and keep both reference matrices aligned when
+  evidence warrants a legitimate change. An unexpected pass of a negative
+  test is a regression. Do not change expectations simply to hide failures.
+  Do not add a separate audit just to recheck primary reference data.
 
 ### Release gate
 
-- [x] Original and extended Mobile Adapter audits reconciled and accepted.
-- [x] Targeted features accepted; further research explicitly deferred.
-- [x] Full local reference matrix: 58,522 canonical cases, 51,986 positive
-  results and 6,536 correct negatives; zero unexpected passes or failures.
-  The final Windows regression run is maintainer-verified.
-- [x] Serial-monitor snapshot: 10,608/10,608 exact Linux fixture results,
-  36 paired quiet-span comparisons, and focused RTC, state, link and
-  device checks passed.
-- [x] Source version 1.6.0 and release documentation prepared.
-- [ ] Verify the actual tagged Windows x86, Windows x64 and Linux amd64
-  builds, regressions and package integrity on `release-infrastructure`.
-- [ ] Review generated versions, native package smoke tests and draft
-  assets before manual publication.
+- [ ] Planned features are individually accepted or explicitly deferred.
+- [ ] Native Windows verification and the existing primary local audit pass.
+      Preserve the 1.6.0 baseline of 58,522 classified cases and zero
+      unexpected passes or failures unless a justified change adds coverage.
+- [ ] The pinned release fixtures and relevant RTC, quiet interval,
+      state/rewind and link comparisons pass with no unintended changes.
+- [ ] Source version and release documentation prepared.
+- [ ] Tagged Windows x86, Windows x64 and Linux amd64 builds, regressions,
+      package integrity and manual release review complete.
 
-### Out of scope for 1.6.0
+### Out of scope
 
 - Full Game Boy Advance or SNES emulation, including a complete SNES-side
   audio/code execution environment for Super Game Boy.
 - Bundled commercial ROMs or built-in licensed border/art assets.
-- Network or live-peripheral capture/replay in the initial input movie.
-- A rewrite of the shared clock, RTC, serial, renderer or save-state
-  architecture merely to accommodate a new feature.
+- Network or live-peripheral capture/replay without a reproducible design.
+- Rewriting the shared RTC, scheduler, serial, renderer or save-state
+  architecture merely to accommodate a feature.
 
 ## Published releases
+
+### 1.6.0 — cartridge coverage, deterministic workflows and fidelity
+
+**Status:** Published. The maintainer verified the Windows version, full
+local regression suite and all three tagged GitHub builds and regressions,
+then published the release. The major changes were TPP1 1.0 cartridge
+support, deterministic offline input movies, Camera capture timing,
+HuC3 programmable alarm patterns, CGB infrared receiver refinement,
+model-specific APU/PPU/bus timing corrections, a unified post-rescore
+reference matrix and the standalone serial monitor. The local matrix
+contains 58,522 classified cases with zero unexpected passes or failures;
+the separate release gate covers 10,608 pinned ROM/model cases per build.
+See the [1.6.0 release notes](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0)
+and [tagged roadmap](https://github.com/oppernerd/GoodBoy/blob/1.6.0/ROADMAP.md)
+for the full scope and limitations.
 
 ### 1.5.0 — hardware fidelity and everyday usability
 
