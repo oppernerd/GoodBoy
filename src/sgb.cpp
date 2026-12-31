@@ -155,9 +155,18 @@ namespace
 			if (p[1] & 4) d.enabled = false;
 			break;
 		case 0x11: // MLT_REQ
-			d.players = (p[1] & 1) ? ((p[1] & 2) ? 4 : 2) : 1;
-			d.active_player &= d.players - 1;
+		{
+			// The two controller-counter bits have independent enables.
+			// Clearing a set low bit clocks the high bit before the new
+			// mask is applied. Mode 2 consequently retains controller 1
+			// or 3 (IDs FF/FD) rather than behaving like single player.
+			const uint8_t mask = p[1] & 3;
+			if (!(mask & 1) && (d.active_player & 1))
+				++d.active_player;
+			d.players = mask + 1; // encoding retained for state compatibility
+			d.active_player &= mask;
 			break;
+		}
 		case 0x13: begin_transfer(transfer::characters, p[1] & 1); break;
 		case 0x14: begin_transfer(transfer::picture); break;
 		case 0x15: begin_transfer(transfer::attributes); break;
@@ -251,6 +260,11 @@ void write_joyp(uint8_t select)
 	d.select = select;
 	if (!d.enabled)
 		return;
+	// P15's rising edge clocks the controller counter independently
+	// of the packet receiver, including reset/release and data pulses.
+	// The old MLT_REQ mask governs edges until the command is decoded.
+	if (!(previous & 0x20) && (select & 0x20))
+		d.active_player = (d.active_player + 1) & (d.players - 1);
 	if (select == 0)
 	{
 		// Start pulses delimit packets, but a reset inside a packet
@@ -280,8 +294,6 @@ void write_joyp(uint8_t select)
 		else reject();
 		break;
 	case receiver::idle:
-		if (!(previous & 0x20) && (select & 0x20))
-			d.active_player = (d.active_player + 1) & (d.players - 1);
 		break;
 	}
 }
@@ -352,7 +364,7 @@ void state(state_archive& ar)
 	ar.checked(d.expected_packets, [&](uint8_t v) { return v <= 7 && (decoded_count == 0 ? v == 0 : v > decoded_count); });
 	ar.bounded(d.bit_count, uint16_t(128));
 	ar.ram(d.command.data(), d.command.size());
-	ar.checked(d.players, [](uint8_t v) { return v == 1 || v == 2 || v == 4; });
+	ar.checked(d.players, [](uint8_t v) { return v >= 1 && v <= 4; });
 	ar.bounded(d.active_player, uint8_t(3));
 	ar(d.palettes);
 	ar.ram(d.attributes.data(), d.attributes.size());
