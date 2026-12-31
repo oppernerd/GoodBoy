@@ -62,7 +62,7 @@ def load_cases(fixture_dir):
                     if (not oracle_models or len(set(oracle_models)) != len(oracle_models) or
                             any(type(m) is not int or not 0 <= m < len(MODELS) for m in oracle_models)):
                         raise ValueError(f"{name}: invalid embedded oracle model list")
-                if name.startswith("samesuite/v7/apu/") and (not oracle or not set(range(4,10)).issubset(oracle["models"])):
+                if name.startswith("samesuite/") and "/apu/" in name and (not oracle or not set(range(4,10)).issubset(oracle["models"])):
                     raise ValueError(f"{name}: missing original model-array oracles")
                 if oracle and model not in oracle["models"]:
                     oracle = None
