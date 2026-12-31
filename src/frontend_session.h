@@ -10,6 +10,7 @@
 #include "cpu_debugger.h"
 #include "memory_debugger.h"
 #include "debugger_tools.h"
+#include "host_serial_monitor.h"
 #include <condition_variable>
 #include <atomic>
 #include <mutex>
@@ -218,6 +219,9 @@ public:
 	bool start(std::optional<prepared_cartridge> initial = {}, std::filesystem::path mobile_profile_file = {});
 	bool submit(frontend_command command);
 	frontend_status status();
+	// Host log access needs neither a guest command nor the session mutex.
+	bool read_serial_monitor(host_serial_monitor::snapshot& out) { return serial_monitor_.read(out); }
+	void clear_serial_monitor() { serial_monitor_.clear(); }
 	// Drain acknowledged-by-main-thread file reports, even after stop().
 	std::string take_file_errors();
 	void notify_host_change();
@@ -253,6 +257,7 @@ private:
 	std::optional<frontend_command> pending_;
 	std::thread worker_;
 	frontend_status snapshot_, guest_;
+	host_serial_monitor serial_monitor_; // bounded host log, independent of guest state
 	gb_printer printer_; // worker only; paper snapshots are immutable
 	cheats::storage cheat_storage_; // worker only; published lists are immutable
 	std::string file_errors_;

@@ -29,6 +29,7 @@
 #include "frontend_about_ui.h"
 #include "frontend_cpu_debug_window.h"
 #include "frontend_memory_debug_window.h"
+#include "frontend_serial_monitor.h"
 #include "frontend_printer_window.h"
 #include "frontend_camera_ui.h"
 #include "frontend_camera_album_ui.h"
@@ -94,6 +95,7 @@ namespace
 	frontend_about_ui about_ui;
 	frontend_cpu_debug_window cpu_debugger;
 	frontend_memory_debug_window memory_viewer;
+	frontend_serial_monitor serial_monitor;
 	frontend_printer_window printer_window;
 	frontend_camera_ui camera_ui;
 	frontend_camera_album_ui camera_album_ui;
@@ -1083,6 +1085,8 @@ namespace
 				if (!memory_viewer.set_visible(!memory_viewer.visible(), session) && host_console::stderr_available())
 					ui_error = "Could not open memory viewer.";
 			}
+			if (ImGui::MenuItem("Serial monitor", nullptr, serial_monitor.visible()))
+				serial_monitor.set_visible(!serial_monitor.visible());
 			if (ImGui::MenuItem("PPU diagnostics", nullptr, core_ppu_debug_visible()))
 			{
 				if (!core_set_ppu_debug_visible(!core_ppu_debug_visible()))
@@ -1184,6 +1188,7 @@ namespace
 		if (cpu_debugger.owns(id)) cpu_debugger.set_visible(false, session);
 		else if (memory_viewer.owns(id)) memory_viewer.set_visible(false, session);
 		else if (printer_window.owns(id)) printer_window.set_visible(false);
+		else if (serial_monitor.owns(id)) serial_monitor.set_visible(false);
 		else if (core_close_debug_window(id)) session.notify_host_change();
 		else return false;
 		return true;
@@ -1871,6 +1876,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	}
 	cpu_debugger.prepare_imgui(latest, controls, session);
 	memory_viewer.prepare_imgui(latest, controls, session);
+	serial_monitor.prepare_imgui(session, controls);
 	printer_window.prepare_imgui(latest, printer_write.valid(), controls, session,
 		[](std::shared_ptr<const gb_printer_page> page) { request_print_export(std::move(page)); });
 	if (gpu.active())
@@ -2173,6 +2179,7 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 	cpu_debugger.set_visible(false, session);
 	memory_viewer.set_visible(false, session);
 	printer_window.set_visible(false);
+	serial_monitor.set_visible(false);
 	camera_ui.reset();
 	session.stop();
 	finish_screenshot(true); // complete a pending host write before exit

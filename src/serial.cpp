@@ -26,6 +26,9 @@ unsigned serial_cgb_period = 256;
 static serial_exchange_bit_callback serial_exchange = nullptr;
 static void* serial_exchange_context = nullptr;
 static bool serial_console_output = true;
+// Host destination survives guest reset just like the diagnostic observer.
+static serial_output_callback serial_output = nullptr;
+static void* serial_output_context = nullptr;
 // Host-only observer deliberately survives serial_init so an unexpected
 // callback reset while the adapter remains attached is still observable.
 static serial_console_observer serial_console_watch = nullptr;
@@ -85,6 +88,12 @@ void serial_set_console_output(bool enabled)
 	serial_console_output = enabled;
 }
 
+void serial_set_output_callback(serial_output_callback callback, void* context)
+{
+	serial_output = callback;
+	serial_output_context = callback ? context : nullptr;
+}
+
 void serial_set_console_observer(serial_console_observer observer)
 {
 	serial_console_watch = observer;
@@ -119,11 +128,14 @@ void serial_on_sc_write(uint8_t value)
 	serial_cgb_period = cgb_clock.native_mode && (value & 2) ? 8 : 256;
 	serial_transfer_active = (value & 0x80) != 0;
 
-	// Preserve the existing debug convention: print the initially written
+	// Preserve the existing debug convention: emit the initially written
 	// byte only for an internally clocked transfer, not for each bit.
-	if (serial_transfer_active && (value & 0x01) && serial_console_output && host_console::stdout_available())
+	// The same endpoint suppression applies to both host destinations.
+	if (serial_transfer_active && (value & 0x01) && serial_console_output &&
+		(serial_output || host_console::stdout_available()))
 	{
-		printf("%c", (char)memory[serial_sb]);
+		if (serial_output) serial_output(memory[serial_sb], serial_output_context);
+		else printf("%c", (char)memory[serial_sb]);
 		if (serial_console_watch) serial_console_watch();
 	}
 

@@ -47,8 +47,14 @@ bool serial_external_clock_pulse(bool incoming, bool* outgoing = nullptr);
 // endpoint or a future link frontend to suppress it.
 void serial_set_console_output(bool enabled);
 
-// Optional worker-owned diagnostic observer, called only when a serial
-// console byte is actually printed. No byte or hardware state is exposed.
+// Optional host-only destination for standalone serial output. Install and
+// remove on the emulation thread. nullptr retains headless console output.
+// This does not attach a device or participate in the guest shift/IRQ path.
+using serial_output_callback = void (*)(uint8_t byte, void* context);
+void serial_set_output_callback(serial_output_callback callback, void* context = nullptr);
+
+// Optional worker-owned diagnostic observer, called when a standalone serial
+// byte is emitted (monitor or console). No byte or hardware state is exposed.
 // Its owner installs/removes it across the attachment lifecycle.
 using serial_console_observer = void (*)();
 void serial_set_console_observer(serial_console_observer observer);

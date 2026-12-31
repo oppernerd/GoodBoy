@@ -24,6 +24,7 @@ bool frontend_session::start(std::optional<prepared_cartridge> initial, std::fil
 {
 	try
 	{
+		serial_monitor_.clear();
 		snapshot_.busy = initial.has_value();
 		worker_ = std::thread(&frontend_session::run, this, std::move(initial), std::move(mobile_profile_file));
 		return true;
@@ -1134,6 +1135,11 @@ void frontend_session::execute(frontend_command command)
 
 void frontend_session::run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file)
 {
+	// The desktop redirects standalone bytes even without an OS console.
+	// Own the callback for this worker's complete lifetime, across ROM resets.
+	serial_set_output_callback([](uint8_t byte, void* context) {
+		static_cast<host_serial_monitor*>(context)->append(byte);
+	}, &serial_monitor_);
 	std::string profile_error;
 	if (!gb_mobile_open_profile(mobile_profile_file, profile_error)) queue_file_errors(profile_error);
 	// Opt-in temporary diagnostics. Open a new file before guest startup;
@@ -1314,5 +1320,6 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_pause_callbacks(nullptr, nullptr);
 	if (!gb_mobile_finish_trace(profile_error)) queue_file_errors(profile_error);
+	serial_set_output_callback(nullptr);
 	publish();
 }
