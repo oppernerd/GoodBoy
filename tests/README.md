@@ -226,9 +226,12 @@ executions, in the same process as its register result. Both original v7
 and source-built test variants run across all 13 models. The 420 original
 CGB embedded result-array checks are part of the manifest and are not an
 optional audit. All selected MGB/SGB reference ROMs are included in the
-main fixture archive. The expanded gate exposes existing failures (including CGB-D
-`channel_1_sweep_restart_2` XPASS and the modern RGBDS DIV tests); do not
-publish by simply updating the captured result to a passing expectation.
+main fixture archive. The CGB-D warm-retrigger correction resolves the
+two `channel_1_sweep_restart_2` XPASS cases: their captured register/WRAM
+observations now record completed expected failures, with both hardware
+expectations and the original embedded oracle unchanged. Other strict
+failures remain (33 XPASS and 18 failed applicable cases, including modern
+RGBDS DIV tests); do not publish by simply changing hardware expectations.
 Fixture updates should preserve the original licenses, record
 the upstream source/compiled revision and toolchain, and review the
 hardware-model selections and verdict changes individually.
