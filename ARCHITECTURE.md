@@ -2725,14 +2725,21 @@ streams without storing message text, parameters, credentials or raw
 acknowledgment bytes. Unsupported authentication/TLS, unknown response
 framing or queue overflow stops only the observer. It never changes
 transport data, connection decisions or guest replies. A host-only
-console observer records a payload-free event if serial output is
-printed while the traced adapter is attached, and the first raw console
-byte after each traced detach. The event records only the attachment
+console observer records a payload-free event if standalone serial output
+is emitted while the traced adapter is attached, and the first standalone
+byte after each traced detach (monitor or console). The event records only the attachment
 state, not the byte. The observer survives serial initialization and
 is removed when the trace ends. DNS outcomes, serial rebinding and
 socket failure reasons are additional metadata; no hostnames, resolved
 addresses or application bytes are recorded. No serial clocks, IRQs,
 hardware state, save-state fields or quiet intervals are altered.
+
+The desktop serial monitor installs a worker-owned host output callback at
+the existing standalone serial output gate. Its bounded 64 KiB log is
+independent of guest state and survives guest resets; headless callers
+without the callback retain console output. Attached devices use the
+existing suppression gate. Neither clearing the log nor reading its host
+snapshot changes serial transfer, IRQ or clock scheduling.
 
 ### Network infrared
 

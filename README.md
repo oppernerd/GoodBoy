@@ -1,6 +1,6 @@
 # GoodBoy
 
-> **Development documentation:** You are reading the documentation for the `master` branch. For released versions, see the corresponding README: [1.5.0](https://github.com/oppernerd/GoodBoy/blob/1.5.0/README.md) · [1.4.0](https://github.com/oppernerd/GoodBoy/blob/1.4.0/README.md) · [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
+> **Release documentation — GoodBoy 1.6.0.** See the [release notes and packages](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0) for this version. For earlier releases, use their tagged documentation.
 
 GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear
@@ -27,14 +27,13 @@ just match another emulator.
 
 
 Download a stable build from [GitHub Releases](https://github.com/oppernerd/GoodBoy/releases).
-The latest published release is [1.5.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.5.0);
-this development branch describes the upcoming 1.6.0.
+This document describes [GoodBoy 1.6.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
 
 | Platform | Package |
 | --- | --- |
-| Windows 64-bit | GoodBoy-1.5.0-windows-x64.zip |
-| Windows 32-bit | GoodBoy-1.5.0-windows-x86.zip |
-| Ubuntu 24.04 / compatible amd64 Linux | goodboy_1.5.0_amd64.deb |
+| Windows 64-bit | GoodBoy-1.6.0-windows-x64.zip |
+| Windows 32-bit | GoodBoy-1.6.0-windows-x86.zip |
+| Ubuntu 24.04 / compatible amd64 Linux | goodboy_1.6.0_amd64.deb |
 | Other platforms and development builds | [Build from source](#building-from-source) |
 
 On Windows, extract the complete ZIP and run GoodBoy.exe, keeping the
@@ -42,7 +41,7 @@ included SDL3 DLL and licenses beside it. On Linux, install the downloaded
 package:
 
 ~~~sh
-sudo apt install ./goodboy_1.5.0_amd64.deb
+sudo apt install ./goodboy_1.6.0_amd64.deb
 GoodBoy
 ~~~
 
@@ -307,6 +306,7 @@ Open independent debug windows through **View**:
 | Memory viewer | Hex/ASCII, CPU address space, ROM/SRAM/VRAM/WRAM banks, paused backing-RAM edits, read/write watchpoints |
 | PPU diagnostics | LCD registers, VRAM, tiles, palettes, sprites and FIFO/source visualization |
 | APU diagnostics | Channel/timing information, waveform and per-channel audio monitor mute |
+| Serial monitor | Standalone serial output, auto-scroll, copy and clear |
 
 Breakpoints stop before dispatch; watchpoints stop after the matching
 dispatch. Debugger reads are side-effect-free, RAM edits are not CPU bus
@@ -314,6 +314,13 @@ transactions, and dynamic registers may be shown as unknown. Execution
 debugging is offline-only at normal speed. The trace captures up to
 65,536 retired instructions and exports only on request. A partial-frame
 stop clears rewind; complete a frame before saving.
+
+The **View → Serial monitor** window retains the latest 64 KiB of
+standalone serial output, including while the window is closed. Binary
+bytes are displayed as hexadecimal escapes. Output is redirected from
+the desktop console; an attached BGB, Printer or Mobile Adapter endpoint
+continues to receive its own serial traffic. The log is host-only and is
+not restored by save states or rewind.
 
 ### Super Game Boy
 
@@ -523,7 +530,7 @@ existing console. In PowerShell, if needed:
 
 ## Accuracy and testing
 
-The current 1.6.0 development baseline's final local audit covers **58,522
+The 1.6.0 final local audit covers **58,522
 ROM/model cases**, with **51,986 positive results, 6,536 correct negatives,
 and no unexpected passes or failures**. The resulting reference agreement
 is **100%**. The matrix includes post-rescore numeric, image, audio and

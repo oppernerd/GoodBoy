@@ -10,20 +10,23 @@ the shared handoff using documented hardware references instead.
 
 ## 1.6.0 — cartridge coverage, deterministic workflows and fidelity
 
-**Status:** In development. Baseline is the published [1.5.0
-release](https://github.com/oppernerd/GoodBoy/releases/tag/1.5.0).
-The order below reflects the current development plan; unfinished
-features may be deferred if their evidence or test requirements are not met.
-The source version remains 1.5.0 until the next release preparation.
+**Status:** Feature freeze / release preparation. The baseline was the
+published [1.5.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.5.0).
+All included features and the final Windows regression run are accepted;
+1.6.0 source version and documentation are prepared. Tagged release
+builds, package checks and manual publication remain the release gate.
 
-### Targeted features, in order
+### Completed features
 
-| Priority | Feature | Scope and acceptance criteria |
-| --- | --- | --- |
-| 0 — complete | Local Mobile Adapter audit maintenance | Maintainer confirmed the full Windows regression passed after the harness-only fix. Reconcile the original protocol probe with the 1.5.0 hostname and explicit direct-mode endpoint contract. Retain strict rejection of malformed endpoints, IPv6 Mobile Adapter endpoints, invalid ports and disallowed IPv4 destinations. Preserve existing protocol, guest, worker, TCP/UDP, refused-connection and offline/attached RTC comparisons; the newer profile, packet, mail trace and interoperability audits complement rather than replace them. Keep harness sources under `harness/`, pinned references under `reference/`, and generated files under the selected output directory. Verify the complete audit on Windows; do not modify emulator behavior merely to satisfy stale assertions. |
-| 1 — complete; Windows verified | TPP1 homebrew cartridge controller | TPP1 1.0 extended header validation, 16-bit ROM and 8-bit SRAM banking, battery persistence, week encoding of the existing shared day-based RTC (same 31-byte GBR and state layout) and optional rumble. Synthetic Linux/GCC audit includes the 1 GiB/2 MiB boundaries, latch/control behavior, RTC persistence, state/rewind and link isolation. The existing pinned regression and inactive timing comparisons remain exact. No writable flash or unspecified revisions. See [validation](TESTING.md#integration-and-native-verification). |
-| 2 — complete; Windows verified | Deterministic input recording and playback | Versioned offline `.gbmovie` archive with ROM/mapper/model/compatibility identity, initial guest state and shared RTC phase, ordered logical input changes at the existing guest-clock input boundary, and final guest-state verification. Playback isolates the original SRAM/RTC and pauses at EOF. Conflicting controls and live external inputs are excluded. Headless regression compares repeated playback, serialized state, per-frame PCM/LCD, guest clock counts and inactive quiet intervals. See [validation](TESTING.md#integration-and-native-verification). |
-| 3 — in progress | Evidence-driven timing and peripheral refinement | Investigate the documented remaining DMG/CGB timer, LCD, bus and APU discrepancies and HuC3 custom alarm/tone, camera sensor response and optical receiver behavior. Camera exposure accounts for the native CGB cartridge clock rate at capture start (Windows verified); see [validation](TESTING.md#integration-and-native-verification). HuC3 programmable alarm patterns now have a bounded, approximate decoder using the existing RTC alarm dispatch and speaker overlay (Windows verified); unsupported opcodes, unmeasured tempo and extended calendar rules remain deferred (see [validation](TESTING.md#integration-and-native-verification)). The warmed CGB IR receiver accepts documented short pulses using the same lazy envelope, with the original cold-start and fade limits (Windows verified); see [validation](TESTING.md#integration-and-native-verification). Physical optical calibration remains deferred. The early-CGB cross-domain APU study preserves the measured square PWM-rise rules. A separate shared envelope-clock / CPU-read-aperture candidate models late PCM ripple bits on CH1/2/4 in double speed, with targeted generated-guest and cross-domain replay coverage; physical aperture validation remains pending. See [validation](TESTING.md#integration-and-native-verification). Shared CPU data-clock, divider and bus fanout study found no supported change to the early PWM rules; a separate CPU read-bus candidate makes STAT opcode/CB reads retain the same low pins as data reads (24 paired generated sweeps, physical validation pending). See [shared-signal study](TESTING.md#integration-and-native-verification). The NRx2 stop-latch study found the generic early-CGB write differences occur while the latch is clear; a common receiver candidate corrects NR42's accidental DMG default with 36 generated guest cases and 12 stopped-envelope rewind/disk-state replays. Physical NR42 validation remains pending; see [write receiver study](TESTING.md#integration-and-native-verification). The precharge/direction-select study retains the existing observable timing, explicitly shares the AO22 gate truth table, and adds exhaustive settled-write and naturally held-tick guest coverage that distinguishes unsupported timing counterfactuals. No new SameSuite passes are claimed; see [propagation study](TESTING.md#integration-and-native-verification). Prioritize further individual findings with trustworthy model-labelled measurements or a documented specification and a repeatable failing test. Separate analog calibration from verified digital behavior. Accept only narrowly supported fixes, with unchanged-model and inactive-path comparisons; no blanket revision overrides or reference regeneration to hide mismatches. |
+| Feature | Scope |
+| --- | --- |
+| Mobile Adapter audit maintenance | Reconciled the existing local protocol probe with hostname/direct-mode behavior while preserving its existing checks. |
+| TPP1 1.0 cartridge controller | 16-bit ROM and 8-bit SRAM banking, battery persistence, week register encoding through the shared day-based RTC, and optional rumble; no writable flash. |
+| Deterministic input movies | Offline `.gbmovie` recording/playback with model and ROM identity, initial guest state, shared RTC phase, ordered guest-clock input and final-state verification; original battery data is isolated during playback. |
+| Peripheral fidelity | Camera capture-start speed normalization, bounded HuC3 programmable alarm patterns through shared RTC dispatch, and warmed CGB IR receiver short-pulse fidelity. Analog calibration and unmeasured tone behavior remain deferred. |
+| Hardware timing | Shared APU/bus/envelope fixes and revision-specific PPU/STAT, sweep, monochrome and SGB boundary corrections accepted against the full model matrix. No blanket model bypasses or separate scheduler. Physical measurements and remaining analog behavior are still evidence-driven. |
+| Regression classification | One primary post-rescore matrix including register, image, audio and numeric outcomes, with explicit model-specific negatives and exclusions. See [TESTING.md](TESTING.md#4-full-test-matrix). |
+| Serial monitor | Standalone serial output in a bounded host-only window with clear/copy/auto-scroll; all existing device endpoints retain their routing and guest timing. |
 
 ### Optional research / later scope
 
@@ -65,23 +68,19 @@ For every feature:
 
 ### Release gate
 
-- [ ] Original and extended Mobile Adapter audit suites reconciled and
-  accepted; preserve existing reference and protocol coverage.
-- [ ] All targeted features accepted or explicitly deferred; existing
-  limitations and user-facing instructions updated.
-- [ ] Full local regression audit and focused feature tests passed, with
-  zero new unexpected hardware-reference regressions against 1.5.0.
-  Preserve the 1,992-case pinned suite (including four known failures),
-  28,009 endpoint comparisons, 30 quiet-path comparisons and model-specific
-  reference selections with their original scopes.
-- [ ] Native Windows smoke tests and representative Linux desktop tests;
-  verify hardware selection, audio/video, input, persistence and packaging.
-- [ ] Prepare source version 1.6.0 and release documentation.
-- [ ] Windows x86, Windows x64 and Linux amd64 release-infrastructure
-  verification passed on the actual release tag. Keep the infrastructure
-  branch separate from production source.
-- [ ] Review release notes, generated versions, package smoke tests and
-  draft assets before manual publication.
+- [x] Original and extended Mobile Adapter audits reconciled and accepted.
+- [x] Targeted features accepted; further research explicitly deferred.
+- [x] Full local reference matrix: 58,522 canonical cases, 51,986 positive
+  results and 6,536 correct negatives; zero unexpected passes or failures.
+  The final Windows regression run is maintainer-verified.
+- [x] Serial-monitor snapshot: 10,608/10,608 exact Linux fixture results,
+  36 paired quiet-span comparisons, and focused RTC, state, link and
+  device checks passed.
+- [x] Source version 1.6.0 and release documentation prepared.
+- [ ] Verify the actual tagged Windows x86, Windows x64 and Linux amd64
+  builds, regressions and package integrity on `release-infrastructure`.
+- [ ] Review generated versions, native package smoke tests and draft
+  assets before manual publication.
 
 ### Out of scope for 1.6.0
 
@@ -104,9 +103,8 @@ Game Boy Camera album/PNG export, debugger symbols and tracing/workflow,
 Mobile Adapter hostname redirection and direct IPv4 mode, and BGB/IR
 hostname and IPv6 endpoints. See the [1.5.0 release notes](https://github.com/oppernerd/GoodBoy/releases/tag/1.5.0)
 and [tagged roadmap](https://github.com/oppernerd/GoodBoy/blob/1.5.0/ROADMAP.md)
-for the full scopes and limitations. The newly reported legacy local audit
-assertion is tracked above; it is separate from the passing release CI
-suite and does not imply a failed emulator protocol transaction.
+for the full scopes and limitations. The legacy local audit assertion was reconciled in 1.6.0 and was separate
+from the passing 1.5.0 release CI suite.
 
 ### 1.4.0
 

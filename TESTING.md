@@ -1,9 +1,8 @@
 # Testing GoodBoy
 
-Testing protocol and final local reference matrix for the 1.6.0
-development baseline (31 December 2026). The production version stays at
-1.5.0 until release preparation. Earlier results belong to their release
-tags, not this document.
+Testing protocol and final local reference matrix for GoodBoy 1.6.0
+(31 December 2026). Earlier results belong to their release tags, not
+this document.
 
 ## 1. Testing protocols
 
@@ -194,6 +193,7 @@ feature probes use the existing switches in the portable audit.
 | BGB and infrared | Guest-timed serial and optical transfers, peer pause, reconnect/reset, name resolution and IPv6, short pulse detection; `--infrared --mobile-interop` |
 | Cheats, debugger and input movies | ROM/RAM behavior, watchpoints, symbol/trace handling, ordered input replay, final digest, live RTC isolation; `--cheats --debugger-workflow --input-movie` |
 | HuC3 tones | Bounded programmable tone handling using existing RTC alarm dispatch; `--huc3-tone` |
+| Serial monitor | Bounded host log, routing, binary formatting, capture while hidden, clear, reset and save-state isolation; included in `--debugger-workflow` |
 
 RTC checks use the same advancement/persistence and alarm path for every
 clocked cartridge. Quiet-span checks require that no event deadline
@@ -280,9 +280,10 @@ full audit and its corrected post-rescore classification. Only the
 known Blargg standalone and non-executable Gambatte configurations are
 excluded. The CGB-D Acid Hell result is a correct negative (see section 5).
 No emulator source was changed to obtain these final classifications.
-The maintainer has previously verified full Windows regressions; the
-final figures here are from the Linux records, not a newly executed
-Windows run.
+The maintainer confirmed the Windows regression tests passed on the
+final feature snapshot including the serial monitor. The figures here
+are from the corrected Linux records; the native Windows report was not
+provided separately.
 
 | Measure | Result |
 | --- | ---: |
@@ -404,7 +405,10 @@ raw pass.
 
 The last validated Linux release-fixture report contains **10,608/10,608
 matching pinned reference observations** (816 ROMs across all 13 models),
-with no hard reference differences. The release fixture set overlaps this
+with no hard reference differences. The serial-monitor snapshot exactly
+reproduced the previous fixture report, including guest clock counts and
+WRAM results, and passed 36 paired quiet-span comparisons across all
+13 hardware models. The release fixture set overlaps this
 local corpus and does not include the external Acid Hell image test.
 It has its own manifest and legacy runner report; do not add its
 counts to the full local four-way matrix or interpret this as a fresh
