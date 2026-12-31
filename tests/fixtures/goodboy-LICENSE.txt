@@ -1,0 +1,6 @@
+Original GoodBoy regression fixtures, generated from
+generate_ppu_revision_fixtures.py in this directory.
+
+These fixtures contain no third-party test ROM code or boot firmware.
+They are part of the GoodBoy release infrastructure and distributed on
+the same terms as that infrastructure.
