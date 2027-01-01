@@ -8,7 +8,7 @@ ImGui desktop interface. Open games through the native file chooser,
 select a Game Boy hardware revision, play using a keyboard or gamepad,
 use save states, fast-forward, rewind, deterministic input movies, CPU and memory debugging, and runtime
 diagnostics, connect a link cable or infrared over the network, or attach a
-virtual Game Boy Printer, use a Mobile Adapter GB replacement server,
+virtual Game Boy Printer, use Mobile Adapter GB services or direct P2P calls,
 take and export photos using a Game Boy Camera cartridge, or configure Game Genie
 and GameShark cheats —
 no command-line options are required for ordinary gameplay.
@@ -27,7 +27,7 @@ just match another emulator.
 
 
 Download a stable build from [GitHub Releases](https://github.com/oppernerd/GoodBoy/releases).
-This document describes [GoodBoy 1.6.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
+The latest published release is [GoodBoy 1.6.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0); the feature descriptions below target 1.7.0.
 
 | Platform | Package |
 | --- | --- |
@@ -380,35 +380,68 @@ Choose **Link → Connect Game Boy Printer** and use the game's print menu.
 The preview retains up to 32 paper images; export numbered 160-pixel-wide
 PNGs beside the originating ROM. Closing the preview does not disconnect
 the device; reconnecting or replacing a game does not clear paper history.
-Export before quitting.
+Export before quitting. Packet and idle timeouts, busy status and print/feed
+durations use guest timing rather than wall time. Physical motor and paper
+movement durations are approximate.
 
 ### Mobile Adapter GB
 
 The virtual blue Mobile Adapter GB supports Japanese mobile games on
-native CGB hardware using a compatible replacement service, not the
-original commercial infrastructure.
+native CGB hardware. Games can access a compatible replacement service
+or communicate directly with another Mobile Adapter through P2P calls.
+The original commercial mobile infrastructure is not required.
 
 1. Disconnect other devices and choose **Link → Mobile Adapter GB → Connect...**.
-2. Enter an IPv4 address or hostname (e.g. `localhost`) and, if needed, a
-   destination-port override.
-3. Configure the DION ID, email address and SMTP/POP3 server names
-   for your service. **Save & Connect** persists changed settings;
-   **Connect** uses the existing profile. Enter passwords in-game.
-4. Reset the game if it detects the adapter at boot. Native CGB reset
-   retains attachment and EEPROM; **Mobile online** indicates virtual
-   ISP login, not necessarily a reachable destination.
+2. Select a connection mode:
 
-Redirect mode is the default: valid guest DNS and TCP/UDP destinations
-go to the selected IPv4 address. A hostname is resolved at first guest
-ISP login and pinned. Direct mode is explicit opt-in and honors guest
-IPv4 destinations and DNS. No Mobile IPv6, phone-to-phone calls or GBA
-32-bit adapter mode. Other link devices and offline execution tools are
-exclusive of the adapter.
+   | Mode | Setup |
+   | --- | --- |
+   | Replacement server (default) | Enter an IPv4 address or hostname (e.g. `localhost`) and optional destination-port override. |
+   | Direct ISP access | Enable **Use guest DNS and destinations (direct mode)**. |
+   | P2P with ISP access | Enable **Allow direct P2P phone calls** and select either replacement-server or direct ISP access. |
+   | P2P only | Enable **Allow direct P2P phone calls** and **P2P only (no ISP or replacement server)**. No service endpoint is needed. |
+
+3. For services that require an account, configure the DION ID, email
+   address and SMTP/POP3 server names. **Save & Connect** persists
+   changed settings; **Connect** uses the existing profile. Enter
+   passwords in-game.
+4. Reset the game if it detects the adapter at boot. Native CGB reset
+   retains attachment and EEPROM but ends any active call or connection.
+
+Redirect mode routes valid guest DNS and TCP/UDP destinations to the
+selected IPv4 address. A hostname is resolved at first guest ISP login
+and pinned. Direct ISP mode honors guest IPv4 destinations and DNS;
+**Mobile online** indicates virtual ISP login, not necessarily a
+reachable destination. Other link devices and offline execution tools
+are exclusive of the adapter; live connections are not serialized into save
+states or rewind.
 
 The 256-byte `mobile-adapter.eeprom` is saved in the configuration directory
 and persists guest changes. **Configure...** permits editing independently;
 **Restore defaults** resets the EEPROM. Keep the profile private.
-Host endpoint/port and direct-mode choices are not saved.
+Host endpoint/port, direct-mode and P2P choices are not saved.
+
+#### Direct P2P calls
+
+P2P does not need REON, a DION account or a virtual ISP login. Enable P2P
+on both instances, then use one game's incoming-call/listen option and
+the other's outgoing-call option. For a local test with two instances
+on the same computer, dial `127000000001` from the caller.
+
+The phone number represents an IPv4 address as four three-digit octets,
+so `192.168.1.25` becomes `192168001025`. Direct connections use TCP
+port 1027 on the listening computer, independently of any ISP
+destination-port override. Across a LAN, dial the listener's IPv4
+address and allow inbound TCP 1027 in its firewall if needed. The
+listener opens the port only when the game requests an incoming-call
+wait. **Mobile P2P listening** and **Mobile P2P call** indicate these
+states; **Mobile online** remains specific to ISP connections.
+
+Use only trusted ROMs and peers: P2P permits direct guest-selected
+connections and inbound calls, even if ISP traffic is redirected to a
+replacement server. P2P-only mode does not provide web or email service.
+Mobile IPv6, P2P relay servers and the GBA 32-bit adapter mode are not
+implemented.
 
 #### REON and Mobile Trainer email compatibility
 

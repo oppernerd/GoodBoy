@@ -51,8 +51,10 @@ namespace
 	constexpr unsigned max_body = 0xff, idle_limit = 180, connect_limit = 120, receive_limit = 60;
 	constexpr uint8_t idle_byte = 0xD2, adapter_id = 0x88;
 	enum class phase { magic1, magic2, header, body, checksum_hi, checksum_lo,
-		device, acknowledge, working, reply };
-	enum class work { command, resolving, connecting, transfer };
+		device, acknowledge, working, reply, reply_confirm };
+	enum class work { command, resolving, connecting, transfer, listening };
+	enum class peer_call { none, outgoing, incoming };
+	constexpr uint16_t peer_port = 1027;
 	using trace_kind = gb_mobile_trace::kind;
 	using trace_reason = gb_mobile_trace::reason;
 
@@ -103,7 +105,8 @@ namespace
 		{
 			unsigned count = 0;
 			for (const auto& c : sockets_) if (c.socket != no_socket) ++count;
-			return {attached_, session_, dialed_, online_, count, phase_ == phase::working && work_ == work::resolving, last_failure_};
+			return {attached_, session_, dialed_, online_, count, phase_ == phase::working && work_ == work::resolving, last_failure_,
+				peer_ != peer_call::none, listener_ != no_socket};
 		}
 		bool attached() const { return attached_; }
 		bool tracing() const { return trace_.enabled(); }
@@ -120,7 +123,8 @@ namespace
 		std::string endpoint() const
 		{
 			if (!attached_) return {};
-			if (server_.direct) return "direct://";
+			if (server_.p2p_only) return "p2p://";
+			if (server_.direct) return server_.p2p ? "p2p+direct://" : "direct://";
 			std::string result = server_.hostname;
 			if (result.empty()) for (uint8_t octet : server_.address)
 			{
@@ -128,7 +132,7 @@ namespace
 				result += std::to_string(octet);
 			}
 			if (server_.port) result += ":" + std::to_string(server_.port);
-			return result;
+			return server_.p2p ? "p2p://" + result : result;
 		}
 
 		bool open_profile(const std::filesystem::path& path, std::string& error)
@@ -294,6 +298,7 @@ namespace
 			case work::resolving: poll_dns(); break;
 			case work::connecting: poll_connect(); break;
 			case work::transfer: poll_transfer(); break;
+			case work::listening: poll_listen(); break;
 			}
 		}
 
@@ -313,8 +318,15 @@ namespace
 			}
 			sockets_[slot].close();
 		}
+		void close_listener()
+		{
+			if (listener_ != no_socket) close_socket(listener_);
+			listener_ = no_socket;
+		}
 		void close_connections(trace_reason why)
 		{
+			close_listener();
+			peer_ = peer_call::none;
 			for (unsigned i = 0; i < sockets_.size(); ++i) close_slot(i, why);
 		}
 		void socket_failure(trace_reason why, int os_error = 0)
@@ -331,6 +343,7 @@ namespace
 			ack_ = 0xF0;
 			reply_pos_ = reply_size_ = retries_ = 0;
 			work_ = work::command;
+			cancel_end_reply_ = false;
 			job_frames_ = sent_ = slot_ = 0;
 		}
 		uint8_t response_byte() const
@@ -353,6 +366,20 @@ namespace
 		}
 		void receive(uint8_t byte)
 		{
+			// A client can abandon a wait-for-call without clocking out its
+			// timeout response (e.g. cancelling from the game's UI). A new
+			// packet's magic supersedes only that pending wait; ordinary
+			// ISP responses and data transfers keep their existing parser.
+			if (byte == 0x99 &&
+				((listener_ != no_socket && command_ == 0x14 &&
+				  ((phase_ == phase::working && work_ == work::listening) ||
+				   (phase_ == phase::reply))) ||
+				 (cancel_end_reply_ && phase_ == phase::reply)))
+			{
+				reset_packet();
+				phase_ = phase::magic2;
+				return;
+			}
 			switch (phase_)
 			{
 			case phase::magic1:
@@ -403,8 +430,11 @@ namespace
 				phase_ = phase::acknowledge;
 				break;
 			case phase::acknowledge:
+				// Accept the zero dummy or the master wait byte used to
+				// clock out the ACK. The validated checksum, device and
+				// command still gate execution.
 				if (known_command() && supplied_ == checksum_ && ack_ == uint8_t(command_ ^ 0x80) &&
-					byte == 0 && command_ != 0x0F)
+					(byte == 0 || byte == 0x4B) && command_ != 0x0F)
 				{
 					phase_ = phase::working;
 					work_ = work::command;
@@ -418,26 +448,45 @@ namespace
 				break;
 			case phase::working: break;
 			case phase::reply:
-				if (trace_.enabled() && reply_pos_ == reply_size_ - 2)
+				if (reply_pos_ == reply_size_ - 2)
+				{
 					reply_peer_device_ = byte == 0x80;
+					reply_peer_filler_ = byte == 0x4B;
+				}
 				if (++reply_pos_ == reply_size_)
 				{
-					if (trace_.enabled()) trace_.record(trace_kind::reply_ack, reply_[2],
-						uint32_t(gb_mobile_trace::classify_ack(byte)), unsigned(reply_peer_device_));
-					// Only the already constructed response is retried:
-					// never repeat writes or side effects on bad ACKs.
-					if (byte == 0xF1 && retries_++ < 3)
-					{
-						trace_.record(trace_kind::reply_retry, retries_);
-						reply_pos_ = 0;
-					}
-					else
-					{
-						trace_.record(trace_kind::reply_done, unsigned(byte == 0xF1));
-						reset_packet();
-					}
+					// Some clients clock both footer bytes with the master
+					// wait byte, then report their checksum verdict on a
+					// third transfer. Keep the cached response for that ACK.
+					if (reply_peer_filler_ && byte == 0x4B) phase_ = phase::reply_confirm;
+					else finish_reply(byte);
 				}
 				break;
+			case phase::reply_confirm:
+				finish_reply(byte);
+				// Preserve clients that used both fillers but immediately
+				// started the next request, without a separate verdict.
+				if (byte == 0x99) phase_ = phase::magic2;
+				break;
+			}
+		}
+
+		void finish_reply(uint8_t byte)
+		{
+			if (trace_.enabled()) trace_.record(trace_kind::reply_ack, reply_[2],
+				uint32_t(gb_mobile_trace::classify_ack(byte)), unsigned(reply_peer_device_));
+			// Only the already constructed response is retried:
+			// never repeat writes or side effects on bad ACKs.
+			if (byte == 0xF1 && retries_++ < 3)
+			{
+				trace_.record(trace_kind::reply_retry, retries_);
+				reply_pos_ = 0;
+				phase_ = phase::reply;
+			}
+			else
+			{
+				trace_.record(trace_kind::reply_done, unsigned(byte == 0xF1));
+				reset_packet();
 			}
 		}
 
@@ -534,13 +583,18 @@ namespace
 			switch (command_)
 			{
 			case 0x10:
-				if (session_) { fail(1); break; }
+				if (session_ && listener_ == no_socket) { fail(1); break; }
 				if (length_ != 8 || std::memcmp(body_.data(), "NINTENDO", 8) != 0) { fail(2); break; }
+				// A fresh validated handshake also cancels an abandoned
+				// incoming call wait, even if its client did not send END.
+				close_listener();
 				session_ = true;
 				reply(command_, body_.data(), length_);
 				break;
 			case 0x11: case 0x16:
 				if (length_) { fail(2); break; }
+				// A cancelled wait can send END without reading its reply.
+				cancel_end_reply_ = command_ == 0x11 && listener_ != no_socket;
 				close_connections(command_ == 0x16 ? trace_reason::reset : trace_reason::end);
 				dialed_ = online_ = false;
 				session_ = command_ == 0x16;
@@ -548,7 +602,7 @@ namespace
 				break;
 			case 0x12:
 			{
-				if (dialed_) { fail(1); break; }
+				if (dialed_ || listener_ != no_socket) { fail(1); break; }
 				if (length_ < 2 || length_ > 33 || (body_[0] != 0 && body_[0] != 16)) { fail(2); break; }
 				std::array<char, 32> digits{};
 				unsigned count = 0;
@@ -558,10 +612,14 @@ namespace
 					if ((c >= '0' && c <= '9') || c == '#' || c == '*') digits[count++] = char(c);
 				}
 				const std::string_view number(digits.data(), count);
-				// Only simulated service calls, no direct telephone/P2P.
-				if (number != "#9677" && number != "#9477") { fail(3); break; }
-				dialed_ = true;
-				reply(command_);
+				if (number == "#9677" || number == "#9477")
+				{
+					if (server_.p2p_only) { fail(3); break; }
+					dialed_ = true;
+					reply(command_);
+				}
+				else if (server_.p2p) start_peer_call(number);
+				else fail(3);
 				break;
 			}
 			case 0x13:
@@ -571,10 +629,14 @@ namespace
 				dialed_ = online_ = false;
 				reply(command_);
 				break;
-			case 0x14: fail(dialed_ ? 1 : 0); break;
+			case 0x14:
+				if (dialed_) { fail(1); break; }
+				if (!server_.p2p || length_) { fail(0); break; }
+				start_listen();
+				break;
 			case 0x17:
 				if (length_) { fail(2); break; }
-				reply(command_, {uint8_t(dialed_ ? 4 : 0), 0x4D, 0});
+				reply(command_, {uint8_t(peer_ == peer_call::incoming ? 5 : dialed_ ? 4 : 0), 0x4D, 0});
 				break;
 			case 0x18: // GBC byte mode only
 				if (length_ != 1 || body_[0] != 0) { fail(2); break; }
@@ -605,7 +667,7 @@ namespace
 			}
 			case 0x21:
 			{
-				if (!dialed_) { fail(1); break; }
+				if (!dialed_ || peer_ != peer_call::none) { fail(1); break; }
 				const unsigned login = length_ ? body_[0] : 255;
 				if (login > 32 || login + 1 >= length_) { fail(2); break; }
 				const unsigned password = body_[login + 1];
@@ -645,16 +707,110 @@ namespace
 				reply(command_, {body_[0]});
 				break;
 			case 0x15:
-				if (!online_) { fail(dialed_ ? 0 : 1); break; }
-				if (!length_ || body_[0] >= sockets_.size() || sockets_[body_[0]].socket == no_socket)
-				{ fail(0); break; }
-				slot_ = body_[0];
+				if (!online_ && peer_ == peer_call::none) { fail(dialed_ ? 0 : 1); break; }
+				if (!length_) { fail(0); break; }
+				// Phone calls use the single peer connection; the guest ID
+				// (normally FF) is echoed, not interpreted as an ISP socket.
+				slot_ = peer_ != peer_call::none ? 0 : body_[0];
+				if (slot_ >= sockets_.size()) { fail(0); break; }
+				if (sockets_[slot_].socket == no_socket)
+				{
+					if (peer_ != peer_call::none && length_ == 1) reply(command_, {body_[0]});
+					else fail(0);
+					break;
+				}
 				sent_ = 0; job_frames_ = 0;
 				work_ = work::transfer;
 				poll_transfer();
 				break;
 			default: fail(2); break;
 			}
+		}
+
+		void start_peer_call(std::string_view number)
+		{
+			host_lookup::address target{};
+			if (number.size() != 12) { fail(3); return; }
+			for (unsigned i = 0; i < 4; ++i)
+			{
+				unsigned octet = 0;
+				for (unsigned j = 0; j < 3; ++j)
+				{
+					const char digit = number[i * 3 + j];
+					if (digit < '0' || digit > '9') { fail(3); return; }
+					octet = octet * 10 + unsigned(digit - '0');
+				}
+				if (octet > 255) { fail(3); return; }
+				target.bytes[i] = uint8_t(octet);
+			}
+			if (!host_lookup::mobile_unicast(target)) { fail(3); return; }
+			slot_ = 0;
+			open_connection(target, peer_port);
+		}
+
+		void start_listen()
+		{
+			if (listener_ == no_socket)
+			{
+				listener_ = socket(AF_INET, SOCK_STREAM, 0);
+				if (listener_ == no_socket) { fail(0); return; }
+				const int enabled = 1;
+#ifdef _WIN32
+				setsockopt(listener_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+#else
+				setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+#endif
+				sockaddr_in address{};
+				address.sin_family = AF_INET;
+				address.sin_port = htons(peer_port);
+				address.sin_addr.s_addr = htonl(INADDR_ANY);
+				if (!nonblocking(listener_) ||
+					bind(listener_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+					listen(listener_, 1) != 0)
+				{
+					last_failure_ = gb_mobile_failure::connection;
+					close_listener();
+					fail(0); return;
+				}
+			}
+			last_failure_ = gb_mobile_failure::none;
+			job_frames_ = 0;
+			work_ = work::listening;
+			poll_listen();
+		}
+		void poll_listen()
+		{
+			const auto accepted = accept(listener_, nullptr, nullptr);
+			if (accepted != no_socket)
+			{
+				close_listener();
+				if (!nonblocking(accepted))
+				{
+					close_socket(accepted);
+					last_failure_ = gb_mobile_failure::connection;
+					fail(3); return;
+				}
+#if defined(SO_NOSIGPIPE)
+				const int enabled = 1;
+				setsockopt(accepted, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
+				sockets_[0].socket = accepted;
+				peer_ = peer_call::incoming;
+				dialed_ = true;
+				last_failure_ = gb_mobile_failure::none;
+				trace_.record(trace_kind::socket_open, 0, peer_port, 0);
+				trace_.record(trace_kind::socket_connected, 0);
+				reply(command_);
+			}
+			else if (!would_wait(socket_error()))
+			{
+				last_failure_ = gb_mobile_failure::connection;
+				close_listener();
+				fail(3);
+			}
+			// A wait command ends after about a second. Keep the listener
+			// until the next poll or session teardown, not the packet reset.
+			else if (++job_frames_ >= receive_limit) fail(0);
 		}
 
 		void start_connect()
@@ -668,6 +824,22 @@ namespace
 			slot_ = 0;
 			while (slot_ < sockets_.size() && sockets_[slot_].socket != no_socket) ++slot_;
 			if (slot_ == sockets_.size()) { fail(0); return; }
+			open_connection(target, port);
+		}
+		void complete_connect()
+		{
+			last_failure_ = gb_mobile_failure::none;
+			trace_.record(trace_kind::socket_connected, slot_);
+			if (command_ == 0x12)
+			{
+				peer_ = peer_call::outgoing;
+				dialed_ = true;
+				reply(command_);
+			}
+			else reply(command_, {uint8_t(slot_)});
+		}
+		void open_connection(const host_lookup::address& target, uint16_t port)
+		{
 			auto& c = sockets_[slot_];
 			c.udp = command_ == 0x25;
 			c.socket = socket(AF_INET, c.udp ? SOCK_DGRAM : SOCK_STREAM, 0);
@@ -677,7 +849,7 @@ namespace
 				fail(3); return;
 			}
 			trace_.record(trace_kind::socket_open, slot_, port, unsigned(c.udp));
-			if (trace_.enabled())
+			if (trace_.enabled() && command_ != 0x12)
 			{
 				const unsigned guest_port = unsigned(body_[4]) << 8 | body_[5];
 				pop3_[slot_].open(!c.udp && (guest_port == 110 || guest_port == 1100 || port == 110 || port == 1100));
@@ -693,9 +865,7 @@ namespace
 			const int result = connect(c.socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
 			if (!result)
 			{
-				last_failure_ = gb_mobile_failure::none;
-				trace_.record(trace_kind::socket_connected, slot_);
-				reply(command_, {uint8_t(slot_)}); return;
+				complete_connect(); return;
 			}
 			const int error = socket_error();
 			if (!would_wait(error)) { socket_failure(trace_reason::connect_error, error); fail(3); return; }
@@ -710,9 +880,7 @@ namespace
 			const int ready = connection_ready(c.socket, error);
 			if (ready > 0)
 			{
-				last_failure_ = gb_mobile_failure::none;
-				trace_.record(trace_kind::socket_connected, slot_);
-				reply(command_, {uint8_t(slot_)});
+				complete_connect();
 			}
 			else if (ready < 0 || ++job_frames_ >= connect_limit)
 			{
@@ -758,7 +926,7 @@ namespace
 			// A one-byte larger UDP buffer detects an oversized datagram
 			// instead of silently reporting a truncated successful packet.
 			std::array<uint8_t, max_body + 1> result{};
-			result[0] = uint8_t(slot_);
+			result[0] = peer_ != peer_call::none ? body_[0] : uint8_t(slot_);
 			const auto n = recv(c.socket, reinterpret_cast<char*>(result.data() + 1), int(c.udp ? max_body : max_body - 1), 0);
 			if (n > 0 || (n == 0 && c.udp))
 				trace_.record(trace_kind::socket_receive, slot_, unsigned(n));
@@ -777,7 +945,10 @@ namespace
 			else if (n == 0)
 			{
 				close_slot(slot_, trace_reason::remote_eof);
-				reply(0x1F);
+				// ISP streams signal DATA_END; telephone calls retain their
+				// call state until hangup and return an empty data response.
+				if (peer_ != peer_call::none) reply(command_, {result[0]});
+				else reply(0x1F, {uint8_t(slot_)});
 			}
 			else
 			{
@@ -793,10 +964,10 @@ namespace
 				}
 #endif
 				if (!would_wait(e)) { socket_failure(trace_reason::receive_error, e); fail(0); }
-				else if (payload || ++job_frames_ >= receive_limit)
+				else if (peer_ != peer_call::none || payload || ++job_frames_ >= receive_limit)
 				{
 					trace_.record(trace_kind::receive_empty, slot_, unsigned(payload != 0), job_frames_);
-					reply(command_, {uint8_t(slot_)});
+					reply(command_, {result[0]});
 				}
 			}
 		}
@@ -804,13 +975,15 @@ namespace
 		bool watch_detached_console_ = false;
 		gb_mobile_trace::capture trace_;
 		std::array<gb_mobile_trace::pop3_observer, 2> pop3_{};
-		bool reply_peer_device_ = false;
+		bool reply_peer_device_ = false, reply_peer_filler_ = false, cancel_end_reply_ = false;
 		gb_mobile_server server_{};
 		host_lookup::request resolver_;
 		bool redirect_ready_ = false;
 		gb_mobile_failure last_failure_ = gb_mobile_failure::none;
 		bool attached_ = false, configured_ = false, session_ = false, dialed_ = false, online_ = false;
 		std::array<connection, 2> sockets_{};
+		peer_call peer_ = peer_call::none;
+		socket_handle listener_ = no_socket;
 		gb_mobile_eeprom::image config_{};
 		std::filesystem::path profile_path_;
 		std::optional<gb_mobile_eeprom::image> persisted_;
@@ -832,15 +1005,24 @@ bool gb_mobile_parse_server(const std::string& value, gb_mobile_server& server)
 {
 	gb_mobile_server next;
 	next.address = {127,0,0,1}; // virtual DNS placeholder until a name resolves
-	if (value == "direct://")
+	if (value == "p2p://")
 	{
-		next.direct = true;
+		next.p2p = next.p2p_only = true;
 		server = std::move(next);
 		return true;
 	}
+	if (value == "direct://" || value == "p2p+direct://")
+	{
+		next.direct = true;
+		next.p2p = value == "p2p+direct://";
+		server = std::move(next);
+		return true;
+	}
+	next.p2p = value.starts_with("p2p://");
+	const std::string target = next.p2p ? value.substr(6) : value;
 	options::endpoint endpoint;
-	const bool port_given = value.find(':') != std::string::npos;
-	if (!options::parse_endpoint((port_given ? value : value + ":1").c_str(), endpoint)) return false;
+	const bool port_given = target.find(':') != std::string::npos;
+	if (!options::parse_endpoint((port_given ? target : target + ":1").c_str(), endpoint)) return false;
 	next.port = port_given ? endpoint.port : 0;
 	host_lookup::address addr;
 	if (host_lookup::numeric(endpoint.address, addr))

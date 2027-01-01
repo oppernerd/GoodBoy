@@ -13,12 +13,14 @@ the shared handoff using documented hardware references instead.
 **Status:** In development from the published [1.6.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
 The disassembler bounds fix, save-state slot manager, per-ROM preferences,
 debugger workflow refinements, VBlank quiet interval optimization,
-Game Boy Light presentation, deterministic MBC7 motion movies and static
-Camera input movies are complete and verified on Windows with all
-regression tests passing. All 10,608 pinned fixture results and 120 paired
-quiet-path comparisons remained unchanged after the Camera update.
-The planned feature work is complete; targeted peripheral refinements
-remain optional before release preparation.
+Game Boy Light presentation, deterministic MBC7 motion movies, static
+Camera input movies, Game Boy Printer protocol/timing refinements and
+Mobile Adapter GB diagnostic interoperability and direct P2P support
+are complete and verified on Windows with all regression tests passing.
+All 10,608 pinned fixture results and 120 paired quiet-path comparisons
+remain unchanged. Both MAGB-TestSuite P2P tests pass without a replacement
+server. The planned feature work and targeted peripheral refinements
+are complete; further changes are optional before release preparation.
 The source version remains 1.6.0 until release preparation. Existing hardware
 models, cartridge features and peripheral behavior are the baseline to preserve.
 
@@ -34,11 +36,13 @@ models, cartridge features and peripheral behavior are the baseline to preserve.
 | 5 — complete | Game Boy Light presentation | Optional blue-green monochrome palette through the existing global and per-ROM display preferences. Both upload paths, screenshots and monochrome slot previews use the selected palette; CGB compatibility, native CGB and SGB colors are unaffected. Preview data remains read-only and no additional thumbnail data or MGL hardware model is introduced. Verified on Windows with passing regression tests; 19 model/mode presentation checks, all 10,608 pinned fixtures and 120 quiet-path comparisons passed. |
 | 6 — complete | Deterministic MBC7 motion movies | Record the exact encoded 16-bit X/Y source values at the existing guest input boundary, using the existing cartridge-controlled latch during playback and excluding live motion input. MBC7 movies use GBMOVIE v2 with four additional bytes per frame; digital-only movies retain the original v1 format. EEPROM behavior, session restoration, battery isolation, shared scheduler, RTC and guest-state schema are unchanged. All 28 existing and extended input movie audit cases (including 15 MBC7 cases), 10,608 pinned fixtures and 120 quiet-path comparisons passed. Verified on Windows with passing regression tests. |
 | 7 — complete | Static Camera input movies | GBMOVIE v3 embeds one immutable normalized 128×112 luminance image (14,336 bytes) from an imported static source or the built-in test card. The source is locked during recording and playback, live webcam sources are rejected, and the original source and guest session are restored after playback. Existing capture timing, in-flight exposures, SRAM isolation, shared scheduler, RTC and guest-state schema are unchanged. Older v1 and v2 movies remain readable. All 45 input movie audit cases (including 17 Camera cases), four existing Camera timing tests, 10,608 pinned fixtures and 120 quiet-path comparisons passed. Verified on Windows with passing regression tests. |
-| 8 — candidate | Targeted peripheral refinements | Address Mobile Adapter, HuC3 and IR edge cases only where a real failure or documented measurement exists. No live-network replay or separate scheduler. Treat each extension as independently optional. |
+| 8 — complete | Game Boy Printer protocol and timing | Guest-dot-based packet/idle timeouts, recovery, busy/INIT/BREAK behavior, post-print DATA rejection and print/feed duration estimates. The existing serial and frame boundaries drive the printer; there is no separate scheduler or host-wall-clock timing. Existing printer audit covers protocol, PNG pixels, lifecycle and exact RTC hardware state. Verified on Windows with passing regression tests. |
+| 9 — complete | Mobile Adapter GB diagnostic interoperability | Accept master wait-byte ACK/footer framing and retain cached replies for checksum retries without repeating side effects. Include the socket ID in TCP DATA_END. Extend the existing Mobile Adapter audit with the supplied MAGB-TestSuite ROM and local loopback fixtures, covering session, EEPROM, Tamago Egg, Trainer Home and raw TCP. Small and big buffer tests also pass with the local REON fixtures. Verified on Windows with passing regression tests. |
+| 10 — complete | Mobile Adapter GB direct P2P calls | Explicit outgoing and incoming IPv4 calls over TCP 1027, with optional replacement-server access for ISP services. P2P-only mode requires no replacement server or virtual ISP login. Support call status, bidirectional data, hangup and cancellation/restart within the existing Mobile Adapter state machine and frame polling. Both actual MAGB-TestSuite P2P ROM instances pass; the existing Mobile Adapter audit now runs 19 processes. RTC hardware-state comparisons for MBC3, HuC3 and TAMA5, all 10,608 pinned fixture results and 120 quiet-path comparisons remain exact. Verified on Windows with passing regression tests. Relay servers and Mobile IPv6 are not implemented. |
 
-Remaining features are candidates, not promises. Accept small, independently
-verifiable changes in order; defer any feature that needs unsupported
-assumptions or introduces a regression.
+No planned feature work remains. Any further peripheral refinement before
+release preparation is optional and should address a documented measurement
+or reproducible failure without introducing a regression.
 
 ### Non-regression requirements
 

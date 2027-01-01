@@ -155,7 +155,7 @@ namespace
 	char endpoint[264] = "127.0.0.1:8765";
 	char ir_endpoint[264] = "127.0.0.1:8766";
 	char mobile_endpoint[264] = "127.0.0.1";
-	bool mobile_direct = false;
+	bool mobile_direct = false, mobile_peer = false, mobile_peer_only = false;
 	gb_mobile_profile mobile_draft;
 	bool mobile_restore_defaults = false;
 	frontend_action endpoint_action = frontend_action::connect;
@@ -489,6 +489,7 @@ namespace
 		if (latest.mobile.attached)
 		{
 			if (latest.mobile.resolving) return "Mobile resolving";
+			if (latest.mobile.listening) return "Mobile P2P listening";
 			switch (latest.mobile.failure)
 			{
 			case gb_mobile_failure::dns: return "Mobile DNS failed";
@@ -496,7 +497,7 @@ namespace
 			case gb_mobile_failure::transfer: return "Mobile transfer error";
 			default: break;
 			}
-			return latest.mobile.online ? "Mobile online" : "Mobile Adapter";
+			return latest.mobile.peer ? "Mobile P2P call" : latest.mobile.online ? "Mobile online" : "Mobile Adapter";
 		}
 		switch (latest.ir.state)
 		{
@@ -1175,7 +1176,8 @@ namespace
 					send(frontend_action::mobile_disconnect);
 				if (latest.mobile.attached)
 				{
-					ImGui::TextUnformatted(latest.mobile.online ? "Virtual ISP online" :
+					ImGui::TextUnformatted(latest.mobile.listening ? "Waiting for P2P call" :
+						latest.mobile.peer ? "P2P call active" : latest.mobile.online ? "Virtual ISP online" :
 						latest.mobile.dialed ? "Dialed" : latest.mobile.session ? "Session active" : "Attached");
 					ImGui::Text("Open sockets: %u", latest.mobile.sockets);
 				}
@@ -1365,7 +1367,7 @@ namespace
 			{
 				mobile_draft = latest.mobile_profile;
 				mobile_restore_defaults = false;
-				mobile_direct = false;
+				mobile_direct = mobile_peer = mobile_peer_only = false;
 			}
 			ImGui::OpenPopup(popup);
 			request_endpoint = false;
@@ -1376,11 +1378,21 @@ namespace
 			{
 				if (mobile)
 				{
-					ImGui::Checkbox("Use guest DNS and destinations (direct mode)", &mobile_direct);
-					if (mobile_direct) ImGui::TextWrapped("The game can contact its requested hosts, including the original service. Use only a trusted ROM and DNS configuration; ISP login is still virtual.");
-					else ImGui::TextUnformatted("All guest connections use the selected replacement server.");
+					ImGui::Checkbox("Allow direct P2P phone calls", &mobile_peer);
+					if (!mobile_peer) mobile_peer_only = false;
+					if (mobile_peer)
+					{
+						ImGui::Checkbox("P2P only (no ISP or replacement server)", &mobile_peer_only);
+						ImGui::TextWrapped("Dial a 12-digit IPv4 number to call a peer. Waiting for calls listens on TCP port 1027 on this computer. Use only trusted ROMs and peers.");
+					}
+					if (!mobile_peer_only)
+					{
+						ImGui::Checkbox("Use guest DNS and destinations (direct mode)", &mobile_direct);
+						if (mobile_direct) ImGui::TextWrapped("The game can contact its requested hosts, including the original service. Use only a trusted ROM and DNS configuration; ISP login is still virtual.");
+						else ImGui::TextUnformatted("ISP connections use the selected replacement server.");
+					}
 				}
-				if (!mobile || !mobile_direct)
+				if (!mobile || (!mobile_direct && !mobile_peer_only))
 				{
 					ImGui::TextUnformatted(mobile ? "Replacement server hostname or IPv4 (optional :port)" :
 						listening ? "Listen on IP:port or [IPv6]:port" : "Connect to host:port or [IPv6]:port");
@@ -1420,11 +1432,17 @@ namespace
 			{
 				options::endpoint parsed;
 				gb_mobile_server mobile_server;
+				const std::string mobile_target = mobile_peer_only ? "p2p://" :
+					mobile_direct ? (mobile_peer ? "p2p+direct://" : "direct://") :
+					mobile_peer ? "p2p://" + std::string(address) : std::string(address);
+				// An empty replacement server is not implicit consent to P2P-only mode.
 				if (profile_changed && !gb_mobile_eeprom::valid(mobile_draft))
 					ui_error = "Adapter fields must be nonempty ASCII without spaces.";
-				else if (configuring_mobile || (mobile ? (mobile_direct || (gb_mobile_parse_server(address, mobile_server) && !mobile_server.direct)) : options::parse_endpoint(address, parsed, listening)))
+				else if (configuring_mobile || (mobile ? ((mobile_direct || mobile_peer_only || *address) && gb_mobile_parse_server(mobile_target, mobile_server) &&
+						mobile_server.p2p == mobile_peer && mobile_server.p2p_only == mobile_peer_only &&
+						(mobile_peer_only || mobile_server.direct == mobile_direct)) : options::parse_endpoint(address, parsed, listening)))
 				{
-					if (send(endpoint_action, configuring_mobile ? std::string{} : mobile && mobile_direct ? std::string("direct://") : std::string(address),
+					if (send(endpoint_action, configuring_mobile ? std::string{} : mobile ? mobile_target : std::string(address),
 						profile_changed ? std::optional<gb_mobile_profile>{mobile_draft} : std::nullopt, mobile_restore_defaults))
 						ImGui::CloseCurrentPopup();
 					else ui_error = "The emulator is busy or a link device is attached.";

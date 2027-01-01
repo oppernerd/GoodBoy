@@ -13,6 +13,8 @@ struct gb_mobile_server
 	uint16_t port = 0;
 	std::string hostname; // optional explicit redirect name, resolved at guest login
 	bool direct = false; // explicit opt-in; honor guest IPv4 destinations
+	bool p2p = false; // explicit opt-in; direct IPv4 telephone calls
+	bool p2p_only = false; // no virtual ISP access
 };
 bool gb_mobile_parse_server(const std::string& value, gb_mobile_server& server);
 
@@ -24,11 +26,12 @@ struct gb_mobile_info
 	unsigned sockets = 0;
 	bool resolving = false;
 	gb_mobile_failure failure = gb_mobile_failure::none;
+	bool peer = false, listening = false;
 };
 
 gb_mobile_info gb_mobile_get_info();
 bool gb_mobile_attached();
-// Empty while disconnected; preserves the selected redirect hostname/address and port, or direct://.
+// Empty while disconnected; preserves the selected redirect hostname/address and port, or an explicit direct/P2P mode.
 std::string gb_mobile_endpoint();
 bool gb_mobile_attach(const gb_mobile_server& server);
 void gb_mobile_detach();
