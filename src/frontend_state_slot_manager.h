@@ -1,6 +1,7 @@
 #pragma once
 
 #include "frontend_session.h"
+#include "host_display.h"
 #include <imgui.h>
 #include <algorithm>
 #include <ctime>
@@ -20,7 +21,7 @@ public:
 
 	template<class Select, class Request>
 	void draw(frontend_status& status, bool controls, const unsigned& selected,
-		frontend_session& session, Select select, Request request)
+		frontend_session& session, host_display::palette_id palette, Select select, Request request)
 	{
 		if (!visible_) return;
 		if (generation_ != status.generation)
@@ -88,7 +89,7 @@ public:
 								compatibility_request_name(static_cast<compatibility_request>(slot.compatibility)) : "unknown");
 						if (!slot.compatible) ImGui::TextWrapped("Different hardware configuration or state version.");
 						if (slot.preview_rgb.size() == state_storage::preview_bytes)
-							draw_preview(slot.preview_rgb);
+							draw_preview(slot, host_display::palette(palette));
 						else if (slot.compatible) ImGui::TextUnformatted("Preview unavailable.");
 					}
 					else if (occupied) ImGui::TextUnformatted("Slot payload checksum or validation failed.");
@@ -126,8 +127,9 @@ private:
 		return text;
 	}
 
-	static void draw_preview(const std::vector<uint8_t>& rgb)
+	static void draw_preview(const state_storage::slot_info& slot, const host_display::dmg_palette& palette)
 	{
+		const auto& rgb = slot.preview_rgb;
 		// 80 x 72, nearest-neighbor and coalesced horizontal runs. Both
 		// renderers use ordinary ImGui geometry; no extra texture lifetime.
 		const auto pos = ImGui::GetCursorScreenPos();
@@ -136,7 +138,9 @@ private:
 		auto* draw = ImGui::GetWindowDrawList();
 		const auto color = [&](unsigned x, unsigned y) {
 			const auto i = (y * state_storage::preview_width + x) * 3;
-			return IM_COL32(rgb[i], rgb[i + 1], rgb[i + 2], 255);
+			const auto c = host_display::slot_preview_color(
+				{rgb[i], rgb[i + 1], rgb[i + 2]}, slot.preview_monochrome, palette);
+			return IM_COL32(c.r, c.g, c.b, 255);
 		};
 		for (unsigned y = 0; y < state_storage::preview_height; ++y)
 			for (unsigned x = 0; x < state_storage::preview_width;)

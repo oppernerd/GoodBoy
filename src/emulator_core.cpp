@@ -2227,7 +2227,7 @@ static state_storage::rom_identity core_state_rom_identity()
 		state_storage::hash(cart_rom_data(), cartridge_rom_size + (cartridge_gb_memory ? macronix_hidden_size : 0))};
 }
 
-static bool core_read_slot_preview(state_storage::slot_record& record, std::vector<uint8_t>& rgb)
+static bool core_read_slot_preview(state_storage::slot_record& record, state_storage::slot_info& slot)
 {
 	lcd_presentation_frame frame;
 	// The ordinary validation traversal visits the same model-tagged
@@ -2237,9 +2237,11 @@ static bool core_read_slot_preview(state_storage::slot_record& record, std::vect
 	core_state_fields(validate, false, &frame);
 	if (!validate.complete()) return false;
 
+	const bool sgb_frame = frame.sgb_colors.size() == sgb::width * sgb::height;
+	slot.preview_monochrome = !sgb_frame && !frame.cgb_color;
+	auto& rgb = slot.preview_rgb;
 	rgb.resize(state_storage::preview_bytes);
 	const auto& palette = host_display::palette(host_display::palette_id::grayscale);
-	const bool sgb_frame = frame.sgb_colors.size() == sgb::width * sgb::height;
 	for (unsigned y = 0; y < state_storage::preview_height; ++y)
 		for (unsigned x = 0; x < state_storage::preview_width; ++x)
 		{
@@ -2269,7 +2271,7 @@ state_storage::slot_catalog core_inspect_state_slots()
 			if (!slot.compatible) return;
 			try
 			{
-				if (!core_read_slot_preview(record, slot.preview_rgb))
+				if (!core_read_slot_preview(record, slot))
 				{
 					slot.health = state_storage::slot_health::damaged;
 					slot.compatible = false;

@@ -17,7 +17,7 @@ namespace host_display
 		auto expand = [](uint8_t v) { return uint8_t((v << 3) | (v >> 2)); };
 		return {expand(color & 31), expand((color >> 5) & 31), expand((color >> 10) & 31)};
 	}
-	enum class palette_id { original, classic_green, grayscale, amber, ice };
+	enum class palette_id { original, classic_green, grayscale, amber, ice, game_boy_light };
 	struct dmg_palette
 	{
 		palette_id id;
@@ -36,7 +36,9 @@ namespace host_display
 		{palette_id::amber, "amber", "Warm amber",
 			{{{255,226,151}, {211,157,72}, {133,82,33}, {49,29,17}}}, {255,243,210}},
 		{palette_id::ice, "ice", "Cool blue",
-			{{{218,240,249}, {143,190,211}, {68,113,147}, {23,41,66}}}, {242,250,255}}
+			{{{218,240,249}, {143,190,211}, {68,113,147}, {23,41,66}}}, {242,250,255}},
+		{palette_id::game_boy_light, "game-boy-light", "Game Boy Light",
+			{{{119,226,194}, {79,167,145}, {41,98,86}, {14,40,37}}}, {139,239,210}}
 	};
 
 	inline constexpr const dmg_palette& palette(palette_id id)
@@ -49,6 +51,19 @@ namespace host_display
 	{
 		for (const auto& entry : palettes) if (key == entry.key) return entry.id;
 		return palette_id::original;
+	}
+
+	// Slot previews retain neutral grayscale for monochrome guest pixels.
+	// Recolor only explicitly tagged monochrome previews, on the host;
+	// RGB555 CGB/SGB pixels (including gray pixels) must not be remapped.
+	inline constexpr rgb slot_preview_color(rgb color, bool monochrome, const dmg_palette& selected)
+	{
+		if (!monochrome || color.r != color.g || color.r != color.b) return color;
+		const auto& neutral = palette(palette_id::grayscale);
+		if (color.r == neutral.blank.r) return selected.blank;
+		for (unsigned i = 0; i < neutral.shades.size(); ++i)
+			if (color.r == neutral.shades[i].r) return selected.shades[i];
+		return color;
 	}
 
 	struct lcd_rect { float x = 0, y = 0, width = 0, height = 0; };

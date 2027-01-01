@@ -11,12 +11,12 @@ the shared handoff using documented hardware references instead.
 ## 1.7.0 — desktop workflows and targeted hardware refinement
 
 **Status:** In development from the published [1.6.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
-The disassembler bounds fix, save-state slot manager, per-ROM preferences
-and debugger workflow refinements are complete. Windows verification and
-passing regression tests were confirmed for the first three features;
-the debugger core and worker audit, 10,608 pinned fixtures and 72 quiet-path
-comparisons passed locally. Native Windows verification of the debugger
-refinements has not yet been recorded. Game Boy Light presentation is next.
+The disassembler bounds fix, save-state slot manager, per-ROM preferences,
+debugger workflow refinements, VBlank quiet interval optimization and
+Game Boy Light presentation are complete and verified on Windows with all
+regression tests passing. All 10,608 pinned fixture results and 120 paired
+quiet-path comparisons remained unchanged after the presentation update.
+Deterministic MBC7 motion recording and playback is next.
 The source version remains 1.6.0 until release preparation. Existing hardware
 models, cartridge features and peripheral behavior are the baseline to preserve.
 
@@ -27,9 +27,12 @@ models, cartridge features and peripheral behavior are the baseline to preserve.
 | 0 — complete | Disassembler bounds guarantee | Instruction lengths are constrained to the three-byte buffer before narrowing, and operand reads use only valid slots. Disassembly and reader behavior are unchanged for valid inputs, with bounds checks for malformed metadata. Verified on Windows with passing regression tests. |
 | 1 — complete | Save-state slot manager | Nine-slot overview, occupancy, timestamps, read-only framebuffer previews and existing save/load operations. GBSA v2 uses a reserved tenth entry for timestamps only (72 bytes); previews derive from the validated guest payload, including compatible v1 states. The guest schema and RTC restore policy remain unchanged. Version 1 archives upgrade on save; pre-1.7 builds cannot read v2. Corrupted metadata cannot block intact guest loads. Verified on Windows, with passing regression tests and unchanged pinned CI and quiet-path results. |
 | 2 — complete | Per-ROM preferences | Optional ROM-identity-based overrides for presentation, controls and hardware selection, with an explicit reset-to-global-defaults action. Model and compatibility changes apply only through the existing load/reset path; do not silently change RTC policy or battery data. Keep existing global configuration files valid. Verified on Windows with passing regression tests. |
-| 3 — complete | Debugger workflow refinements | Named passive memory watches, explicit mapped-byte value search and refinement, and optional register or memory-byte predicates on address/bank breakpoints. Uses the existing side-effect-free debug peek and instruction dispatch; unavailable values never match. Host-only data, with unchanged execution restrictions. Existing local debugger audit extended with new core and worker checks; all 10,608 pinned fixture results and 72 quiet-path comparisons unchanged. Native Windows verification not yet recorded. |
-| 4 — next | Game Boy Light presentation | Add an optional monochrome backlit presentation preset. Keep display styling separate from hardware selection. Only introduce a distinct MGL hardware model if model-specific cartridge-entry and timing behavior can be independently validated. |
-| 5 | Deterministic and peripheral refinements | Investigate reproducible input movies with explicitly captured MBC7 motion or imported static Camera images, and targeted Mobile Adapter, HuC3 and IR edge cases where a real failure or documented measurement exists. Preserve the existing movie isolation and RTC rules; no live-network replay or separate scheduler. Treat each extension as independently optional. |
+| 3 — complete | Debugger workflow refinements | Named passive memory watches, explicit mapped-byte value search and refinement, and optional register or memory-byte predicates on address/bank breakpoints. Uses the existing side-effect-free debug peek and instruction dispatch; unavailable values never match. Host-only data, with unchanged execution restrictions. Existing local debugger audit extended with new core and worker checks; all 10,608 pinned fixture results and 72 quiet-path comparisons unchanged. Verified on Windows with passing regression tests. |
+| 4 — complete | VBlank quiet interval optimization | Distinguish OAM scan, blank and drawing certificates, allowing earlier settled VBlank admission from dot 8 during LY 145–152. Preserve VBlank entry, the final scanline, line tails and HBlank timing. Across 25 model/mode/speed combinations, full PPU control evaluations in the interior VBlank scanlines fell from 118,828 to 22,828 over 150 frames per workload (640 fewer per frame). All 120 paired comparisons and 10,608 pinned fixtures were unchanged. Existing local audit extended with scalar-equivalence, register-write, DMA, boundary and restore checks. Verified on Windows with passing regression tests; shared scheduler, RTC and state format unchanged. |
+| 5 — complete | Game Boy Light presentation | Optional blue-green monochrome palette through the existing global and per-ROM display preferences. Both upload paths, screenshots and monochrome slot previews use the selected palette; CGB compatibility, native CGB and SGB colors are unaffected. Preview data remains read-only and no additional thumbnail data or MGL hardware model is introduced. Verified on Windows with passing regression tests; 19 model/mode presentation checks, all 10,608 pinned fixtures and 120 quiet-path comparisons passed. |
+| 6 — next | Deterministic MBC7 motion movies | Capture the cartridge-axis acceleration values delivered at the existing guest input boundary and replay them through the same MBC7 input latch, without live controller influence. Keep older input movies readable and validate any extended movie records. Preserve the existing EEPROM mapper behavior, session restoration, battery isolation, shared scheduler and RTC policies. Extend the existing input movie audit with motion changes, replay equality, malformed records and playback cancellation. |
+| 7 — candidate | Static Camera input movies | Investigate recording an explicitly imported static Camera image through the existing input movie and Camera paths. Preserve capture timing and battery isolation; continue to exclude live Camera sources. Accept only with deterministic replay and validated bounds. |
+| 8 — candidate | Targeted peripheral refinements | Address Mobile Adapter, HuC3 and IR edge cases only where a real failure or documented measurement exists. No live-network replay or separate scheduler. Treat each extension as independently optional. |
 
 Remaining features are candidates, not promises. Accept small, independently
 verifiable changes in order; defer any feature that needs unsupported
@@ -91,9 +94,9 @@ For every feature:
 
 ### 1.6.0 — cartridge coverage, deterministic workflows and fidelity
 
-**Status:** Published. The maintainer verified the Windows version, full
-local regression suite and all three tagged GitHub builds and regressions,
-then published the release. The major changes were TPP1 1.0 cartridge
+**Status:** Published after Windows verification, the full local regression
+suite and all three tagged GitHub builds and regression suites passed.
+The major changes were TPP1 1.0 cartridge
 support, deterministic offline input movies, Camera capture timing,
 HuC3 programmable alarm patterns, CGB infrared receiver refinement,
 model-specific APU/PPU/bus timing corrections, a unified post-rescore
@@ -106,9 +109,9 @@ for the full scope and limitations.
 
 ### 1.5.0 — hardware fidelity and everyday usability
 
-**Status:** Published. The maintainer confirmed Windows version 1.5.0,
-local feature/regression verification and all three tagged GitHub
-verification builds and regression suites. The released feature set
+**Status:** Published. Windows version 1.5.0, local feature and regression
+tests, and all three tagged GitHub verification builds and regression suites
+were confirmed. The released feature set
 includes MGB hardware selection, NTSC SGB1 and SGB1/SGB2 startup timing,
 Game Boy Camera album/PNG export, debugger symbols and tracing/workflow,
 Mobile Adapter hostname redirection and direct IPv4 mode, and BGB/IR

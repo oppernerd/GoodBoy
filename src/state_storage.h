@@ -45,6 +45,7 @@ namespace state_storage
 		bool compatible = false; // set by caller using the current guest schema/configuration
 		int64_t saved_at = 0; // UTC Unix seconds; zero means unavailable
 		std::vector<uint8_t> preview_rgb;
+		bool preview_monochrome = false; // neutral DMG shades; host presentation only
 	};
 	struct slot_catalog
 	{

@@ -2015,7 +2015,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	draw_toasts();
 	dialogs();
 	const bool controls = debug_controls_allowed();
-	state_slot_manager.draw(latest, controls, state_slot, session, select_state_slot, request_state);
+	state_slot_manager.draw(latest, controls, state_slot, session, output_settings.palette, select_state_slot, request_state);
 	bool choose_camera_file = false;
 	camera_ui.draw(controls, latest.loaded && latest.camera && !latest.busy, choose_camera_file);
 	bool choose_camera_save = false, read_camera_album = false;
