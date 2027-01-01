@@ -4,6 +4,9 @@
 #include <bitset>
 #include <optional>
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
 
 // A bank override is a viewer coordinate, never an MBC/VBK/SVBK write.
 constexpr uint16_t memory_debug_mapped_bank = 0xFFFF;
@@ -45,6 +48,66 @@ struct memory_watch_hit
 
 inline constexpr unsigned memory_watchpoint_limit = 64;
 
+// Passive value inspection is separate from execution access watchpoints.
+inline constexpr unsigned named_memory_watch_limit = 32;
+struct named_memory_watch
+{
+	uint16_t address = 0, bank = memory_debug_mapped_bank;
+	std::string name;
+	std::optional<uint8_t> value;
+	bool operator==(const named_memory_watch&) const = default;
+};
+
+enum class memory_search_mode : uint8_t { exact, unknown, changed, unchanged, increased, decreased };
+struct memory_search_match
+{
+	uint16_t address;
+	uint8_t value; // value at the last explicit search, not a live observation
+	bool operator==(const memory_search_match&) const = default;
+};
+using memory_search_results = std::vector<memory_search_match>;
+
+// Only mapped CPU addresses are searched. A changed mapping may change a
+// result; no physical bank switch or guest bus transaction is performed.
+class memory_value_search
+{
+public:
+	const std::shared_ptr<const memory_search_results>& results() const { return results_; }
+	void clear() { results_.reset(); }
+	template<class Peek>
+	bool scan(bool initial, memory_search_mode mode, uint8_t target, Peek peek)
+	{
+		if (initial ? mode != memory_search_mode::exact && mode != memory_search_mode::unknown :
+			!results_ || mode == memory_search_mode::unknown || mode > memory_search_mode::decreased)
+			return false;
+		auto next = std::make_shared<memory_search_results>();
+		next->reserve(initial ? 65536 : results_->size());
+		const auto inspect = [&](uint16_t address, uint8_t previous) {
+			uint8_t value = 0;
+			if (!peek(address, value)) return;
+			bool match = false;
+			switch (mode)
+			{
+			case memory_search_mode::exact: match = value == target; break;
+			case memory_search_mode::unknown: match = true; break;
+			case memory_search_mode::changed: match = value != previous; break;
+			case memory_search_mode::unchanged: match = value == previous; break;
+			case memory_search_mode::increased: match = value > previous; break;
+			case memory_search_mode::decreased: match = value < previous; break;
+			}
+			if (match) next->push_back({address, value});
+		};
+		if (initial)
+			for (unsigned address = 0; address < 65536; ++address) inspect(uint16_t(address), 0);
+		else
+			for (const auto& entry : *results_) inspect(entry.address, entry.value);
+		results_ = std::move(next);
+		return true;
+	}
+private:
+	std::shared_ptr<const memory_search_results> results_;
+};
+
 // Copied CPU-address-space page. No hardware pointers cross threads.
 struct memory_debug_snapshot
 {
@@ -60,6 +123,8 @@ struct memory_debug_snapshot
 	std::array<memory_watchpoint, memory_watchpoint_limit> watchpoints{};
 	unsigned watchpoint_count = 0;
 	std::optional<memory_watch_hit> watch_hit;
+	std::vector<named_memory_watch> named_watches;
+	std::shared_ptr<const memory_search_results> search;
 	bool operator==(const memory_debug_snapshot&) const = default;
 };
 

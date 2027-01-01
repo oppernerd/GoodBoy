@@ -4,6 +4,7 @@
 #include "frontend_session.h"
 #include <algorithm>
 #include "emulator_core.h"
+#include "memory_bus.h"
 #include "state_storage.h"
 #include "frontend_preferences.h"
 #include "ppu.h"
@@ -49,6 +50,42 @@ namespace
 		return std::any_of(view.watchpoints.begin(), view.watchpoints.begin() + view.watchpoint_count,
 			[&](const auto& w) { return w.address == command.address && w.bank == command.debug_bank; });
 	}
+	bool memory_debug_coordinate(const frontend_status& status, const frontend_command& command)
+	{
+		const auto& view = status.memory_debug;
+		if (frontend_is_memory_inspection_action(command.action))
+		{
+			if (command.debug_generation != status.generation) return false;
+			switch (command.action)
+			{
+			case frontend_action::named_watch_set:
+				return (command.address & 0xFF00) == view.base && command.debug_bank == view.bank &&
+					!command.value.empty() && command.value.size() <= 48 &&
+					std::none_of(command.value.begin(), command.value.end(), [](unsigned char ch) { return ch < 32 || ch == 127; });
+			case frontend_action::named_watch_goto:
+			case frontend_action::named_watch_remove:
+				return std::any_of(view.named_watches.begin(), view.named_watches.end(), [&](const auto& w) {
+					return w.address == command.address && w.bank == command.debug_bank;
+				});
+			case frontend_action::memory_search_start:
+				return command.search_mode == memory_search_mode::exact || command.search_mode == memory_search_mode::unknown;
+			case frontend_action::memory_search_refine:
+				return view.search && command.search_mode != memory_search_mode::unknown &&
+					command.search_mode <= memory_search_mode::decreased;
+			case frontend_action::memory_search_clear: return true;
+			default: return false;
+			}
+		}
+		return listed_watch_action(command.action) ? listed_watch(view, command) :
+			(command.address & 0xFF00) == view.base;
+	}
+
+	bool valid_breakpoint_request(const frontend_status& status, const frontend_command& command)
+	{
+		return command.action != frontend_action::breakpoint_add || !command.condition ||
+			(command.debug_generation == status.generation && command.condition->valid());
+	}
+
 }
 
 bool frontend_session::submit(frontend_command command)
@@ -80,6 +117,7 @@ bool frontend_session::submit(frontend_command command)
 		(!cpu_debugger_requested_ || !frontend_can_cpu_debug(snapshot_) || preferences_requested_ ||
 		 rewind_requested_ || fast_forward_requested_ > 1 ||
 		 (command.action == frontend_action::debug_step && !frontend_can_cpu_step(snapshot_)) ||
+		 !valid_breakpoint_request(snapshot_, command) ||
 		 (command.action == frontend_action::debug_symbols_set && command.debug_generation != snapshot_.generation)))
 		return false;
 	if (frontend_is_memory_debug_action(command.action) &&
@@ -87,8 +125,7 @@ bool frontend_session::submit(frontend_command command)
 		 preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
 		 command.memory_revision != snapshot_.memory_debug.revision ||
 		 snapshot_.memory_debug.base != memory_page_requested_ || snapshot_.memory_debug.bank != memory_bank_requested_ ||
-		 (listed_watch_action(command.action) ? !listed_watch(snapshot_.memory_debug, command) :
-		  (command.address & 0xFF00) != memory_page_requested_) ||
+		 !memory_debug_coordinate(snapshot_, command) ||
 		 (command.action == frontend_action::memory_write &&
 		  snapshot_.memory_debug.permissions[command.address & 0xFF] != memory_debug_snapshot::writable) ||
 		 (command.action == frontend_action::memory_watch_toggle &&
@@ -500,6 +537,19 @@ void frontend_session::publish(bool instruction_boundary)
 	// A new publication invalidates any queued edit of an older page.
 	if (memory_view.available) ++memory_view.revision;
 	memory_watches_.publish(memory_view);
+	// No sampling or scanning in the disabled/running path.
+	memory_view.named_watches.clear();
+	memory_view.search.reset();
+	if (memory_view.available && !guest_.movie.active())
+	{
+		memory_view.named_watches = named_watches_;
+		for (auto& watch : memory_view.named_watches)
+		{
+			uint8_t value = 0;
+			if (memory_bus_debug_peek_bank(watch.address, watch.bank, value)) watch.value = value;
+		}
+		memory_view.search = memory_search_.results();
+	}
 	snapshot_ = guest_;
 }
 
@@ -542,6 +592,8 @@ void frontend_session::close(bool command_line)
 	guest_.symbols.reset();
 	cpu_breakpoints_.clear();
 	memory_watches_.clear();
+	named_watches_.clear();
+	memory_search_.clear();
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		cpu_disassembly_requested_.reset();
@@ -823,6 +875,7 @@ void frontend_session::execute(frontend_command command)
 			// but never the old one-shot resume exemption.
 			auto saved_breakpoints = cpu_breakpoints_;
 			auto saved_watches = memory_watches_;
+			auto saved_named_watches = named_watches_;
 			finish_debug_trace();
 			auto saved_symbols = guest_.symbols;
 			auto saved_trace = guest_.trace_capture;
@@ -833,6 +886,7 @@ void frontend_session::execute(frontend_command command)
 				cpu_breakpoints_ = std::move(saved_breakpoints);
 				cpu_breakpoints_.reset_stop();
 				memory_watches_ = std::move(saved_watches);
+				named_watches_ = std::move(saved_named_watches);
 				memory_watches_.reset_stop();
 				guest_.symbols = std::move(saved_symbols);
 				guest_.trace_capture = std::move(saved_trace);
@@ -929,6 +983,12 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::memory_watch_clear:
 	case frontend_action::memory_watch_remove:
 	case frontend_action::memory_watch_goto:
+	case frontend_action::named_watch_set:
+	case frontend_action::named_watch_remove:
+	case frontend_action::named_watch_goto:
+	case frontend_action::memory_search_start:
+	case frontend_action::memory_search_refine:
+	case frontend_action::memory_search_clear:
 	{
 		guest_.link = link_bgb_get_info();
 		guest_.ir = link_ir_get_info();
@@ -937,13 +997,42 @@ void frontend_session::execute(frontend_command command)
 		if (!memory_viewer_requested_ || !frontend_can_debug_memory(guest_) ||
 			!manual_requested_ || preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
 			command.memory_revision != view.revision || view.base != memory_page_requested_ ||
-			view.bank != memory_bank_requested_ || (listed_watch_action(command.action) ?
-				!listed_watch(view, command) : (command.address & 0xFF00) != view.base))
+			view.bank != memory_bank_requested_ || !memory_debug_coordinate(guest_, command))
 		{
 			guest_.error = "Memory controls require a current paused snapshot and no active link.";
 			break;
 		}
-		if (command.action == frontend_action::memory_write)
+		if (frontend_is_memory_inspection_action(command.action))
+		{
+			const auto at = std::find_if(named_watches_.begin(), named_watches_.end(), [&](const auto& w) {
+				return w.address == command.address && w.bank == command.debug_bank;
+			});
+			switch (command.action)
+			{
+			case frontend_action::named_watch_set:
+				if (at != named_watches_.end()) at->name = command.value;
+				else if (named_watches_.size() < named_memory_watch_limit)
+					named_watches_.push_back({command.address, command.debug_bank, command.value, {}});
+				else guest_.error = "At most 32 named watches are supported.";
+				break;
+			case frontend_action::named_watch_remove:
+				if (at != named_watches_.end()) named_watches_.erase(at);
+				break;
+			case frontend_action::named_watch_goto:
+				memory_page_requested_ = command.address & 0xFF00;
+				memory_bank_requested_ = command.debug_bank;
+				break;
+			case frontend_action::memory_search_start:
+			case frontend_action::memory_search_refine:
+				if (!memory_search_.scan(command.action == frontend_action::memory_search_start,
+					command.search_mode, command.memory_value, memory_bus_debug_peek))
+					guest_.error = "Start a value search before refining it.";
+				break;
+			case frontend_action::memory_search_clear: memory_search_.clear(); break;
+			default: break;
+			}
+		}
+		else if (command.action == frontend_action::memory_write)
 		{
 			const auto result = view.permissions[command.address & 0xFF] != memory_debug_snapshot::writable ?
 				memory_debug_write_result::rejected : core_memory_debug_write(command.address, command.memory_value, view.bank);
@@ -979,6 +1068,7 @@ void frontend_session::execute(frontend_command command)
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (!cpu_debugger_requested_ || !frontend_can_cpu_debug(guest_) ||
 				preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
+				!valid_breakpoint_request(guest_, command) ||
 				(command.action == frontend_action::debug_symbols_set && command.debug_generation != guest_.generation))
 			{
 				guest_.error = "CPU debugger controls require a loaded ROM, normal speed and no active link.";
@@ -1011,7 +1101,7 @@ void frontend_session::execute(frontend_command command)
 			break;
 		}
 		case frontend_action::breakpoint_add:
-			if (!cpu_breakpoints_.add(command.address, command.debug_bank)) guest_.error = "At most 64 CPU breakpoints are supported.";
+			if (!cpu_breakpoints_.add(command.address, command.debug_bank, command.condition)) guest_.error = "At most 64 CPU breakpoints are supported.";
 			break;
 		case frontend_action::breakpoint_remove: cpu_breakpoints_.remove(command.address, command.debug_bank); break;
 		case frontend_action::breakpoint_clear: cpu_breakpoints_.clear(); break;

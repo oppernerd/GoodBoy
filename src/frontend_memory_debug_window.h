@@ -498,6 +498,126 @@ private:
 			fill({rect.x + 6 + 8.f * caret_, rect.y + 5, 1, 12}, white_);
 	}
 
+	void draw_value_tools(const view_state& view, frontend_status& status, frontend_session& session)
+	{
+		const auto& debug = view.debug;
+		const auto enabled = [&] { return ready(view) && !status.busy && !navigation_pending_; };
+		const auto submit = [&](frontend_action action, uint16_t address = 0, uint16_t bank = memory_debug_mapped_bank,
+			std::string name = {}, memory_search_mode mode = memory_search_mode::exact, uint8_t value = 0) {
+			frontend_command command{action};
+			command.address = address;
+			command.debug_bank = bank;
+			command.value = std::move(name);
+			command.debug_generation = view.generation;
+			command.memory_revision = debug.revision;
+			command.search_mode = mode;
+			command.memory_value = value;
+			if (!session.submit(std::move(command))) return false;
+			status.busy = true;
+			return true;
+		};
+		ImGui::Text("Named watches (%u/32)", unsigned(debug.named_watches.size()));
+		ImGui::Text("Selected: $%04X", unsigned(selected_));
+		ImGui::SameLine();
+		if (debug.bank == memory_debug_mapped_bank) ImGui::TextUnformatted("Mapped");
+		else ImGui::Text("Bank $%03X", unsigned(debug.bank));
+		ImGui::BeginDisabled(!enabled());
+		ImGui::SetNextItemWidth(200);
+		ImGui::InputText("##watch-name", watch_name_, sizeof(watch_name_));
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		if (debug_imgui::button("Add / rename watch", enabled() && *watch_name_))
+			submit(frontend_action::named_watch_set, selected_, debug.bank, watch_name_);
+		const unsigned pages = (std::max)(1u, (unsigned(debug.named_watches.size()) + 4) / 5);
+		named_page_ = (std::min)(named_page_, pages - 1);
+		if (debug_imgui::button("Prev##named", named_page_ > 0)) --named_page_;
+		ImGui::SameLine(); ImGui::Text("%u/%u", named_page_ + 1, pages);
+		ImGui::SameLine(); if (debug_imgui::button("Next##named", named_page_ + 1 < pages)) ++named_page_;
+		for (unsigned i = named_page_ * 5; i < debug.named_watches.size() && i < (named_page_ + 1) * 5; ++i)
+		{
+			const auto& w = debug.named_watches[i];
+			ImGui::PushID(int(i));
+			if (debug_imgui::button("Go", enabled()) && submit(frontend_action::named_watch_goto, w.address, w.bank))
+			{
+				selected_ = w.address;
+				pending_bank_ = w.bank;
+				navigation_pending_ = (w.address & 0xFF00) != debug.base || w.bank != debug.bank;
+				if (!navigation_pending_) reset_fields(view);
+				value_tools_ = false;
+			}
+			ImGui::SameLine();
+			if (debug_imgui::button("Remove", enabled())) submit(frontend_action::named_watch_remove, w.address, w.bank);
+			ImGui::SameLine();
+			if (w.bank == memory_debug_mapped_bank) ImGui::Text("map:%04X", unsigned(w.address));
+			else ImGui::Text("%03X:%04X", unsigned(w.bank), unsigned(w.address));
+			ImGui::SameLine();
+			if (w.value) ImGui::Text("$%02X", unsigned(*w.value));
+			else ImGui::TextUnformatted("??");
+			ImGui::SameLine(); ImGui::TextUnformatted(w.name.c_str());
+			ImGui::PopID();
+		}
+		ImGui::Separator();
+		ImGui::TextUnformatted("Value search (mapped CPU addresses, hexadecimal bytes)");
+		ImGui::TextWrapped("Search results are captured values. Resume, pause and refine to compare; bank switches can change mapped values.");
+		uint16_t value = 0;
+		debug_imgui::hex_input("##search-value", search_value_, 80, enabled());
+		const bool valid = parse(search_value_, 2, value);
+		ImGui::SameLine();
+		if (debug_imgui::button("Start exact", enabled() && valid))
+		{
+			if (submit(frontend_action::memory_search_start, 0, memory_debug_mapped_bank, {}, memory_search_mode::exact, uint8_t(value))) search_page_ = 0;
+		}
+		ImGui::SameLine();
+		if (debug_imgui::button("Start unknown", enabled()))
+		{
+			if (submit(frontend_action::memory_search_start, 0, memory_debug_mapped_bank, {}, memory_search_mode::unknown)) search_page_ = 0;
+		}
+		ImGui::SameLine();
+		if (debug_imgui::button("Clear search", enabled() && bool(debug.search)))
+			submit(frontend_action::memory_search_clear);
+		const auto refine = [&](const char* label, memory_search_mode mode, bool allow = true) {
+			if (debug_imgui::button(label, enabled() && bool(debug.search) && allow) &&
+				submit(frontend_action::memory_search_refine, 0, memory_debug_mapped_bank, {}, mode, uint8_t(value))) search_page_ = 0;
+		};
+		refine("Exact", memory_search_mode::exact, valid); ImGui::SameLine();
+		refine("Changed", memory_search_mode::changed); ImGui::SameLine();
+		refine("Unchanged", memory_search_mode::unchanged); ImGui::SameLine();
+		refine("Increased", memory_search_mode::increased); ImGui::SameLine();
+		refine("Decreased", memory_search_mode::decreased);
+		if (!debug.search) { ImGui::TextDisabled("No available search"); return; }
+		const auto& matches = *debug.search;
+		const unsigned search_pages = (std::max)(1u, (unsigned(matches.size()) + 7) / 8);
+		search_page_ = (std::min)(search_page_, search_pages - 1);
+		ImGui::Text("%u matches", unsigned(matches.size())); ImGui::SameLine();
+		if (debug_imgui::button("Prev##search", search_page_ > 0)) --search_page_;
+		ImGui::SameLine(); ImGui::Text("%u/%u", search_page_ + 1, search_pages);
+		ImGui::SameLine(); if (debug_imgui::button("Next##search", search_page_ + 1 < search_pages)) ++search_page_;
+		ImGui::SameLine();
+		uint16_t jump = 0;
+		const bool enter = debug_imgui::hex_input("##search-jump", search_jump_, 82, enabled() && !matches.empty());
+		const bool valid_jump = parse(search_jump_, 4, jump);
+		ImGui::SameLine();
+		if ((debug_imgui::button("Find address", enabled() && !matches.empty() && valid_jump) || enter) && enabled() && !matches.empty() && valid_jump)
+		{
+			const auto at = std::lower_bound(matches.begin(), matches.end(), jump,
+				[](const memory_search_match& m, uint16_t address) { return m.address < address; });
+			search_page_ = unsigned((at == matches.end() ? matches.size() - 1 : size_t(at - matches.begin())) / 8);
+		}
+		for (unsigned i = search_page_ * 8; i < matches.size() && i < (search_page_ + 1) * 8; ++i)
+		{
+			const auto& hit = matches[i];
+			ImGui::PushID(int(hit.address));
+			char row[40];
+			std::snprintf(row, sizeof(row), "$%04X = $%02X", unsigned(hit.address), unsigned(hit.value));
+			if (debug_imgui::selectable(row, white_, false, enabled()))
+			{
+				navigate(hit.address, session, memory_debug_mapped_bank);
+				value_tools_ = false;
+			}
+			ImGui::PopID();
+		}
+	}
+
 	void draw_imgui(const view_state& view, frontend_status& status, frontend_session& session)
 	{
 		const debug_imgui::compact_layout compact;
@@ -510,6 +630,14 @@ private:
 		if (view.reason) ImGui::TextWrapped("%s", view.reason);
 		else debug_imgui::text(green_, navigation_pending_ ? "Updating page..." :
 			debug.bank == memory_debug_mapped_bank ? "Paused | currently mapped CPU memory" : "Paused | physical bank memory");
+		if (debug_imgui::button(value_tools_ ? "Back to hex viewer" : "Named watches / value search", true))
+			value_tools_ = !value_tools_;
+		if (value_tools_)
+		{
+			draw_value_tools(view, status, session);
+			ImGui::PopID(); ImGui::PopID(); ImGui::PopID(); ImGui::PopID();
+			return;
+		}
 		uint16_t hex = 0;
 		ImGui::TextUnformatted("Address"); ImGui::SameLine();
 		const bool enter_addr = debug_imgui::hex_input("##address", address_, 96, enabled);
@@ -812,7 +940,10 @@ private:
 	field editing_ = field::none;
 	bool select_all_ = false;
 	size_t caret_ = 0;
-	unsigned watch_page_ = 0;
+	unsigned watch_page_ = 0, named_page_ = 0, search_page_ = 0;
+	bool value_tools_ = false;
+	char watch_name_[49]{};
+	std::string search_value_ = "00", search_jump_ = "C000";
 	uint16_t selected_ = 0, pending_bank_ = memory_debug_mapped_bank;
 	uint64_t last_watch_hit_ = 0;
 	std::string address_, value_, bank_;

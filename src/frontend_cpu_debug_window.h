@@ -344,11 +344,14 @@ private:
 		gfx_destroy(context);
 	}
 
-	static void submit(frontend_session& session, frontend_status& status, frontend_action action, uint16_t address = 0, uint16_t bank = memory_debug_mapped_bank)
+	static void submit(frontend_session& session, frontend_status& status, frontend_action action, uint16_t address = 0, uint16_t bank = memory_debug_mapped_bank,
+		std::optional<breakpoint_condition> condition = {})
 	{
 		frontend_command command{action};
 		command.address = address;
 		command.debug_bank = bank;
+		command.debug_generation = status.generation;
+		command.condition = condition;
 		if (session.submit(std::move(command))) status.busy = true;
 	}
 
@@ -662,15 +665,56 @@ private:
 			if (debug_imgui::button("Step instruction", view.step && !status.busy)) submit(session, status, frontend_action::debug_step);
 			ImGui::Separator();
 			ImGui::Text("Address breakpoints (%u/64)", debug.count);
+			static const char* operands[] = {"AF", "BC", "DE", "HL", "SP", "A", "B", "C", "D", "E", "H", "L", "F", "Memory byte"};
+			static const char* comparisons[] = {"==", "!=", "<", "<=", ">", ">="};
+			ImGui::BeginDisabled(!view.ready || status.busy);
+			ImGui::Checkbox("Conditional", &conditional_);
+			std::optional<breakpoint_condition> condition;
+			bool valid_condition = true;
+			uint16_t breakpoint_bank = memory_debug_mapped_bank;
+			if (conditional_)
+			{
+				ImGui::SetNextItemWidth(116);
+				ImGui::Combo("##operand", &condition_operand_, operands, 14);
+				ImGui::SameLine(); ImGui::SetNextItemWidth(65);
+				ImGui::Combo("##compare", &condition_compare_, comparisons, 6);
+				ImGui::SameLine();
+				debug_imgui::hex_input("##condition-value", condition_value_, 78, view.ready && !status.busy);
+				breakpoint_condition c;
+				c.operand = breakpoint_operand(condition_operand_);
+				c.compare = breakpoint_compare(condition_compare_);
+				valid_condition = parse_address(condition_value_, c.value);
+				if (c.operand == breakpoint_operand::memory)
+				{
+					ImGui::TextUnformatted("Memory address"); ImGui::SameLine();
+					debug_imgui::hex_input("##condition-address", condition_address_, 82, view.ready && !status.busy);
+					valid_condition = parse_address(condition_address_, c.address) && valid_condition;
+					ImGui::TextUnformatted("Bank (blank = mapped)"); ImGui::SameLine();
+					debug_imgui::hex_input("##condition-bank", condition_bank_, 70, view.ready && !status.busy);
+					if (!condition_bank_.empty()) valid_condition = parse_address(condition_bank_, c.bank) && c.bank != memory_debug_mapped_bank && valid_condition;
+				}
+				ImGui::TextUnformatted("Breakpoint bank (blank = all)"); ImGui::SameLine();
+				debug_imgui::hex_input("##breakpoint-bank", conditional_breakpoint_bank_, 70, view.ready && !status.busy);
+				if (!conditional_breakpoint_bank_.empty()) valid_condition = parse_address(conditional_breakpoint_bank_, breakpoint_bank) && breakpoint_bank != memory_debug_mapped_bank && valid_condition;
+				valid_condition = valid_condition && c.valid();
+				condition = c;
+			}
+			ImGui::EndDisabled();
 			const bool enter = debug_imgui::hex_input("##breakpoint", address_, 104, view.ready && !status.busy);
 			uint16_t address = 0;
-			const bool can_add = view.ready && !status.busy && debug.count < debug.breakpoints.size();
+			const auto can_add = [&](uint16_t pc) {
+				if (!view.ready || status.busy || !valid_condition) return false;
+				if (debug.count < debug.breakpoints.size()) return true;
+				for (unsigned i = 0; i < debug.count; ++i)
+					if (debug.breakpoints[i] == pc && debug.breakpoint_banks[i] == breakpoint_bank) return true;
+				return false;
+			};
 			ImGui::SameLine();
 			const bool valid = parse_address(address_, address);
-			if ((debug_imgui::button("Add", can_add && valid) || enter) && can_add && valid)
-				submit(session, status, frontend_action::breakpoint_add, address);
+			if ((debug_imgui::button("Add", can_add(address) && valid) || enter) && can_add(address) && valid)
+				submit(session, status, frontend_action::breakpoint_add, address, breakpoint_bank, condition);
 			ImGui::SameLine();
-			if (debug_imgui::button("Add PC", can_add && !status.busy)) submit(session, status, frontend_action::breakpoint_add, debug.pc);
+			if (debug_imgui::button("Add PC", can_add(debug.pc))) submit(session, status, frontend_action::breakpoint_add, debug.pc, breakpoint_bank, condition);
 			ImGui::SameLine();
 			if (debug_imgui::button("Clear all", view.ready && !status.busy && debug.count)) submit(session, status, frontend_action::breakpoint_clear);
 			const auto bp_start = ImGui::GetCursorScreenPos();
@@ -686,6 +730,15 @@ private:
 				else debug_imgui::text(color, "%03X:%04X", unsigned(bank), unsigned(pc));
 				ImGui::SameLine();
 				if (debug_imgui::button("Remove", view.ready && !status.busy)) submit(session, status, frontend_action::breakpoint_remove, pc, bank);
+				if (const auto& c = debug.breakpoint_conditions[index])
+				{
+					if (c->operand == breakpoint_operand::memory)
+					{
+						if (c->bank == memory_debug_mapped_bank) ImGui::Text("  if [$%04X] %s $%02X", unsigned(c->address), comparisons[unsigned(c->compare)], unsigned(c->value));
+						else ImGui::Text("  if [%03X:%04X] %s $%02X", unsigned(c->bank), unsigned(c->address), comparisons[unsigned(c->compare)], unsigned(c->value));
+					}
+					else ImGui::Text("  if %s %s $%X", operands[unsigned(c->operand)], comparisons[unsigned(c->compare)], unsigned(c->value));
+				}
 				if (status.symbols && bank != memory_debug_mapped_bank)
 				{
 					const auto label = status.symbols->label(pc, bank);
@@ -817,6 +870,9 @@ private:
 	gfx_context* context_ = nullptr;
 	bool presenting_ = false, closing_ = false, dirty_ = true;
 	bool editing_ = false, select_all_ = false;
+	bool conditional_ = false;
+	int condition_operand_ = int(breakpoint_operand::a), condition_compare_ = 0;
+	std::string condition_value_ = "00", condition_address_ = "C000", condition_bank_, conditional_breakpoint_bank_;
 	std::string address_, tool_message_;
 	char symbol_file_[1024]{}, symbol_query_[256]{};
 	std::future<debugger_trace_export> trace_export_;

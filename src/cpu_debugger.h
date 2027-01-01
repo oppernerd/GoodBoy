@@ -8,6 +8,34 @@
 #include <optional>
 #include <stdint.h>
 
+enum class breakpoint_operand : uint8_t { af, bc, de, hl, sp, a, b, c, d, e, h, l, f, memory };
+enum class breakpoint_compare : uint8_t { equal, not_equal, less, less_equal, greater, greater_equal };
+struct breakpoint_condition
+{
+	breakpoint_operand operand = breakpoint_operand::a;
+	breakpoint_compare compare = breakpoint_compare::equal;
+	uint16_t value = 0, address = 0, bank = memory_debug_mapped_bank;
+	bool valid() const
+	{
+		return operand <= breakpoint_operand::memory && compare <= breakpoint_compare::greater_equal &&
+			(operand <= breakpoint_operand::sp || value <= 0xFF);
+	}
+	bool matches(uint16_t actual) const
+	{
+		switch (compare)
+		{
+		case breakpoint_compare::equal: return actual == value;
+		case breakpoint_compare::not_equal: return actual != value;
+		case breakpoint_compare::less: return actual < value;
+		case breakpoint_compare::less_equal: return actual <= value;
+		case breakpoint_compare::greater: return actual > value;
+		case breakpoint_compare::greater_equal: return actual >= value;
+		}
+		return false;
+	}
+	bool operator==(const breakpoint_condition&) const = default;
+};
+
 // Entirely host-owned. Neither the breakpoint table nor the register
 // snapshot belongs to the serialized guest hardware state.
 struct cpu_debug_snapshot
@@ -16,6 +44,7 @@ struct cpu_debug_snapshot
 	uint8_t halt = 0, interrupt_flags = 0, interrupt_enable = 0;
 	uint16_t pc = 0, sp = 0, af = 0, bc = 0, de = 0, hl = 0;
 	std::array<uint16_t, 64> breakpoints{}, breakpoint_banks{};
+	std::array<std::optional<breakpoint_condition>, 64> breakpoint_conditions{};
 	uint16_t pc_bank = memory_debug_mapped_bank, hit_bank = memory_debug_mapped_bank;
 	unsigned count = 0;
 	std::optional<uint16_t> hit;
@@ -31,14 +60,23 @@ struct cpu_debug_snapshot
 class cpu_debug_breakpoints
 {
 public:
-	bool add(uint16_t address, uint16_t bank = memory_debug_mapped_bank)
+	bool add(uint16_t address, uint16_t bank = memory_debug_mapped_bank,
+		std::optional<breakpoint_condition> condition = {})
 	{
+		if (condition && !condition->valid()) return false;
 		const auto item = std::pair{address, bank};
 		const auto end = list_.begin() + count_;
 		const auto at = std::lower_bound(list_.begin(), end, item);
-		if (at != end && *at == item) return true;
+		const auto index = at - list_.begin();
+		if (at != end && *at == item)
+		{
+			if (condition) conditions_[index] = condition;
+			return true;
+		}
 		if (count_ == list_.size()) return false;
 		std::move_backward(at, end, end + 1);
+		std::move_backward(conditions_.begin() + index, conditions_.begin() + count_, conditions_.begin() + count_ + 1);
+		conditions_[index] = condition;
 		*at = item;
 		++count_;
 		addresses_.set(address);
@@ -50,6 +88,8 @@ public:
 		const auto end = list_.begin() + count_;
 		const auto at = std::lower_bound(list_.begin(), end, std::pair{address, bank});
 		if (at == end || *at != std::pair{address, bank}) return;
+		const auto index = at - list_.begin();
+		std::move(conditions_.begin() + index + 1, conditions_.begin() + count_, conditions_.begin() + index);
 		std::move(at + 1, end, at);
 		--count_;
 		bool remains = false;
@@ -68,7 +108,8 @@ public:
 	bool candidate(uint16_t address) const { return addresses_.test(address); }
 	// Resume dispatches exactly one scheduler slice past the stopped
 	// boundary. A loop back to the same address can immediately break.
-	bool stop_before(uint16_t pc, uint16_t mapped = memory_debug_mapped_bank)
+	bool stop_before(uint16_t pc, uint16_t mapped = memory_debug_mapped_bank,
+		bool (*evaluate)(const breakpoint_condition&) = nullptr)
 	{
 		const auto pos = std::pair{pc, mapped};
 		if (skip_)
@@ -83,6 +124,7 @@ public:
 			const auto& [address, bank] = list_[i];
 			if (address == pc && (bank == memory_debug_mapped_bank || bank == mapped))
 			{
+				if (conditions_[i] && (!evaluate || !evaluate(*conditions_[i]))) continue;
 				hit = pc;
 				hit_bank = mapped;
 				skip_ = pos;
@@ -95,11 +137,13 @@ public:
 	{
 		for (unsigned i = 0; i < count_; ++i)
 		{
+			out.breakpoint_conditions[i] = conditions_[i];
 			out.breakpoints[i] = list_[i].first;
 			out.breakpoint_banks[i] = list_[i].second;
 		}
 		for (unsigned i = count_; i < list_.size(); ++i)
 		{
+			out.breakpoint_conditions[i].reset();
 			out.breakpoints[i] = 0;
 			out.breakpoint_banks[i] = memory_debug_mapped_bank;
 		}
@@ -112,6 +156,7 @@ public:
 private:
 	std::bitset<65536> addresses_;
 	std::array<std::pair<uint16_t, uint16_t>, 64> list_{};
+	std::array<std::optional<breakpoint_condition>, 64> conditions_{};
 	unsigned count_ = 0;
 	std::optional<std::pair<uint16_t, uint16_t>> skip_;
 };

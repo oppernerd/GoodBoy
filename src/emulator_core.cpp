@@ -1472,6 +1472,38 @@ static void core_gb_memory_reset_if_requested()
 // One frame or one bounded serial-reply service slice. The worker is
 // independent of SDL's iteration cadence. Keep the existing precise
 // instruction boundary and mandatory BGB waits.
+// Only reached at the existing armed instruction-dispatch boundary,
+// after the breakpoint address and bank have matched.
+static bool core_breakpoint_condition(const breakpoint_condition& condition)
+{
+	uint16_t value = 0;
+	switch (condition.operand)
+	{
+	case breakpoint_operand::af: value = cpu_registers.af; break;
+	case breakpoint_operand::bc: value = cpu_registers.bc; break;
+	case breakpoint_operand::de: value = cpu_registers.de; break;
+	case breakpoint_operand::hl: value = cpu_registers.hl; break;
+	case breakpoint_operand::sp: value = cpu_registers.sp; break;
+	case breakpoint_operand::a: value = cpu_registers.af >> 8; break;
+	case breakpoint_operand::f: value = cpu_registers.af & 0xFF; break;
+	case breakpoint_operand::b: value = cpu_registers.bc >> 8; break;
+	case breakpoint_operand::c: value = cpu_registers.bc & 0xFF; break;
+	case breakpoint_operand::d: value = cpu_registers.de >> 8; break;
+	case breakpoint_operand::e: value = cpu_registers.de & 0xFF; break;
+	case breakpoint_operand::h: value = cpu_registers.hl >> 8; break;
+	case breakpoint_operand::l: value = cpu_registers.hl & 0xFF; break;
+	case breakpoint_operand::memory:
+	{
+		uint8_t byte = 0;
+		if (!memory_bus_debug_peek_bank(condition.address, condition.bank, byte)) return false;
+		value = byte;
+		break;
+	}
+	default: return false;
+	}
+	return condition.matches(value);
+}
+
 template<bool Debug, bool Watch>
 static bool core_iterate_impl(cpu_debug_breakpoints* debugger, memory_watchpoints* watches)
 {
@@ -1503,7 +1535,7 @@ static bool core_iterate_impl(cpu_debug_breakpoints* debugger, memory_watchpoint
 			// subsequent idle M-cycles. Never split the physical bus cycle.
 			if (!cpu_crashed && cpu_data_clock_running() &&
 				debugger->stop_before(cpu_registers.pc, debugger->candidate(cpu_registers.pc) ?
-					memory_bus_debug_banks(cpu_registers.pc).mapped : memory_debug_mapped_bank))
+					memory_bus_debug_banks(cpu_registers.pc).mapped : memory_debug_mapped_bank, core_breakpoint_condition))
 			{
 				if (!dispatched) core_frame_completed = was_completed;
 				// Rewind stores only whole frames. Do not retain a partial
