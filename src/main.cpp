@@ -68,6 +68,14 @@ namespace
 	};
 	hardware_request selected_model = hardware_request::automatic;
 	compatibility_request selected_compat = compatibility_request::automatic;
+	bool explicit_launch_hardware = false;
+	std::shared_ptr<const host_config::document> rom_configuration;
+	frontend_preferences::rom_profile active_rom_profile;
+	std::string active_rom_key;
+	frontend_preferences::window_settings global_window;
+	bool global_window_restore_failed = false;
+	host_display::palette_id global_palette = host_display::palette_id::original;
+	frontend_preferences::input_settings global_input;
 	frontend_status latest;
 	uint64_t presented_generation = UINT64_MAX;
 	bool lcd_ready = false, previous_paused = false, keyboard_captured = false;
@@ -262,6 +270,11 @@ namespace
 		std::optional<gb_mobile_profile> profile = {}, bool restore_defaults = false)
 	{
 		frontend_command command{action, std::move(value), selected_model, selected_compat, rtc_state_restore};
+		if (action == frontend_action::load || action == frontend_action::reset)
+		{
+			command.rom_configuration = rom_configuration;
+			command.explicit_hardware = explicit_launch_hardware;
+		}
 		command.mobile_profile = std::move(profile);
 		command.mobile_restore_defaults = restore_defaults;
 		if (session.submit(std::move(command)))
@@ -642,7 +655,9 @@ namespace
 	bool persist(const frontend_preferences::changes& change, std::string& error)
 	{
 		frontend_preferences::settings saved;
-		if (!frontend_preferences::save(config_path, change, saved, error)) return false;
+		auto document = std::make_shared<host_config::document>();
+		if (!frontend_preferences::save(config_path, change, saved, error, document.get())) return false;
+		rom_configuration = std::move(document);
 		if (change.window) saved_window = saved.window;
 		if (change.main_position) saved_main_position = saved.main_position;
 		if (change.main_maximized.has_value()) saved_main_maximized = saved.main_maximized;
@@ -652,6 +667,111 @@ namespace
 		// entries another instance may have written since startup.
 		if (change.clear_recent || change.recent_rom) recent_roms = std::move(saved.recent);
 		return true;
+	}
+
+	// Menu/window changes remain global unless the active ROM overrides that
+	// group. Profile-specific live changes are never written to [options].
+	void capture_global_presentation()
+	{
+		// A refused host window transition must not promote the previous
+		// cartridge's dimensions to global defaults.
+		frontend_preferences::capture_global_presentation(active_rom_profile,
+			global_window_restore_failed ? global_window : window_settings, output_settings.palette,
+			global_window, global_palette);
+	}
+
+	frontend_preferences::output_settings global_output()
+	{
+		auto output = output_settings;
+		output.palette = global_palette;
+		return output;
+	}
+
+	bool prepare_rom_input(const frontend_preferences::input_settings& input,
+		prepared_input_settings& prepared, host_hotkeys::compiled& hotkeys, std::string& error)
+	{
+		return core_prepare_input_settings(input, prepared, error) &&
+			host_hotkeys::compile_keyboard(configured_hotkeys.keyboard, hotkeys, error) &&
+			host_hotkeys::compile_pad(configured_hotkeys.gamepad, input.gamepad, hotkeys, error);
+	}
+
+	void apply_rom_input(const frontend_preferences::input_settings& input,
+		const prepared_input_settings& prepared, host_hotkeys::compiled hotkeys)
+	{
+		core_frontend_input_release();
+		core_apply_input_settings(prepared);
+		configured_input = input;
+		hotkey_router.replace(std::move(hotkeys));
+	}
+
+	// Run only on a successful cartridge identity change, before processing
+	// queued host events. Neither this nor a preference edit submits a guest
+	// reset, state operation, RTC change, or new scheduler path.
+	void sync_rom_preferences()
+	{
+		const auto key = latest.loaded ? latest.rom_key : std::string{};
+		if (key == active_rom_key) return;
+		capture_global_presentation();
+		std::string error;
+		auto next = rom_configuration ? frontend_preferences::read_rom(*rom_configuration, key, error) :
+			frontend_preferences::rom_profile{};
+		if (!error.empty()) ui_error = error;
+		auto input = next.input.value_or(global_input);
+		if (input != configured_input)
+		{
+			prepared_input_settings prepared;
+			host_hotkeys::compiled hotkeys;
+			if (!prepare_rom_input(input, prepared, hotkeys, error))
+			{
+				ui_error = "Invalid ROM controls; using global defaults: " + error;
+				next.input.reset();
+				input = global_input;
+				if (input != configured_input && prepare_rom_input(input, prepared, hotkeys, error))
+					apply_rom_input(input, prepared, std::move(hotkeys));
+			}
+			else apply_rom_input(input, prepared, std::move(hotkeys));
+		}
+		const auto window = next.window.value_or(global_window);
+		const bool window_ok = window == window_settings || resize_window(window);
+		global_window_restore_failed = !next.window && !window_ok;
+		if (!window_ok) ui_error = "Could not apply ROM window preferences.";
+		auto output = output_settings;
+		output.palette = next.palette.value_or(global_palette);
+		if (output != output_settings) apply_output(output);
+		active_rom_profile = std::move(next);
+		active_rom_key = key;
+	}
+
+	bool input_editable();
+
+	std::string apply_rom_settings(const frontend_preferences::rom_profile& profile)
+	{
+		if (!input_editable() || active_rom_key.empty() || latest.rom_key != active_rom_key ||
+			!frontend_link_offline(latest) || latest.movie.active())
+			return "Wait for the current offline ROM to pause.";
+		const auto window = profile.window.value_or(global_window);
+		if (!frontend_preferences::valid_window(window)) return "Invalid ROM window size.";
+		const auto input = profile.input.value_or(global_input);
+		prepared_input_settings prepared;
+		host_hotkeys::compiled hotkeys;
+		std::string error;
+		if (!prepare_rom_input(input, prepared, hotkeys, error)) return error;
+		const auto previous_window = window_settings;
+		if (window != previous_window && !resize_window(window)) return "Could not change the window size or mode.";
+		frontend_preferences::changes change;
+		change.rom = frontend_preferences::rom_change{active_rom_key, profile};
+		if (!persist(change, error))
+		{
+			if (window != previous_window) resize_window(previous_window);
+			return error;
+		}
+		auto output = output_settings;
+		output.palette = profile.palette.value_or(global_palette);
+		if (output != output_settings) apply_output(output);
+		if (input != configured_input) apply_rom_input(input, prepared, std::move(hotkeys));
+		active_rom_profile = profile;
+		global_window_restore_failed = false;
+		return {};
 	}
 
 	void remember_rom(std::string path)
@@ -677,8 +797,9 @@ namespace
 		frontend_preferences::touch(recent_roms, path);
 		frontend_preferences::changes change;
 		change.recent_rom = path;
-		if (window_settings != saved_window) change.window = window_settings;
-		if (output_settings != saved_output) change.output = output_settings;
+		capture_global_presentation();
+		if (global_window != saved_window) change.window = global_window;
+		if (global_output() != saved_output) change.output = global_output();
 		if (auto_hide_bars != saved_auto_hide_bars) change.auto_hide_bars = auto_hide_bars;
 		std::string error;
 		if (!persist(change, error)) ui_error = std::move(error);
@@ -695,10 +816,10 @@ namespace
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
 		std::string error;
 		frontend_preferences::changes change;
-		const bool keyboard_changed = input.keyboard != configured_input.keyboard;
-		const bool pad_changed = input.gamepad != configured_input.gamepad ||
-			input.rumble != configured_input.rumble || input.motion_x != configured_input.motion_x ||
-			input.motion_y != configured_input.motion_y || input.sgb_extended != configured_input.sgb_extended;
+		const bool keyboard_changed = input.keyboard != global_input.keyboard;
+		const bool pad_changed = input.gamepad != global_input.gamepad ||
+			input.rumble != global_input.rumble || input.motion_x != global_input.motion_x ||
+			input.motion_y != global_input.motion_y || input.sgb_extended != global_input.sgb_extended;
 		std::optional<prepared_input_settings> prepared_input;
 		if (keyboard_changed || pad_changed)
 		{
@@ -708,6 +829,7 @@ namespace
 			if (keyboard_changed) change.keyboard = frontend_preferences::input_lines(input, false);
 			if (pad_changed) change.joypad = frontend_preferences::input_lines(input, true);
 		}
+		const auto effective_input = active_rom_profile.input.value_or(input);
 		const bool hotkey_keyboard_changed = hotkeys.keyboard != configured_hotkeys.keyboard;
 		const bool hotkey_pad_changed = hotkeys.gamepad != configured_hotkeys.gamepad;
 		std::optional<host_hotkeys::compiled> prepared_hotkeys;
@@ -716,7 +838,8 @@ namespace
 			if (!input_editable()) return "Wait for emulation to pause before changing hotkeys.";
 			prepared_hotkeys.emplace();
 			if (!host_hotkeys::compile_keyboard(hotkeys.keyboard, *prepared_hotkeys, error) ||
-				!host_hotkeys::compile_pad(hotkeys.gamepad, input.gamepad, *prepared_hotkeys, error)) return error;
+				!host_hotkeys::compile_pad(hotkeys.gamepad, input.gamepad, *prepared_hotkeys, error) ||
+				!host_hotkeys::compile_pad(hotkeys.gamepad, effective_input.gamepad, *prepared_hotkeys, error)) return error;
 			if (hotkey_keyboard_changed) change.hotkey_keyboard = host_hotkeys::lines(hotkeys.keyboard);
 			if (hotkey_pad_changed) change.hotkey_gamepad = host_hotkeys::lines(hotkeys.gamepad);
 		}
@@ -736,14 +859,21 @@ namespace
 		// never writes a one-launch command-line override into the file.
 		if (overspeed != recovery_overspeed) change.recovery_overspeed = overspeed;
 		const auto previous_window = window_settings;
-		if (window != previous_window && !resize_window(window)) return "Could not change the window size or mode.";
+		const auto effective_window = active_rom_profile.window ? window_settings : window;
+		if (effective_window != previous_window && !resize_window(effective_window)) return "Could not change the window size or mode.";
 		if (!persist(change, error))
 		{
-			if (window != previous_window) resize_window(previous_window);
+			if (effective_window != previous_window) resize_window(previous_window);
 			return error;
 		}
+		global_window = window;
+		if (!active_rom_profile.window) global_window_restore_failed = false;
+		global_palette = output.palette;
+		global_input = input;
 		toasts.set_enabled(toast_notifications);
-		apply_output(output);
+		auto effective_output = output;
+		if (active_rom_profile.palette) effective_output.palette = output_settings.palette;
+		apply_output(effective_output);
 		auto_hide_bars = hide_bars;
 		recovery_overspeed = overspeed;
 		core_host_set_recovery_overspeed(recovery_overspeed);
@@ -755,8 +885,8 @@ namespace
 		rewind_seconds = rewind_duration;
 		session.set_rewind_seconds(rewind_seconds);
 		session.set_rtc_while_paused(rtc_while_paused);
-		if (prepared_input) core_apply_input_settings(*prepared_input);
-		configured_input = input;
+		if (prepared_input && !active_rom_profile.input) core_apply_input_settings(*prepared_input);
+		configured_input = effective_input;
 		if (prepared_hotkeys)
 		{
 			stop_fast_forward();
@@ -946,7 +1076,9 @@ namespace
 			if (ImGui::MenuItem("Reset / power cycle", hotkey_hint(hotkey::reset).c_str(), false, replace_rom && latest.loaded))
 				send(frontend_action::reset);
 			ImGui::Separator();
-			if (ImGui::BeginMenu("Hardware for next load/reset", free))
+			if (active_rom_profile.hardware && !explicit_launch_hardware)
+				ImGui::TextDisabled("ROM hardware override: %s", frontend_preferences::model_key(active_rom_profile.hardware->model));
+			if (ImGui::BeginMenu("Default hardware for next load/reset", free))
 			{
 				constexpr hardware_request models[] = {
 					hardware_request::automatic, hardware_request::dmg_0, hardware_request::dmg_a,
@@ -960,19 +1092,24 @@ namespace
 					if (ImGui::MenuItem(names[i], nullptr, selected_model == models[i]))
 					{
 						selected_model = models[i];
+						explicit_launch_hardware = false;
 						if (!valid_hardware_request(selected_model, selected_compat))
 							selected_compat = compatibility_request::automatic;
 					}
 				ImGui::EndMenu();
 			}
-			if (ImGui::BeginMenu("Compatibility for next load/reset", free))
+			if (ImGui::BeginMenu("Default compatibility for next load/reset", free))
 			{
 				constexpr compatibility_request values[] = { compatibility_request::automatic,
 					compatibility_request::force, compatibility_request::dmg };
 				const char* names[] = {"Automatic", "Force CGB compatibility", "Force DMG identity"};
 				for (unsigned i = 0; i < 3; ++i)
 					if (ImGui::MenuItem(names[i], nullptr, selected_compat == values[i],
-						valid_hardware_request(selected_model, values[i]))) selected_compat = values[i];
+						valid_hardware_request(selected_model, values[i])))
+					{
+						selected_compat = values[i];
+						explicit_launch_hardware = false;
+					}
 				ImGui::EndMenu();
 			}
 			ImGui::EndMenu();
@@ -1157,8 +1294,23 @@ namespace
 				core_frontend_input_release();
 				stop_fast_forward();
 				stop_rewind();
-				settings_ui.open(window_settings, configured_input, output_settings, auto_hide_bars, recovery_overspeed,
+				capture_global_presentation();
+				settings_ui.open(global_window, global_input, global_output(), auto_hide_bars, recovery_overspeed,
 					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc, configured_hotkeys, toasts.enabled(), rewind_seconds);
+				latest.preferences_open = false;
+				session.set_preferences_open(true);
+			}
+			if (ImGui::MenuItem("Per-ROM preferences...", nullptr, false, latest.loaded &&
+				!active_rom_key.empty() && !latest.movie.active() && frontend_link_offline(latest) &&
+				!config_path.empty()))
+			{
+				read_window_size();
+				capture_global_presentation();
+				core_frontend_input_release();
+				stop_fast_forward();
+				stop_rewind();
+				settings_ui.open_rom(window_settings, configured_input, output_settings, active_rom_profile,
+					{selected_model, selected_compat}, explicit_launch_hardware);
 				latest.preferences_open = false;
 				session.set_preferences_open(true);
 			}
@@ -1282,7 +1434,7 @@ namespace
 			ImGui::EndPopup();
 		}
 		const bool was_open = settings_ui.active();
-		settings_ui.draw(input_editable(), window_chrome(), apply_settings);
+		settings_ui.draw(input_editable(), window_chrome(), apply_settings, apply_rom_settings);
 		if (was_open && !settings_ui.active()) session.set_preferences_open(false);
 		// Report the actual backend, including the SDL_Renderer driver
 		// used on compatibility systems (e.g. OpenGL in a VM).
@@ -1683,6 +1835,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 #if CORE_PPU_PIXEL_TRACE || CORE_TIMING_DEBUG || (defined(CORE_AUDIO_QUEUE_LOG) && CORE_AUDIO_QUEUE_LOG)
 	host_console::request_output(true, false);
 #endif
+	explicit_launch_hardware = options::get("model") || options::get("compat");
 	if (const char* model = options::get("model")) parse_hardware_request(model, selected_model);
 	if (const char* compat = options::get("compat")) parse_compatibility_request(compat, selected_compat);
 	std::optional<prepared_cartridge> initial;
@@ -1733,6 +1886,10 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	saved_auto_hide_bars = auto_hide_bars;
 	apply_output(output_settings);
 	configured_input = core_get_input_settings();
+	global_input = configured_input;
+	global_window = window_settings;
+	global_palette = output_settings.palette;
+	rom_configuration = std::make_shared<const host_config::document>(config);
 	host_hotkeys::compiled startup_hotkeys;
 	ui_error = host_hotkeys::load(config, configured_input.gamepad, configured_hotkeys, startup_hotkeys);
 	hotkey_router.replace(std::move(startup_hotkeys));
@@ -1765,7 +1922,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		errorprintf("[Config] Could not restore fullscreen mode: %s\n", SDL_GetError());
 	const auto mobile_profile_file = config_path.empty() ? std::filesystem::path{} :
 		host_path_from_utf8(config_path).parent_path() / "mobile-adapter.eeprom";
-	if (!session.start(std::move(initial), mobile_profile_file)) return SDL_APP_FAILURE;
+	if (!session.start(std::move(initial), mobile_profile_file, rom_configuration)) return SDL_APP_FAILURE;
 	settings_ready = true;
 	return SDL_APP_CONTINUE;
 }
@@ -1790,6 +1947,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		if (core_quitting()) return SDL_APP_SUCCESS;
 	}
 	latest = session.status();
+	sync_rom_preferences();
 	const auto desired_camera_rom = latest.loaded && latest.camera ? latest.path : std::string{};
 	if (camera_rom != desired_camera_rom)
 	{
@@ -2203,12 +2361,13 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 			if (positions[i] != saved_debug_positions[i]) change.debug_positions[i] = positions[i];
 		const bool positions_changed = std::any_of(change.debug_positions.begin(), change.debug_positions.end(),
 			[](const auto& position) { return position.has_value(); });
-		if (window_settings != saved_window || output_settings != saved_output ||
+		capture_global_presentation();
+		if (global_window != saved_window || global_output() != saved_output ||
 			auto_hide_bars != saved_auto_hide_bars || positions_changed ||
 			change.main_position.has_value() || change.main_maximized.has_value())
 		{
-			if (window_settings != saved_window) change.window = window_settings;
-			if (output_settings != saved_output) change.output = output_settings;
+			if (global_window != saved_window) change.window = global_window;
+			if (global_output() != saved_output) change.output = global_output();
 			if (auto_hide_bars != saved_auto_hide_bars) change.auto_hide_bars = auto_hide_bars;
 			std::string error;
 			if (!persist(change, error)) append_file_error(ui_file_errors, error);

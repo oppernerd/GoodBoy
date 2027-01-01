@@ -17,6 +17,9 @@ class frontend_settings_ui
 	struct binding_capture { bool pad, alias; size_t action; bool hotkey = false; };
 	std::optional<binding_capture> capture;
 	bool request = false, opened = false;
+	bool rom_mode = false, override_window = false, override_palette = false;
+	bool override_input = false, override_hardware = false, explicit_launch = false;
+	frontend_preferences::hardware_settings draft_hardware;
 	std::string error;
 #ifdef _WIN32
 	std::string association_message;
@@ -196,6 +199,7 @@ public:
 		const host_hotkeys::settings& hotkeys = host_hotkeys::defaults(), bool toast_notifications = true,
 		int rewind_seconds = rewind_history::default_seconds)
 	{
+		rom_mode = false;
 		draft_window = window;
 		draft_input = input;
 		draft_hotkeys = hotkeys;
@@ -215,6 +219,20 @@ public:
 		association_message.clear();
 #endif
 		request = opened = true;
+	}
+
+	void open_rom(const window_settings& window, const input_settings& input, const output_settings& output,
+		const frontend_preferences::rom_profile& profile, frontend_preferences::hardware_settings defaults,
+		bool explicit_hardware)
+	{
+		open(window, input, output, false, host_frame_pacer::default_recovery_overspeed, false, false);
+		rom_mode = true;
+		override_window = profile.window.has_value();
+		override_palette = profile.palette.has_value();
+		override_input = profile.input.has_value();
+		override_hardware = profile.hardware.has_value();
+		draft_hardware = profile.hardware.value_or(defaults);
+		explicit_launch = explicit_hardware;
 	}
 
 	// Capture is enabled only once the worker acknowledges the pause.
@@ -262,13 +280,13 @@ public:
 
 	// apply() returns an error string on failure, so an unsuccessful save
 	// leaves the draft open rather than silently discarding it.
-	template<typename Apply>
-	void draw(bool can_capture, int chrome, Apply apply)
+	template<typename Apply, typename ApplyRom>
+	void draw(bool can_capture, int chrome, Apply apply, ApplyRom apply_rom)
 	{
 		if (request)
 		{
 			preferences_viewport = 0;
-			ImGui::OpenPopup("Settings");
+			ImGui::OpenPopup(rom_mode ? "Per-ROM preferences" : "Settings");
 			request = false;
 		}
 		if (!opened) return;
@@ -278,7 +296,7 @@ public:
 			(std::min)(610.f, viewport->Size.y - 16.f)), ImGuiCond_Appearing);
 		// Let ImGui host this modal in the main window or a borderless
 		// platform viewport, just like About. No forced native window.
-		if (!ImGui::BeginPopupModal("Settings", &opened))
+		if (!ImGui::BeginPopupModal(rom_mode ? "Per-ROM preferences" : "Settings", &opened))
 		{
 			if (!opened) capture.reset();
 			return;
@@ -298,7 +316,16 @@ public:
 			end();
 			return;
 		}
-		ImGui::TextWrapped("Changes apply on Save. Emulation stays paused until Preferences closes.");
+		ImGui::TextWrapped(rom_mode ?
+			"Overrides apply to this ROM only. Unchecked groups inherit global defaults. Hardware changes apply on the next load or reset." :
+			"Global preferences apply to ROMs without overrides. Changes apply on Save; emulation stays paused until Preferences closes.");
+		if (rom_mode)
+		{
+			ImGui::BeginDisabled(capture.has_value());
+			if (ImGui::Button("Reset to global defaults"))
+				override_window = override_palette = override_input = override_hardware = false;
+			ImGui::EndDisabled();
+		}
 		if (capture)
 		{
 			ImGui::TextWrapped("Press a %s for %s (Esc cancels).",
@@ -313,6 +340,8 @@ public:
 			{
 				if (ImGui::BeginTabItem("Display"))
 				{
+					if (rom_mode) ImGui::Checkbox("Override window size and mode", &override_window);
+					ImGui::BeginDisabled(rom_mode && !override_window);
 					int scale = draft_window.scale - 2;
 					const char* scales[] = {"2x", "3x", "4x", "5x", "6x"};
 					if (ImGui::Combo("Window size preset", &scale, scales, 5))
@@ -322,12 +351,18 @@ public:
 						draft_window.fullscreen = fullscreen;
 					}
 					ImGui::Checkbox("Fullscreen", &draft_window.fullscreen);
-					ImGui::Checkbox("Auto-hide menu and status bars", &draft_auto_hide_bars);
-					ImGui::TextWrapped("Move the mouse near either edge to reveal its bar while playing.");
-					ImGui::Checkbox("Show toast notifications", &draft_toast_notifications);
+					if (!rom_mode)
+					{
+						ImGui::Checkbox("Auto-hide menu and status bars", &draft_auto_hide_bars);
+						ImGui::TextWrapped("Move the mouse near either edge to reveal its bar while playing.");
+						ImGui::Checkbox("Show toast notifications", &draft_toast_notifications);
+					}
 					ImGui::InputInt("Windowed width", &draft_window.width);
 					ImGui::InputInt("Windowed height", &draft_window.height);
 					ImGui::TextWrapped("The LCD fills the available area while preserving its aspect ratio.");
+					ImGui::EndDisabled();
+					if (rom_mode) ImGui::Checkbox("Override DMG palette", &override_palette);
+					ImGui::BeginDisabled(rom_mode && !override_palette);
 					if (ImGui::BeginCombo("DMG palette", host_display::palette(draft_output.palette).name))
 					{
 						for (const auto& palette : host_display::palettes)
@@ -336,15 +371,16 @@ public:
 						ImGui::EndCombo();
 					}
 					ImGui::TextWrapped("Applies to DMG hardware modes only; CGB colors are unchanged.");
+					ImGui::EndDisabled();
 					ImGui::EndTabItem();
 				}
-				if (ImGui::BeginTabItem("Audio"))
+				if (!rom_mode && ImGui::BeginTabItem("Audio"))
 				{
 					ImGui::SliderInt("Volume", &draft_output.volume, 0, 100, "%d%%");
 					ImGui::Checkbox("Mute", &draft_output.muted);
 					ImGui::EndTabItem();
 				}
-				if (ImGui::BeginTabItem("Emulation"))
+				if (!rom_mode && ImGui::BeginTabItem("Emulation"))
 				{
 					ImGui::TextUnformatted("Maximum host catch-up overspeed");
 					const auto percent = host_frame_pacer::parse_recovery_overspeed(draft_recovery_overspeed);
@@ -377,14 +413,18 @@ public:
 				}
 				if (ImGui::BeginTabItem("Keyboard"))
 				{
-					ImGui::BeginDisabled(!can_capture);
+					if (rom_mode) ImGui::Checkbox("Override keyboard and gamepad controls", &override_input);
+					if (!override_input && rom_mode) capture.reset();
+					ImGui::BeginDisabled(!can_capture || (rom_mode && !override_input));
 					bindings_table(false, can_capture);
 					ImGui::EndDisabled();
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Gamepad"))
 				{
-					ImGui::BeginDisabled(!can_capture);
+					if (rom_mode) ImGui::Checkbox("Override keyboard and gamepad controls", &override_input);
+					if (!override_input && rom_mode) capture.reset();
+					ImGui::BeginDisabled(!can_capture || (rom_mode && !override_input));
 					bindings_table(true, can_capture);
 					ImGui::Separator();
 					ImGui::SliderInt("Rumble strength", &draft_input.rumble, 0, 100, "%d%%");
@@ -394,7 +434,46 @@ public:
 					ImGui::EndDisabled();
 					ImGui::EndTabItem();
 				}
-				if (ImGui::BeginTabItem("Hotkeys"))
+				if (rom_mode && ImGui::BeginTabItem("Hardware"))
+				{
+					ImGui::Checkbox("Override hardware and compatibility", &override_hardware);
+					if (explicit_launch)
+						ImGui::TextWrapped("Command-line hardware selection takes precedence for this launch. Choose default hardware in Emulation or restart without -model/-compat to use the saved override.");
+					ImGui::BeginDisabled(!override_hardware);
+					if (ImGui::BeginCombo("Hardware model", frontend_preferences::model_key(draft_hardware.model)))
+					{
+						constexpr hardware_request models[] = {
+							hardware_request::automatic, hardware_request::dmg_0, hardware_request::dmg_a,
+							hardware_request::dmg_b, hardware_request::dmg_c, hardware_request::cgb_0,
+							hardware_request::cgb_a, hardware_request::cgb_b, hardware_request::cgb_c,
+							hardware_request::cgb_d, hardware_request::cgb_e, hardware_request::sgb1,
+							hardware_request::sgb2, hardware_request::mgb
+						};
+						for (auto model : models)
+							if (ImGui::Selectable(frontend_preferences::model_key(model), draft_hardware.model == model))
+							{
+								draft_hardware.model = model;
+								if (!valid_hardware_request(model, draft_hardware.compatibility))
+									draft_hardware.compatibility = compatibility_request::automatic;
+							}
+						ImGui::EndCombo();
+					}
+					if (ImGui::BeginCombo("Compatibility", compatibility_request_name(draft_hardware.compatibility)))
+					{
+						for (auto compatibility : {compatibility_request::automatic, compatibility_request::force,
+							compatibility_request::dmg})
+						{
+							ImGui::BeginDisabled(!valid_hardware_request(draft_hardware.model, compatibility));
+							if (ImGui::Selectable(compatibility_request_name(compatibility), draft_hardware.compatibility == compatibility))
+								draft_hardware.compatibility = compatibility;
+							ImGui::EndDisabled();
+						}
+						ImGui::EndCombo();
+					}
+					ImGui::EndDisabled();
+					ImGui::EndTabItem();
+				}
+				if (!rom_mode && ImGui::BeginTabItem("Hotkeys"))
 				{
 					if (ImGui::BeginTabBar("##hotkey-device"))
 					{
@@ -413,7 +492,7 @@ public:
 					ImGui::EndTabItem();
 				}
 #ifdef _WIN32
-				if (ImGui::BeginTabItem("File associations"))
+				if (!rom_mode && ImGui::BeginTabItem("File associations"))
 				{
 					ImGui::TextWrapped("Register GoodBoy as a handler for .gb and .gbc files for the current Windows user. No administrator rights are needed.");
 					ImGui::TextWrapped("Choose your default emulator in Windows. These actions take effect immediately, independently of Save or Cancel.");
@@ -437,13 +516,26 @@ public:
 		ImGui::BeginDisabled(capture.has_value());
 		if (ImGui::Button("Save", ImVec2(90, 0)))
 		{
-			const auto percent = host_frame_pacer::parse_recovery_overspeed(draft_recovery_overspeed);
-			if (!percent)
-				error = "Maximum recovery overspeed must be a nonnegative whole number.";
+			if (rom_mode)
+			{
+				frontend_preferences::rom_profile profile;
+				if (override_window) profile.window = draft_window;
+				if (override_palette) profile.palette = draft_output.palette;
+				if (override_input) profile.input = draft_input;
+				if (override_hardware) profile.hardware = draft_hardware;
+				error = apply_rom(profile);
+				if (error.empty()) close();
+			}
 			else
-				error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore,
-					draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys, draft_toast_notifications, draft_rewind_seconds);
-			if (error.empty()) close();
+			{
+				const auto percent = host_frame_pacer::parse_recovery_overspeed(draft_recovery_overspeed);
+				if (!percent)
+					error = "Maximum recovery overspeed must be a nonnegative whole number.";
+				else
+					error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore,
+						draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys, draft_toast_notifications, draft_rewind_seconds);
+				if (error.empty()) close();
+			}
 		}
 		ImGui::EndDisabled();
 		ImGui::SameLine();

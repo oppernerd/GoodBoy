@@ -9,6 +9,8 @@
 #include "host_pacing.h"
 #include "rewind_history.h"
 #include "host_path.h"
+#include "hardware_model.h"
+#include "state_storage.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -94,6 +96,186 @@ namespace frontend_preferences
 			result < lo || result > hi) return {};
 		return result;
 	}
+
+	// Profiles are host policy, identified by the original prepared ROM bytes
+	// (and the normalized GB Memory map if present), never by a mutable
+	// flash image, title, save filename or emulated hardware revision.
+	inline std::string rom_key(const uint8_t* bytes, size_t size,
+		const std::vector<uint8_t>& map = {})
+	{
+		auto hex = [](uint64_t value) {
+			char buffer[16];
+			auto end = std::to_chars(buffer, buffer + sizeof buffer, value, 16).ptr;
+			return std::string(buffer, end);
+		};
+		auto key = hex(size) + "-" + hex(state_storage::hash(bytes, size));
+		if (!map.empty()) key += "-" + hex(state_storage::hash(map.data(), map.size()));
+		return key;
+	}
+
+	struct hardware_settings
+	{
+		hardware_request model = hardware_request::automatic;
+		compatibility_request compatibility = compatibility_request::automatic;
+		bool operator==(const hardware_settings&) const = default;
+	};
+
+	struct rom_profile
+	{
+		std::optional<window_settings> window;
+		std::optional<host_display::palette_id> palette;
+		std::optional<input_settings> input;
+		std::optional<hardware_settings> hardware;
+		bool operator==(const rom_profile&) const = default;
+	};
+
+	// Capture only inherited presentation fields when leaving a ROM or
+	// writing global defaults. Temporary tweaks to an overridden field
+	// belong to the current session, not to the next ROM's defaults.
+	inline void capture_global_presentation(const rom_profile& profile, const window_settings& window,
+		host_display::palette_id palette, window_settings& global_window, host_display::palette_id& global_palette)
+	{
+		if (!profile.window) global_window = window;
+		if (!profile.palette) global_palette = palette;
+	}
+
+	inline std::string rom_section(const std::string& key) { return "rom." + key; }
+
+	inline const char* model_key(hardware_request model)
+	{
+		switch (model)
+		{
+		case hardware_request::dmg_0: return "dmg-0";
+		case hardware_request::dmg_a: return "dmg-a";
+		case hardware_request::dmg_b: return "dmg-b";
+		case hardware_request::dmg_c: return "dmg-c";
+		case hardware_request::cgb_0: return "cgb-0";
+		case hardware_request::cgb_a: return "cgb-a";
+		case hardware_request::cgb_b: return "cgb-b";
+		case hardware_request::cgb_c: return "cgb-c";
+		case hardware_request::cgb_d: return "cgb-d";
+		case hardware_request::cgb_e: return "cgb-e";
+		case hardware_request::sgb1: return "sgb1";
+		case hardware_request::sgb2: return "sgb2";
+		case hardware_request::mgb: return "mgb";
+		default: return "auto";
+		}
+	}
+
+	inline rom_profile read_rom(const host_config::document& doc, const std::string& key,
+		std::string& error)
+	{
+		rom_profile result;
+		error.clear();
+		if (key.empty()) return result;
+		const auto section = rom_section(key);
+		const auto* entries = doc.find(section.c_str());
+		if (!entries) return result;
+		auto warn = [&](const char* group) {
+			if (!error.empty()) error += "\n";
+			error += std::string("Invalid ROM ") + group + " preferences; using global defaults.";
+		};
+		std::optional<int> width, height, scale, fullscreen;
+		bool window_seen = false, hardware_seen = false, hardware_valid = true, controls = false;
+		hardware_settings hardware;
+		for (const auto& line : *entries)
+		{
+			std::string name, value;
+			if (!host_config::assignment(line.text, name, value)) continue;
+			name = host_config::section_name(name);
+			value = host_config::section_name(value);
+			if (name == "windowwidth") { window_seen = true; width = integer(value, min_width, max_size); }
+			else if (name == "windowheight") { window_seen = true; height = integer(value, min_height, max_size); }
+			else if (name == "windowscale") { window_seen = true; scale = integer(value, 2, 6); }
+			else if (name == "fullscreen") { window_seen = true; fullscreen = integer(value, 0, 1); }
+			else if (name == "dmgpalette")
+			{
+				result.palette.reset();
+				for (const auto& palette : host_display::palettes)
+					if (value == palette.key) result.palette = palette.id;
+				if (!result.palette) warn("palette");
+			}
+			else if (name == "model")
+			{
+				hardware_seen = true;
+				hardware_valid &= parse_hardware_request(value, hardware.model);
+			}
+			else if (name == "compatibility")
+			{
+				hardware_seen = true;
+				hardware_valid &= parse_compatibility_request(value, hardware.compatibility);
+			}
+			else if (name == "controls")
+			{
+				controls = value == "1";
+				if (!controls && value != "0") warn("control");
+			}
+		}
+		if (window_seen)
+		{
+			if (width && height && scale && fullscreen)
+				result.window = window_settings{*width, *height, *scale, *fullscreen != 0};
+			else warn("window");
+		}
+		if (hardware_seen)
+		{
+			if (hardware_valid && valid_hardware_request(hardware.model, hardware.compatibility))
+				result.hardware = hardware;
+			else warn("hardware");
+		}
+		if (controls)
+		{
+			input_settings input;
+			bool valid = true;
+			for (bool pad : {false, true})
+			{
+				const auto* bindings = doc.find((section + (pad ? ".joypad" : ".keyboard")).c_str());
+				if (!bindings) { valid = false; continue; }
+				for (const auto& line : *bindings)
+				{
+					std::string name, value;
+					if (!host_config::assignment(line.text, name, value)) { valid = false; continue; }
+					name = host_config::section_name(name);
+					if (pad && name == "rumble")
+					{
+						const auto strength = integer(value, 0, 100);
+						if (strength) input.rumble = *strength; else valid = false;
+					}
+					else if (pad && name == "sgbextendedcontrols")
+					{
+						const auto extended = integer(value, 0, 1);
+						if (extended) input.sgb_extended = *extended != 0; else valid = false;
+					}
+					else if (pad && name == "motionx") input.motion_x = value;
+					else if (pad && name == "motiony") input.motion_y = value;
+					else
+					{
+						size_t i = 0;
+						while (i < actions.size() && name != host_config::section_name(actions[i])) ++i;
+						if (i == actions.size() || value.empty()) { valid = false; continue; }
+						(pad ? input.gamepad : input.keyboard)[i].push_back(value);
+					}
+				}
+			}
+			for (size_t i = 0; i < core_gb_action_count; ++i)
+				if (input.keyboard[i].empty() || input.gamepad[i].empty()) valid = false;
+			if (valid) result.input = std::move(input);
+			else warn("control");
+		}
+		return result;
+	}
+
+	inline hardware_settings choose_hardware(const rom_profile& profile, hardware_settings defaults,
+		bool explicit_launch)
+	{
+		return !explicit_launch && profile.hardware ? *profile.hardware : defaults;
+	}
+
+	struct rom_change
+	{
+		std::string key;
+		rom_profile profile;
+	};
 
 	// Quote MRU values so Windows backslashes, Unicode, spaces, equals
 	// signs, and unusual POSIX filenames survive a round trip. Plain paths
@@ -295,6 +477,49 @@ namespace frontend_preferences
 		text = std::move(out);
 	}
 
+	inline bool replace_rom(std::string& text, const rom_change& change, std::string& error)
+	{
+		if (change.key.empty() || change.key.size() > 64 ||
+			change.key.find_first_not_of("0123456789abcdef-") != std::string::npos)
+		{ error = "Invalid ROM identity."; return false; }
+		const auto& profile = change.profile;
+		std::vector<std::string> entries;
+		if (profile.window)
+		{
+			const auto& w = *profile.window;
+			if (!valid_window(w)) { error = "Invalid ROM window size or scale."; return false; }
+			entries = {"WindowWidth = " + std::to_string(w.width),
+				"WindowHeight = " + std::to_string(w.height),
+				"WindowScale = " + std::to_string(w.scale),
+				"Fullscreen = " + std::to_string(w.fullscreen)};
+		}
+		if (profile.palette)
+		{
+			if (host_display::palette(*profile.palette).id != *profile.palette)
+			{ error = "Invalid ROM palette."; return false; }
+			entries.push_back(std::string("DMGPalette = ") + host_display::palette(*profile.palette).key);
+		}
+		if (profile.hardware)
+		{
+			if (!valid_hardware_request(profile.hardware->model, profile.hardware->compatibility))
+			{ error = "Compatibility override requires CGB hardware."; return false; }
+			entries.push_back(std::string("Model = ") + model_key(profile.hardware->model));
+			entries.push_back(std::string("Compatibility = ") + compatibility_request_name(profile.hardware->compatibility));
+		}
+		if (profile.input) entries.push_back("Controls = 1");
+		const auto section = rom_section(change.key);
+		replace(text, section, {"windowwidth", "windowheight", "windowscale", "fullscreen",
+			"dmgpalette", "model", "compatibility", "controls"}, entries);
+		for (bool pad : {false, true})
+		{
+			const auto name = section + (pad ? ".joypad" : ".keyboard");
+			// A reset removes all owned settings but keeps section comments.
+			replace(text, name, {}, profile.input ? input_lines(*profile.input, pad) :
+				std::vector<std::string>{}, true);
+		}
+		return true;
+	}
+
 	// Creating the unified file must not disable the old input mappings.
 	// Import their exact text (except a per-file BOM) and keep originals.
 	inline bool migrate(const std::filesystem::path& directory, std::string& text, std::string& error)
@@ -413,6 +638,7 @@ namespace frontend_preferences
 		std::optional<bool> fast_forward_toggle, fast_forward_rtc;
 		std::optional<std::string> recent_rom;
 		bool clear_recent = false;
+		std::optional<rom_change> rom;
 		std::optional<std::vector<std::string>> keyboard, joypad, hotkey_keyboard, hotkey_gamepad;
 	};
 
@@ -454,7 +680,7 @@ namespace frontend_preferences
 	// one another's MRU entries and unrelated settings.
 	// Reject malformed or unreadable files rather than overwriting them.
 	inline bool save(const std::string& config_path, const changes& change,
-		settings& saved, std::string& error)
+		settings& saved, std::string& error, host_config::document* saved_document = nullptr)
 	{
 		if (config_path.empty()) { error = "No writable configuration location."; return false; }
 		try
@@ -613,6 +839,7 @@ namespace frontend_preferences
 				for (const auto& rom : saved.recent) entries.push_back("RecentROM = " + encode_path(rom));
 				replace(text, "options", {"recentrom"}, entries);
 			}
+			if (change.rom && !replace_rom(text, *change.rom, error)) return false;
 			if (change.keyboard) replace(text, "keyboard", {}, *change.keyboard, true);
 			if (change.joypad) replace(text, "joypad", {}, *change.joypad, true);
 			if (change.hotkey_keyboard) replace(text, host_hotkeys::section(false), host_hotkeys::keys(), *change.hotkey_keyboard);
@@ -628,8 +855,10 @@ namespace frontend_preferences
 				error = "Configuration changed during the update; it was not overwritten.";
 				return false;
 			}
-			if (status == host_config::load_result::loaded && text == original) return true;
-			return write_atomic(path, text, error);
+			if (!(status == host_config::load_result::loaded && text == original) &&
+				!write_atomic(path, text, error)) return false;
+			if (saved_document) *saved_document = std::move(doc);
+			return true;
 		}
 		catch (const std::exception& e)
 		{

@@ -19,6 +19,8 @@
 #include <string>
 #include <thread>
 
+namespace host_config { class document; }
+
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
 	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot, debug_symbols_set, debug_trace_start, debug_trace_stop, memory_watch_remove, memory_watch_goto, movie_record, movie_play, movie_stop, state_slots_snapshot };
@@ -39,6 +41,8 @@ struct frontend_command
 	uint16_t debug_bank = memory_debug_mapped_bank;
 	uint64_t debug_generation = 0;
 	std::shared_ptr<const debugger_symbols> symbols;
+	std::shared_ptr<const host_config::document> rom_configuration; // load/reset only
+	bool explicit_hardware = false;
 };
 struct frontend_status
 {
@@ -53,6 +57,7 @@ struct frontend_status
 	unsigned rewind_available = 0, rewind_speed = 1;
 	hardware_model model = default_dmg_model;
 	std::string path, error, notice;
+	std::string rom_key; // immutable prepared ROM identity, not live flash contents
 	link_bgb_info link;
 	link_ir_info ir;
 	bool ir_supported = false;
@@ -226,7 +231,8 @@ class frontend_session
 {
 public:
 	~frontend_session();
-	bool start(std::optional<prepared_cartridge> initial = {}, std::filesystem::path mobile_profile_file = {});
+	bool start(std::optional<prepared_cartridge> initial = {}, std::filesystem::path mobile_profile_file = {},
+		std::shared_ptr<const host_config::document> rom_configuration = {});
 	bool submit(frontend_command command);
 	frontend_status status();
 	// Host log access needs neither a guest command nor the session mutex.
@@ -246,10 +252,12 @@ public:
 	bool set_rewind(bool held, bool restore_rtc, unsigned speed);
 	void stop();
 private:
-	void run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file);
+	void run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file,
+		std::shared_ptr<const host_config::document> rom_configuration);
 	void publish(bool instruction_boundary = true);
 	void execute(frontend_command command);
-	void launch(prepared_cartridge&& cartridge, bool command_line = false, bool reset = false);
+	void launch(prepared_cartridge&& cartridge, bool command_line = false, bool reset = false,
+		std::shared_ptr<const host_config::document> rom_configuration = {}, bool explicit_hardware = false);
 	void close(bool command_line = false);
 	void finish_debug_trace();
 	void attach_printer();

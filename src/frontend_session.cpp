@@ -5,6 +5,7 @@
 #include <algorithm>
 #include "emulator_core.h"
 #include "state_storage.h"
+#include "frontend_preferences.h"
 #include "ppu.h"
 #include "apu.h"
 #include "cgb_clock.h"
@@ -20,13 +21,14 @@
 
 frontend_session::~frontend_session() { stop(); }
 
-bool frontend_session::start(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file)
+bool frontend_session::start(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file,
+	std::shared_ptr<const host_config::document> rom_configuration)
 {
 	try
 	{
 		serial_monitor_.clear();
 		snapshot_.busy = initial.has_value();
-		worker_ = std::thread(&frontend_session::run, this, std::move(initial), std::move(mobile_profile_file));
+		worker_ = std::thread(&frontend_session::run, this, std::move(initial), std::move(mobile_profile_file), std::move(rom_configuration));
 		return true;
 	}
 	catch (const std::system_error& error)
@@ -572,12 +574,27 @@ void frontend_session::close(bool command_line)
 	guest_.movie = {};
 	guest_.native_cgb = guest_.double_speed = false;
 	guest_.path.clear();
+	guest_.rom_key.clear();
 	guest_.notice.clear();
 	++guest_.generation;
 }
 
-void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line, bool reset)
+void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line, bool reset,
+	std::shared_ptr<const host_config::document> rom_configuration, bool explicit_hardware)
 {
+	// Resolve against the very bytes cart_prepare validated, before the
+	// previous cartridge is closed or a new RTC/frame epoch is started.
+	const auto rom_key = frontend_preferences::rom_key(cartridge.bytes.data(), cartridge.bytes.size(),
+		cartridge.gb_memory_map);
+	if (rom_configuration && !explicit_hardware)
+	{
+		std::string ignored; // UI reports invalid groups when presenting the new ROM.
+		const auto profile = frontend_preferences::read_rom(*rom_configuration, rom_key, ignored);
+		const auto hardware = frontend_preferences::choose_hardware(profile,
+			{cartridge.model, cartridge.compatibility}, false);
+		cartridge.model = hardware.model;
+		cartridge.compatibility = hardware.compatibility;
+	}
 	// A power cycle retains the physical attachment, not its live session.
 	// Capture the endpoint before close() tears down all old transports.
 	const std::string mobile_endpoint = reset ? gb_mobile_endpoint() : std::string{};
@@ -634,6 +651,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	}
 	guest_.paused = false;
 	guest_.path = std::move(path);
+	guest_.rom_key = rom_key;
 	if (guest_.printer_connected && !hardware_has_link_port(current_hardware_model))
 	{
 		guest_.printer_connected = false;
@@ -808,7 +826,8 @@ void frontend_session::execute(frontend_command command)
 			finish_debug_trace();
 			auto saved_symbols = guest_.symbols;
 			auto saved_trace = guest_.trace_capture;
-			launch(std::move(cartridge), false, command.action == frontend_action::reset);
+			launch(std::move(cartridge), false, command.action == frontend_action::reset,
+				std::move(command.rom_configuration), command.explicit_hardware);
 			if (command.action == frontend_action::reset && guest_.loaded)
 			{
 				cpu_breakpoints_ = std::move(saved_breakpoints);
@@ -1161,7 +1180,8 @@ void frontend_session::execute(frontend_command command)
 	}
 }
 
-void frontend_session::run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file)
+void frontend_session::run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file,
+	std::shared_ptr<const host_config::document> rom_configuration)
 {
 	// The desktop redirects standalone bytes even without an OS console.
 	// Own the callback for this worker's complete lifetime, across ROM resets.
@@ -1177,7 +1197,8 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 		if (!gb_mobile_open_trace(host_path_from_utf8(path), profile_error)) queue_file_errors(profile_error);
 	}
 	link_bgb_set_local_running(false);
-	if (initial && !core_quitting()) launch(std::move(*initial), true);
+	if (initial && !core_quitting()) launch(std::move(*initial), true, false, std::move(rom_configuration),
+		options::get("model") || options::get("compat"));
 	// Startup options also apply to an empty frontend. Do not reopen
 	// that link when the first cartridge is subsequently loaded.
 	if (startup_link_ && !core_quitting())
