@@ -4,6 +4,7 @@
 #include "save_state.h"
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <utility>
 
 namespace
@@ -14,6 +15,11 @@ namespace
 	constexpr unsigned pixel_clocks = 8; // two cartridge PHI periods per pixel
 	constexpr unsigned pixels = gb_camera_width * gb_camera_height;
 	std::atomic<std::shared_ptr<const gb_camera_image>> source;
+	// Serialize frontend source selection with worker movie ownership.
+	// The exposure path still reads the same immutable source pointer.
+	std::mutex source_mutex;
+	bool source_live = false, source_locked = false;
+	std::shared_ptr<const gb_camera_image> source_before_movie;
 	uint8_t* ram = nullptr;
 	const uint32_t* frame_clock = nullptr;
 	uint64_t frame_base = 0, last_clock = 0;
@@ -141,9 +147,46 @@ std::shared_ptr<const gb_camera_image> gb_camera_source()
 	return image ? image : test_card();
 }
 
-void gb_camera_set_source(std::shared_ptr<const gb_camera_image> image)
+bool gb_camera_set_source(std::shared_ptr<const gb_camera_image> image, bool live)
 {
+	std::lock_guard lock(source_mutex);
+	if (source_locked) return false;
+	source_live = live;
 	source.store(std::move(image));
+	return true;
+}
+
+bool gb_camera_source_is_live()
+{
+	std::lock_guard lock(source_mutex);
+	return source_live;
+}
+
+bool gb_camera_movie_source_locked()
+{
+	std::lock_guard lock(source_mutex);
+	return source_locked;
+}
+
+bool gb_camera_lock_movie_source(std::shared_ptr<const gb_camera_image>& image)
+{
+	std::lock_guard lock(source_mutex);
+	if (source_live || source_locked) return false;
+	auto previous = source.load();
+	if (!image)
+		image = std::make_shared<const gb_camera_image>(*(previous ? previous : test_card()));
+	source_before_movie = std::move(previous);
+	source.store(image);
+	source_locked = true;
+	return true;
+}
+
+void gb_camera_unlock_movie_source()
+{
+	std::lock_guard lock(source_mutex);
+	if (!source_locked) return;
+	source.store(std::move(source_before_movie));
+	source_locked = false;
 }
 
 void gb_camera_reset(uint8_t* sram)

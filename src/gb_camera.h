@@ -12,7 +12,16 @@ using gb_camera_image = std::array<uint8_t, gb_camera_width * gb_camera_height>;
 // Immutable, normalized luminance from the host. A new source cannot
 // change a capture already started by the ROM. Null selects the test card.
 std::shared_ptr<const gb_camera_image> gb_camera_source();
-void gb_camera_set_source(std::shared_ptr<const gb_camera_image> image);
+// Source changes are rejected while a movie owns the input. Mark live
+// devices before the first frame arrives, including permission waits.
+bool gb_camera_set_source(std::shared_ptr<const gb_camera_image> image, bool live = false);
+bool gb_camera_source_is_live();
+bool gb_camera_movie_source_locked();
+// With a null image, freeze a copy of the current static source for
+// recording. Otherwise install the movie's embedded image for playback.
+// The original host source is restored on unlock; no guest state changes.
+bool gb_camera_lock_movie_source(std::shared_ptr<const gb_camera_image>& image);
+void gb_camera_unlock_movie_source();
 
 inline constexpr uint8_t gb_camera_ram_window = 0xFB, gb_camera_register_window = 0xFC;
 void gb_camera_reset(uint8_t* sram);

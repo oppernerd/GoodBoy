@@ -1797,6 +1797,7 @@ void core_shutdown(std::string* errors)
 	ppu_debug_clear_presentation();
 	apu_debug_clear_presentation();
 	cart_close(); // zeroes current_rom
+	if (core_cartridge_has_camera) gb_camera_unlock_movie_source();
 	core_movie = {};
 	core_movie_return_state = {};
 	core_movie_mode = input_movie::mode::idle;
@@ -2385,10 +2386,9 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 	error.clear();
 	if (core_movie_active() || !cartridge_loaded || core_quitting() || core_frame_stepping ||
 		core_rewinding || core_fast_forward_speed != 1 || core_rtc_while_paused || cheats::active ||
-		!core_rewind_offline() || serial_host_device_attached() || core_cartridge_has_camera ||
-		core_cartridge_has_flash)
+		!core_rewind_offline() || serial_host_device_attached() || core_cartridge_has_flash)
 	{
-		error = "Input movies require normal speed, frozen pause RTC, disabled cheats, no link or Camera/flash cartridge.";
+		error = "Input movies require normal speed, frozen pause RTC, disabled cheats, no link or writable-flash cartridge.";
 		return false;
 	}
 	if (!core_frame_completed && frame_clock_counter != 0)
@@ -2396,6 +2396,12 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 		error = "Advance to a complete frame before starting an input movie.";
 		return false;
 	}
+	if (core_cartridge_has_camera && gb_camera_source_is_live())
+	{
+		error = "Select a static Camera image or test card before starting an input movie.";
+		return false;
+	}
+	bool camera_locked = false;
 	try
 	{
 		input_movie::recording next;
@@ -2444,11 +2450,23 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 			next.phase = frame_clock_counter;
 			if (!core_movie_capture(next.initial)) { error = "Could not capture initial guest state."; return false; }
 		}
+		// Freeze the host source only after archive and guest-state
+		// preflight. Existing pending exposures are part of the guest
+		// payload and keep their original processed tiles.
+		if (core_cartridge_has_camera)
+		{
+			if (!gb_camera_lock_movie_source(next.camera_image))
+			{
+				error = "Select a static Camera image or test card before starting an input movie.";
+				return false;
+			}
+			camera_locked = true;
+		}
 		core_movie_path = path;
 		core_movie = std::move(next);
 		core_movie_return_state = std::move(prior);
 		core_movie_cursor = 0;
-		core_movie_bytes = core_movie.initial.size();
+		core_movie_bytes = core_movie.initial.size() + (core_movie.camera_image ? input_movie::camera_size : 0);
 		core_movie_error.clear();
 		// Start both modes from precisely the same restored boundary.
 		// The ordinary state restore clears host PCM integration and
@@ -2473,6 +2491,7 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 	catch (const std::exception& e)
 	{
 		if (core_movie_active()) core_movie_fail("Could not initialize input movie.");
+		else if (camera_locked) gb_camera_unlock_movie_source();
 		error = e.what();
 		return false;
 	}
@@ -2517,6 +2536,9 @@ bool core_movie_stop(std::string& error)
 		if (!core_movie_return_state.empty()) { core_movie_fail("Could not restore pre-playback session."); return false; }
 		ok = false;
 	}
+	// Keep the embedded source in place until the prior guest state
+	// has been restored (or the recording has been finalized).
+	if (core_cartridge_has_camera) gb_camera_unlock_movie_source();
 	core_movie = {};
 	core_movie_return_state = {};
 	core_movie_path.clear();

@@ -13,7 +13,7 @@ namespace input_movie
 	namespace
 	{
 		constexpr uint8_t magic[] = {'G','B','M','O','V','I','E'};
-		constexpr uint8_t digital_version = 1, motion_version = 2;
+		constexpr uint8_t digital_version = 1, motion_version = 2, camera_version = 3;
 		constexpr size_t header_size = 8 + 4 + 8 + 4 + 4 + 4 + 8 + 4 + 4;
 		constexpr size_t checksum_size = 8;
 		void append(std::vector<uint8_t>& bytes, uint64_t n, unsigned count)
@@ -39,7 +39,8 @@ namespace input_movie
 		}
 		bool valid_header(const recording& movie)
 		{
-			return movie.schema && movie.rom.size && movie.phase < host_frame_pacer::clocks_per_frame &&
+			return bool(movie.camera_image) == movie.has_camera() &&
+				movie.schema && movie.rom.size && movie.phase < host_frame_pacer::clocks_per_frame &&
 				!movie.initial.empty() && movie.initial.size() <= state_storage::max_payload_size &&
 				!movie.frames.empty() && movie.frames.size() <= max_frames;
 		}
@@ -51,7 +52,8 @@ namespace input_movie
 		{
 			if (!valid_header(movie)) throw std::runtime_error("Empty or invalid input movie");
 			std::vector<uint8_t> bytes(std::begin(magic), std::end(magic));
-			bytes.push_back(movie.has_motion() ? motion_version : digital_version);
+			bytes.push_back(movie.has_camera() ? camera_version :
+				movie.has_motion() ? motion_version : digital_version);
 			append(bytes, movie.rom.size, 4);
 			append(bytes, movie.rom.hash, 8);
 			append(bytes, movie.schema, 4);
@@ -63,6 +65,10 @@ namespace input_movie
 			append(bytes, movie.final_hash, 8);
 			append(bytes, movie.initial.size(), 4);
 			append(bytes, movie.frames.size(), 4);
+			// Only Camera v3 has this fixed-size header extension.
+			// Keep the initial guest payload and frame records unchanged.
+			if (movie.camera_image)
+				bytes.insert(bytes.end(), movie.camera_image->begin(), movie.camera_image->end());
 			bytes.insert(bytes.end(), movie.initial.begin(), movie.initial.end());
 			for (size_t i = 0; i < movie.frames.size(); ++i)
 			{
@@ -108,13 +114,15 @@ namespace input_movie
 			file.seekg(0);
 			if (!file.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size())) ||
 				!std::equal(std::begin(magic), std::end(magic), bytes.begin()) ||
-				(bytes[sizeof(magic)] != digital_version && bytes[sizeof(magic)] != motion_version))
+				(bytes[sizeof(magic)] != digital_version && bytes[sizeof(magic)] != motion_version &&
+				 bytes[sizeof(magic)] != camera_version))
 				throw std::runtime_error("Unsupported or damaged input movie");
 			size_t end = bytes.size() - checksum_size, pos = end;
 			if (take(bytes, pos, checksum_size) != state_storage::hash(bytes.data(), end))
 				throw std::runtime_error("Input movie checksum mismatch");
 			bytes.resize(end);
 			const bool motion = bytes[sizeof(magic)] == motion_version;
+			const bool camera = bytes[sizeof(magic)] == camera_version;
 			pos = sizeof(magic) + 1;
 			recording next;
 			next.rom.size = uint32_t(take(bytes, pos, 4));
@@ -124,16 +132,28 @@ namespace input_movie
 			next.model = uint8_t(take(bytes, pos, 1));
 			next.compatibility = uint8_t(take(bytes, pos, 1));
 			next.mapper = uint8_t(take(bytes, pos, 1));
-			if (motion != next.has_motion()) throw std::runtime_error("Invalid input movie motion format");
+			if (motion != next.has_motion() || camera != next.has_camera())
+				throw std::runtime_error("Invalid input movie peripheral format");
 			const auto sgb = take(bytes, pos, 1);
 			if (sgb > 1) throw std::runtime_error("Invalid input movie input format");
 			next.sgb = sgb != 0;
 			next.final_hash = take(bytes, pos, 8);
 			const size_t initial_size = size_t(take(bytes, pos, 4));
 			const size_t frame_count = size_t(take(bytes, pos, 4));
-			if (!initial_size || initial_size > state_storage::max_payload_size || initial_size > end - pos ||
-				!frame_count || frame_count > max_frames || frame_count > (end - pos - initial_size) / (frame_header_size + (motion ? motion_size : 0)))
+			// Validate the full fixed image, guest payload and minimum
+			// event records before allocating or copying image data.
+			const size_t image_size = camera ? camera_size : 0;
+			if (image_size > end - pos) throw std::runtime_error("Truncated input movie Camera image");
+			if (!initial_size || initial_size > state_storage::max_payload_size || initial_size > end - pos - image_size ||
+				!frame_count || frame_count > max_frames || frame_count > (end - pos - image_size - initial_size) / (frame_header_size + (motion ? motion_size : 0)))
 				throw std::runtime_error("Invalid input movie lengths");
+			if (camera)
+			{
+				auto image = std::make_shared<gb_camera_image>();
+				std::copy_n(bytes.begin() + pos, camera_size, image->begin());
+				next.camera_image = std::move(image);
+				pos += camera_size;
+			}
 			next.initial.assign(bytes.begin() + pos, bytes.begin() + pos + initial_size);
 			pos += initial_size;
 			next.frames.reserve(frame_count);

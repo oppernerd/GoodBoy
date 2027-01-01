@@ -1,6 +1,7 @@
 #pragma once
 #include "state_storage.h"
 #include "mbc7.h"
+#include "gb_camera.h"
 #include <optional>
 #include <cstdint>
 #include <filesystem>
@@ -28,6 +29,7 @@ namespace input_movie
 	inline constexpr size_t max_frames = 1000000, max_changes = 4096;
 	inline constexpr size_t max_file_size = 64 * 1024 * 1024;
 	inline constexpr size_t frame_header_size = 10, motion_size = 4;
+	inline constexpr size_t camera_size = gb_camera_width * gb_camera_height;
 	inline size_t frame_wire_size(const frame& f)
 	{
 		return frame_header_size + (f.motion ? motion_size : 0) + f.changes.size();
@@ -39,6 +41,8 @@ namespace input_movie
 		uint8_t model = 0, compatibility = 0, mapper = 0;
 		bool sgb = false;
 		bool has_motion() const { return mapper == 0x22; }
+		bool has_camera() const { return mapper == 0xFC; }
+		std::shared_ptr<const gb_camera_image> camera_image; // v3, fixed source for the entire movie
 		uint64_t final_hash = 0;
 		std::vector<uint8_t> initial;
 		std::vector<frame> frames;

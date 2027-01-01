@@ -1037,7 +1037,8 @@ namespace
 			}
 			if (ImGui::BeginMenu("Input movie", free && latest.loaded))
 			{
-				const bool ready = frontend_can_start_movie(latest) && !rtc_while_paused;
+				const bool live_camera = latest.camera && gb_camera_source_is_live();
+				const bool ready = frontend_can_start_movie(latest) && !rtc_while_paused && !live_camera;
 				if (ImGui::MenuItem("Start recording...", nullptr, false, ready))
 				{
 					movie_dialog = frontend_action::movie_record;
@@ -1069,6 +1070,7 @@ namespace
 						static_cast<unsigned long long>(latest.movie.total));
 					if (mode == input_movie::mode::finished) ImGui::TextUnformatted("Verified; stop to return to original session.");
 				}
+				else if (live_camera) ImGui::TextUnformatted("Select a static Camera image or test card first.");
 				else if (!ready) ImGui::TextUnformatted("Requires a supported offline ROM, normal speed, cheats off and pause RTC disabled.");
 				ImGui::EndMenu();
 			}

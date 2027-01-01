@@ -39,8 +39,12 @@ public:
 		auto image = normalize(surface);
 		SDL_DestroySurface(surface);
 		if (!image) { error = "Could not convert the image to luminance."; return false; }
+		if (!gb_camera_set_source(std::move(image)))
+		{
+			error = "The Camera source is locked by an input movie.";
+			return false;
+		}
 		stop_camera();
-		gb_camera_set_source(std::move(image));
 		source_name_ = "Image file";
 		error_.clear();
 		return true;
@@ -66,9 +70,11 @@ public:
 			SDL_ReleaseCameraFrame(camera_, surface);
 			if (image)
 			{
-				gb_camera_set_source(std::move(image));
-				source_name_ = "Camera";
-				error_.clear();
+				if (gb_camera_set_source(std::move(image), true))
+				{
+					source_name_ = "Camera";
+					error_.clear();
+				}
 			}
 			else error_ = "Could not convert camera frame.";
 		}
@@ -90,7 +96,8 @@ public:
 		ImGui::SetNextWindowSize(ImVec2(355, 362), ImGuiCond_FirstUseEver);
 		if (ImGui::Begin("Game Boy Camera input", &visible, ImGuiWindowFlags_NoSavedSettings))
 		{
-			ImGui::BeginDisabled(!controls || !available);
+			const bool movie_locked = gb_camera_movie_source_locked();
+			ImGui::BeginDisabled(!controls || !available || movie_locked);
 			if (ImGui::Button("Test card")) { use_test_card(); error_.clear(); }
 			ImGui::SameLine();
 			if (ImGui::Button("Load image...")) choose_file = true;
@@ -118,7 +125,7 @@ public:
 				}
 			}
 			ImGui::EndDisabled();
-			ImGui::Text("Source: %s", source_name_.c_str());
+			ImGui::Text("Source: %s", movie_locked ? "Input movie (locked)" : source_name_.c_str());
 			if (!error_.empty()) ImGui::TextWrapped("%s", error_.c_str());
 			ImGui::TextUnformatted("Preview (before cartridge processing)");
 			const auto image = gb_camera_source();
@@ -164,8 +171,8 @@ private:
 
 	void use_test_card()
 	{
+		if (!gb_camera_set_source({})) return;
 		stop_camera();
-		gb_camera_set_source({});
 		source_name_ = "Test card";
 	}
 
@@ -195,7 +202,14 @@ private:
 
 	void start_camera(SDL_CameraID id)
 	{
-		use_test_card();
+		// Mark the live source before opening the device. Even a device
+		// awaiting permission or its first frame is not a static source.
+		if (!gb_camera_set_source({}, true))
+		{
+			error_ = "The Camera source is locked by an input movie.";
+			return;
+		}
+		stop_camera();
 		SDL_CameraSpec spec{};
 		spec.format = SDL_PIXELFORMAT_RGBA32;
 		spec.colorspace = SDL_COLORSPACE_SRGB;
@@ -204,7 +218,7 @@ private:
 		spec.framerate_numerator = 30;
 		spec.framerate_denominator = 1;
 		camera_ = SDL_OpenCamera(id, &spec);
-		if (!camera_) { error_ = SDL_GetError(); return; }
+		if (!camera_) { error_ = SDL_GetError(); use_test_card(); return; }
 		device_ = id;
 		source_name_ = "Test card (waiting for camera)";
 		error_.clear();

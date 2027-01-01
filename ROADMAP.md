@@ -13,10 +13,12 @@ the shared handoff using documented hardware references instead.
 **Status:** In development from the published [1.6.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
 The disassembler bounds fix, save-state slot manager, per-ROM preferences,
 debugger workflow refinements, VBlank quiet interval optimization,
-Game Boy Light presentation and deterministic MBC7 motion movies are
-complete and verified on Windows with all regression tests passing.
-All 10,608 pinned fixture results and 120 paired quiet-path comparisons
-remained unchanged after the MBC7 update. Static Camera input movies are next.
+Game Boy Light presentation, deterministic MBC7 motion movies and static
+Camera input movies are complete and verified on Windows with all
+regression tests passing. All 10,608 pinned fixture results and 120 paired
+quiet-path comparisons remained unchanged after the Camera update.
+The planned feature work is complete; targeted peripheral refinements
+remain optional before release preparation.
 The source version remains 1.6.0 until release preparation. Existing hardware
 models, cartridge features and peripheral behavior are the baseline to preserve.
 
@@ -31,7 +33,7 @@ models, cartridge features and peripheral behavior are the baseline to preserve.
 | 4 — complete | VBlank quiet interval optimization | Distinguish OAM scan, blank and drawing certificates, allowing earlier settled VBlank admission from dot 8 during LY 145–152. Preserve VBlank entry, the final scanline, line tails and HBlank timing. Across 25 model/mode/speed combinations, full PPU control evaluations in the interior VBlank scanlines fell from 118,828 to 22,828 over 150 frames per workload (640 fewer per frame). All 120 paired comparisons and 10,608 pinned fixtures were unchanged. Existing local audit extended with scalar-equivalence, register-write, DMA, boundary and restore checks. Verified on Windows with passing regression tests; shared scheduler, RTC and state format unchanged. |
 | 5 — complete | Game Boy Light presentation | Optional blue-green monochrome palette through the existing global and per-ROM display preferences. Both upload paths, screenshots and monochrome slot previews use the selected palette; CGB compatibility, native CGB and SGB colors are unaffected. Preview data remains read-only and no additional thumbnail data or MGL hardware model is introduced. Verified on Windows with passing regression tests; 19 model/mode presentation checks, all 10,608 pinned fixtures and 120 quiet-path comparisons passed. |
 | 6 — complete | Deterministic MBC7 motion movies | Record the exact encoded 16-bit X/Y source values at the existing guest input boundary, using the existing cartridge-controlled latch during playback and excluding live motion input. MBC7 movies use GBMOVIE v2 with four additional bytes per frame; digital-only movies retain the original v1 format. EEPROM behavior, session restoration, battery isolation, shared scheduler, RTC and guest-state schema are unchanged. All 28 existing and extended input movie audit cases (including 15 MBC7 cases), 10,608 pinned fixtures and 120 quiet-path comparisons passed. Verified on Windows with passing regression tests. |
-| 7 — next | Static Camera input movies | Embed one immutable normalized 128×112 luminance image from an explicitly imported static source (or the built-in test card) in the movie, rather than a filename or per-frame image stream. Keep the source fixed during recording and playback, reject live webcam sources, and restore the pre-playback source and guest session on stop. Use the existing Camera capture and input movie paths; preserve in-flight exposures, capture timing, battery isolation, shared scheduler, RTC and guest-state format. Extend the existing input movie audit with exact image/SRAM replay, malformed payloads and cancellation. |
+| 7 — complete | Static Camera input movies | GBMOVIE v3 embeds one immutable normalized 128×112 luminance image (14,336 bytes) from an imported static source or the built-in test card. The source is locked during recording and playback, live webcam sources are rejected, and the original source and guest session are restored after playback. Existing capture timing, in-flight exposures, SRAM isolation, shared scheduler, RTC and guest-state schema are unchanged. Older v1 and v2 movies remain readable. All 45 input movie audit cases (including 17 Camera cases), four existing Camera timing tests, 10,608 pinned fixtures and 120 quiet-path comparisons passed. Verified on Windows with passing regression tests. |
 | 8 — candidate | Targeted peripheral refinements | Address Mobile Adapter, HuC3 and IR edge cases only where a real failure or documented measurement exists. No live-network replay or separate scheduler. Treat each extension as independently optional. |
 
 Remaining features are candidates, not promises. Accept small, independently

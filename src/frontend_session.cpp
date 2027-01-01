@@ -721,7 +721,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	guest_.native_cgb = cgb_clock.native_mode;
 	guest_.mbc7 = !cartridge_gb_memory && cartridge_header->cartridge_type == 0x22;
 	guest_.camera = !cartridge_gb_memory && cartridge_header->cartridge_type == 0xFC;
-	guest_.movie_supported = !guest_.camera && !cartridge_gb_memory && cartridge_header->cartridge_type != 0x20;
+	guest_.movie_supported = !cartridge_gb_memory && cartridge_header->cartridge_type != 0x20;
 	++guest_.generation;
 #ifdef DEBUG
 	const bool report_hardware = true;

@@ -175,12 +175,17 @@ same clock and persistence infrastructure. See [ARCHITECTURE.md](ARCHITECTURE.md
 The SDL3 desktop offers native ROM selection, drag-and-drop, recent ROMs,
 fullscreen, 2×–6× window presets and custom sizing. The game image preserves
 aspect ratio and uses nearest-neighbor sampling. DMG display palettes include
-original, classic green, grayscale, amber and ice; they do not alter guest
-hardware behavior. Audio uses paced stereo output with volume and mute controls.
+original, classic green, grayscale, amber, ice and Game Boy Light;
+they do not alter guest hardware behavior. Audio uses paced stereo output
+with volume and mute controls.
 **File → Save screenshot** exports a numbered PNG beside the ROM.
-Settings are maintained through **Settings → Preferences...**. Windows supports
-optional current-user ROM associations; Linux installs desktop/MIME icons
-without changing the default handler.
+Global settings are maintained through **Settings → Preferences...**.
+**Settings → Per-ROM preferences...** optionally overrides window mode and
+size, palette, controls and hardware selection for the loaded ROM, keyed
+by its identity rather than filename. **Reset to global defaults** removes
+its overrides; hardware changes take effect on load/reset.
+Windows supports optional current-user ROM associations; Linux installs
+desktop/MIME icons without changing the default handler.
 
 | Game Boy input | Keyboard | Gamepad |
 | --- | --- | --- |
@@ -234,7 +239,7 @@ Original ROMs and map files are never rewritten.
 | `game.gb.rtc` | Shared versioned RTC record (GBR v3) |
 | `game.gb.flash` | Writable MBC6/GB Memory flash |
 | `game.gb.flash.inferred` | Flash associated with an inferred GB Memory map |
-| `game.gb.state` | Nine save-state slots |
+| `game.gb.state` | Nine save-state slots and timestamp metadata |
 | `game.gb.cheats` | Per-ROM cheat list |
 
 Back up sidecars and maps. Use separate ROM directories for simultaneous
@@ -247,7 +252,12 @@ emulate a mapped game's separate cartridge RTC or special hardware.
 Save/load at completed frame boundaries with all links disconnected.
 States must match the ROM, physical model and compatibility mode. They
 include cartridge RAM; restoring a state can affect subsequent battery
-saves. Cross-release state compatibility is not guaranteed.
+saves. **Emulation → Save states → Manage slots...** shows occupancy,
+timestamps and read-only framebuffer previews extracted from the states.
+The GBSA v2 archive retains nine guest slots plus a reserved metadata
+entry; older v1 archives remain readable and upgrade on save. Previous
+versions that support only v1 cannot read v2. The guest-state schema
+is unchanged; cross-release state compatibility is not guaranteed.
 
 Frame advance is offline. Fast-forward runs at 2×–16× (muted), with a hold
 or toggle shortcut. Enable rewind history in Preferences for up to 30
@@ -267,15 +277,21 @@ RTC advancement and persistence are shared by all clocked cartridges.
 Record an offline `.gbmovie` through **Emulation → Input movie**.
 The file contains the model/ROM identity, initial guest state (including
 SRAM/RTC), ordered guest-frame input changes, and a final state checksum.
-SGB movies include four controller masks. Play the recording with the
-same ROM/model; live input is ignored and the final state is verified.
+SGB movies include four controller masks. MBC7 movies include the exact
+encoded X/Y motion sample per frame. Camera movies embed one normalized
+128 × 112 luminance image (14,336 bytes) from the test card or an imported
+image; this source is fixed for the duration of a movie.
+Play the recording with the same ROM/model; live input is ignored and
+the final state is verified. Digital-only v1 and MBC7 v2 movies remain
+readable; static Camera movies use v3.
 **Stop playback / return** restores the original pre-playback guest state
 and live RTC. Playback does not commit its SRAM or clock to the battery files.
 
 Disconnect links and disable cheats, armed debug tracing and RTC while paused
 before recording. State operations, reset, rewind, fast-forward and
-external input are restricted during a movie. Live Camera, MBC7 motion
-and writable-flash cartridges are excluded from the initial format.
+external input are restricted during a movie. Live webcam sources and
+writable-flash cartridges are excluded. Camera source changes are
+disabled until the movie stops; playback restores the previous source.
 
 ### Game Genie and GameShark
 
@@ -302,8 +318,8 @@ Open independent debug windows through **View**:
 
 | Viewer | Functions |
 | --- | --- |
-| CPU debugger | Registers, disassembly, address/bank breakpoints, instruction stepping, RGBDS `.sym` labels and instruction trace/export |
-| Memory viewer | Hex/ASCII, CPU address space, ROM/SRAM/VRAM/WRAM banks, paused backing-RAM edits, read/write watchpoints |
+| CPU debugger | Registers, disassembly, conditional or unconditional address/bank breakpoints, instruction stepping, RGBDS `.sym` labels and instruction trace/export |
+| Memory viewer | Hex/ASCII, CPU address space, ROM/SRAM/VRAM/WRAM banks, paused backing-RAM edits, read/write watchpoints, named watches and value search/refinement |
 | PPU diagnostics | LCD registers, VRAM, tiles, palettes, sprites and FIFO/source visualization |
 | APU diagnostics | Channel/timing information, waveform and per-channel audio monitor mute |
 | Serial monitor | Standalone serial output, auto-scroll, copy and clear |
@@ -420,9 +436,12 @@ inherited environment.
 
 Load a Camera ROM and choose **View → Game Boy Camera input** for a test
 card, an imported BMP (PNG with SDL 3.4+) or a compatible live camera.
-Live capture is opt-in and stops when the input window closes. Digital
-banking, exposure/capture timing, threshold matrix and 2bpp output are
-emulated; sensor and edge response are approximations.
+Live capture is opt-in and stops when the input window closes.
+Select the test card or import an image before starting a deterministic
+input movie; the movie embeds the normalized image, not its filename,
+and preserves any capture already in progress. Digital banking, exposure/
+capture timing, threshold matrix and 2bpp output are emulated; sensor and
+edge response are approximations.
 
 Use **View → Game Boy Camera album** offline at normal speed to view
 photos in current SRAM, or open a standalone raw 128 KiB Camera save.
