@@ -8,6 +8,8 @@
 #include <vector>
 #include <string>
 #include <span>
+#include <optional>
+#include <stop_token>
 
 constexpr size_t MAX_CART_SIZE = 8 * 1024 * 1024;
 extern uint8_t cartridge_data[MAX_CART_SIZE];
@@ -77,3 +79,17 @@ struct prepared_cartridge
 bool cart_prepare(const char* filename, hardware_request request,
 	compatibility_request compatibility, prepared_cartridge& result, std::string* errors = nullptr);
 bool cart_commit(prepared_cartridge&& cartridge, std::string* errors = nullptr);
+
+// Read-only catalog metadata. The scanner uses the same cartridge preparation
+// and effective header selection as the loader, without accessing the active
+// cartridge, applying a diagnostic override, or committing any guest data.
+struct cart_file_info
+{
+	std::string title;
+	size_t size = 0;
+	uint64_t content_hash = 0;
+	std::optional<uint64_t> map_hash;
+	uint8_t cgb_flag = 0;
+	bool sgb_enhanced = false;
+};
+bool cart_inspect(const char* filename, cart_file_info& info, std::stop_token stop = {});

@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include "rtc.h"
+#include "state_storage.h"
 static std::filesystem::path current_rom;
 
 const std::filesystem::path& cart_rom_path() { return current_rom; }
@@ -566,7 +567,12 @@ static size_t mmm01_menu_base(const std::vector<uint8_t>& bytes)
 	return mmm01_type(candidate[0x147]) && cartridge_header_fields_valid(candidate) ? tail : 0;
 }
 
-bool cart_prepare(const char* filename, hardware_request request, compatibility_request compatibility, prepared_cartridge& result, std::string* errors)
+// Only the lifecycle wrapper reads current_rom and diagnostic options; the
+// catalog caller passes an empty path and strict validation. No guest state
+// is consulted by the shared preparation body.
+static bool cart_prepare_file(const char* filename, hardware_request request, compatibility_request compatibility,
+	const std::filesystem::path& active_rom, bool allow_invalid_header, prepared_cartridge* result,
+	cart_file_info* info, std::stop_token stop, std::string* errors)
 {
 	if (!valid_hardware_request(request, compatibility))
 	{
@@ -609,7 +615,7 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 		return false;
 	}
 	if (cartridge_sidecar_alias(rom_path, rom_path) ||
-		cartridge_sidecar_alias(rom_path, current_rom))
+		cartridge_sidecar_alias(rom_path, active_rom))
 	{
 		report_file_error(errors, std::string("ROM path aliases a battery save or RTC file: ") + filename);
 		return false;
@@ -671,15 +677,20 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 
 	// The old session is still intact, including battery-backed data.
 	prepared_cartridge next;
-	try { next.bytes.resize(size); }
+	// Only TPP1 can exceed MAX_CART_SIZE. Its effective header is at zero
+	// and it has no GB Memory map. For catalog inspection, stream the rest
+	// through the same identity hash instead of allocating up to 1 GiB.
+	const bool streaming = info && is_tpp1 && size > MAX_CART_SIZE;
+	const size_t read_size = streaming ? sizeof prefix : size;
+	try { next.bytes.resize(read_size); }
 	catch (const std::exception&)
 	{
 		report_file_error(errors, "Insufficient memory for ROM: " + std::string(filename));
 		return false;
 	}
 	file.seekg(0, std::ios::beg);
-	file.read(reinterpret_cast<char*>(next.bytes.data()), static_cast<std::streamsize>(size));
-	if (!file || static_cast<size_t>(file.gcount()) != size)
+	file.read(reinterpret_cast<char*>(next.bytes.data()), static_cast<std::streamsize>(read_size));
+	if (!file || static_cast<size_t>(file.gcount()) != read_size)
 	{
 		report_file_error(errors, std::string("Could not read complete ROM: ") + filename);
 		return false;
@@ -695,6 +706,25 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 	{
 		report_file_error(errors, std::string("This is a GoodBoy save state, not a Game Boy ROM: ") + filename);
 		return false;
+	}
+	uint64_t content_hash = 0;
+	if (streaming)
+	{
+		content_hash = state_storage::hash(next.bytes.data(), next.bytes.size());
+		std::array<uint8_t, 64 * 1024> buffer{};
+		size_t remaining = size - read_size;
+		while (remaining)
+		{
+			if (stop.stop_requested()) return false;
+			const size_t count = (std::min)(remaining, buffer.size());
+			if (!file.read(reinterpret_cast<char*>(buffer.data()), std::streamsize(count)))
+			{
+				report_file_error(errors, "Could not read complete ROM: " + std::string(filename));
+				return false;
+			}
+			content_hash = state_storage::hash_continue(content_hash, buffer.data(), count);
+			remaining -= count;
+		}
 	}
 	// Real hidden-sector dumps always take precedence over inference.
 	// TPP1 explicitly identifies its mapper, never infer a GB Memory map.
@@ -749,7 +779,7 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 				filename + ". Supply a complete flash dump and its genuine .map file.");
 			return false;
 		}
-		dbgprintf("GB Memory mapping generated from %s.\n", stride ? "menu table" : "game header");
+		if (!info) dbgprintf("GB Memory mapping generated from %s.\n", stride ? "menu table" : "game header");
 	}
 	const size_t menu_base = is_tpp1 ? 0 : next.gb_memory_map.empty() ? mmm01_menu_base(next.bytes) : gb_memory_boot_offset(next.gb_memory_map.data());
 	// A genuine GB Memory map or a validated MMM01 menu must not be
@@ -769,7 +799,7 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 	if (is_tpp1)
 		for (size_t i = 0x134; i <= 0x14C; ++i) tpp1_checksum = uint8_t(tpp1_checksum - next.bytes[i] - 1);
 	if ((is_tpp1 ? tpp1_checksum != next.bytes[0x14D] :
-		!cartridge_header_plausible(next.bytes.data() + menu_base)) && !options::get("allow-invalid-header"))
+		!cartridge_header_plausible(next.bytes.data() + menu_base)) && !allow_invalid_header)
 	{
 		report_file_error(errors, std::string("Invalid Game Boy cartridge header: ") + filename);
 		return false;
@@ -778,8 +808,44 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 	next.filename = filename;
 	next.model = request;
 	next.compatibility = compatibility;
-	result = std::move(next);
+	if (info)
+	{
+		if (stop.stop_requested()) return false;
+		const auto* header = next.bytes.data() + menu_base;
+		cart_file_info metadata;
+		metadata.size = streaming ? size : next.bytes.size();
+		metadata.content_hash = streaming ? content_hash : state_storage::hash(next.bytes.data(), next.bytes.size());
+		if (!next.gb_memory_map.empty())
+			metadata.map_hash = state_storage::hash(next.gb_memory_map.data(), next.gb_memory_map.size());
+		metadata.cgb_flag = header[0x143];
+		metadata.sgb_enhanced = header[0x146] == 3 && header[0x14B] == 0x33;
+		const size_t length = cartridge_supports_cgb(metadata.cgb_flag) ? 15 : 16;
+		for (size_t i = 0; i < length && header[0x134 + i]; ++i)
+		{
+			const auto ch = header[0x134 + i];
+			metadata.title += ch >= 32 && ch <= 126 ? char(ch) : '?';
+		}
+		while (!metadata.title.empty() && metadata.title.back() == ' ') metadata.title.pop_back();
+		*info = std::move(metadata);
+	}
+	else *result = std::move(next);
 	return true;
+}
+
+bool cart_prepare(const char* filename, hardware_request request, compatibility_request compatibility,
+	prepared_cartridge& result, std::string* errors)
+{
+	return cart_prepare_file(filename, request, compatibility, current_rom,
+		options::get("allow-invalid-header") != nullptr, &result, nullptr, {}, errors);
+}
+
+bool cart_inspect(const char* filename, cart_file_info& info, std::stop_token stop)
+{
+	// Collect errors locally rather than sending them to the emulation error
+	// queue or console. The library summarizes skipped files per scan.
+	std::string ignored;
+	return !stop.stop_requested() && cart_prepare_file(filename, hardware_request::automatic,
+		compatibility_request::automatic, {}, false, nullptr, &info, stop, &ignored);
 }
 
 bool cart_load(const char* filename, hardware_request request, compatibility_request compatibility)

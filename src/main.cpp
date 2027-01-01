@@ -35,6 +35,7 @@
 #include "frontend_camera_ui.h"
 #include "frontend_camera_album_ui.h"
 #include "frontend_cheats_ui.h"
+#include "frontend_rom_library.h"
 #ifdef GOODBOY_LINUX_APP_ID
 #include "goodboy_version.h"
 #endif
@@ -112,6 +113,7 @@ namespace
 	frontend_cheats_ui cheat_ui;
 	std::string camera_rom;
 	std::vector<std::string> recent_roms;
+	frontend_rom_library rom_library;
 	std::string config_path;
 	debug_window_positions saved_debug_positions;
 	bool settings_ready = false;
@@ -137,7 +139,7 @@ namespace
 	std::mutex dialog_mutex;
 	enum class selection { pending, selected, cancelled, failed };
 	selection dialog_result = selection::pending;
-	bool dialog_open = false, camera_dialog = false, camera_save_dialog = false;
+	bool dialog_open = false, camera_dialog = false, camera_save_dialog = false, library_folder_dialog = false;
 	std::optional<frontend_action> movie_dialog;
 	constexpr SDL_DialogFileFilter movie_filters[] = {{"GoodBoy input movies", "gbmovie"}};
 	std::string dialog_path, dialog_error;
@@ -433,6 +435,8 @@ namespace
 		}
 	}
 
+	bool persist(const frontend_preferences::changes& change, std::string& error);
+
 	void check_dialog()
 	{
 		selection result;
@@ -446,6 +450,22 @@ namespace
 			dialog_result = selection::pending;
 		}
 		dialog_open = false;
+		if (library_folder_dialog)
+		{
+			library_folder_dialog = false;
+			if (result == selection::selected)
+			{
+				try
+				{
+					frontend_preferences::changes change;
+					change.library_add_folder = host_rom_library::absolute_folder(path);
+					if (!persist(change, error)) ui_error = std::move(error);
+				}
+				catch (const std::exception& e) { ui_error = e.what(); }
+			}
+			else if (result == selection::failed) ui_error = "ROM library folder selection failed: " + error;
+			return;
+		}
 		if (movie_dialog)
 		{
 			const auto action = *movie_dialog;
@@ -667,6 +687,8 @@ namespace
 		// Only replace our list when it was updated, incorporating recent
 		// entries another instance may have written since startup.
 		if (change.clear_recent || change.recent_rom) recent_roms = std::move(saved.recent);
+		if (change.library_add_folder || change.library_remove_folder || change.library_played)
+			rom_library.set_preferences(std::move(saved.library));
 		return true;
 	}
 
@@ -798,6 +820,12 @@ namespace
 		frontend_preferences::touch(recent_roms, path);
 		frontend_preferences::changes change;
 		change.recent_rom = path;
+		if (!rom_library.preferences().folders.empty() && !latest.rom_key.empty())
+		{
+			const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+				std::chrono::system_clock::now().time_since_epoch()).count();
+			change.library_played = host_rom_library::played{latest.rom_key, now};
+		}
 		capture_global_presentation();
 		if (global_window != saved_window) change.window = global_window;
 		if (global_output() != saved_output) change.output = global_output();
@@ -973,6 +1001,9 @@ namespace
 		if (ImGui::BeginMenu("File"))
 		{
 			if (ImGui::MenuItem("Open ROM...", hotkey_hint(hotkey::open_rom).c_str(), false, replace_rom)) open_rom();
+			if (ImGui::MenuItem("ROM library...", nullptr, rom_library.visible,
+				!dialog_open && !settings_ui.active() && !about_ui.active()))
+				rom_library.open();
 			if (ImGui::BeginMenu("Recent ROMs", replace_rom && !recent_roms.empty()))
 			{
 				for (const auto& path : recent_roms)
@@ -1890,6 +1921,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		fast_forward_rtc = settings.fast_forward_rtc;
 		rewind_seconds = settings.rewind_seconds;
 		recent_roms = settings.recent;
+		rom_library.set_preferences(settings.library);
 		saved_debug_positions = settings.debug_positions;
 		gfx_set_debug_positions(saved_debug_positions);
 	}
@@ -2016,6 +2048,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		shown_worker_error = latest.error;
 	}
 	check_dialog();
+	rom_library.tick();
 	const auto file_errors = session.take_file_errors();
 	if (!file_errors.empty()) append_file_error(ui_file_errors, file_errors);
 	read_window_size();
@@ -2036,6 +2069,29 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	dialogs();
 	const bool controls = debug_controls_allowed();
 	state_slot_manager.draw(latest, controls, state_slot, session, output_settings.palette, select_state_slot, request_state);
+	const bool library_editable = !dialog_open && !settings_ui.active() && !about_ui.active() &&
+		!request_endpoint && ui_error.empty() && ui_file_errors.empty();
+	const auto library_action = rom_library.draw(library_editable, library_editable && can_replace_rom());
+	if (library_action.choose_folder && library_editable)
+	{
+		note_cursor_activity();
+		library_folder_dialog = dialog_open = true;
+		core_frontend_input_release();
+		SDL_ShowOpenFolderDialog(rom_selected, nullptr, gfx_render_ctx->window, nullptr, false);
+	}
+	if (library_action.remove_folder && library_editable)
+	{
+		frontend_preferences::changes change;
+		change.library_remove_folder = library_action.remove_folder;
+		std::string error;
+		if (!persist(change, error)) ui_error = std::move(error);
+	}
+	if (library_action.load_path && library_editable && can_replace_rom())
+	{
+		if (send(frontend_action::load, *library_action.load_path)) rom_library.close();
+		else ui_error = "ROM loading is not available in the current session.";
+	}
+
 	bool choose_camera_file = false;
 	camera_ui.draw(controls, latest.loaded && latest.camera && !latest.busy, choose_camera_file);
 	bool choose_camera_save = false, read_camera_album = false;
@@ -2363,7 +2419,9 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 	printer_window.set_visible(false);
 	serial_monitor.set_visible(false);
 	camera_ui.reset();
+	rom_library.close();
 	session.stop();
+	rom_library.shutdown();
 	finish_screenshot(true); // complete a pending host write before exit
 	finish_print_export(true);
 	if (const auto error = camera_album_ui.finish_export(true); !error.empty()) append_file_error(ui_file_errors, error);

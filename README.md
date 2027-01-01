@@ -1,6 +1,6 @@
 # GoodBoy
 
-> **Release documentation — GoodBoy 1.7.0.** See the [release notes and packages](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0) for this version. For earlier releases, use their tagged documentation.
+> **Development documentation:** You are reading the documentation for the `master` branch, targeting GoodBoy 1.8.0. For released versions, see the corresponding README: [1.7.0](https://github.com/oppernerd/GoodBoy/blob/1.7.0/README.md) · [1.6.0](https://github.com/oppernerd/GoodBoy/blob/1.6.0/README.md) · [1.5.0](https://github.com/oppernerd/GoodBoy/blob/1.5.0/README.md) · [1.4.0](https://github.com/oppernerd/GoodBoy/blob/1.4.0/README.md) · [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
 
 GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear
@@ -27,7 +27,7 @@ just match another emulator.
 
 
 Download a stable build from [GitHub Releases](https://github.com/oppernerd/GoodBoy/releases).
-This document describes [GoodBoy 1.7.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0).
+The latest published release is [GoodBoy 1.7.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0); the feature descriptions below follow the development branch targeting 1.8.0.
 
 | Platform | Package |
 | --- | --- |
@@ -173,7 +173,14 @@ same clock and persistence infrastructure. See [ARCHITECTURE.md](ARCHITECTURE.md
 ### Desktop, display, sound and controls
 
 The SDL3 desktop offers native ROM selection, drag-and-drop, recent ROMs,
-fullscreen, 2×–6× window presets and custom sizing. The game image preserves
+fullscreen, 2×–6× window presets and custom sizing.
+**File → ROM library...** indexes user-selected folders recursively for
+`.gb` and `.gbc` files, with title and filename search, hardware filters,
+and last-played sorting. Add or remove folders and refresh the index without
+changing the files. Duplicate and moved ROMs share identity-based history,
+while each launch retains its own original save-file path. Folder settings
+and history are stored in the normal configuration; no online service is used.
+The game image preserves
 aspect ratio and uses nearest-neighbor sampling. DMG display palettes include
 original, classic green, grayscale, amber, ice and Game Boy Light;
 they do not alter guest hardware behavior. Audio uses paced stereo output

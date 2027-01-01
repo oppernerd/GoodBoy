@@ -8,44 +8,35 @@ startup is a permanent project design choice. User-supplied boot ROM
 execution is not a planned or deferred feature for any release; improve
 the shared handoff using documented hardware references instead.
 
-## 1.7.0 — desktop workflows and targeted hardware refinement
+## 1.8.0 — game management, reproducible workflows and hardware fidelity
 
-**Status:** Feature freeze / release preparation, following the published
-[1.6.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
-The disassembler bounds fix, save-state slot manager, per-ROM preferences,
-debugger workflow refinements, VBlank quiet interval optimization,
-Game Boy Light presentation, deterministic MBC7 motion movies, static
-Camera input movies, Game Boy Printer protocol/timing refinements,
-Mobile Adapter GB diagnostic interoperability and direct P2P support,
-and HuC3 MCU/alarm interactions are complete and verified on Windows with
-all regression tests passing. All 10,608 pinned fixture results and 120
-paired quiet-path comparisons remain unchanged. Both MAGB-TestSuite P2P
-tests pass without a replacement server. The planned feature work and
-targeted peripheral refinements are complete. The source version and
-release documentation are prepared for 1.7.0. Existing hardware models,
-cartridge features and peripheral behavior are the baseline to preserve.
-Tagged package builds and publication remain pending.
+**Status:** Development in progress, following the published
+[1.7.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0).
+Native Windows verification, the full local audit and all three tagged
+GitHub builds and regression suites passed for 1.7.0. Its accepted
+hardware behavior, workflows and reference matrices form the baseline
+for 1.8.0. The stable download packages and source version remain at
+1.7.0 until the next release preparation.
+The local ROM library has passed native Windows verification and the full
+local audit. All 10,608 pinned fixture results and 120 quiet-path comparisons
+remain identical to the accepted baseline.
 
 ### Features, in order
 
 | Priority | Feature | Scope and acceptance criteria |
 | --- | --- | --- |
-| 0 — complete | Disassembler bounds guarantee | Instruction lengths are constrained to the three-byte buffer before narrowing, and operand reads use only valid slots. Disassembly and reader behavior are unchanged for valid inputs, with bounds checks for malformed metadata. Verified on Windows with passing regression tests. |
-| 1 — complete | Save-state slot manager | Nine-slot overview, occupancy, timestamps, read-only framebuffer previews and existing save/load operations. GBSA v2 uses a reserved tenth entry for timestamps only (72 bytes); previews derive from the validated guest payload, including compatible v1 states. The guest schema and RTC restore policy remain unchanged. Version 1 archives upgrade on save; pre-1.7 builds cannot read v2. Corrupted metadata cannot block intact guest loads. Verified on Windows, with passing regression tests and unchanged pinned CI and quiet-path results. |
-| 2 — complete | Per-ROM preferences | Optional ROM-identity-based overrides for presentation, controls and hardware selection, with an explicit reset-to-global-defaults action. Model and compatibility changes apply only through the existing load/reset path; do not silently change RTC policy or battery data. Keep existing global configuration files valid. Verified on Windows with passing regression tests. |
-| 3 — complete | Debugger workflow refinements | Named passive memory watches, explicit mapped-byte value search and refinement, and optional register or memory-byte predicates on address/bank breakpoints. Uses the existing side-effect-free debug peek and instruction dispatch; unavailable values never match. Host-only data, with unchanged execution restrictions. Existing local debugger audit extended with new core and worker checks; all 10,608 pinned fixture results and 72 quiet-path comparisons unchanged. Verified on Windows with passing regression tests. |
-| 4 — complete | VBlank quiet interval optimization | Distinguish OAM scan, blank and drawing certificates, allowing earlier settled VBlank admission from dot 8 during LY 145–152. Preserve VBlank entry, the final scanline, line tails and HBlank timing. Across 25 model/mode/speed combinations, full PPU control evaluations in the interior VBlank scanlines fell from 118,828 to 22,828 over 150 frames per workload (640 fewer per frame). All 120 paired comparisons and 10,608 pinned fixtures were unchanged. Existing local audit extended with scalar-equivalence, register-write, DMA, boundary and restore checks. Verified on Windows with passing regression tests; shared scheduler, RTC and state format unchanged. |
-| 5 — complete | Game Boy Light presentation | Optional blue-green monochrome palette through the existing global and per-ROM display preferences. Both upload paths, screenshots and monochrome slot previews use the selected palette; CGB compatibility, native CGB and SGB colors are unaffected. Preview data remains read-only and no additional thumbnail data or MGL hardware model is introduced. Verified on Windows with passing regression tests; 19 model/mode presentation checks, all 10,608 pinned fixtures and 120 quiet-path comparisons passed. |
-| 6 — complete | Deterministic MBC7 motion movies | Record the exact encoded 16-bit X/Y source values at the existing guest input boundary, using the existing cartridge-controlled latch during playback and excluding live motion input. MBC7 movies use GBMOVIE v2 with four additional bytes per frame; digital-only movies retain the original v1 format. EEPROM behavior, session restoration, battery isolation, shared scheduler, RTC and guest-state schema are unchanged. All 28 existing and extended input movie audit cases (including 15 MBC7 cases), 10,608 pinned fixtures and 120 quiet-path comparisons passed. Verified on Windows with passing regression tests. |
-| 7 — complete | Static Camera input movies | GBMOVIE v3 embeds one immutable normalized 128×112 luminance image (14,336 bytes) from an imported static source or the built-in test card. The source is locked during recording and playback, live webcam sources are rejected, and the original source and guest session are restored after playback. Existing capture timing, in-flight exposures, SRAM isolation, shared scheduler, RTC and guest-state schema are unchanged. Older v1 and v2 movies remain readable. All 45 input movie audit cases (including 17 Camera cases), four existing Camera timing tests, 10,608 pinned fixtures and 120 quiet-path comparisons passed. Verified on Windows with passing regression tests. |
-| 8 — complete | Game Boy Printer protocol and timing | Guest-dot-based packet/idle timeouts, recovery, busy/INIT/BREAK behavior, post-print DATA rejection and print/feed duration estimates. The existing serial and frame boundaries drive the printer; there is no separate scheduler or host-wall-clock timing. Existing printer audit covers protocol, PNG pixels, lifecycle and exact RTC hardware state. Verified on Windows with passing regression tests. |
-| 9 — complete | Mobile Adapter GB diagnostic interoperability | Accept master wait-byte ACK/footer framing and retain cached replies for checksum retries without repeating side effects. Include the socket ID in TCP DATA_END. Extend the existing Mobile Adapter audit with the supplied MAGB-TestSuite ROM and local loopback fixtures, covering session, EEPROM, Tamago Egg, Trainer Home and raw TCP. Small and big buffer tests also pass with the local REON fixtures. Verified on Windows with passing regression tests. |
-| 10 — complete | Mobile Adapter GB direct P2P calls | Explicit outgoing and incoming IPv4 calls over TCP 1027, with optional replacement-server access for ISP services. P2P-only mode requires no replacement server or virtual ISP login. Support call status, bidirectional data, hangup and cancellation/restart within the existing Mobile Adapter state machine and frame polling. Both actual MAGB-TestSuite P2P ROM instances pass; the existing Mobile Adapter audit now runs 19 processes. RTC hardware-state comparisons for MBC3, HuC3 and TAMA5, all 10,608 pinned fixture results and 120 quiet-path comparisons remain exact. Verified on Windows with passing regression tests. Relay servers and Mobile IPv6 are not implemented. |
-| 11 — complete | HuC3 MCU and alarm interactions | Preserve the remaining delay of supported programmed alarms when the MCU accepts a manual calendar adjustment, including forward/backward changes, midnight rollover and repeating-day flags. Preserve disabled entries, unknown extended formats, unterminated tables and unrepresentable ordinary alarm dates. The existing shared RTC, scheduler, alarm dispatch, save-state layout and rewind policy remain unchanged. Extend the existing HuC3 audit with calendar-adjustment and simultaneous command/alarm deadline checks. All seven HuC3 modes, 19 Mobile Adapter cases, 10,608 pinned fixtures and 120 quiet-path comparisons passed; verified on Windows with passing regression tests. Exact MCU firmware service timing remains unmeasured. |
+| 1 — complete | Local ROM library | Recursive indexing of user-selected ROM folders, title/filename search, hardware filters, identity-based last-played history and normal-loader launch. Read-only background scanning retains independent save paths for duplicates, handles moved files and skips invalid headers. Folder and history settings use the existing configuration. Verified on Windows with the full local audit; pinned fixture results and quiet-path comparisons unchanged. |
+| 2 — next | Battery-save backup and restore | Provide a window for explicit backups of a game's battery-backed SRAM/EEPROM, shared RTC records and applicable writable-flash sidecars. Preserve genuine GB Memory maps as read-only identity information; never overwrite a ROM or map. Keep backups separate from live data and save-state slots. Validate identity, mapper and required file set before restoration; restore only with the affected cartridge unloaded, reject aliases of active sidecars and retain a backup of the replaced files. Use existing cartridge persistence and RTC loaders rather than introducing a new runtime storage or clock path. Verify round trips, missing/corrupt files, failed restores and RTC catch-up across clocked mappers. |
+| 3 — planned | Input movie inspection | Inspect existing GBMOVIE v1–v3 files without starting playback: ROM/model identity, duration in guest frames, input changes, controller masks, MBC7 samples, embedded static Camera source and verification availability. Distinguish structural validation from final-state verification, which requires actual playback. Keep the existing deterministic recording/playback path, battery isolation and supported formats unchanged. |
+| 4 — planned | Debugger memory snapshots and comparison | Export validated memory ranges or physical backing banks through the existing passive debug interface; compare captured bytes and identify changed addresses/banks without executing guest bus reads. Keep captures host-only and distinguish unavailable bytes from valid values, with no new watchpoint or scheduling path. Extend the existing debugger audit for bank boundaries, unavailable data and side-effect-free inspection. |
+| 5 — planned | Super Game Boy transfer and command fidelity | Review SGB1/SGB2 packet handling, attribute/palette transfers, border tile/picture transfers, masks and multiplayer controller selection against documented behavior and reproducible tests. Correct demonstrated differences in the existing SGB implementation, preserve normal monochrome/CGB behavior and startup timing, and add focused tests to the existing audit. Full SNES-side execution and audio are not part of this feature. |
+| 6 — planned | Targeted peripheral fidelity | Review remaining documented approximation points in the MBC7 EEPROM, Game Boy Camera, HuC3 and TAMA5 interfaces. Select fixes supported by hardware references or reproducible tests; exercise command, busy, latch and alarm boundaries through the existing mapper/peripheral dispatch and shared RTC. Preserve the verified Printer and Mobile Adapter behavior. Do not invent MCU timing or change expectations merely to obtain passes. |
+| 7 — planned | Evidence-driven performance refinements | Profile representative monochrome and CGB workloads at normal and double speed, including idle and active peripherals. Investigate further certified quiet intervals and redundant control work only where measurements demonstrate a useful improvement. Require identical guest state and event delivery against scalar execution at boundaries, including after state restore/rewind and when links are attached. Retain the single shared scheduler. |
 
-No planned feature work remains. Next: confirm the new version on Windows,
-tag the clean source and run the release verification and packaging
-workflow. Further hardware refinements can be considered for 1.8.0.
+The order is provisional; individual hardware corrections will be scoped
+according to evidence before implementation. New features are initially
+unverified, and must meet the acceptance criteria and pass the existing
+regression workflow before being marked complete.
 
 ### Non-regression requirements
 
@@ -80,12 +71,12 @@ For every feature:
 
 ### Release gate
 
-- [x] Planned features are individually accepted or explicitly deferred.
-- [x] Feature-freeze native Windows verification and full local regression
-      suite passed against the established 58,522-case reference matrix.
-- [x] Pinned feature-freeze fixtures and relevant RTC, quiet interval,
+- [ ] Planned features are individually accepted or explicitly deferred.
+- [ ] Feature-freeze native Windows verification and full local regression
+      suite passed against the established reference matrix.
+- [ ] Pinned feature-freeze fixtures and relevant RTC, quiet interval,
       state/rewind and link comparisons passed with no unintended changes.
-- [x] Source version and release documentation prepared.
+- [ ] Source version and release documentation prepared.
 - [ ] Confirm the versioned Windows build and tag the accepted source.
 - [ ] Tagged Windows x86, Windows x64 and Linux amd64 builds, regressions,
       package integrity and manual release review complete.
@@ -100,6 +91,23 @@ For every feature:
   architecture merely to accommodate a feature.
 
 ## Published releases
+
+### 1.7.0 — desktop workflows and targeted hardware refinement
+
+**Status:** Published after Windows verification, the full local regression
+suite and all three tagged GitHub builds and regression suites passed.
+The release includes the disassembler bounds fix, nine-slot state manager
+with read-only framebuffer previews, per-ROM preferences, debugger
+workflow refinements, VBlank quiet interval optimization, Game Boy Light
+presentation, deterministic MBC7 motion and static Camera input movies,
+Printer protocol/timing refinements, Mobile Adapter diagnostic
+interoperability and direct IPv4 P2P calls, and HuC3 MCU/alarm adjustments.
+The accepted feature-freeze comparisons retained all 10,608 pinned
+fixture results and 120 paired quiet-path comparisons. The existing
+58,522-case local reference matrix remains the established baseline.
+See the [1.7.0 release notes](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0)
+and [tagged roadmap](https://github.com/oppernerd/GoodBoy/blob/1.7.0/ROADMAP.md)
+for full scope and limitations.
 
 ### 1.6.0 — cartridge coverage, deterministic workflows and fidelity
 

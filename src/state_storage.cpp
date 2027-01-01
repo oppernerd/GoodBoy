@@ -9,10 +9,7 @@ namespace state_storage
 {
 uint64_t hash(const uint8_t* bytes, std::size_t count)
 {
-	uint64_t value = 14695981039346656037ULL;
-	for (std::size_t i = 0; i < count; ++i)
-		value = (value ^ bytes[i]) * 1099511628211ULL;
-	return value;
+	return hash_continue(hash_initial, bytes, count);
 }
 
 namespace

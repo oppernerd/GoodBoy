@@ -53,6 +53,14 @@ namespace state_storage
 		std::string error; // archive-level error, not an empty archive
 	};
 
+	// FNV-1a, shared with the host's streaming ROM identity inspection.
+	inline constexpr uint64_t hash_initial = 14695981039346656037ULL;
+	inline uint64_t hash_continue(uint64_t value, const uint8_t* bytes, std::size_t count)
+	{
+		for (std::size_t i = 0; i < count; ++i)
+			value = (value ^ bytes[i]) * 1099511628211ULL;
+		return value;
+	}
 	uint64_t hash(const uint8_t* bytes, std::size_t count);
 	// Read-only: uses the same checked directory and per-slot checksums as load.
 	// An absent archive is an empty catalog; damaged slots are isolated.

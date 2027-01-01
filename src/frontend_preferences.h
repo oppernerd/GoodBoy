@@ -11,6 +11,7 @@
 #include "host_path.h"
 #include "hardware_model.h"
 #include "state_storage.h"
+#include "host_rom_library.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -100,18 +101,7 @@ namespace frontend_preferences
 	// Profiles are host policy, identified by the original prepared ROM bytes
 	// (and the normalized GB Memory map if present), never by a mutable
 	// flash image, title, save filename or emulated hardware revision.
-	inline std::string rom_key(const uint8_t* bytes, size_t size,
-		const std::vector<uint8_t>& map = {})
-	{
-		auto hex = [](uint64_t value) {
-			char buffer[16];
-			auto end = std::to_chars(buffer, buffer + sizeof buffer, value, 16).ptr;
-			return std::string(buffer, end);
-		};
-		auto key = hex(size) + "-" + hex(state_storage::hash(bytes, size));
-		if (!map.empty()) key += "-" + hex(state_storage::hash(map.data(), map.size()));
-		return key;
-	}
+	using host_rom_identity::rom_key;
 
 	struct hardware_settings
 	{
@@ -350,6 +340,7 @@ namespace frontend_preferences
 		bool fast_forward_toggle = false, fast_forward_rtc = true;
 		int rewind_seconds = rewind_history::default_seconds;
 		std::vector<std::string> recent;
+		host_rom_library::preferences library;
 		debug_window_positions debug_positions;
 	};
 
@@ -396,6 +387,39 @@ namespace frontend_preferences
 						result.recent.push_back(*path);
 				}
 			}
+		if (const auto* entries = doc.find("rom_library"))
+		{
+			// Limit untrusted hand-edited history independently of library size.
+			for (const auto& line : *entries)
+			{
+				std::string key, value;
+				if (!host_config::assignment(line.text, key, value)) continue;
+				key = host_config::section_name(key);
+				if (key == "folder")
+				{
+					const auto path = decode_path(value);
+					auto& folders = result.library.folders;
+					if (path && host_rom_library::valid_folder(*path) &&
+						folders.size() < host_rom_library::folder_limit &&
+						std::find(folders.begin(), folders.end(), *path) == folders.end())
+						folders.push_back(*path);
+				}
+				else if (key == "played" && result.library.history.size() < host_rom_library::history_limit)
+				{
+					const auto separator = value.find(' ');
+					if (separator == std::string::npos) continue;
+					const auto identity = value.substr(0, separator);
+					const auto time = host_config::trim(value.substr(separator + 1));
+					int64_t timestamp = 0;
+					const auto parsed = std::from_chars(time.data(), time.data() + time.size(), timestamp);
+					if (parsed.ec == std::errc{} && parsed.ptr == time.data() + time.size() &&
+						timestamp > 0 && timestamp <= 253402300799LL &&
+						host_rom_identity::valid_key(identity) &&
+						!host_rom_library::last_played(result.library, identity))
+						result.library.history.push_back({identity, timestamp});
+				}
+			}
+		}
 		if (const auto* entries = doc.find("debug_windows"))
 			for (const auto& line : *entries)
 			{
@@ -638,6 +662,8 @@ namespace frontend_preferences
 		std::optional<bool> fast_forward_toggle, fast_forward_rtc;
 		std::optional<std::string> recent_rom;
 		bool clear_recent = false;
+		std::optional<std::string> library_add_folder, library_remove_folder;
+		std::optional<host_rom_library::played> library_played;
 		std::optional<rom_change> rom;
 		std::optional<std::vector<std::string>> keyboard, joypad, hotkey_keyboard, hotkey_gamepad;
 	};
@@ -838,6 +864,35 @@ namespace frontend_preferences
 				std::vector<std::string> entries;
 				for (const auto& rom : saved.recent) entries.push_back("RecentROM = " + encode_path(rom));
 				replace(text, "options", {"recentrom"}, entries);
+			}
+			if (change.library_add_folder || change.library_remove_folder)
+			{
+				auto& folders = saved.library.folders;
+				if (change.library_remove_folder) std::erase(folders, *change.library_remove_folder);
+				if (change.library_add_folder)
+				{
+					const auto& folder = *change.library_add_folder;
+					if (!host_rom_library::valid_folder(folder))
+					{ error = "Invalid ROM library folder."; return false; }
+					if (std::find(folders.begin(), folders.end(), folder) == folders.end())
+					{
+						if (folders.size() >= host_rom_library::folder_limit)
+						{ error = "ROM library folder limit reached."; return false; }
+						folders.push_back(folder);
+					}
+				}
+				std::vector<std::string> entries;
+				for (const auto& folder : folders) entries.push_back("Folder = " + encode_path(folder));
+				replace(text, "rom_library", {"folder"}, entries);
+			}
+			if (change.library_played && !saved.library.folders.empty())
+			{
+				auto& history = saved.library.history;
+				host_rom_library::touch(history, *change.library_played);
+				std::vector<std::string> entries;
+				for (const auto& item : history)
+					entries.push_back("Played = " + item.key + " " + std::to_string(item.time));
+				replace(text, "rom_library", {"played"}, entries);
 			}
 			if (change.rom && !replace_rom(text, *change.rom, error)) return false;
 			if (change.keyboard) replace(text, "keyboard", {}, *change.keyboard, true);
