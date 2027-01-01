@@ -1,5 +1,7 @@
 #pragma once
 #include "state_storage.h"
+#include "mbc7.h"
+#include <optional>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -21,16 +23,22 @@ namespace input_movie
 	{
 		uint64_t dots = 0; // relative to the captured instruction boundary
 		std::vector<uint8_t> changes; // ordered A..Down transitions, or four SGB player masks
+		std::optional<mbc7_motion_sample> motion; // v2, exact source encoding
 	};
 	inline constexpr size_t max_frames = 1000000, max_changes = 4096;
 	inline constexpr size_t max_file_size = 64 * 1024 * 1024;
-	inline constexpr size_t frame_header_size = 10;
+	inline constexpr size_t frame_header_size = 10, motion_size = 4;
+	inline size_t frame_wire_size(const frame& f)
+	{
+		return frame_header_size + (f.motion ? motion_size : 0) + f.changes.size();
+	}
 	struct recording
 	{
 		state_storage::rom_identity rom{};
 		uint32_t schema = 0, phase = 0;
 		uint8_t model = 0, compatibility = 0, mapper = 0;
 		bool sgb = false;
+		bool has_motion() const { return mapper == 0x22; }
 		uint64_t final_hash = 0;
 		std::vector<uint8_t> initial;
 		std::vector<frame> frames;

@@ -1130,7 +1130,10 @@ void core_handle_event(const SDL_Event& event)
 
 static void core_apply_input(bool movie_boundary = false)
 {
-	const bool motion_enabled = core_motion_enabled.load(std::memory_order_relaxed) && core_cartridge_has_mbc7;
+	// Playback owns the encoded motion source until the pre-playback
+	// state is restored, even if a physical controller is still active.
+	const bool motion_enabled = core_movie_return_state.empty() &&
+		core_motion_enabled.load(std::memory_order_relaxed) && core_cartridge_has_mbc7;
 	host_motion_sample motion{};
 	{
 		std::lock_guard<std::mutex> lock(core_input_mutex);
@@ -1145,6 +1148,7 @@ static void core_apply_input(bool movie_boundary = false)
 	const bool recording = movie_boundary && core_movie_mode == input_movie::mode::recording;
 	const bool playing = movie_boundary && core_movie_mode == input_movie::mode::playing;
 	input_movie::frame captured;
+	if (recording && core_cartridge_has_mbc7) captured.motion = mbc7_get_motion_sample();
 	if (recording || playing)
 		captured.dots = (core_movie_cursor + uint64_t(1)) * host_frame_pacer::clocks_per_frame +
 			frame_clock_counter - core_movie.phase;
@@ -1180,8 +1184,11 @@ static void core_apply_input(bool movie_boundary = false)
 		const auto& frame = core_movie.frames[core_movie_cursor];
 		if (frame.dots != captured.dots)
 			core_movie_fail("Input movie guest-clock boundary mismatch.");
+		else if (frame.motion.has_value() != core_cartridge_has_mbc7)
+			core_movie_fail("Input movie motion format mismatch.");
 		else
 		{
+			if (frame.motion) mbc7_set_motion_sample(*frame.motion);
 			if (hardware_is_sgb())
 			{
 				if (!frame.changes.empty())
@@ -1212,7 +1219,7 @@ static void core_apply_input(bool movie_boundary = false)
 	core_frame_input.clear();
 	if (recording && core_movie_mode == input_movie::mode::recording)
 	{
-		const size_t bytes = input_movie::frame_header_size + captured.changes.size();
+		const size_t bytes = input_movie::frame_wire_size(captured);
 		if (core_movie.frames.size() >= input_movie::max_frames ||
 			core_movie_bytes + bytes > input_movie::max_file_size - 128)
 			core_movie_fail("Input movie reached its size or duration limit.");
@@ -2379,9 +2386,9 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 	if (core_movie_active() || !cartridge_loaded || core_quitting() || core_frame_stepping ||
 		core_rewinding || core_fast_forward_speed != 1 || core_rtc_while_paused || cheats::active ||
 		!core_rewind_offline() || serial_host_device_attached() || core_cartridge_has_camera ||
-		core_cartridge_has_mbc7 || core_cartridge_has_flash)
+		core_cartridge_has_flash)
 	{
-		error = "Input movies require normal speed, frozen pause RTC, disabled cheats, no link or live sensor/flash cartridge.";
+		error = "Input movies require normal speed, frozen pause RTC, disabled cheats, no link or Camera/flash cartridge.";
 		return false;
 	}
 	if (!core_frame_completed && frame_clock_counter != 0)

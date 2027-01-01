@@ -14,6 +14,15 @@ void mbc7_reset(uint8_t* eeprom);
 void mbc7_detach();
 void mbc7_set_acceleration(float x_g, float y_g);
 
+// Exact encoded source sample, before the cartridge-controlled latch.
+struct mbc7_motion_sample
+{
+	uint16_t x, y;
+	bool operator==(const mbc7_motion_sample&) const = default;
+};
+mbc7_motion_sample mbc7_get_motion_sample();
+void mbc7_set_motion_sample(mbc7_motion_sample sample);
+
 // Borrow the existing frame-clock counter for physical DMG. Physical CGB
 // uses its already-maintained master oscillator coordinate instead.
 void mbc7_bind_frame_clock(const uint32_t& frame_clock);

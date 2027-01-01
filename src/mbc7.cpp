@@ -232,8 +232,18 @@ void mbc7_detach() { state = {}; }
 
 void mbc7_set_acceleration(float x_g, float y_g)
 {
-	state.source_x = encode_acceleration(x_g);
-	state.source_y = encode_acceleration(y_g);
+	mbc7_set_motion_sample({encode_acceleration(x_g), encode_acceleration(y_g)});
+}
+
+mbc7_motion_sample mbc7_get_motion_sample()
+{
+	return {state.source_x, state.source_y};
+}
+
+void mbc7_set_motion_sample(mbc7_motion_sample sample)
+{
+	state.source_x = sample.x;
+	state.source_y = sample.y;
 }
 
 void mbc7_bind_frame_clock(const uint32_t& frame_clock)

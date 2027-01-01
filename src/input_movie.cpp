@@ -12,7 +12,8 @@ namespace input_movie
 {
 	namespace
 	{
-		constexpr uint8_t magic[] = {'G','B','M','O','V','I','E',1};
+		constexpr uint8_t magic[] = {'G','B','M','O','V','I','E'};
+		constexpr uint8_t digital_version = 1, motion_version = 2;
 		constexpr size_t header_size = 8 + 4 + 8 + 4 + 4 + 4 + 8 + 4 + 4;
 		constexpr size_t checksum_size = 8;
 		void append(std::vector<uint8_t>& bytes, uint64_t n, unsigned count)
@@ -31,6 +32,7 @@ namespace input_movie
 			const uint64_t nominal = (index + 1) * host_frame_pacer::clocks_per_frame;
 			if (f.dots < nominal - movie.phase || f.dots >= nominal - movie.phase + host_frame_pacer::clocks_per_frame)
 				return false;
+			if (f.motion.has_value() != movie.has_motion()) return false;
 			if (movie.sgb) return f.changes.empty() || f.changes.size() == 4;
 			return f.changes.size() <= max_changes &&
 				std::all_of(f.changes.begin(), f.changes.end(), [](uint8_t v) { return v < 16; });
@@ -49,6 +51,7 @@ namespace input_movie
 		{
 			if (!valid_header(movie)) throw std::runtime_error("Empty or invalid input movie");
 			std::vector<uint8_t> bytes(std::begin(magic), std::end(magic));
+			bytes.push_back(movie.has_motion() ? motion_version : digital_version);
 			append(bytes, movie.rom.size, 4);
 			append(bytes, movie.rom.hash, 8);
 			append(bytes, movie.schema, 4);
@@ -64,10 +67,15 @@ namespace input_movie
 			for (size_t i = 0; i < movie.frames.size(); ++i)
 			{
 				const auto& f = movie.frames[i];
-				if (!valid_frame(movie, f, i) || bytes.size() + frame_header_size + f.changes.size() + checksum_size > max_file_size)
+				if (!valid_frame(movie, f, i) || bytes.size() + frame_wire_size(f) + checksum_size > max_file_size)
 					throw std::runtime_error("Invalid input movie frame or size limit exceeded");
 				append(bytes, f.dots, 8);
 				append(bytes, f.changes.size(), 2);
+				if (f.motion)
+				{
+					append(bytes, f.motion->x, 2);
+					append(bytes, f.motion->y, 2);
+				}
 				bytes.insert(bytes.end(), f.changes.begin(), f.changes.end());
 			}
 			append(bytes, state_storage::hash(bytes.data(), bytes.size()), checksum_size);
@@ -99,13 +107,15 @@ namespace input_movie
 			std::vector<uint8_t> bytes(static_cast<size_t>(length));
 			file.seekg(0);
 			if (!file.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size())) ||
-				!std::equal(std::begin(magic), std::end(magic), bytes.begin()))
+				!std::equal(std::begin(magic), std::end(magic), bytes.begin()) ||
+				(bytes[sizeof(magic)] != digital_version && bytes[sizeof(magic)] != motion_version))
 				throw std::runtime_error("Unsupported or damaged input movie");
 			size_t end = bytes.size() - checksum_size, pos = end;
 			if (take(bytes, pos, checksum_size) != state_storage::hash(bytes.data(), end))
 				throw std::runtime_error("Input movie checksum mismatch");
 			bytes.resize(end);
-			pos = sizeof(magic);
+			const bool motion = bytes[sizeof(magic)] == motion_version;
+			pos = sizeof(magic) + 1;
 			recording next;
 			next.rom.size = uint32_t(take(bytes, pos, 4));
 			next.rom.hash = take(bytes, pos, 8);
@@ -114,6 +124,7 @@ namespace input_movie
 			next.model = uint8_t(take(bytes, pos, 1));
 			next.compatibility = uint8_t(take(bytes, pos, 1));
 			next.mapper = uint8_t(take(bytes, pos, 1));
+			if (motion != next.has_motion()) throw std::runtime_error("Invalid input movie motion format");
 			const auto sgb = take(bytes, pos, 1);
 			if (sgb > 1) throw std::runtime_error("Invalid input movie input format");
 			next.sgb = sgb != 0;
@@ -121,7 +132,7 @@ namespace input_movie
 			const size_t initial_size = size_t(take(bytes, pos, 4));
 			const size_t frame_count = size_t(take(bytes, pos, 4));
 			if (!initial_size || initial_size > state_storage::max_payload_size || initial_size > end - pos ||
-				!frame_count || frame_count > max_frames || frame_count > (end - pos - initial_size) / frame_header_size)
+				!frame_count || frame_count > max_frames || frame_count > (end - pos - initial_size) / (frame_header_size + (motion ? motion_size : 0)))
 				throw std::runtime_error("Invalid input movie lengths");
 			next.initial.assign(bytes.begin() + pos, bytes.begin() + pos + initial_size);
 			pos += initial_size;
@@ -131,6 +142,12 @@ namespace input_movie
 				frame f;
 				f.dots = take(bytes, pos, 8);
 				const size_t n = size_t(take(bytes, pos, 2));
+				if (motion)
+				{
+					const auto x = uint16_t(take(bytes, pos, 2));
+					const auto y = uint16_t(take(bytes, pos, 2));
+					f.motion = mbc7_motion_sample{x, y};
+				}
 				if (n > max_changes || n > end - pos) throw std::runtime_error("Invalid input movie frame length");
 				f.changes.assign(bytes.begin() + pos, bytes.begin() + pos + n);
 				pos += n;
