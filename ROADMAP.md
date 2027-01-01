@@ -14,13 +14,14 @@ the shared handoff using documented hardware references instead.
 The disassembler bounds fix, save-state slot manager, per-ROM preferences,
 debugger workflow refinements, VBlank quiet interval optimization,
 Game Boy Light presentation, deterministic MBC7 motion movies, static
-Camera input movies, Game Boy Printer protocol/timing refinements and
-Mobile Adapter GB diagnostic interoperability and direct P2P support
-are complete and verified on Windows with all regression tests passing.
-All 10,608 pinned fixture results and 120 paired quiet-path comparisons
-remain unchanged. Both MAGB-TestSuite P2P tests pass without a replacement
-server. The planned feature work and targeted peripheral refinements
-are complete; further changes are optional before release preparation.
+Camera input movies, Game Boy Printer protocol/timing refinements,
+Mobile Adapter GB diagnostic interoperability and direct P2P support,
+and HuC3 MCU/alarm interactions are complete and verified on Windows with
+all regression tests passing. All 10,608 pinned fixture results and 120
+paired quiet-path comparisons remain unchanged. Both MAGB-TestSuite P2P
+tests pass without a replacement server. The planned feature work and
+targeted peripheral refinements are complete; 1.7.0 is ready for release
+preparation.
 The source version remains 1.6.0 until release preparation. Existing hardware
 models, cartridge features and peripheral behavior are the baseline to preserve.
 
@@ -39,10 +40,12 @@ models, cartridge features and peripheral behavior are the baseline to preserve.
 | 8 — complete | Game Boy Printer protocol and timing | Guest-dot-based packet/idle timeouts, recovery, busy/INIT/BREAK behavior, post-print DATA rejection and print/feed duration estimates. The existing serial and frame boundaries drive the printer; there is no separate scheduler or host-wall-clock timing. Existing printer audit covers protocol, PNG pixels, lifecycle and exact RTC hardware state. Verified on Windows with passing regression tests. |
 | 9 — complete | Mobile Adapter GB diagnostic interoperability | Accept master wait-byte ACK/footer framing and retain cached replies for checksum retries without repeating side effects. Include the socket ID in TCP DATA_END. Extend the existing Mobile Adapter audit with the supplied MAGB-TestSuite ROM and local loopback fixtures, covering session, EEPROM, Tamago Egg, Trainer Home and raw TCP. Small and big buffer tests also pass with the local REON fixtures. Verified on Windows with passing regression tests. |
 | 10 — complete | Mobile Adapter GB direct P2P calls | Explicit outgoing and incoming IPv4 calls over TCP 1027, with optional replacement-server access for ISP services. P2P-only mode requires no replacement server or virtual ISP login. Support call status, bidirectional data, hangup and cancellation/restart within the existing Mobile Adapter state machine and frame polling. Both actual MAGB-TestSuite P2P ROM instances pass; the existing Mobile Adapter audit now runs 19 processes. RTC hardware-state comparisons for MBC3, HuC3 and TAMA5, all 10,608 pinned fixture results and 120 quiet-path comparisons remain exact. Verified on Windows with passing regression tests. Relay servers and Mobile IPv6 are not implemented. |
+| 11 — complete | HuC3 MCU and alarm interactions | Preserve the remaining delay of supported programmed alarms when the MCU accepts a manual calendar adjustment, including forward/backward changes, midnight rollover and repeating-day flags. Preserve disabled entries, unknown extended formats, unterminated tables and unrepresentable ordinary alarm dates. The existing shared RTC, scheduler, alarm dispatch, save-state layout and rewind policy remain unchanged. Extend the existing HuC3 audit with calendar-adjustment and simultaneous command/alarm deadline checks. All seven HuC3 modes, 19 Mobile Adapter cases, 10,608 pinned fixtures and 120 quiet-path comparisons passed; verified on Windows with passing regression tests. Exact MCU firmware service timing remains unmeasured. |
 
-No planned feature work remains. Any further peripheral refinement before
-release preparation is optional and should address a documented measurement
-or reproducible failure without introducing a regression.
+No planned feature work remains. Next: prepare the source version and
+release documentation, then run the release verification and packaging
+workflow against the tagged 1.7.0 source. Further hardware refinements
+can be considered for a subsequent release.
 
 ### Non-regression requirements
 
@@ -77,7 +80,7 @@ For every feature:
 
 ### Release gate
 
-- [ ] Planned features are individually accepted or explicitly deferred.
+- [x] Planned features are individually accepted or explicitly deferred.
 - [ ] Native Windows verification and the existing primary local audit pass.
       Preserve the 1.6.0 baseline of 58,522 classified cases and zero
       unexpected passes or failures unless a justified change adds coverage.
