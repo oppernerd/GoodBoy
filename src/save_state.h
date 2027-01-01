@@ -38,6 +38,20 @@ public:
 		position_ += count;
 	}
 
+	// During validation, decode a subrange into caller-owned local objects
+	// using the same field codecs and cursor. The outer archive stays in
+	// validation mode: never pass live guest fields to this callback.
+	template<class Visit> void read_local(Visit visit)
+	{
+		require(operation_ == mode::validate);
+		if (!good_) return;
+		state_archive local(mode::read, bytes_);
+		local.position_ = position_;
+		visit(local);
+		position_ = local.position_;
+		good_ = local.good_;
+	}
+
 	template<class... T> void operator()(T&... fields) { (field(fields), ...); }
 	template<class T, class Predicate> void checked(T& value, Predicate valid)
 	{
@@ -119,7 +133,8 @@ private:
 };
 
 void cpu_state(state_archive&);
-void ppu_state(state_archive&);
+struct lcd_presentation_frame;
+void ppu_state(state_archive&, lcd_presentation_frame* preview = nullptr);
 void apu_state(state_archive&);
 void ppu_state_refresh_debug();
 void apu_state_refresh_debug();

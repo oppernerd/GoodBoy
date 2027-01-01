@@ -18,5 +18,5 @@ namespace sgb
 	// The incoming image is the unmasked, final DMG shade stream, not VRAM.
 	void frame(const uint8_t* shades, bool blank);
 	void compose(std::vector<uint16_t>& output);
-	void state(state_archive& ar);
+	void state(state_archive& ar, std::vector<uint16_t>* preview = nullptr);
 }

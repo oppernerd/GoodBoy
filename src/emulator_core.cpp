@@ -50,6 +50,8 @@
 #include <string>
 #include "options.h"
 #include "presentation.h"
+#include "host_display.h"
+#include <exception>
 
 uint16_t host_sync_dots;
 static gfx_context* gfx_apu_debug_ctx = nullptr;
@@ -2008,7 +2010,7 @@ void core_sleep_until(host_frame_pacer::clock::time_point targetTime)
 // serial callback, peripheral observation or partially executed opcode.
 
 
-static void core_state_fields(state_archive& ar, bool restore_rtc)
+static void core_state_fields(state_archive& ar, bool restore_rtc, lcd_presentation_frame* preview = nullptr)
 {
 	ar.bounded(frame_clock_counter, uint32_t(host_frame_pacer::clocks_per_frame - 1));
 	ar(cgb_clock.master_ticks, cgb_clock.cpu_edges, cgb_clock.dot_edges,
@@ -2026,10 +2028,10 @@ static void core_state_fields(state_archive& ar, bool restore_rtc)
 	memory_bus_state(ar);
 	timer_state(ar);
 	joypad_state(ar);
-	if (hardware_is_sgb()) sgb::state(ar);
+	if (hardware_is_sgb()) sgb::state(ar, preview ? &preview->sgb_colors : nullptr);
 	serial_state(ar);
 	if (core_cartridge_has_rtc) rtc_state(ar, restore_rtc);
-	ppu_state(ar);
+	ppu_state(ar, preview);
 	apu_state(ar);
 	if (ar.loading()) memory_bus_state_rebind();
 }
@@ -2185,6 +2187,75 @@ void core_rewind_end()
 	if (core_cartridge_has_rtc) rtc_state_reanchor();
 }
 
+// Keep ROM identity identical for both the existing save/load path and
+// the read-only slot catalog, including GB Memory's hidden immutable bytes.
+static state_storage::rom_identity core_state_rom_identity()
+{
+	return {uint32_t(cartridge_rom_size),
+		state_storage::hash(cart_rom_data(), cartridge_rom_size + (cartridge_gb_memory ? macronix_hidden_size : 0))};
+}
+
+static bool core_read_slot_preview(state_storage::slot_record& record, std::vector<uint8_t>& rgb)
+{
+	lcd_presentation_frame frame;
+	// The ordinary validation traversal visits the same model-tagged
+	// fields, without restoring guest memory, RTC, PPU or APU. Only the
+	// detached LCD and SGB compositor inputs are decoded into locals.
+	state_archive validate(state_archive::mode::validate, record.payload);
+	core_state_fields(validate, false, &frame);
+	if (!validate.complete()) return false;
+
+	rgb.resize(state_storage::preview_bytes);
+	const auto& palette = host_display::palette(host_display::palette_id::grayscale);
+	const bool sgb_frame = frame.sgb_colors.size() == sgb::width * sgb::height;
+	for (unsigned y = 0; y < state_storage::preview_height; ++y)
+		for (unsigned x = 0; x < state_storage::preview_width; ++x)
+		{
+			const auto pixel = (y * 2) * LCD_PIXELS_WIDTH + x * 2;
+			const auto c = sgb_frame ?
+				host_display::rgb555(frame.sgb_colors[(y * 2 + sgb::lcd_y) * sgb::width + x * 2 + sgb::lcd_x]) :
+				frame.blank ? (frame.cgb_color ? host_display::rgb{255,255,255} : palette.blank) :
+				frame.cgb_color ? host_display::rgb555(frame.colors[pixel]) : palette.shades[frame.pixels[pixel] & 3];
+			const auto offset = (y * state_storage::preview_width + x) * 3;
+			rgb[offset] = c.r;
+			rgb[offset + 1] = c.g;
+			rgb[offset + 2] = c.b;
+		}
+	return true;
+}
+
+state_storage::slot_catalog core_inspect_state_slots()
+{
+	if (!cartridge_loaded) return {{}, "No ROM loaded."};
+	return state_storage::inspect(cart_rom_path(), core_state_rom_identity(),
+		[](state_storage::slot_record& record, state_storage::slot_info& slot) {
+			// The existing serializer is configured for the current model
+			// and cartridge. Do not reinterpret a different schema/model.
+			slot.compatible = slot.schema_version == state_version &&
+				slot.model == uint8_t(current_hardware_model) &&
+				slot.compatibility == uint8_t(current_compatibility_request);
+			if (!slot.compatible) return;
+			try
+			{
+				if (!core_read_slot_preview(record, slot.preview_rgb))
+				{
+					slot.health = state_storage::slot_health::damaged;
+					slot.compatible = false;
+					slot.preview_rgb.clear();
+				}
+			}
+			catch (const std::exception&) { slot.preview_rgb.clear(); }
+		});
+}
+
+static int64_t core_save_slot_timestamp()
+{
+	// Host wall time labels the slot only, never the RTC or scheduler.
+	const auto saved_at = std::chrono::duration_cast<std::chrono::seconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count();
+	return saved_at >= 0 && saved_at <= 253402300799LL ? saved_at : 0;
+}
+
 bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& error)
 {
 	error.clear();
@@ -2210,8 +2281,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 
 	try
 	{
-		const state_storage::rom_identity identity = {uint32_t(cartridge_rom_size),
-			state_storage::hash(cart_rom_data(), cartridge_rom_size + (cartridge_gb_memory ? macronix_hidden_size : 0))};
+		const auto identity = core_state_rom_identity();
 		state_storage::slot_record record;
 		if (!load)
 		{
@@ -2225,7 +2295,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 			core_state_fields(capture, false);
 			if (!capture.complete() || record.payload.size() > state_storage::max_payload_size)
 			{ error = "Could not capture save state."; return false; }
-			return state_storage::save(cart_rom_path(), identity, slot, std::move(record), error);
+			return state_storage::save(cart_rom_path(), identity, slot, std::move(record), error, core_save_slot_timestamp());
 		}
 		if (!state_storage::load(cart_rom_path(), identity, slot, record, error)) return false;
 		if (record.schema_version != state_version)

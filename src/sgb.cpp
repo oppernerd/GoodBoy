@@ -322,7 +322,7 @@ void frame(const uint8_t* shades, bool blank)
 		std::copy_n(shades, d.screen.size(), d.screen.begin());
 }
 
-void compose(std::vector<uint16_t>& output)
+static void compose_device(const device& d, std::vector<uint16_t>& output)
 {
 	output.resize(width * height);
 	for (unsigned y = 0; y < height; ++y)
@@ -353,7 +353,9 @@ void compose(std::vector<uint16_t>& output)
 		}
 }
 
-void state(state_archive& ar)
+void compose(std::vector<uint16_t>& output) { compose_device(d, output); }
+
+static void device_fields(state_archive& ar, device& d)
 {
 	ar(d.enabled);
 	ar.bounded(d.rx, receiver::release);
@@ -380,4 +382,14 @@ void state(state_archive& ar)
 	ar.ram(d.screen.data(), d.screen.size());
 	if (ar.loading()) d.active_player &= d.players - 1;
 }
+void state(state_archive& ar, std::vector<uint16_t>* preview)
+{
+	if (!preview) { device_fields(ar, d); return; }
+	// Reuse the hardware schema and compositor with a detached device.
+	// The live receiver, retained image, attributes and masks are untouched.
+	device saved{};
+	ar.read_local([&](state_archive& local) { device_fields(local, saved); });
+	if (ar.good()) compose_device(saved, *preview);
+}
+
 }

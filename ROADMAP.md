@@ -10,25 +10,27 @@ the shared handoff using documented hardware references instead.
 
 ## 1.7.0 — desktop workflows and targeted hardware refinement
 
-**Status:** Initial draft; priorities and scope are proposed for maintainer
-review. Development starts from the published [1.6.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
-The source version remains 1.6.0 until release preparation. Existing hardware
-models, cartridge features and peripheral behavior are the baseline to preserve.
+**Status:** In development from the published [1.6.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
+The disassembler bounds fix and save-state slot manager are complete;
+the maintainer verified both on Windows and confirmed passing regression
+tests. Per-ROM preferences are next. The source version remains 1.6.0 until
+release preparation. Existing hardware models, cartridge features and
+peripheral behavior are the baseline to preserve.
 
-### Proposed features, in order
+### Features, in order
 
 | Priority | Feature | Scope and acceptance criteria |
 | --- | --- | --- |
-| 0 — bounds fix prepared | Disassembler bounds guarantee | Constrain the reported instruction length to the three-byte buffer before narrowing and use only the two valid operand slots. Verify identical disassembly, valid-byte masks, and memory-reader calls for existing instructions; reject out-of-range sampling even with malformed metadata. No changes to instruction execution or timing. Native Windows regression remains the acceptance gate. |
-| 1 | Save-state slot manager | Give the existing nine slots a useful overview with occupancy, timestamp and a preview where available. Reuse state validation, persistence and existing load/save operations. Treat preview and UI metadata as optional host data; maintain existing file compatibility and RTC restore policy. Test malformed states, empty slots, wrong ROM/model, and offline/online restrictions. |
-| 2 | Per-ROM preferences | Optional ROM-identity-based overrides for presentation, controls and hardware selection, with an explicit reset-to-global-defaults action. Model and compatibility changes apply only through the existing load/reset path; do not silently change RTC policy or battery data. Keep existing global configuration files valid. |
+| 0 — complete | Disassembler bounds guarantee | Instruction lengths are constrained to the three-byte buffer before narrowing, and operand reads use only valid slots. Disassembly and reader behavior are unchanged for valid inputs, with bounds checks for malformed metadata. Verified on Windows with passing regression tests. |
+| 1 — complete | Save-state slot manager | Nine-slot overview, occupancy, timestamps, read-only framebuffer previews and existing save/load operations. GBSA v2 uses a reserved tenth entry for timestamps only (72 bytes); previews derive from the validated guest payload, including compatible v1 states. The guest schema and RTC restore policy remain unchanged. Version 1 archives upgrade on save; pre-1.7 builds cannot read v2. Corrupted metadata cannot block intact guest loads. Verified on Windows, with passing regression tests and unchanged pinned CI and quiet-path results. |
+| 2 — next | Per-ROM preferences | Optional ROM-identity-based overrides for presentation, controls and hardware selection, with an explicit reset-to-global-defaults action. Model and compatibility changes apply only through the existing load/reset path; do not silently change RTC policy or battery data. Keep existing global configuration files valid. |
 | 3 | Debugger workflow refinements | Add named memory watches, value search and optional conditional breakpoints using the existing side-effect-free debug peek and breakpoint dispatch. Invalid/unobservable values remain unknown; armed execution debugging retains its current restrictions. Disabled tooling must not introduce guest bus reads, per-cycle work, or quiet-path changes. |
 | 4 | Game Boy Light presentation | Add an optional monochrome backlit presentation preset. Keep display styling separate from hardware selection. Only introduce a distinct MGL hardware model if model-specific cartridge-entry and timing behavior can be independently validated. |
 | 5 | Deterministic and peripheral refinements | Investigate reproducible input movies with explicitly captured MBC7 motion or imported static Camera images, and targeted Mobile Adapter, HuC3 and IR edge cases where a real failure or documented measurement exists. Preserve the existing movie isolation and RTC rules; no live-network replay or separate scheduler. Treat each extension as independently optional. |
 
-These are candidates, not promises. Accept small, independently verifiable
-changes in order; defer any feature that needs unsupported assumptions or
-introduces a regression.
+Remaining features are candidates, not promises. Accept small, independently
+verifiable changes in order; defer any feature that needs unsupported
+assumptions or introduces a regression.
 
 ### Non-regression requirements
 

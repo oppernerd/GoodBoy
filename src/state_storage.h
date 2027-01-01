@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -7,7 +8,7 @@
 #include <vector>
 
 // Host storage only. The guest serializer owns the payload schema, and
-// the archive format only owns the ROM identity and nine slot records.
+// the archive owns the ROM identity, nine guest records and reserved metadata.
 namespace state_storage
 {
 	inline constexpr unsigned slot_count = 9;
@@ -31,9 +32,37 @@ namespace state_storage
 		std::vector<uint8_t> payload;
 	};
 
+	// Host-only RGB previews are derived from validated guest payloads
+	// and are never serialized to the archive.
+	inline constexpr unsigned preview_width = 80, preview_height = 72;
+	inline constexpr std::size_t preview_bytes = preview_width * preview_height * 3;
+	enum class slot_health { empty, present, damaged };
+	struct slot_info
+	{
+		slot_health health = slot_health::empty;
+		uint32_t schema_version = 0;
+		uint8_t model = 0, compatibility = 0;
+		bool compatible = false; // set by caller using the current guest schema/configuration
+		int64_t saved_at = 0; // UTC Unix seconds; zero means unavailable
+		std::vector<uint8_t> preview_rgb;
+	};
+	struct slot_catalog
+	{
+		std::array<slot_info, slot_count> slots{};
+		std::string error; // archive-level error, not an empty archive
+	};
+
 	uint64_t hash(const uint8_t* bytes, std::size_t count);
+	// Read-only: uses the same checked directory and per-slot checksums as load.
+	// An absent archive is an empty catalog; damaged slots are isolated.
+	// The optional worker callback receives the already checksum-checked
+	// local record, before it is discarded. No second archive read.
+	using slot_inspector = void (*)(slot_record&, slot_info&);
+	slot_catalog inspect(const std::filesystem::path& rom, rom_identity identity,
+		slot_inspector inspect_payload = nullptr);
 	bool load(const std::filesystem::path& rom, rom_identity identity,
 		unsigned slot, slot_record& result, std::string& error);
 	bool save(const std::filesystem::path& rom, rom_identity identity,
-		unsigned slot, slot_record&& record, std::string& error);
+		unsigned slot, slot_record&& record, std::string& error,
+		int64_t saved_at = 0);
 }

@@ -30,6 +30,7 @@
 #include "frontend_cpu_debug_window.h"
 #include "frontend_memory_debug_window.h"
 #include "frontend_serial_monitor.h"
+#include "frontend_state_slot_manager.h"
 #include "frontend_printer_window.h"
 #include "frontend_camera_ui.h"
 #include "frontend_camera_album_ui.h"
@@ -96,6 +97,7 @@ namespace
 	frontend_cpu_debug_window cpu_debugger;
 	frontend_memory_debug_window memory_viewer;
 	frontend_serial_monitor serial_monitor;
+	frontend_state_slot_manager state_slot_manager;
 	frontend_printer_window printer_window;
 	frontend_camera_ui camera_ui;
 	frontend_camera_album_ui camera_album_ui;
@@ -889,6 +891,7 @@ namespace
 				if (!ready) ImGui::TextUnformatted(latest.movie.active() ? "Stop the input movie to use save states." : "Disconnect the link to use save states.");
 				if (ImGui::MenuItem("Save state", hotkey_hint(hotkey::save_state).c_str(), false, ready)) request_state(false);
 				if (ImGui::MenuItem("Load state", hotkey_hint(hotkey::load_state).c_str(), false, ready)) request_state(true);
+				if (ImGui::MenuItem("Manage slots...", nullptr, state_slot_manager.visible())) state_slot_manager.toggle();
 				ImGui::Separator();
 				for (unsigned slot = 1; slot <= host_hotkeys::slot_count; ++slot)
 				{
@@ -1854,6 +1857,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	draw_toasts();
 	dialogs();
 	const bool controls = debug_controls_allowed();
+	state_slot_manager.draw(latest, controls, state_slot, session, select_state_slot, request_state);
 	bool choose_camera_file = false;
 	camera_ui.draw(controls, latest.loaded && latest.camera && !latest.busy, choose_camera_file);
 	bool choose_camera_save = false, read_camera_album = false;

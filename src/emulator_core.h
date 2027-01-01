@@ -63,6 +63,9 @@ bool core_rewind_step(unsigned frames = 1);
 void core_rewind_end();
 // Worker only: disconnected ROM, at a completed scheduler slice.
 bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& error);
+// Worker-only read of the host archive, without restoring guest state.
+namespace state_storage { struct slot_catalog; }
+state_storage::slot_catalog core_inspect_state_slots();
 // Host input movies reuse the ordinary guest state and input boundary.
 input_movie::status core_movie_status();
 bool core_movie_start(const std::filesystem::path& path, bool playback, std::string& error);

@@ -6012,11 +6012,16 @@ static void state_fields(state_archive& ar, palette_transition& v) { ar(v.addr, 
 static void state_fields(state_archive& ar, oam_buffer_data& v) { ar(v.oam_id, v.drawn, v.x, v.row); }
 static void state_fields(state_archive& ar, pixel_fifo_data& v) { ar(v.color, v.from_sprite); }
 
-void ppu_state(state_archive& ar)
+void ppu_state(state_archive& ar, lcd_presentation_frame* preview)
 {
-	lcd_presentation_frame displayed{};
+	lcd_presentation_frame local_displayed{};
+	auto& displayed = preview ? *preview : local_displayed;
 	if (ar.saving()) lcd_presentation().copy_latest(displayed);
-	ar(displayed.blank, displayed.cgb_color, displayed.pixels, displayed.colors);
+	const auto display_fields = [&](state_archive& fields) {
+		fields(displayed.blank, displayed.cgb_color, displayed.pixels, displayed.colors);
+	};
+	if (preview) ar.read_local(display_fields);
+	else display_fields(ar);
 	ar(ppu_total_clocks, ppu_fetcher_sprite_alignment_clocks, ppu_fetcher_saved_bg_clock, ppu_fetcher_saved_bg_tile_no, ppu_fetcher_tile_map_row_address);
 	ar(ppu_fetcher_bg_y, ppu_horizontal, ppu_fetcher_saved_bg_tile_data, ppu_fetcher_last_sprite_x, ppu_final_vblank_line);
 	ar(ppu_post_boot_vblank_tail, ppu_fetcher_bg_tileset, dmg_modes, ppu_clocks, cgb_lyc_irq);

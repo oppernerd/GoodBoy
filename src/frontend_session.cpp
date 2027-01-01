@@ -56,6 +56,15 @@ bool frontend_session::submit(frontend_command command)
 	if (frontend_is_movie_start(command.action) &&
 		(!frontend_can_start_movie(snapshot_) || preferences_requested_ || rtc_pause_requested_ ||
 		 fast_forward_requested_ > 1 || rewind_requested_)) return false;
+	if (command.action == frontend_action::state_slots_snapshot)
+	{
+		if (!frontend_can_read_state_slots(snapshot_) || preferences_requested_ ||
+			fast_forward_requested_ > 1 || rewind_requested_) return false;
+		pending_ = std::move(command);
+		snapshot_.busy = true;
+		changed_.notify_one();
+		return true;
+	}
 	if (command.action == frontend_action::camera_album_snapshot)
 	{
 		if (!frontend_can_read_camera_album(snapshot_) || preferences_requested_ ||
@@ -392,10 +401,11 @@ void frontend_session::service_pause_at_edge()
 			if (guest_.paused && pending_ &&
 				(pending_->action == frontend_action::load || pending_->action == frontend_action::reset ||
 					pending_->action == frontend_action::frame_advance || frontend_is_state_action(pending_->action) ||
+					pending_->action == frontend_action::state_slots_snapshot ||
 					frontend_is_cpu_debug_action(pending_->action) || frontend_is_memory_debug_action(pending_->action)))
 			{
 				const bool step = pending_->action == frontend_action::frame_advance;
-				const bool state = frontend_is_state_action(pending_->action);
+				const bool state = frontend_is_state_action(pending_->action) || pending_->action == frontend_action::state_slots_snapshot;
 				const bool debug = frontend_is_cpu_debug_action(pending_->action);
 				const bool memory_edit = frontend_is_memory_debug_action(pending_->action);
 				pending_.reset();
@@ -549,6 +559,7 @@ void frontend_session::close(bool command_line)
 	cheat_storage_.close();
 	guest_.cheat_config.reset();
 	guest_.camera_snapshot.reset();
+	guest_.state_slots.reset();
 	// EEPROM is physical adapter data, not cartridge state. Flush only
 	// after the core's existing RTC/shutdown checkpoint has completed.
 	std::string mobile_error;
@@ -716,6 +727,22 @@ void frontend_session::execute(frontend_command command)
 		return;
 	}
 
+	if (command.action == frontend_action::state_slots_snapshot)
+	{
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		if (!frontend_can_read_state_slots(guest_) || preferences_requested_)
+		{
+			guest_.error = "Save state inspection requires normal speed and no attached link device.";
+			return;
+		}
+		guest_.error.clear();
+		try { guest_.state_slots = std::make_shared<const state_storage::slot_catalog>(core_inspect_state_slots()); }
+		catch (const std::exception& e) { guest_.error = std::string("Could not inspect save states: ") + e.what(); }
+		return;
+	}
+
 	if (command.action == frontend_action::camera_album_snapshot)
 	{
 		// At a worker/frame boundary, SRAM is owned by this thread.
@@ -841,6 +868,7 @@ void frontend_session::execute(frontend_command command)
 			if (core_save_state(unsigned(command.value[0] - '0'), load, command.restore_rtc, guest_.error))
 			{
 				if (load) { finish_debug_trace(); cpu_breakpoints_.reset_stop(); memory_watches_.reset_stop(); guest_.camera_snapshot.reset(); }
+				else guest_.state_slots.reset(); // refresh only if the manager is opened
 				guest_.notice = std::string(load ? "Loaded state " : "Saved state ") + command.value;
 				++guest_.notice_serial;
 			}
