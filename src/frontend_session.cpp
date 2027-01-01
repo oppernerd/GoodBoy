@@ -560,10 +560,10 @@ void frontend_session::attach_printer()
 	printer_.reset_session(guest_.path);
 	serial_set_console_output(false);
 	serial_set_control_callback([](uint8_t control, uint8_t, void* context) {
-		static_cast<gb_printer*>(context)->control(control);
+		static_cast<gb_printer*>(context)->control(control, core_printer_clock_position());
 	}, &printer_);
 	serial_set_exchange_callback([](bool outgoing, void* context) {
-		return static_cast<gb_printer*>(context)->exchange_bit(outgoing);
+		return static_cast<gb_printer*>(context)->exchange_bit(outgoing, core_printer_clock_position());
 	}, &printer_);
 }
 
@@ -1389,7 +1389,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 				watching ? &memory_watches_ : nullptr, trace) : core_iterate())) break;
 			// A printer session has no BGB wait slices or debugger stops:
 			// each successful iteration completes one ordinary guest frame.
-			if (guest_.printer_connected) printer_.advance_frame();
+			if (guest_.printer_connected) printer_.advance_frame(core_printer_clock_position());
 			const bool hit = debugging && cpu_breakpoints_.hit.has_value();
 			const bool memory_hit = watching && memory_watches_.hit.has_value();
 			if (hit)

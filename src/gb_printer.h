@@ -29,11 +29,13 @@ public:
 	uint8_t status() const;
 	// Called on the existing serial wire, MSB first. A newly connected
 	// device waits for the next fresh internal SC transfer.
-	void control(uint8_t sc);
-	bool exchange_bit(bool outgoing);
-	// Called only after a normal completed guest frame while attached.
-	// Nominal accelerated mechanical duration, never a host sleep.
-	void advance_frame();
+	void control(uint8_t sc, uint32_t dots);
+	bool exchange_bit(bool outgoing, uint32_t dots);
+	// Every timestamp is the shared scheduler's completed-window dot
+	// position, including any final-instruction overshoot. Retire a
+	// frame only after the worker finishes that normal guest iteration.
+	// Neither this endpoint nor its deadlines advance guest clocks.
+	void advance_frame(uint32_t dots);
 
 private:
 	enum class phase { magic1, magic2, command, compression, length_lo,
@@ -49,6 +51,8 @@ private:
 	void finish_print();
 	void reset_buffer();
 	void reset_packet();
+	void settle(uint32_t dots);
+	bool busy() const { return print_deadline_ != 0; }
 
 	phase phase_ = phase::magic1;
 	uint8_t command_ = 0, compression_ = 0, reply_status_ = 0, errors_ = 0;
@@ -58,7 +62,10 @@ private:
 	std::array<uint8_t, max_image> image_{};
 	unsigned image_size_ = 0;
 	bool ended_ = false, printed_ = false, wire_started_ = false;
-	unsigned wire_bits_ = 0, busy_frames_ = 0, idle_frames_ = 0;
+	unsigned wire_bits_ = 0;
+	uint64_t frame_base_ = 0, now_ = 0, last_edge_ = 0;
+	uint64_t recover_at_ = 0, print_deadline_ = 0, idle_since_ = 0;
+	bool activity_ = false, feed_only_ = false;
 	uint8_t input_ = 0, output_ = 0;
 	// A sheet is published only on completion. Copies share the same
 	// immutable image; a continuous zero-margin print joins the last sheet.

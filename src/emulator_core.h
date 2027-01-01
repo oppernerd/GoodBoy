@@ -41,6 +41,10 @@ bool core_set_fast_forward(unsigned speed, bool rtc_follows_speed);
 // Worker-only preference; the default freezes the RTC during a pause.
 void core_set_rtc_while_paused(bool enabled);
 bool core_iterate();
+// Attached printer only: read the existing completed-window dot position.
+// During the final instruction of an iteration it may extend past one
+// frame; the worker retires the frame after core_iterate() returns.
+uint32_t core_printer_clock_position();
 // Optional offline CPU debugger. The ordinary hot loop has no breakpoint
 // checks. Step uses the same atomic CPU dispatch as normal execution.
 bool core_iterate_debug(cpu_debug_breakpoints& debugger);

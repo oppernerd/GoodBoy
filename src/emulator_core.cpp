@@ -1571,6 +1571,11 @@ static bool core_iterate_impl(cpu_debug_breakpoints* debugger, memory_watchpoint
 	return !core_quitting();
 }
 
+uint32_t core_printer_clock_position()
+{
+	return frame_clock_counter + (core_frame_completed ? uint32_t(host_frame_pacer::clocks_per_frame) : 0);
+}
+
 bool core_iterate()
 {
 	// EOF/failure pauses at the completed CPU dispatch, never from a

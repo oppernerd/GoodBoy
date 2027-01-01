@@ -1,10 +1,31 @@
 #include "gb_printer.h"
 #include <algorithm>
 #include <utility>
+#include "host_pacing.h"
+#include "hardware_model.h"
 
 // Packet and RLE format: Nintendo Game Boy Programming Manual, ch. 9;
 // GBDevWiki Gameboy Printer. The protocol is byte-oriented, but the
 // endpoint consumes only the bits actually shifted by serial.cpp.
+namespace
+{
+	// Link-capable models share the standard physical dot rate, even
+	// in CGB double speed. Nintendo's ch. 9 specifies 5 ms/117 ms
+	// maximum byte/packet gaps; firmware research reports 5.12/125 ms
+	// timeout thresholds (SameBoy issue #799). No host sleeps or per-dot
+	// printer polling. The 125 ms value is firmware-derived; reported
+	// physical units have also exhibited longer idle timeouts.
+	constexpr uint64_t dots_us(uint64_t us)
+	{
+		return (us * standard_clock_hz + 999999) / 1000000;
+	}
+	constexpr uint64_t packet_timeout = dots_us(5120);
+	constexpr uint64_t idle_timeout = dots_us(125000);
+	// Approximate motor duration from reported first/subsequent bands
+	// and margin-feed timings, not a thermal or motor simulation.
+	constexpr uint64_t first_band_us = 830000, next_band_us = 1200000, margin_us = 160000;
+}
+
 void gb_printer::reset_packet()
 {
 	phase_ = phase::magic1;
@@ -17,7 +38,8 @@ void gb_printer::reset_buffer()
 {
 	image_size_ = 0;
 	ended_ = printed_ = false;
-	busy_frames_ = copies_ = 0;
+	print_deadline_ = copies_ = 0;
+	feed_only_ = false;
 	pending_.reset();
 	join_pending_ = pending_continues_ = false;
 }
@@ -28,7 +50,9 @@ void gb_printer::reset_session(std::string rom_path)
 	reset_packet();
 	reset_buffer();
 	wire_started_ = prior_continues_ = false;
-	wire_bits_ = idle_frames_ = 0;
+	wire_bits_ = 0;
+	frame_base_ = now_ = last_edge_ = idle_since_ = recover_at_ = 0;
+	activity_ = false;
 	input_ = output_ = errors_ = 0;
 }
 
@@ -41,20 +65,30 @@ void gb_printer::clear_paper()
 
 uint8_t gb_printer::status() const
 {
-	return errors_ | (busy_frames_ ? uint8_t(image_full | printing) :
+	return errors_ | (busy() ? uint8_t(image_full | printing) :
 		printed_ ? image_full : uint8_t((image_size_ || ended_ ? unprocessed : 0) |
 		(image_size_ + max_packet > max_image ? image_full : 0)));
 }
 
-void gb_printer::control(uint8_t sc)
+void gb_printer::control(uint8_t sc, uint32_t dots)
 {
+	settle(dots);
 	if ((sc & 0x81) == 0x81) wire_started_ = true;
 }
 
-bool gb_printer::exchange_bit(bool outgoing)
+bool gb_printer::exchange_bit(bool outgoing, uint32_t dots)
 {
+	settle(dots);
 	if (!wire_started_) return true;
-	idle_frames_ = 0;
+	activity_ = true;
+	idle_since_ = last_edge_ = now_;
+	// A stalled partial packet puts the peripheral in high-output
+	// recovery. Further clock edges restart the quiet recovery gap.
+	if (recover_at_)
+	{
+		recover_at_ = now_ + packet_timeout;
+		return true;
+	}
 	// Capture the whole reply at the first edge, so a frame boundary
 	// cannot tear a reply byte while the mechanical status changes.
 	if (!wire_bits_) output_ = response();
@@ -136,7 +170,9 @@ void gb_printer::receive(uint8_t byte)
 
 bool gb_printer::append_data()
 {
-	if (busy_frames_ || compression_ > 1 || (ended_ && length_)) return false;
+	// Physical printer test (SameBoy #799): after a completed print,
+	// DATA returns packet error + image full until INIT or idle reset.
+	if (busy() || printed_ || compression_ > 1 || (ended_ && length_)) return false;
 	if (!length_)
 	{
 		if (compression_) return false;
@@ -185,7 +221,7 @@ bool gb_printer::append_data()
 bool gb_printer::start_print()
 {
 	static constexpr unsigned tile_row_bytes = 20 * 16;
-	if (length_ != 4 || compression_ || busy_frames_ || !ended_ ||
+	if (length_ != 4 || compression_ || busy() || !ended_ ||
 		image_size_ % tile_row_bytes) return false;
 	const unsigned sheets = packet_[0];
 	const unsigned before = (packet_[1] >> 4) * 16;
@@ -216,10 +252,14 @@ bool gb_printer::start_print()
 	copies_ = (std::max)(1u, sheets);
 	join_pending_ = prior_continues_ && !top;
 	pending_continues_ = rows && !after;
-	// Virtual paper movement is deliberately accelerated and measured
-	// in completed guest frames, not wall time. Report both busy and
-	// completion even for a short job. No CPU/RTC clock is advanced here.
-	busy_frames_ = (12 + height / 8) * (std::min)(copies_, 8u);
+	// One full feed/print duration per requested sheet; a partial
+	// image band still takes a band operation. Feed-only omits top
+	// margins as before. Publish immutable paper only on completion.
+	feed_only_ = !rows;
+	const unsigned bands = (rows + 15) / 16;
+	const uint64_t duration = (bands ? first_band_us + (bands - 1) * next_band_us : 0) +
+		uint64_t((top + after) / 16) * margin_us;
+	print_deadline_ = now_ + dots_us((std::max)(uint64_t(1000), duration) * copies_);
 	printed_ = false;
 	return true;
 }
@@ -241,18 +281,30 @@ void gb_printer::finish_packet()
 		{
 			switch (command_)
 			{
-			case 0x01: // initialize (retain already printed paper)
-			case 0x08: // break
+			case 0x01: // initialization is ignored while the motor is busy
 				valid = !length_ && !compression_;
-				if (valid)
+				if (valid && !busy())
 				{
 					reset_buffer();
-					if (command_ == 0x08) prior_continues_ = false;
 					reply_status_ = status();
 				}
 				break;
-			case 0x02: valid = start_print(); break;
-			case 0x04: valid = append_data(); break;
+			case 0x08: // break cancels an active print, not a feed-only job
+				valid = !length_ && !compression_;
+				if (valid && busy() && !feed_only_)
+				{
+					reset_buffer();
+					prior_continues_ = false;
+					reply_status_ = status();
+				}
+				break;
+			case 0x02:
+				valid = busy() ? length_ == 4 && !compression_ : start_print();
+				break;
+			case 0x04:
+				// Busy DATA is ignored, not appended or a false packet error.
+				valid = busy() ? compression_ <= 1 : append_data();
+				break;
 			case 0x0F: valid = !length_ && !compression_; break;
 			default: valid = false; break;
 			}
@@ -292,20 +344,47 @@ void gb_printer::finish_print()
 	prior_continues_ = pending_continues_;
 }
 
-void gb_printer::advance_frame()
+void gb_printer::settle(uint32_t dots)
 {
-	// Recover from abandoned transfers without discarding already
-	// accepted image data. This is a nominal guest-frame timeout.
-	if (idle_frames_ < 15 && ++idle_frames_ == 15)
+	now_ = frame_base_ + dots;
+	if (busy() && now_ >= print_deadline_)
+	{
+		// Inactivity while the motor was moving cannot erase the job.
+		idle_since_ = (std::max)(idle_since_, print_deadline_);
+		try { finish_print(); }
+		catch (...) { errors_ = packet_error; prior_continues_ = false; }
+		pending_.reset();
+		copies_ = image_size_ = 0;
+		ended_ = feed_only_ = false;
+		print_deadline_ = 0;
+		printed_ = true;
+	}
+	if (!activity_) return;
+	if (!busy() && now_ - idle_since_ >= idle_timeout)
+	{
+		// Loss of synchronization is an implicit INIT, not a loss of
+		// already printed paper. Do this once until the wire is active.
+		reset_buffer();
+		reset_packet();
+		wire_bits_ = input_ = output_ = errors_ = 0;
+		recover_at_ = 0;
+		activity_ = false;
+		return;
+	}
+	if (!recover_at_ && (phase_ != phase::magic1 || wire_bits_) &&
+		now_ - last_edge_ >= packet_timeout)
 	{
 		reset_packet();
 		wire_bits_ = input_ = output_ = 0;
+		// One further nominal byte-gap of quiet permits resynchronization.
+		// Anchor to the actual edge, independent of when settle is called.
+		recover_at_ = last_edge_ + 2 * packet_timeout;
 	}
-	if (!busy_frames_ || --busy_frames_) return;
-	try { finish_print(); }
-	catch (...) { errors_ = packet_error; prior_continues_ = false; }
-	pending_.reset();
-	copies_ = image_size_ = 0;
-	ended_ = false;
-	printed_ = true;
+	if (recover_at_ && now_ >= recover_at_) recover_at_ = 0;
+}
+
+void gb_printer::advance_frame(uint32_t dots)
+{
+	settle(dots);
+	frame_base_ += host_frame_pacer::clocks_per_frame;
 }
