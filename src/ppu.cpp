@@ -381,9 +381,12 @@ uint16_t ppu_scanline_dot = 0;
 // Zero means no certified steady-state interval. Bound the interval
 // before any potentially relevant horizontal decode on either line kind.
 static clock_quiet_interval<uint16_t> ppu_quiet_span;
-// Quiet rendering refers only to the common control signals. The
-// active fetcher, shifter and both pixel latches still clock each dot.
-static bool ppu_quiet_drawing = false;
+// An interval certifies settled control signals, not necessarily
+// idle data paths. Mode 2 still samples OAM; Mode 3 still clocks
+// the active fetcher, shifter and both pixel latches. Do not infer
+// parser ownership from the dot coordinate of a blanking interval.
+enum class ppu_quiet_kind : uint8_t { scan, blank, drawing };
+static ppu_quiet_kind ppu_quiet_type = ppu_quiet_kind::blank;
 // A nested certificate in the actual CLKPIPE H coordinate. Its lifetime
 // cannot outlive the outer settled-control interval (writes revoke that
 // interval). The probe coordinate avoids retrying on held H clocks.
@@ -2307,7 +2310,7 @@ static inline void ppu_advance_quiet_scan_blank(uint8_t clocks)
 	// inside this window. Sample each odd-dot OAM entry in order,
 	// using the parser/data-latch path. The ten-entry limit gates
 	// selection, not the retained position bus.
-	if (ppu_scanline_dot < ppu_quiet_scan_end)
+	if (ppu_quiet_type == ppu_quiet_kind::scan)
 	{
 		const unsigned end = ppu_scanline_dot + clocks;
 		for (ppu_scanline_dot |= 1;
@@ -2328,7 +2331,7 @@ uint16_t ppu_halt_quiet_dots()
 {
 	if (ppu_debug_active) return 0;
 #if !CORE_PPU_PIXEL_TRACE
-	if (!ppu_quiet_drawing)
+	if (ppu_quiet_type != ppu_quiet_kind::drawing)
 		return ppu_quiet_span.remaining(ppu_scanline_dot);
 	if (hardware_is_cgb() && !dmg_modes.stop_mode3 &&
 		!ppu_pending_window_shift.pending() && !ppu_horizontal.write_aperture_edge)
@@ -2359,7 +2362,7 @@ bool ppu_try_advance_quiet_clocks(uint8_t clocks)
 		// The caller has already certified timer, DMA, serial and link.
 		// The drawing span may include live LCD pixel/fetch work, but not
 		// an external observer, a mode change or a new raster event.
-		if (ppu_quiet_drawing)
+		if (ppu_quiet_type == ppu_quiet_kind::drawing)
 			return ppu_try_advance_drawing_span(clocks);
 		ppu_advance_quiet_scan_blank(clocks);
 		return true;
@@ -2375,7 +2378,7 @@ bool ppu_try_advance_cgb_quiet_clocks(uint8_t clocks)
 {
 	if (ppu_debug_active) return false;
 #if !CORE_PPU_PIXEL_TRACE
-	if (!ppu_quiet_drawing && ppu_quiet_span.covers(ppu_scanline_dot, clocks))
+	if (ppu_quiet_type != ppu_quiet_kind::drawing && ppu_quiet_span.covers(ppu_scanline_dot, clocks))
 	{
 		ppu_advance_quiet_scan_blank(clocks);
 		return true;
@@ -2417,12 +2420,12 @@ static void ppu_advance_clocks_impl()
 	// WX/WY writes, like the other relevant control inputs, revoke
 	// this certificate at the CPU write aperture. Sampling is unchanged.
 	if (!ppu_debug_active && ppu_quiet_span.quiet(ppu_scanline_dot) &&
-		(!ppu_quiet_drawing || !ppu_pending_window_shift.pending()))
+		(ppu_quiet_type != ppu_quiet_kind::drawing || !ppu_pending_window_shift.pending()))
 	{
 		++ppu_total_clocks;
 		// On individual T-clocks DMA may be live. Keep the original
 		// parser's current DMA ownership sample and odd-dot gate.
-		if (ppu_quiet_drawing)
+		if (ppu_quiet_type == ppu_quiet_kind::drawing)
 		{
 			// Retained bus/STAT/WY pins are already settled. Do not
 			// bypass the LCD's two independent pixel observations or
@@ -2445,7 +2448,7 @@ static void ppu_advance_clocks_impl()
 					ppu_try_arm_bg_quiet();
 			}
 		}
-		else if (ppu_scanline_dot < ppu_quiet_scan_end)
+		else if (ppu_quiet_type == ppu_quiet_kind::scan)
 			ppu_oam_search_tick();
 		++ppu_scanline_dot;
 #if CORE_TIMING_DEBUG
@@ -2778,9 +2781,17 @@ static void ppu_advance_clocks_impl()
 		ppu_scanline_dot >= ppu_final_vblank_clear_dot - 1 &&
 		ppu_scanline_dot + 1 < ppu_quiet_scan_end &&
 		!dmg_modes.mode1 && dmg_modes.oam_parsing;
+	// The middle VBlank lines have no parsing-to-render transition.
+	// Keep the entry line, final LY=153/0 line and line-tail decodes
+	// on the old bounds. Wait for the vertical clock handoff to settle
+	// and retain every ordinary HCLK/bus/STAT admission check below.
 	const bool quiet_blank = (ppu_mode == LCDS_MODE_0_H_BLANK || ppu_mode == LCDS_MODE_1_V_BLANK) &&
-		ppu_scanline_dot >= 88 && ppu_scanline_dot < 448 &&
-		!dmg_modes.oam_parsing;
+		(ppu_scanline_dot >= 88 ||
+			(ppu_scanline_dot >= 8 && ppu_mode == LCDS_MODE_1_V_BLANK &&
+				dmg_modes.mode1 && dmg_modes.vbl && !dmg_modes.vclk &&
+				!ppu_final_vblank_line && ppu_lcd_registers->ly > LCD_PIXELS_HEIGHT &&
+				ppu_lcd_registers->ly < 153)) &&
+		ppu_scanline_dot < 448 && !dmg_modes.oam_parsing;
 	const bool quiet_draw = ppu_mode == LCDS_MODE_3_DRAWING &&
 		LCDS_PPU_MODE == LCDS_MODE_3_DRAWING &&
 		ppu_scanline_dot >= 88 && ppu_scanline_dot < 448 &&
@@ -2805,7 +2816,8 @@ static void ppu_advance_clocks_impl()
 		bool(ppu_clocks.source_pins & 0x40) == ppu_lyc_irq_source() &&
 		bool(ppu_clocks.source_pins & ppu_lcd_registers->status) == interrupt_stat_signal)
 	{
-		ppu_quiet_drawing = quiet_draw;
+		ppu_quiet_type = quiet_scan ? ppu_quiet_kind::scan :
+			quiet_draw ? ppu_quiet_kind::drawing : ppu_quiet_kind::blank;
 		unsigned quiet_end = quiet_scan ? ppu_quiet_scan_end : 449;
 		constexpr unsigned startup_wy_dot = ppu_startup_line_dots - ppu_cgb_wy_current_before_end;
 		if (!quiet_scan && ppu_scanline_dot < startup_wy_dot &&
@@ -5313,7 +5325,7 @@ template<bool Native>
 static bool ppu_try_advance_cgb_fused_drawing(uint8_t clocks, unsigned opening_phase)
 {
 #if !CORE_PPU_PIXEL_TRACE
-	if (ppu_debug_active || clocks < 2 || !ppu_quiet_drawing ||
+	if (ppu_debug_active || clocks < 2 || ppu_quiet_type != ppu_quiet_kind::drawing ||
 		!ppu_quiet_span.covers(ppu_scanline_dot, clocks) ||
 		!ppu_bg_quiet_span.covers(ppu_horizontal.count, clocks) ||
 		ppu_pending_window_shift.pending() || ppu_horizontal.write_aperture_edge ||
@@ -6069,7 +6081,7 @@ void ppu_state(state_archive& ar, lcd_presentation_frame* preview)
 		// No certificate or its probe schedule belongs to the file.
 		ppu_quiet_span.invalidate();
 		ppu_bg_quiet_span.invalidate();
-		ppu_quiet_drawing = false;
+		ppu_quiet_type = ppu_quiet_kind::blank;
 		ppu_bg_next_probe = 0;
 		if (hardware_is_sgb()) sgb::compose(displayed.sgb_colors);
 		lcd_presentation().write() = displayed;
