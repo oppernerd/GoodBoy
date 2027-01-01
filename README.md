@@ -1,6 +1,6 @@
 # GoodBoy
 
-> **Development documentation:** You are reading the documentation for the `master` branch, targeting GoodBoy 1.7.0. For released versions, see the corresponding README: [1.6.0](https://github.com/oppernerd/GoodBoy/blob/1.6.0/README.md) · [1.5.0](https://github.com/oppernerd/GoodBoy/blob/1.5.0/README.md) · [1.4.0](https://github.com/oppernerd/GoodBoy/blob/1.4.0/README.md) · [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
+> **Release documentation — GoodBoy 1.7.0.** See the [release notes and packages](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0) for this version. For earlier releases, use their tagged documentation.
 
 GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear
@@ -27,13 +27,13 @@ just match another emulator.
 
 
 Download a stable build from [GitHub Releases](https://github.com/oppernerd/GoodBoy/releases).
-The latest published release is [GoodBoy 1.6.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0); the feature descriptions below target 1.7.0.
+This document describes [GoodBoy 1.7.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0).
 
 | Platform | Package |
 | --- | --- |
-| Windows 64-bit | GoodBoy-1.6.0-windows-x64.zip |
-| Windows 32-bit | GoodBoy-1.6.0-windows-x86.zip |
-| Ubuntu 24.04 / compatible amd64 Linux | goodboy_1.6.0_amd64.deb |
+| Windows 64-bit | GoodBoy-1.7.0-windows-x64.zip |
+| Windows 32-bit | GoodBoy-1.7.0-windows-x86.zip |
+| Ubuntu 24.04 / compatible amd64 Linux | goodboy_1.7.0_amd64.deb |
 | Other platforms and development builds | [Build from source](#building-from-source) |
 
 On Windows, extract the complete ZIP and run GoodBoy.exe, keeping the
@@ -41,7 +41,7 @@ included SDL3 DLL and licenses beside it. On Linux, install the downloaded
 package:
 
 ~~~sh
-sudo apt install ./goodboy_1.6.0_amd64.deb
+sudo apt install ./goodboy_1.7.0_amd64.deb
 GoodBoy
 ~~~
 
@@ -183,7 +183,9 @@ Global settings are maintained through **Settings → Preferences...**.
 **Settings → Per-ROM preferences...** optionally overrides window mode and
 size, palette, controls and hardware selection for the loaded ROM, keyed
 by its identity rather than filename. **Reset to global defaults** removes
-its overrides; hardware changes take effect on load/reset.
+its overrides; hardware changes take effect on load/reset. Global preferences
+remain editable while a ROM is loaded; changing global defaults does
+not overwrite active ROM overrides.
 Windows supports optional current-user ROM associations; Linux installs
 desktop/MIME icons without changing the default handler.
 
@@ -243,9 +245,12 @@ Original ROMs and map files are never rewritten.
 | `game.gb.cheats` | Per-ROM cheat list |
 
 Back up sidecars and maps. Use separate ROM directories for simultaneous
-instances with independent saves. HuC3 tone waveform/tempo, TAMA5 MCU delay,
-MBC7 sensing and some flash timings are approximated. G-MMC1 does not
-emulate a mapped game's separate cartridge RTC or special hardware.
+instances with independent saves. HuC3 preserves the remaining delay of
+supported alarms in a terminated list when the guest sets its calendar;
+unknown extended formats and unrepresentable dates are left unchanged.
+HuC3 MCU service time and tone waveform/tempo, TAMA5 MCU delay, MBC7 sensing
+and some flash timings are approximated. G-MMC1 does not emulate a mapped
+game's separate cartridge RTC or special hardware.
 
 ### Save states, rewind, fast-forward and RTC
 
@@ -416,9 +421,10 @@ reachable destination. Other link devices and offline execution tools
 are exclusive of the adapter; live connections are not serialized into save
 states or rewind.
 
-The 256-byte `mobile-adapter.eeprom` is saved in the configuration directory
-and persists guest changes. **Configure...** permits editing independently;
-**Restore defaults** resets the EEPROM. Keep the profile private.
+The versioned `mobile-adapter.eeprom` file is saved in the configuration
+directory and persists all 256 bytes of guest EEPROM, with a header and
+checksum. **Configure...** permits editing independently; **Restore defaults**
+resets the EEPROM. Keep the profile private.
 Host endpoint/port, direct-mode and P2P choices are not saved.
 
 #### Direct P2P calls
@@ -582,12 +588,14 @@ existing console. In PowerShell, if needed:
 
 ## Accuracy and testing
 
-The 1.6.0 final local audit covers **58,522
-ROM/model cases**, with **51,986 positive results, 6,536 correct negatives,
-and no unexpected passes or failures**. The resulting reference agreement
-is **100%**. The matrix includes post-rescore numeric, image, audio and
-register results, and exact endpoint-reference checks when no independently
-decoded result is available.
+The full local reference matrix covers **58,522 ROM/model cases**, with
+**51,986 positive results, 6,536 correct negatives, and no unexpected
+passes or failures** (100% reference agreement). The 1.7.0 feature freeze
+and full Windows regression suite passed against this established matrix.
+The detailed counts are retained from the corrected 1.6.0 audit; see
+[TESTING.md](TESTING.md) for result provenance. The matrix includes post-rescore
+numeric, image, audio and register results, and exact endpoint-reference
+checks when no independently decoded result is available.
 
 Each cell below is **correct / incorrect** (correct includes documented
 expected failures). AGE, GBMicrotest and SameSuite include both pinned
@@ -643,7 +651,10 @@ release CI fixture count.
 | **Total** | **5,150 / 0** | **5,150 / 0** | **5,150 / 0** | **5,150 / 0** | **5,150 / 0** | **5,150 / 0** |
 
 All 60,230 retained endpoint comparisons and 39,360 rescore comparisons
-match their references. This is a regression and model-expectation metric,
+in the reference report match. The final 1.7.0 feature snapshot also
+reproduced all 10,608 pinned release fixtures and 120 quiet-path
+comparisons; focused state, RTC, debugger, peripheral and movie checks
+are separate from the table. This is a regression and model-expectation metric,
 not a claim of perfect hardware accuracy. Tests, exclusions, evidence,
 mislabeled older tests and the full raw/expected matrix are described in
 **[TESTING.md](TESTING.md)**.

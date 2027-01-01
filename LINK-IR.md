@@ -658,8 +658,8 @@ local infrared regression environment, including:
 
 The local audit add-on runs these checks using synthetic ROMs and
 localhost TCP, without requiring commercial games or a physical IR
-device. The maintainer has also verified a real high-score exchange
-between two GoodBoy instances running Pokémon Pinball on Windows.
+device. A real high-score exchange between two GoodBoy instances
+running Pokémon Pinball was also verified on Windows.
 
 For a new compatible implementation, verify at least the following:
 

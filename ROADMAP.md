@@ -10,7 +10,8 @@ the shared handoff using documented hardware references instead.
 
 ## 1.7.0 — desktop workflows and targeted hardware refinement
 
-**Status:** In development from the published [1.6.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
+**Status:** Feature freeze / release preparation, following the published
+[1.6.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.6.0).
 The disassembler bounds fix, save-state slot manager, per-ROM preferences,
 debugger workflow refinements, VBlank quiet interval optimization,
 Game Boy Light presentation, deterministic MBC7 motion movies, static
@@ -20,10 +21,10 @@ and HuC3 MCU/alarm interactions are complete and verified on Windows with
 all regression tests passing. All 10,608 pinned fixture results and 120
 paired quiet-path comparisons remain unchanged. Both MAGB-TestSuite P2P
 tests pass without a replacement server. The planned feature work and
-targeted peripheral refinements are complete; 1.7.0 is ready for release
-preparation.
-The source version remains 1.6.0 until release preparation. Existing hardware
-models, cartridge features and peripheral behavior are the baseline to preserve.
+targeted peripheral refinements are complete. The source version and
+release documentation are prepared for 1.7.0. Existing hardware models,
+cartridge features and peripheral behavior are the baseline to preserve.
+Tagged package builds and publication remain pending.
 
 ### Features, in order
 
@@ -42,10 +43,9 @@ models, cartridge features and peripheral behavior are the baseline to preserve.
 | 10 — complete | Mobile Adapter GB direct P2P calls | Explicit outgoing and incoming IPv4 calls over TCP 1027, with optional replacement-server access for ISP services. P2P-only mode requires no replacement server or virtual ISP login. Support call status, bidirectional data, hangup and cancellation/restart within the existing Mobile Adapter state machine and frame polling. Both actual MAGB-TestSuite P2P ROM instances pass; the existing Mobile Adapter audit now runs 19 processes. RTC hardware-state comparisons for MBC3, HuC3 and TAMA5, all 10,608 pinned fixture results and 120 quiet-path comparisons remain exact. Verified on Windows with passing regression tests. Relay servers and Mobile IPv6 are not implemented. |
 | 11 — complete | HuC3 MCU and alarm interactions | Preserve the remaining delay of supported programmed alarms when the MCU accepts a manual calendar adjustment, including forward/backward changes, midnight rollover and repeating-day flags. Preserve disabled entries, unknown extended formats, unterminated tables and unrepresentable ordinary alarm dates. The existing shared RTC, scheduler, alarm dispatch, save-state layout and rewind policy remain unchanged. Extend the existing HuC3 audit with calendar-adjustment and simultaneous command/alarm deadline checks. All seven HuC3 modes, 19 Mobile Adapter cases, 10,608 pinned fixtures and 120 quiet-path comparisons passed; verified on Windows with passing regression tests. Exact MCU firmware service timing remains unmeasured. |
 
-No planned feature work remains. Next: prepare the source version and
-release documentation, then run the release verification and packaging
-workflow against the tagged 1.7.0 source. Further hardware refinements
-can be considered for a subsequent release.
+No planned feature work remains. Next: confirm the new version on Windows,
+tag the clean source and run the release verification and packaging
+workflow. Further hardware refinements can be considered for 1.8.0.
 
 ### Non-regression requirements
 
@@ -81,12 +81,12 @@ For every feature:
 ### Release gate
 
 - [x] Planned features are individually accepted or explicitly deferred.
-- [ ] Native Windows verification and the existing primary local audit pass.
-      Preserve the 1.6.0 baseline of 58,522 classified cases and zero
-      unexpected passes or failures unless a justified change adds coverage.
-- [ ] The pinned release fixtures and relevant RTC, quiet interval,
-      state/rewind and link comparisons pass with no unintended changes.
-- [ ] Source version and release documentation prepared.
+- [x] Feature-freeze native Windows verification and full local regression
+      suite passed against the established 58,522-case reference matrix.
+- [x] Pinned feature-freeze fixtures and relevant RTC, quiet interval,
+      state/rewind and link comparisons passed with no unintended changes.
+- [x] Source version and release documentation prepared.
+- [ ] Confirm the versioned Windows build and tag the accepted source.
 - [ ] Tagged Windows x86, Windows x64 and Linux amd64 builds, regressions,
       package integrity and manual release review complete.
 

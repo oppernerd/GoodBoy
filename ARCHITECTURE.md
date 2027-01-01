@@ -168,6 +168,16 @@ hotkeys cannot claim the same controls assigned to Game Boy actions.
 Windows file-association registration is an immediate per-user host
 operation, independent of the draft's Save/Cancel operation.
 
+Per-ROM preferences use optional presentation, input and hardware groups
+in the same INI, under a ROM-identity key derived from size and ROM hash
+(and mapping bytes where applicable). Global preferences remain editable
+with a cartridge loaded. Effective values overlay only the selected
+groups; changes to overridden presentation fields cannot leak into the
+next ROM's global defaults. Hardware overrides resolve through the
+ordinary load/reset request, with explicit launch selection taking
+precedence. Identity and preferences are host-only, not guest-state
+or RTC data.
+
 The configuration is also the single store for host window placement;
 ImGui INI persistence is disabled. `WindowWidth`, `WindowHeight`,
 `WindowScale`, `WindowX`, `WindowY`, `WindowMaximized` and `Fullscreen`
@@ -194,7 +204,10 @@ are preserved.
 The guest always produces a 160 × 144 image with native DMG or RGB555
 color information. The host chooses the DMG display palette (not a CGB
 palette override), packs pixels and fits the LCD into the drawable
-area with a single aspect-preserving calculation. Window-scale presets
+area with a single aspect-preserving calculation. The Game Boy Light
+option is a blue-green host palette, not a new hardware model; both
+renderers, screenshots and monochrome slot previews share the palette
+mapping. Window-scale presets
 choose window dimensions, not integer-only rendering. Visible fixed
 bars reserve space; auto-hidden bars overlay the LCD without resizing
 it when revealed. Cursor and bar timers use host/UI time, even while
@@ -748,7 +761,13 @@ events, window shifts or palette transitions can prevent admission.
 The interval ends before the relevant scan/line/startup boundary.
 In mode 2, the quiet scan implementation still performs its OAM
 samples; in mode 3, a quiet control interval is not by itself a
-certificate that all drawing can be fused.
+certificate that all drawing can be fused. The outer certificate now
+distinguishes scan, blank and drawing spans. On interior VBlank lines
+LY 145–152, blank admission can begin from dot 8 once the vertical
+clock and HCLK/bus/STAT inputs have settled. No pixel or sprite fetch
+is needed there. VBlank entry, the final LY 153/0 line, HBlank and line
+tails retain their existing bounds. Register writes and pending events
+still revoke admission; the scheduler, IRQ and RTC dispatch are unchanged.
 
 The inner `ppu_bg_quiet_span` is established by
 `ppu_try_arm_bg_quiet()`. For horizontal coordinate `h`, the end
@@ -1986,7 +2005,7 @@ RTC-equipped supported controllers. The implementation is an
 extension of the original MBC3 timing, not a second timebase:
 
 ```text
-Core completed guest dots (4,194,304 Hz)
+Core completed guest dots (model oscillator rate)
                        |
                        v
             rtc_advance_clocks / fractional seconds
@@ -2004,8 +2023,9 @@ Core completed guest dots (4,194,304 Hz)
 
 The scheduler passes each completed clock batch directly to the RTC;
 there is no RTC frame cursor or calculation of elapsed guest time from
-a frame counter. The same 4,194,304 Hz divider serves both console
-families at either CPU speed. The core's existing frame counter is
+a frame counter. The same canonical 4,194,304 Hz divider serves all
+models at either CPU speed; SGB1's faster guest clocks are converted
+with the existing carried remainder before entering that divider. The core's existing frame counter is
 consulted at persistence boundaries only to **label** an already
 advanced state with the correct host timestamp, not to advance it.
 MBC3 retains its halt/latch and invalid binary-counter behavior.
@@ -2017,7 +2037,17 @@ For HuC3 the shared rollover logic produces minutes and 12-bit
 day carries. The MCU can submit a timestamp write; its own master
 timestamps order command/alarm
 events within an already-accounted interval. The MCU neither
-accumulates RTC clocks nor holds a duplicate live calendar. TAMA5
+accumulates RTC clocks nor holds a duplicate live calendar. When command
+61 accepts a calendar write, HuC3 shifts supported active alarm entries
+in a terminated list by the same minute/day offset, preserving repeat
+and terminator flags. This occurs in the existing command completion
+before RTC commits the calendar; ordinary carries, rejected writes,
+disabled entries, unknown extended formats and unrepresentable ordinary
+dates do not rewrite the table. A coincident automatic alarm is serviced
+through the existing minute dispatch and may defer the pending command
+through the tone deadline. Exact firmware service times and collision
+priority are not measured; no new RTC or MCU clock path is introduced.
+TAMA5
 uses the same divider and elapsed-seconds dispatch for the TC8521
 calendar, including month lengths, leap years and 12/24-hour mode.
 Its MCU only reads and writes RTC-owned registers.
@@ -2088,7 +2118,7 @@ SRAM/EEPROM and the GBR RTC file. The worker's `core_save_state()` in
 [`emulator_core.cpp`](src/emulator_core.cpp) is the owner of the operation;
 the UI sends a slot number and a load/save request. Both operations
 require a loaded cartridge and a fully disconnected link (including
-no printer, infrared session, listener, reconnect or live peer pause);
+no printer, Mobile Adapter, infrared session, listener, reconnect or live peer pause);
 they stop fast-forward.
 Capture requires a completed scheduler frame boundary, including the
 usual final instruction overshoot, or the initial frame-zero boundary.
@@ -2125,17 +2155,35 @@ are not portable guest state and are not serialized.
 
 [`state_storage.cpp`](src/state_storage.cpp) stores nine slots in one
 file, appending `.state` to the complete ROM filename. Archive format
-`GBSA` version 1 and guest payload schema version 1 are independent.
-The archive identifies the exact ROM bytes by size and a 64-bit FNV-1a
-hash. These checks detect accidental mismatch/damage, not authenticate
-untrusted data.
+`GBSA` version 2 and guest payload schema version 1 are independent.
+The v2 directory reserves a tenth entry for optional host timestamps;
+nine entries remain guest slots. The archive identifies the exact ROM
+bytes by size and a 64-bit FNV-1a hash. These checks detect accidental
+mismatch/damage, not authenticate untrusted data.
 
 | Archive field | Size |
 | --- | ---: |
 | Magic, archive version, ROM byte count and hash | 20 bytes |
-| Nine ordered slot entries, each with schema version, model, compatibility request, payload length and checksum | 162 bytes |
+| Nine ordered guest slot entries, each with schema version, model, compatibility request, payload length and checksum | 162 bytes |
+| Reserved metadata entry (metadata schema 2) | 18 bytes |
 | Directory checksum | 8 bytes |
-| Nonempty payloads, concatenated in slot order | At most 2 MiB per slot |
+| Nonempty guest payloads, concatenated in slot order | At most 2 MiB per slot |
+| Optional metadata payload, nine signed 64-bit UTC Unix-second timestamps (zero means unknown) | 72 bytes |
+
+The old v1 directory is 190 bytes; v2 is 208 bytes. V1 archives remain
+readable and upgrade on save; v1-only readers cannot read v2. Metadata
+has its own length/checksum/version validation; missing or damaged
+metadata does not invalidate intact guest slots when the directory is
+valid. The metadata is a wall-time label, never RTC input.
+
+The slot manager inspects the archive through the existing worker. For
+compatible checked payloads, the normal validation traversal extracts
+detached LCD and SGB compositor inputs into local buffers without applying
+the saved state. An 80 × 72 preview is sampled from the 160 × 144 guest
+screen (SGB's LCD area, not its border). The frontend maps monochrome
+shades to the selected host palette. Incompatible or damaged payloads
+do not restore guest memory just to get a preview. No thumbnail pixels
+or framebuffer duplicate are stored in the metadata entry.
 
 The archive directory and selected slot are validated before loading;
 a corrupt unrelated payload need not prevent reading a healthy slot.
@@ -2211,7 +2259,7 @@ RTC clock path or imported host timestamp is needed.
 
 History is cleared on ROM/reset transitions, state load, link attempts,
 changed RAM edits and partial-frame debugger stops/steps. The session
-worker excludes live/reconnecting BGB, printer and infrared devices;
+worker excludes live/reconnecting BGB, printer, Mobile Adapter and infrared devices;
 rewind and fast-forward cannot run together. Only hardware payloads
 are retained: no derived cache, quiet-path certificate, dialog, socket,
 input binding or host deadline becomes rewind format state.
@@ -2295,7 +2343,9 @@ HRAM backing storage (and IE). A mapped device or live I/O read is
 unavailable rather than invoking a guest bus operation. Thus peeking
 neither materializes quiet intervals nor observes RTC, IR or other
 cartridge-device registers. Decoding is static, not a reconstruction
-of an in-flight bus or opcode prefetch. Address changes wake the
+of an in-flight bus or opcode prefetch. Instruction lengths are bounded
+to the three-byte buffer before narrowing and operand reads cannot
+write outside it. Address changes wake the
 paused worker without dispatching guest clocks. Clicks use the
 last rendered disassembly rows rather than a potentially newer PC
 snapshot. No disassembly work occurs when the viewer is closed or
@@ -2306,7 +2356,10 @@ worker may select a specialization of the ordinary frame loop that
 checks the current PC before a dispatch. With no armed breakpoints the
 ordinary frame loop has no per-dispatch breakpoint check. Candidate
 addresses use a bitmap before resolving bank metadata; entries are sorted
-by address and bank, with an explicit any-bank scope. The one-dispatch
+by address and bank, with an explicit any-bank scope. An optional
+register or mapped-memory-byte predicate is evaluated only at a candidate
+dispatch using the existing register state or side-effect-free debug peek;
+unavailable bytes never match. The one-dispatch
 resume exemption identifies the observed address and mapped bank. The check
 includes the HALT instruction's overlapping first prefetch but not
 later idle M-cycles. A breakpoint uses the existing manual pause
@@ -2349,6 +2402,12 @@ guest state archive. Reset, state restoration, rewind, fast-forward,
 unsafe execution scopes and intentional RAM/cheat edits break trace
 continuity. Watchpoint list navigation and removal validate the current
 paused publication revision and exact address/bank entry on both threads.
+Named passive watches and explicit mapped-address byte searches also use
+the existing debug peek. The search snapshots readable mapped bytes
+at the user's request and compares refinements (exact, changed, unchanged,
+increased or decreased) against the previous search results. No active
+polling of I/O, register side effects or new guest bus cycles are needed.
+The worker owns the watch list and immutable published search result.
 No persisted hardware schema, RTC policy, or transport callback changes
 are required.
 
@@ -2607,11 +2666,15 @@ the printer does not change the core clock or RTC policy.
 
 The printer decodes packet framing, checksums, compressed/uncompressed
 tile data, palette, margins and exposure. An empty DATA packet marks
-the end of the image. A bounded guest-frame countdown approximates
-paper movement; it advances only after completed guest frames, not
-during pause or host rendering. Incomplete packet framing times out
-after a nominal 15 idle guest frames. The mechanical timing and
-thermal density are approximate.
+the end of the image. Packet recovery uses a nominal 5.12 ms inter-edge
+timeout; 125 ms of guest-clock idle resets the protocol/buffer when the
+printer is not busy. The serial callback and completed-frame service
+settle deadlines using guest dots, not host sleeps or per-dot polling.
+While printing, busy DATA is ignored, INIT does not interrupt the job,
+and BREAK cancels printing but not feed-only operation. Completed jobs
+reject further DATA until INIT or idle reset. Print/feed completion is
+estimated from band, margin and copy counts; pause stops guest time.
+Mechanical timing and thermal density are approximate.
 
 The receive buffer and paper history are external device state, not
 part of the hardware save-state format. Attaching the printer clears
@@ -2633,8 +2696,11 @@ callbacks feed a bounded packet parser one bit at a time; the existing
 serial clock, speed selection and IRQ remain authoritative. The parser
 handles sync, command/length fields, checksums, device/acknowledgment
 bytes and reply retransmission. It caches the reply rather than
-re-executing a command on a checksum-error retry. A bounded idle-frame
-timeout clears incomplete sessions.
+re-executing a command on a checksum-error retry. Master wait-byte
+framing is accepted both for request acknowledgment and response footer;
+a separate checksum verdict can follow the two filler transfers. TCP
+DATA_END returns its socket ID. A bounded idle-frame timeout clears
+incomplete sessions.
 The complete 8-bit packet-body range (0–255 bytes) is supported;
 a socket transfer reserves one byte for the slot, leaving up to 254
 network bytes per request or response. The reserved header byte is
@@ -2650,9 +2716,21 @@ redirects guest destinations to a user-selected IPv4 address or hostname
 resolves and pins an IPv4 address for the attachment. Explicit direct
 mode instead resolves the ASCII hostname of command 0x28 up to the
 first NUL or declared length and honors the guest IPv4 address and port
-from commands 0x23/0x25. Neither mode implements a real telephone
-network, PPP stack or original service; no ISP credentials are forwarded.
-The OS resolver, not guest-provided DNS-server fields, is authoritative. The packet format follows
+from commands 0x23/0x25. Neither mode implements a real telephone network, PPP stack or original
+service; no ISP credentials are forwarded. The OS resolver, not
+guest-provided DNS-server fields, is authoritative.
+
+Optional direct P2P calls use the existing adapter command and socket job
+state machine, without requiring that ISP login succeed or even be
+configured. A 12-digit number encodes four decimal IPv4 octets and dials
+TCP port 1027. Incoming-call requests create a nonblocking IPv4 listener;
+one accepted peer becomes socket slot 0. Call status, data, short
+wait/retry, cancellation and hangup use the same frame polling. P2P-only
+mode rejects ISP setup; P2P with ISP mode still permits the selected ISP
+redirection/direct behavior. Listeners and peer sockets close on reset,
+detach or session end. There is no relay, IPv6 P2P or extra scheduler.
+The guest can choose a direct peer even in redirected ISP mode, so
+enable this only for trusted ROMs and peers. The packet format follows
 [Dan Docs](https://shonumi.github.io/dandocs.html) and the documented
 [libmobile](https://github.com/REONTeam/libmobile) protocol behavior.
 
@@ -2683,7 +2761,7 @@ before the ordinary cartridge shutdown and restores it after
 `serial_init` and core startup, before any guest instruction executes.
 A serial initialization while the adapter remains attached reinitializes
 its protocol and immediately rebinds its serial callbacks, rather than
-falling through to the raw console output path. The physical adapter's
+falling through to standalone serial monitor/console output. The physical adapter's
 configuration memory is retained across the reset;
 attachment is restored only in native CGB mode. Explicit ROM replacement
 or close, and G-MMC1 reset-select, still disconnect the adapter.
@@ -2808,25 +2886,15 @@ particular:
   candidate guest results with the same model, clock budget and
   instrumentation. Debug rendering and tracing can disable some
   optimized paths.
-- Keep hardware-reference accuracy distinct from differential
-  stability. The 1.3.0 release regression on 29 December 2026 matched all
-  28,009 endpoint comparisons (27,875 ROM/model configurations plus
-  extended-budget repeats) and every independent reference score against
-  the pinned audit. Printer, IR, quiet paths and BGB protocol checks
-  passed separately. This is evidence of no new differential regressions,
-  not a claim of hardware perfection. See [TESTING.md](TESTING.md#4-full-test-matrix)
-  for the release matrix, reference results and focused tests. The final
-  1.4.0 feature snapshot reproduced the 1,992-case fixture report and 18
-  instrumented quiet-path comparisons; RTC, link and cheat checks passed,
-  and the maintainer reported the full Windows regression passed.
-  The accepted 1.5.0 feature snapshot again reproduced the 1,992-case
-  fixture selection (four established failures), all 28,009 differential
-  endpoints and 30 instrumented quiet-path cases; the MGB/SGB model,
-  RTC, Camera, debugger, Mobile Adapter, BGB and IR probes passed.
-  The maintainer confirmed the complete Windows/local regression audit
-  and a real REON Mobile Trainer session through hostname redirection.
-  Feature freeze changes only release version and documentation;
-  production guest and host C++ behavior is unchanged by the release bump.
+- Keep hardware-reference accuracy distinct from differential stability.
+  The 1.7.0 feature freeze passed the full Windows regression suite and
+  reproduced all 10,608 pinned fixture observations and 120 paired
+  quiet-path comparisons. Preserve the established 58,522-case local
+  classification, including correct negatives. See [TESTING.md](TESTING.md#4-full-test-matrix)
+  for result provenance, focused tests and earlier tagged documentation.
+  These comparisons demonstrate regression stability, not perfect
+  hardware accuracy. Version and documentation changes at feature freeze
+  do not alter production C++ behavior.
 - Keep release automation and redistributable fixtures isolated on the
   [release-infrastructure branch](https://github.com/oppernerd/GoodBoy/tree/release-infrastructure).
   Its workflow checks out the selected production source tag separately,
@@ -2892,7 +2960,7 @@ The original cartridge has no external link port: the worker/UI
 prevent BGB or printer attachment, and loading SGB1 closes an existing
 no-ROM listener and disconnects a preselected printer. Mobile Adapter
 and IR compatibility rules are unchanged. Guest serial remains usable
-for offline diagnostic console output. SGB2 and other models retain
+for offline diagnostic serial-monitor or headless console output. SGB2 and other models retain
 their existing link epochs and host pacing.
 
 References: [Pan Docs, SGB detection](https://gbdev.io/pandocs/SGB_Unlocking.html),
@@ -2927,9 +2995,21 @@ the existing four SGB player masks. Physical input continues through the
 normal mailbox during playback, but only updates host-held state;
 the normal state-restore input resync reconciles that state on return.
 
+MBC7 movies record the exact encoded 16-bit X/Y source values delivered
+at this same boundary, not the host controller identity or asynchronous
+sensor events. Playback supplies those values to the existing mapper
+latch; the mapper still controls when it samples them. Camera movies
+embed one immutable normalized 128 × 112 luminance image from a test
+card or imported static image. Live webcam capture is excluded, and the
+source is locked during recording/playback. Existing guest capture
+deadlines, including an exposure already in progress, stay in the
+guest payload; stopping playback restores the prior source and session.
+
 The versioned, bounded, checksummed host archive stores ROM identity,
 mapper/header type, model and compatibility, state schema and initial
 payload, input boundaries and a final serialized guest-state hash.
+GBMOVIE v1 remains the digital-only format; v2 adds four bytes per
+MBC7 frame, and v3 adds the fixed 14,336-byte Camera source. Older v1 and v2 recordings remain readable by the current loader.
 No movie state is serialized in save states, rewind, link packets or
 persistent RTC files. Playback validates identity, timing and payload
 before restoration. After the last input boundary, the ordinary CPU
