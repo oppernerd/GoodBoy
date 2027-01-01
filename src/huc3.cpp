@@ -184,6 +184,38 @@ namespace
 		return end;
 	}
 
+	// Hardware measurements show that setting the RTC moves programmed
+	// alarms by the same amount, preserving their remaining delay. Do this
+	// only as part of the accepted MCU calendar write, not ordinary carries.
+	void shift_alarms(const rtc_calendar& current, const rtc_calendar& write)
+	{
+		if (current.minutes >= 1440 || write.minutes >= 1440) return;
+		const int delta = (int(write.days) - int(current.days)) * 1440 +
+			int(write.minutes) - int(current.minutes);
+		if (!delta) return;
+		std::array<alarm_entry, 28> list;
+		uint8_t end;
+		const unsigned count = scan_alarms(list, end);
+		// Without a terminator the boundary between alarms and arbitrary
+		// programmable tone data is unknown. Do not rewrite that memory.
+		if (end == 7) return;
+		for (unsigned i = 0; i < count; ++i)
+		{
+			const auto& a = list[i];
+			if (a.extended || a.selection < 0x10 || a.minute >= 1440) continue;
+			const unsigned mask = a.period ? 0xFF : 0xFFF;
+			const int cycle = int(mask + 1) * 1440;
+			int shifted = (int(a.day & mask) * 1440 + int(a.minute) + delta) % cycle;
+			if (shifted < 0) shifted += cycle;
+			// The high day bit selects repeat/extended formats. A shifted
+			// ordinary date outside its encoding must not become a repeat.
+			if (!a.period && shifted / 1440 >= 0x800) continue;
+			// Preserve list terminator and repeat flags; only move the time.
+			put12(a.addr, uint16_t((get12(a.addr) & 0x800) | (shifted % 1440)));
+			put12(a.addr + 3, uint16_t((a.day & ~mask) | (shifted / 1440)));
+		}
+	}
+
 	void fire_alarm(unsigned addr, uint8_t end, uint64_t at, bool powered,
 					bool manual)
 	{
@@ -300,6 +332,7 @@ namespace
 				if (state.io[6] == 1 && !(state.io[7] & 1))
 				{
 					write = {get12(0), get12(3)};
+					shift_alarms(current, write);
 					state.io[6] = 0;
 					set_calendar = true;
 				}
