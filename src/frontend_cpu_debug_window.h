@@ -467,7 +467,8 @@ private:
 			if (session.submit(std::move(command))) { status.busy = true; tool_message_.clear(); }
 		}
 		ImGui::SameLine();
-		ImGui::Text("%zu symbols", status.symbols ? status.symbols->size() : size_t(0));
+		if (status.symbols) ImGui::Text("%zu symbols", status.symbols->size());
+		else ImGui::TextDisabled("No symbols (optional)");
 		ImGui::BeginDisabled(!enabled || status.busy);
 		ImGui::SetNextItemWidth(320);
 		ImGui::InputText("##symbol-query", symbol_query_, sizeof(symbol_query_));
@@ -496,7 +497,8 @@ private:
 			catch (const std::exception& e) { tool_message_ = e.what(); }
 		}
 		ImGui::SameLine(); ImGui::Text("%zu/%zu | %s", status.trace_count, debugger_trace::limit,
-			status.trace_active ? "Capturing" : status.trace_capture ? "Stopped" : "Off");
+			status.trace_active ? "Capturing" : status.trace_capture ?
+			(status.trace_count >= debugger_trace::limit ? "Full - export to view" : "Stopped - export to view") : "Off");
 		if (!tool_message_.empty()) ImGui::TextWrapped("%s", tool_message_.c_str());
 		ImGui::Separator();
 	}
@@ -611,6 +613,7 @@ private:
 			if (scroll > 0) disassembly_previous(view, session);
 			else if (scroll < 0) disassembly_next(view, session);
 		}
+		ImGui::TextDisabled("%u instructions per page; use Prev/Next or the mouse wheel.", cpu_disassembly_lines);
 		ImGui::TextUnformatted("Click an instruction to toggle its breakpoint.");
 	}
 
@@ -664,7 +667,7 @@ private:
 			ImGui::SameLine();
 			if (debug_imgui::button("Step instruction", view.step && !status.busy)) submit(session, status, frontend_action::debug_step);
 			ImGui::Separator();
-			ImGui::Text("Address breakpoints (%u/64)", debug.count);
+			ImGui::Text("Address breakpoints (%u/%zu, %u/page)", debug.count, debug.breakpoints.size(), page_size);
 			static const char* operands[] = {"AF", "BC", "DE", "HL", "SP", "A", "B", "C", "D", "E", "H", "L", "F", "Memory byte"};
 			static const char* comparisons[] = {"==", "!=", "<", "<=", ">", ">="};
 			ImGui::BeginDisabled(!view.ready || status.busy);
@@ -750,9 +753,11 @@ private:
 			if (bp_scroll > 0 && view.ready && page_) --page_;
 			else if (bp_scroll < 0 && view.ready && page_ + 1 < pages(debug.count)) ++page_;
 			if (debug_imgui::button("Prev##breakpoints", view.ready && page_ > 0)) --page_;
-			ImGui::SameLine(); ImGui::Text("Page %u/%u", page_ + 1, pages(debug.count));
+			const unsigned first = page_ * page_size;
+			const unsigned shown = debug.count > first ? (std::min)(page_size, debug.count - first) : 0u;
+			ImGui::SameLine(); ImGui::Text("Page %u/%u (%u/%u shown)", page_ + 1, pages(debug.count), shown, page_size);
 			ImGui::SameLine(); if (debug_imgui::button("Next##breakpoints", view.ready && page_ + 1 < pages(debug.count))) ++page_;
-			ImGui::TextWrapped("Breakpoints active only with this window open; frame advance ignores them.");
+			ImGui::TextWrapped("Conditions and symbol labels appear with each entry. Breakpoints are active only with this window open; frame advance ignores them.");
 			ImGui::TableSetColumnIndex(1);
 			draw_imgui_disassembly(view, status, session);
 			ImGui::EndTable();
@@ -800,7 +805,7 @@ private:
 			}
 		}
 		else text(356, 76, muted_, "Waiting for CPU snapshot");
-		text(356, 342, muted_, "Click instruction to toggle breakpoint.");
+		text(356, 342, muted_, "%u/page. Click to toggle breakpoint.", cpu_disassembly_lines);
 		text(356, 354, muted_, "Go to uses the address field at left.");
 	}
 
@@ -833,7 +838,7 @@ private:
 		}
 		button(pause_button, view.manual_paused ? "Resume" : "Pause", view.ready);
 		button(step_button, "Step instruction", view.step);
-		text(12, 146, white_, "Address breakpoints (hex)");
+		text(12, 146, white_, "Breakpoints (hex, %u/page)", page_size);
 		text(284, 146, muted_, "%u/64", debug.count);
 		const bool room = debug.count < debug.breakpoints.size();
 		uint16_t address;

@@ -180,11 +180,13 @@ namespace
 			}
 			break;
 		case transfer::complete:
-			// The datasheet requires deselect after a complete programming
-			// instruction, before another clock edge.
-			state.phase = transfer::ignore;
+			// 93LC56A/B DS21208C sections 2.2 and 3.1: CLK and DI are
+			// don't-care after the required command/data bits. Keep the
+			// completed instruction latched until CS falls (programming
+			// starts on that edge), rather than aborting or accepting a
+			// second command on extra clocks. READ streams separately.
 			break;
-		case transfer::ignore: break;
+		case transfer::ignore: break; // retain the serialized legacy phase
 		}
 	}
 
