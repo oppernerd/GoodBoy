@@ -1,6 +1,7 @@
 #include "save_state.h"
 #include "huc3.h"
 #include "cartridge_infrared.h"
+#include "hardware_model.h"
 #include <array>
 #include <algorithm>
 #include <cstring>
@@ -106,10 +107,46 @@ namespace
 		return lengths[selection & 3] * (1 + ((selection >> 2) & 3));
 	}
 
+	// The HuC3 crystal and speaker are independent of the SGB1's
+	// faster console oscillator. Keep the existing nominal periods in
+	// canonical ticks, projecting only deadlines onto the shared guest
+	// master coordinate. No oscillator state or scheduler is added.
+	uint64_t guest_duration(uint64_t canonical)
+	{
+		const uint64_t rate = hardware_clock_hz(current_hardware_model);
+		if (rate == standard_clock_hz) return canonical;
+		// All callers use bounded tone durations. Round up to a completed
+		// guest dot, the granularity at which the RTC services the MCU.
+		return 2 * ((canonical * rate + huc3_master_frequency - 1) / huc3_master_frequency);
+	}
+
+	uint64_t tone_age(const tone_event& event, uint64_t at)
+	{
+		const uint64_t age = at - event.start;
+		const uint64_t rate = hardware_clock_hz(current_hardware_model);
+		if (rate == standard_clock_hz) return age;
+		const uint64_t duration = event.custom.size ? event.custom.duration() : ms_ticks(tone_duration(event.selection));
+		// A pre-correction SGB1 state stores the original nominal endpoint.
+		// Finish that existing speaker event on its saved timeline; newly
+		// triggered events use the correct physical time/pitch.
+		if (event.end - event.start == duration) return age;
+		return age / rate * standard_clock_hz + age % rate * standard_clock_hz / rate;
+	}
+
 	uint64_t command_deadline(uint64_t at)
 	{
-		return at - at % huc3_crystal_period + huc3_crystal_period +
-			huc3_command_service_ticks;
+		const uint64_t rate = hardware_clock_hz(current_hardware_model);
+		if (rate == standard_clock_hz)
+			return at - at % huc3_crystal_period + huc3_crystal_period +
+				huc3_command_service_ticks;
+		constexpr uint64_t crystal_hz = huc3_master_frequency / huc3_crystal_period;
+		const uint64_t dot = at / 2, within = dot % rate;
+		// Find the next crystal edge and the same nominal four-period
+		// service interval, without accumulating a rounded period or
+		// multiplying the unbounded master timestamp by the clock rate.
+		const uint64_t edge = within * crystal_hz / rate + 1 +
+			huc3_command_service_ticks / huc3_crystal_period;
+		return 2 * (dot - within + (edge * rate + crystal_hz - 1) / crystal_hz);
 	}
 
 	uint16_t get12(unsigned addr)
@@ -242,7 +279,7 @@ namespace
 		auto& event = tone_events[next_tone];
 		event = {at, 0, selection};
 		const bool decoded = selection >= 0x20 && read_custom(selection, event.custom);
-		state.tone_end = at + (decoded ? event.custom.duration() : ms_ticks(tone_duration(selection)));
+		state.tone_end = at + guest_duration(decoded ? event.custom.duration() : ms_ticks(tone_duration(selection)));
 		event.end = state.tone_end;
 		next_tone = (next_tone + 1) % tone_events.size();
 		if (manual)
@@ -566,7 +603,9 @@ bool huc3_mix_audio(const float* pcm, float* mixed, unsigned frames, unsigned ra
 			for (const auto& e : tone_events)
 			{
 				if (t < e.start || t >= e.end) continue;
-				const uint64_t age = t - e.start;
+				// PCM samples remain on the nominal guest-dot grid. Only
+				// the cartridge speaker's physical phase uses canonical ticks.
+				const uint64_t age = tone_age(e, t);
 				unsigned phase;
 				uint64_t edge;
 				if (e.custom.size)
@@ -661,7 +700,9 @@ void huc3_state_fields(state_archive& ar)
 		for (unsigned i = 0; i < size; ++i)
 			sounding.custom.bytes[i] = tone_wire(ar, sounding.custom.bytes[i]);
 		ar.require(ar.good() && decode_custom(sounding.custom, size) &&
-			sounding.custom.size == size && sounding.custom.duration() == tone_end - start);
+			sounding.custom.size == size &&
+			(sounding.custom.duration() == tone_end - start ||
+				guest_duration(sounding.custom.duration()) == tone_end - start));
 	}
 	else if (ar.loading()) sounding.start = start_tag;
 	if (ar.loading() && ar.good())

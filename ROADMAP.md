@@ -24,11 +24,12 @@ modes. Debugger memory snapshots and comparison have also passed native
 Windows verification and the full local audit. SGB1/SGB2 transfer and
 command fidelity improvements have also passed native Windows verification
 and all 17 existing SGB audit modes. The MBC7 EEPROM, Game Boy Camera
-sensor and TAMA5 MCU/RTC refinements have also passed native Windows
-verification and the full local audit. All 45 existing movie audit modes,
-including the expanded mapper tests, passed. All 10,608 pinned fixture
-results and 120 quiet-path comparisons remain identical to the accepted
-baseline. HuC3 is the remaining targeted peripheral review.
+sensor, TAMA5 MCU/RTC and HuC3 timing refinements have also passed native
+Windows verification and the full local audit. The targeted peripheral
+review is complete. All 7 existing HuC3 audit modes and 45 existing movie
+audit modes passed. All 10,608 pinned fixture results and 120 quiet-path
+comparisons remain identical to the accepted baseline. Evidence-driven
+performance refinements are the remaining planned feature for 1.8.0.
 
 ### Features, in order
 
@@ -39,7 +40,7 @@ baseline. HuC3 is the remaining targeted peripheral review.
 | 3 — complete | Input movie inspection | Inspect existing GBMOVIE v1–v3 files without starting playback: ROM/model identity, duration in guest frames, input changes, controller masks, MBC7 samples, embedded static Camera source and verification availability. Distinguish structural validation from final-state verification, which requires actual playback. The existing deterministic recording/playback path, battery isolation and supported formats remain unchanged. Verified on Windows; all 45 existing movie audit modes passed, with pinned fixture results and quiet-path comparisons unchanged. |
 | 4 — complete | Debugger memory snapshots and comparison | Capture two immutable host-side snapshots of mapped memory ranges or physical backing banks through the existing passive debugger interface. Compare values, availability and effective banks, inspect either capture independently and export to text. No guest bus reads, new watchpoint or scheduling path. Verified on Windows with the full local audit; the existing debugger core and worker checks cover bank boundaries, unavailable data, mapper mirrors and side-effect-free inspection. Pinned fixture results and quiet-path comparisons unchanged. |
 | 5 — complete | Super Game Boy transfer and command fidelity | Correct JOYP packet reception and multiplayer counter independence, use the documented five-frame transfer completion interval, load border palettes 4–6 and distinguish freeze from display-only masks. Transfers use the existing LCD frame hook and stable shade raster, not individual SNES-side DMA timing. Verified on Windows with the full local audit; all 17 SGB modes passed, including maximum-length packets, LCD data, pending-transfer state/rewind and scalar replay. Startup timing, pinned fixture results and quiet-path comparisons unchanged. |
-| 6 — in progress | Targeted peripheral fidelity | MBC7 serial EEPROM command, write-cycle and persistence refinements; Game Boy Camera sensor processing and capture checks; TAMA5 atomic minute/hour read latches, invalidated by shared RTC carries, with compatible loading of existing save states. These three refinements are complete and verified on Windows with the full local audit. **Next: HuC3.** Review the remaining MCU, alarm and tone approximations in light of the verified 1.7.0 work. Correct only behavior supported by hardware references or reproducible tests; preserve the existing shared RTC, scheduler, alarm dispatch, Printer and Mobile Adapter behavior. Do not invent MCU polling delays, unsupported alarm semantics or tone timing. Defer unsupported refinements explicitly. |
+| 6 — complete | Targeted peripheral fidelity | MBC7 serial EEPROM command, write-cycle and persistence refinements; Game Boy Camera sensor processing and capture checks; TAMA5 atomic minute/hour read latches, invalidated by shared RTC carries; and HuC3 crystal-aligned MCU command deadlines, speaker duration and pitch corrected for SGB1's faster console clock. Preserve compatible save states, the shared RTC, scheduler and alarm dispatch. All four refinements verified on Windows with the full local audit. All 7 HuC3 audit modes passed, including simultaneous alarms, previous active-tone state restoration and crystal-edge boundaries; pinned fixture results and quiet-path comparisons unchanged. Exact MCU firmware service timing, extended alarm repetition encoding, alarm priority and firmware tone tempo remain unverified and are deferred pending hardware evidence. |
 | 7 — planned | Evidence-driven performance refinements | Profile representative monochrome and CGB workloads at normal and double speed, including idle and active peripherals. Investigate further certified quiet intervals and redundant control work only where measurements demonstrate a useful improvement. Require identical guest state and event delivery against scalar execution at boundaries, including after state restore/rewind and when links are attached. Retain the single shared scheduler. |
 
 The order is provisional; individual hardware corrections will be scoped
