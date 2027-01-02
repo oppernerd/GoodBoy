@@ -4,6 +4,7 @@
 #include "rtc.h"
 #include "rtc_clock.h"
 #include "huc3.h"
+#include "tama5.h"
 #include "cartridge_infrared.h"
 #include "host_path.h"
 #include <chrono>
@@ -365,6 +366,7 @@ static void rtc_advance_tama_seconds(uint64_t elapsed)
 	elapsed = tama_advance_minutes_or_seconds(0, elapsed);
 	if (!elapsed) return;
 	elapsed = tama_advance_minutes_or_seconds(2, elapsed);
+	tama5_rtc_carry(elapsed != 0);
 	if (!elapsed) return;
 	// In 12-hour mode D1 of the tens digit is AM/PM. Invalid hours
 	// retain their raw digits until an hour carry normalizes them.
@@ -426,6 +428,7 @@ void rtc_init()
 	std::memset(tama_pages, 0, sizeof tama_pages);
 	tama_pages[0][7] = tama_pages[0][9] = 1; // deterministic new calendar: 01/01/00
 	tama_pages[1][10] = 1; // 24-hour mode
+	if (rtc_is_tama5) tama5_rtc_carry(true);
 	tama_control = 8;
 	cartridge_calendar = {};
 	huc3_seconds = 0;
@@ -690,9 +693,7 @@ void rtc_tama_set_running(bool running)
 	{
 		tama_control |= 8;
 		tama_set_number(0, 0);
-		fractional_clocks = 0;
-		rtc_guest_remainder = 0;
-		rtc_realtime_remainder = 0;
+		rtc_reset_divider();
 	}
 	else tama_control &= 7;
 	rtc_stamp_pending = true;
@@ -1038,6 +1039,7 @@ bool rtc_load(std::string* errors)
 	{
 		std::memcpy(tama_pages, decoded.restored_tama_pages, sizeof tama_pages);
 		tama_control = decoded.restored_tama_control;
+		tama5_rtc_carry(true);
 	}
 	fractional_clocks = 0;
 

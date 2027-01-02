@@ -15,6 +15,7 @@
 #include "host_wait.h"
 #include "rtc.h"
 #include "mbc7.h"
+#include "tama5.h"
 #include "mbc6.h"
 #include "gb_memory.h"
 #include "gb_mobile.h"
@@ -2134,6 +2135,8 @@ static void core_state_fields(state_archive& ar, bool restore_rtc, lcd_presentat
 	if (core_cartridge_has_rtc) rtc_state(ar, restore_rtc);
 	ppu_state(ar, preview);
 	apu_state(ar);
+	if (!cartridge_gb_memory && cartridge_header->cartridge_type == 0xFD)
+		tama5_rtc_cache_state(ar, restore_rtc);
 	if (ar.loading()) memory_bus_state_rebind();
 }
 

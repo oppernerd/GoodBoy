@@ -11,3 +11,7 @@ uint8_t tama5_read_register(uint16_t addr);
 bool tama5_write_register(uint16_t addr, uint8_t value);
 class state_archive;
 void tama5_state_fields(state_archive&);
+
+// RTC carry notification; no MCU timebase or scheduler.
+void tama5_rtc_carry(bool hour);
+void tama5_rtc_cache_state(state_archive&, bool restore_rtc);

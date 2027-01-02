@@ -13,7 +13,19 @@ namespace
 		uint8_t selected = 0;
 		uint8_t input = 0, address = 0, output = 0;
 		bool ready = false;
+		// Volatile TAMA6 atomic-read latches, not another calendar.
+		// FF is an empty latch; neither RTC register pair can return it.
+		uint8_t minute = 0xFF, hour = 0xFF;
 	} state;
+
+	uint8_t read_cached_pair(unsigned reg, uint8_t& cached)
+	{
+		// Always settle the shared RTC first. A carry may invalidate the
+		// latch during real-time fast-forward, even if it was populated.
+		const auto current = rtc_tama_read_pair(reg);
+		if (cached == 0xFF) cached = current;
+		return cached;
+	}
 
 	// Only the documented TAMA6 commands are decoded here. The RTC
 	// supplies or accepts actual register values; there is no MCU clock.
@@ -23,10 +35,10 @@ namespace
 		{
 		case 0x40: rtc_tama_set_running(false); break;
 		case 0x41: rtc_tama_set_running(true); break; // reset seconds
-		case 0x44: rtc_tama_write_pair(2, state.input); break;
-		case 0x45: rtc_tama_write_pair(4, state.input); break;
-		case 0x46: state.output = rtc_tama_read_pair(2); break;
-		case 0x47: state.output = rtc_tama_read_pair(4); break;
+		case 0x44: rtc_tama_write_pair(2, state.input); state.minute = uint8_t(state.input & 0x7F); break;
+		case 0x45: rtc_tama_write_pair(4, state.input); state.hour = uint8_t(state.input & 0x3F); break;
+		case 0x46: state.output = read_cached_pair(2, state.minute); break;
+		case 0x47: state.output = read_cached_pair(4, state.hour); break;
 		case 0x50: rtc_tama_set_alarm(false); break;
 		case 0x51: rtc_tama_set_alarm(true); break;
 		default: break; // undocumented TAMA6 firmware commands
@@ -106,4 +118,37 @@ void tama5_state_fields(state_archive& ar)
 	ar.bounded(state.rom_bank, uint8_t(31));
 	ar.bounded(state.selected, uint8_t(15));
 	ar(state.input, state.address, state.output, state.ready);
+}
+
+// The precise MCU polling cadence is unknown. Invalidate only at the
+// corresponding real TC8521 carry, including batched/offline advancement.
+void tama5_rtc_carry(bool hour)
+{
+	state.minute = 0xFF;
+	if (hour) state.hour = 0xFF;
+}
+
+void tama5_rtc_cache_state(state_archive& ar, bool restore_rtc)
+{
+	// Optional TAMA5-only tail. Old payloads have no latches, and the
+	// existing payload remains identical when both latches are empty.
+	uint8_t minute = 0xFF, hour = 0xFF;
+	if (ar.saving())
+	{
+		minute = state.minute;
+		hour = state.hour;
+		if (minute == 0xFF && hour == 0xFF) return;
+	}
+	if (ar.saving() || !ar.complete())
+	{
+		ar.checked(minute, [](uint8_t v) { return v <= 0x7F || v == 0xFF; });
+		ar.checked(hour, [](uint8_t v) { return v <= 0x3F || v == 0xFF; });
+	}
+	if (ar.loading() && ar.good())
+	{
+		// A retained live clock must not regain a latch from an earlier
+		// calendar epoch. The mailbox output itself is restored as usual.
+		state.minute = restore_rtc ? minute : uint8_t(0xFF);
+		state.hour = restore_rtc ? hour : uint8_t(0xFF);
+	}
 }
