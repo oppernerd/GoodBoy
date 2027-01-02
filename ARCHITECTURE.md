@@ -1904,20 +1904,27 @@ MLT_REQ and JOYP; DMG/CGB callbacks ignore the extra actions. The
 existing save-state payload and timing paths are unchanged.
 
 The SGB display receives the completed, unmasked DMG shade raster.
-A transfer skips the command frame and commits the 4 KiB raster at the
-documented five-frame completion boundary, in 2bpp tile order. LCD-off
-presentation does not advance pending transfers. This is a stable-source
-approximation to the SNES firmware's multi-frame copy, not a model of its
-individual DMA apertures. It neither reads VRAM behind the PPU nor
+On both SGB1 and SGB2, a new transfer skips the command frame and captures
+4 KiB from the next complete LCD raster, in 2bpp tile order. The first
+LCD-on frame may delimit the command frame even when its pixels are not
+published; synthetic LCD-off publications do not advance pending
+transfers. The five-frame software hold interval is not a guarantee of
+capture latency. Delaying capture for five frames can sample changed LCD
+data or let a subsequent command overwrite a pending transfer, as
+demonstrated by Momotarou Collection 2. Capturing the next complete
+raster is an approximation to the SNES firmware's copy, not a model of
+its individual DMA apertures. It neither reads VRAM behind the PPU nor
 invalidates quiet spans. Active palettes, 20 × 18 attributes, downloaded
 palette/attribute memory, 4bpp border tiles, map and RGB555 colors are
 separate SGB hardware state; PCT_TRN loads only border palettes 4–6.
 Freeze and LCD-off retain the LCD codes, whereas black and color-zero
 masks suppress display without stopping reception. JOYP reads do not
 clock or reset the packet receiver; ICON_EN disables commands separately
-from the P15 controller counter. The existing serialized countdown byte
-accepts the longer transfer interval; older pending values 0/1 still
-load with their original remaining wait.
+from the P15 controller counter. The serialized countdown byte retains
+its existing range of 0–5 so previously saved pending transfers preserve
+their remaining wait. New transfers start with a countdown of one.
+The same state codec and frame hook serve normal execution, save-state
+restoration and rewind.
 
 The worker composes a 256 × 224 RGB555 raster into the presentation
 mailbox, with the LCD at (48,40), and border nonzero pixels overlaying
