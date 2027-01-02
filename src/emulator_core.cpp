@@ -703,6 +703,9 @@ static bool core_frame_stepping = false;
 static bool core_guest_paused = false;
 static rewind_history core_rewind;
 static bool core_rewinding = false, core_rewind_restore_rtc = false;
+// Host-only guard; a restored rewind sample is not a checkpoint until a
+// subsequent ordinary forward frame retires. Never serialized.
+static bool core_checkpoint_needs_forward = false;
 static bool core_rtc_while_paused = false;
 static host_frame_pacer core_frame_pacer;
 static host_fast_forward_pacer core_fast_forward_pacer;
@@ -1295,6 +1298,7 @@ void core_start(bool startup_link, std::string* errors)
 	frame_clock_counter = 0;
 	core_rewind.clear();
 	core_rewinding = false;
+	core_checkpoint_needs_forward = false;
 	core_frame_completed = false;
 	core_state_input_resync = false;
 	core_frame_stepping = false;
@@ -1800,6 +1804,84 @@ bool core_advance_frame()
 	return ok && core_frame_completed;
 }
 
+// Align already-accounted RTC ticks to their ordinary persistence
+// boundary. Only shutdown consumes the transport's final wait flags.
+// Checkpoints are offline and never stop or reanchor a running pacer.
+static host_frame_pacer::time_point core_battery_rtc_deadline(bool closing)
+{
+	if (!closing && core_guest_paused)
+	{
+		core_catch_up_paused_rtc();
+		if (core_cartridge_has_rtc && !core_rtc_while_paused)
+			rtc_pacing_complete(host_frame_pacer::clock::now());
+		return {};
+	}
+	// Finish the same RTC/serial boundary work formerly done by core_run.
+	// A partially executed frame may be ahead of its wall-clock delivery.
+	// Pair its already-counted ticks with their projected delivery time,
+	// rather than sampling the CPU's much earlier execution time.
+	auto rtc_deadline = host_frame_pacer::time_point{};
+	if (core_cartridge_has_rtc)
+	{
+		const auto now = host_frame_pacer::clock::now();
+		const auto phase = core_rtc_frame_phase();
+		const auto projected = core_rtc_frame_anchor + phase;
+		// Distinguish frame-wakeup jitter from late execution of this
+		// partial frame. Preserve the existing checkpoint for the latter,
+		// and for genuine peer holds; do not repay outstanding clock debt.
+		const bool ir_waited = closing && link_ir_take_host_wait();
+		const bool peer_waited = (closing && link_bgb_take_host_wait()) || ir_waited;
+		if (!peer_waited && now <= core_rtc_execution_anchor + phase &&
+			rtc_pacing_complete(projected))
+			rtc_deadline = projected;
+		else
+			rtc_checkpoint();
+	}
+	return rtc_deadline;
+}
+
+// The one cartridge persistence path for closing and explicit checkpoints.
+// Do not change mapper layouts, RTC serialization, or settle guest clocks twice.
+static bool core_persist_battery(host_frame_pacer::time_point rtc_deadline, std::string* errors)
+{
+	bool ok = true;
+	if (cart_has_battery()) ok = cart_save_sram(errors);
+	if (core_cartridge_has_rtc)
+	{
+		if (rtc_deadline > host_frame_pacer::clock::now())
+			host_wait::sleep_until(rtc_deadline);
+		if (!rtc_save(errors)) ok = false;
+	}
+	return ok;
+}
+
+bool core_battery_checkpoint_ready()
+{
+	return cartridge_loaded && (cart_has_battery() || core_cartridge_has_rtc) && !core_quitting() &&
+		!core_movie_active() && !core_rewinding && !core_checkpoint_needs_forward &&
+		!core_frame_stepping && core_fast_forward_speed == 1 &&
+		(core_frame_completed || frame_clock_counter == 0);
+}
+
+bool core_checkpoint_battery(std::string& error)
+{
+	error.clear();
+	// The frontend also excludes its printer, pending rewind/fast-forward
+	// requests and preference modal. Revalidate physical transport here.
+	if (!core_battery_checkpoint_ready() || !core_rewind_offline())
+	{
+		error = "Battery checkpoint requires an offline battery-backed ROM at a complete forward frame boundary, with no active movie.";
+		return false;
+	}
+	try
+	{
+		if (core_persist_battery(core_battery_rtc_deadline(false), &error)) return true;
+		if (error.empty()) error = "Battery checkpoint failed; an existing battery file may be protected from overwrite.";
+	}
+	catch (const std::exception& e) { error = std::string("Battery checkpoint: ") + e.what(); }
+	return false;
+}
+
 void core_shutdown(std::string* errors)
 {
 	// Recording finalizes on shutdown. Playback is a temporary view;
@@ -1819,27 +1901,7 @@ void core_shutdown(std::string* errors)
 	core_rewind.clear();
 	core_set_fast_forward(1, true);
 	core_catch_up_paused_rtc();
-	// Finish the same RTC/serial boundary work formerly done by core_run.
-	// A partially executed frame may be ahead of its wall-clock delivery.
-	// Pair its already-counted ticks with their projected delivery time,
-	// rather than sampling the CPU's much earlier execution time.
-	auto rtc_exit_deadline = host_frame_pacer::time_point{};
-	if (core_cartridge_has_rtc)
-	{
-		const auto now = host_frame_pacer::clock::now();
-		const auto phase = core_rtc_frame_phase();
-		const auto projected = core_rtc_frame_anchor + phase;
-		// Distinguish frame-wakeup jitter from late execution of this
-		// partial frame. Preserve the existing checkpoint for the latter,
-		// and for genuine peer holds; do not repay outstanding clock debt.
-		const bool ir_waited = link_ir_take_host_wait();
-		const bool peer_waited = link_bgb_take_host_wait() || ir_waited;
-		if (!peer_waited && now <= core_rtc_execution_anchor + phase &&
-			rtc_pacing_complete(projected))
-			rtc_exit_deadline = projected;
-		else
-			rtc_checkpoint();
-	}
+	const auto rtc_exit_deadline = core_battery_rtc_deadline(true);
 	gb_mobile_detach();
 	link_ir_close();
 	link_bgb_set_wait_callback(nullptr);
@@ -1848,19 +1910,7 @@ void core_shutdown(std::string* errors)
 	link_bgb_set_local_running(false);
 	apu_shutdown();
 
-	if (persist && cart_has_battery())
-	{
-		cart_save_sram(errors);
-	}
-	if (persist && core_cartridge_has_rtc)
-	{
-		// Usually audio/link/SRAM teardown has already covered this small
-		// interval.  Do not publish a future timestamp to an immediate
-		// reload; waiting here runs no guest clocks and is not frame pacing.
-		if (rtc_exit_deadline > host_frame_pacer::clock::now())
-			host_wait::sleep_until(rtc_exit_deadline);
-		rtc_save(errors);
-	}
+	if (persist) core_persist_battery(rtc_exit_deadline, errors);
 	ppu_debug_clear_presentation();
 	apu_debug_clear_presentation();
 	cart_close(); // zeroes current_rom
@@ -1896,6 +1946,10 @@ void core_on_frame()
 	// Mobile transport is bounded/nonblocking and only serviced once per
 	// completed frame, never from a CPU or serial clock callback.
 	if (gb_mobile_attached()) gb_mobile_frame();
+	// A playback frame belongs to the temporary movie timeline, not to
+	// the live session restored when playback stops.
+	if (core_checkpoint_needs_forward && core_movie_return_state.empty())
+		core_checkpoint_needs_forward = false;
 	core_frame_completed = true;
 	// Stepping runs all normal guest frame work above. It deliberately
 	// does not enter the real-time/audio recovery or BGB delivery gates.
@@ -2278,6 +2332,7 @@ bool core_rewind_step(unsigned frames)
 		return false;
 	}
 	core_rewind.commit_step(frames);
+	core_checkpoint_needs_forward = true;
 	return true;
 }
 

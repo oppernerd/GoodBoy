@@ -106,6 +106,15 @@ bool frontend_session::submit(frontend_command command)
 		changed_.notify_one();
 		return true;
 	}
+	if (command.action == frontend_action::battery_checkpoint)
+	{
+		if (!frontend_can_checkpoint_battery(snapshot_) || preferences_requested_ ||
+			fast_forward_requested_ > 1 || rewind_requested_) return false;
+		pending_ = std::move(command);
+		snapshot_.busy = true;
+		changed_.notify_one();
+		return true; // do not end rewind/fast-forward or change input/pause
+	}
 	if (frontend_is_movie_start(command.action) &&
 		(!frontend_can_start_movie(snapshot_) || preferences_requested_ || rtc_pause_requested_ ||
 		 fast_forward_requested_ > 1 || rewind_requested_)) return false;
@@ -347,6 +356,14 @@ void frontend_session::set_rewind_seconds(int seconds)
 	changed_.notify_one();
 }
 
+void frontend_session::set_battery_checkpoint_seconds(int seconds)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	battery_checkpoint_seconds_.store(std::clamp(seconds, 0, host_battery_checkpoint::max_seconds),
+		std::memory_order_relaxed);
+	changed_.notify_one();
+}
+
 bool frontend_session::set_rewind(bool held, bool restore_rtc, unsigned speed)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -508,6 +525,7 @@ void frontend_session::stop()
 void frontend_session::publish(bool instruction_boundary)
 {
 	guest_.movie = core_movie_status();
+	guest_.battery_checkpoint_ready = instruction_boundary && guest_.loaded && core_battery_checkpoint_ready();
 	if (guest_.loaded)
 	{
 		guest_.double_speed = cgb_clock.native_mode && cgb_clock.double_speed;
@@ -600,6 +618,8 @@ void frontend_session::finish_debug_trace()
 void frontend_session::close(bool command_line)
 {
 	if (!guest_.loaded) return;
+	battery_checkpoint_.reset_session();
+	guest_.battery_checkpoint_ready = false;
 	finish_debug_trace();
 	guest_.trace_capture.reset();
 	guest_.trace_count = 0;
@@ -719,6 +739,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	}, this);
 	startup_link_ = false;
 	guest_.loaded = true;
+	battery_checkpoint_.reset_session();
 	// Re-enable a capture suspended by allocation failure in the old ROM.
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -776,6 +797,35 @@ void frontend_session::execute(frontend_command command)
 	if (!frontend_movie_allows(guest_, command.action))
 	{
 		guest_.error = "Stop the input movie before using this control.";
+		return;
+	}
+	if (command.action == frontend_action::battery_checkpoint)
+	{
+		// A save checkpoint is a host request, not a lifecycle/state command.
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		guest_.battery_checkpoint_ready = core_battery_checkpoint_ready();
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (!frontend_can_checkpoint_battery(guest_) || preferences_requested_ ||
+				rewind_requested_ || fast_forward_requested_ > 1)
+			{
+				guest_.error = "Battery checkpoint requires an offline battery-backed ROM at a complete forward frame boundary.";
+				return;
+			}
+		}
+		// Settle an already requested RTC pause policy through the ordinary
+		// session path, not through an independent clock or pause transition.
+		sync_pause();
+		guest_.error.clear();
+		const bool ok = core_checkpoint_battery(guest_.error);
+		battery_checkpoint_.attempted(host_battery_checkpoint::clock::now(), ok);
+		if (ok)
+		{
+			guest_.notice = "Battery data saved";
+			++guest_.notice_serial;
+		}
 		return;
 	}
 	if (command.action == frontend_action::battery_backup)
@@ -906,6 +956,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::movie_stop:
 	case frontend_action::camera_album_snapshot:
 	case frontend_action::battery_backup:
+	case frontend_action::battery_checkpoint:
 		break; // handled above without changing guest notices or input
 	case frontend_action::load:
 	case frontend_action::reset:
@@ -1336,6 +1387,31 @@ void frontend_session::execute(frontend_command command)
 	}
 }
 
+void frontend_session::service_battery_checkpoint()
+{
+	if (!battery_checkpoint_.enabled()) return;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		guest_.battery_checkpoint_ready = core_battery_checkpoint_ready();
+		if (pending_ || manual_requested_ || preferences_requested_ || rewind_requested_ ||
+			fast_forward_requested_ > 1 || guest_.paused ||
+			battery_checkpoint_seconds_.load(std::memory_order_relaxed) != battery_checkpoint_.seconds() ||
+			!frontend_can_checkpoint_battery(guest_))
+		{
+			battery_checkpoint_.defer();
+			return;
+		}
+	}
+	if (!battery_checkpoint_.due(host_battery_checkpoint::clock::now())) return;
+	std::string error;
+	const bool ok = core_checkpoint_battery(error);
+	battery_checkpoint_.attempted(host_battery_checkpoint::clock::now(), ok);
+	if (!ok) guest_.error = "Automatic battery checkpoint suspended: " + error;
+}
+
 void frontend_session::run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file,
 	std::shared_ptr<const host_config::document> rom_configuration)
 {
@@ -1378,6 +1454,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 			if (!guest_.loaded || guest_.paused || guest_.rewinding || link_ir_get_info().state == link_ir_state::handshaking)
 			{
 				auto wake = [&]{ return pending_.has_value() || pause_changed() || rewind_changed() ||
+					battery_checkpoint_seconds_.load(std::memory_order_relaxed) != battery_checkpoint_.seconds() ||
 					core_quitting() || ppu_debug_request_pending() || apu_debug_request_pending() ||
 					guest_.cpu_debug.visible != cpu_debugger_requested_ ||
 					guest_.cpu_debug.disassembly_address != cpu_disassembly_requested_ ||
@@ -1395,6 +1472,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 			command.swap(pending_);
 			if (command) cancel_link_wait_.store(false, std::memory_order_relaxed);
 		}
+		battery_checkpoint_.configure(battery_checkpoint_seconds_.load(std::memory_order_relaxed));
 		const bool was_rewinding = guest_.rewinding;
 		sync_rewind(); // end rewind before pause/state/lifetime/transport commands
 		if (command)
@@ -1418,6 +1496,9 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 			memory_watches_.reset_stop();
 		}
 		publish();
+		if (!guest_.loaded || guest_.paused || guest_.rewinding || guest_.fast_forward_speed != 1 ||
+			guest_.movie.active() || !frontend_link_offline(guest_))
+			battery_checkpoint_.defer();
 		if (!core_quitting())
 		{
 			ppu_debug_sync_request(guest_.loaded);
@@ -1502,6 +1583,7 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 				++guest_.notice_serial;
 			}
 			else if (failed_movie) guest_.error = guest_.movie.error;
+			service_battery_checkpoint();
 			publish();
 		}
 		else if (!core_quitting() &&

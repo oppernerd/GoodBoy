@@ -13,6 +13,7 @@
 #include "host_serial_monitor.h"
 #include "state_storage.h"
 #include "battery_backup.h"
+#include "host_battery_checkpoint.h"
 #include <condition_variable>
 #include <atomic>
 #include <mutex>
@@ -25,7 +26,7 @@ namespace host_config { class document; }
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
 	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot, debug_symbols_set, debug_trace_start, debug_trace_stop, memory_watch_remove, memory_watch_goto, movie_record, movie_play, movie_stop, state_slots_snapshot, named_watch_set, named_watch_remove, named_watch_goto,
-	memory_search_start, memory_search_refine, memory_search_clear, battery_backup, memory_capture };
+	memory_search_start, memory_search_refine, memory_search_clear, battery_backup, memory_capture, battery_checkpoint };
 struct frontend_command
 {
 	frontend_action action;
@@ -57,6 +58,7 @@ struct frontend_status
 	bool manual_paused = false, preferences_open = false;
 	bool native_cgb = false, double_speed = false;
 	bool movie_supported = false;
+	bool battery_checkpoint_ready = false;
 	input_movie::status movie;
 	unsigned fast_forward_speed = 1;
 	bool fast_forward_requested = false;
@@ -109,6 +111,13 @@ inline bool frontend_link_offline(const frontend_status& status)
 {
 	return !status.printer_connected && !status.mobile.attached && status.ir.state == link_ir_state::disconnected && status.link.state == link_bgb_state::disconnected && !status.link.listener &&
 		!status.link.reconnecting && !status.link.peer_paused;
+}
+
+inline bool frontend_can_checkpoint_battery(const frontend_status& status)
+{
+	return status.loaded && status.battery_checkpoint_ready && !status.movie.active() &&
+		!status.preferences_open && status.fast_forward_speed == 1 && !status.fast_forward_requested &&
+		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
 }
 
 // An empty frontend has no operating mode yet. Validate again at startup
@@ -282,6 +291,7 @@ public:
 	void set_rtc_while_paused(bool enabled);
 	bool set_fast_forward(unsigned speed, bool rtc_follows_speed);
 	void set_rewind_seconds(int seconds);
+	void set_battery_checkpoint_seconds(int seconds);
 	bool set_rewind(bool held, bool restore_rtc, unsigned speed);
 	void stop();
 private:
@@ -300,6 +310,7 @@ private:
 	void sync_fast_forward();
 	void sync_rewind();
 	void record_rewind();
+	void service_battery_checkpoint();
 	bool rewind_changed() const; // mutex held
 	void service_pause_at_edge();
 	bool pause_changed() const;
@@ -332,6 +343,8 @@ private:
 	bool fast_forward_rtc_requested_ = true;
 	// Protected by mutex_; history and active restores are worker-owned.
 	int rewind_seconds_requested_ = 0, rewind_seconds_applied_ = -1;
+	std::atomic<int> battery_checkpoint_seconds_{0};
+	host_battery_checkpoint battery_checkpoint_; // worker only
 	bool rewind_requested_ = false, rewind_restore_rtc_requested_ = false;
 	unsigned rewind_speed_requested_ = 1;
 };

@@ -29,7 +29,7 @@ uint8_t macronix_hidden(uint8_t addr);
 void macronix_write(uint32_t addr, uint8_t value, bool write_enabled);
 bool macronix_flash_alias(const std::filesystem::path& rom);
 void macronix_load_flash(const std::filesystem::path& rom, std::string* errors);
-void macronix_save_flash(const std::filesystem::path& rom, std::string* errors);
+bool macronix_save_flash(const std::filesystem::path& rom, std::string* errors);
 class state_archive;
 void macronix_protection_state(state_archive&);
 void macronix_state_fields(state_archive&);

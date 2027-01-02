@@ -1,6 +1,6 @@
 # GoodBoy
 
-> **Release documentation — GoodBoy 1.8.0.** See the [release notes and packages](https://github.com/oppernerd/GoodBoy/releases/tag/1.8.0) for this version. For earlier releases, use their tagged documentation.
+> **Development documentation:** You are reading the documentation for the `master` branch, targeting GoodBoy 1.9.0. For released versions, see the corresponding README: [1.8.0](https://github.com/oppernerd/GoodBoy/blob/1.8.0/README.md) · [1.7.0](https://github.com/oppernerd/GoodBoy/blob/1.7.0/README.md) · [1.6.0](https://github.com/oppernerd/GoodBoy/blob/1.6.0/README.md) · [1.5.0](https://github.com/oppernerd/GoodBoy/blob/1.5.0/README.md) · [1.4.0](https://github.com/oppernerd/GoodBoy/blob/1.4.0/README.md) · [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
 
 GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear
@@ -27,7 +27,7 @@ just match another emulator.
 
 
 Download a stable build from [GitHub Releases](https://github.com/oppernerd/GoodBoy/releases).
-This document describes [GoodBoy 1.8.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.8.0).
+The latest published release is [GoodBoy 1.8.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.8.0); the feature descriptions below follow the development branch targeting 1.9.0.
 
 | Platform | Package |
 | --- | --- |
@@ -263,7 +263,20 @@ backup is restored as absent. Original RTC timestamps are retained so the
 normal RTC loader handles offline catch-up. Backups can be copied elsewhere
 and opened for the same ROM identity; keep original ROMs and maps separately.
 Save-state archives are not included. Use separate ROM directories for
-simultaneous instances with independent saves. HuC3 preserves the remaining delay of
+simultaneous instances with independent saves.
+
+**File → Save battery data now** writes the loaded cartridge's existing
+battery files without closing the ROM. It is available at offline, complete
+frame boundaries, including manual pause. After rewinding, first complete a
+forward frame. Automatic checkpoints can be enabled in global Preferences
+(Emulation) with `BatteryCheckpointSeconds` (1–600 seconds, 0 = off). They
+run only during normal forward gameplay without link devices or input movies;
+a failed write suspends automatic checkpoints until a successful manual save,
+a changed interval or a new cartridge session. Checkpoints use the ordinary
+battery writers, not save-state archives or `.gbbackup` files. They reduce
+the time between writes but do not replace separate backups.
+
+HuC3 preserves the remaining delay of
 supported alarms in a terminated list when the guest sets its calendar;
 unknown extended formats and unrepresentable dates are left unchanged.
 MBC7 EEPROM retains completed non-streaming commands until chip-select falls.
@@ -594,6 +607,7 @@ FastForwardToggle = 0
 FastForwardRTC = 1
 MaxRecoveryOverspeed = 15
 RewindSeconds = 10
+BatteryCheckpointSeconds = 0
 RTCWhilePaused = 0
 RTCStateRestore = 0
 ToastNotifications = 1

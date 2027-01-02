@@ -223,21 +223,20 @@ void cart_load_sram(std::string* errors)
 		static_cast<unsigned>(cartridge_ram_size));
 
 }
-void cart_save_sram(std::string* errors)
+bool cart_save_sram(std::string* errors)
 {
+	bool ok = true;
 	// Settle elapsed cartridge work before saving battery-backed storage.
 	if (!cartridge_gb_memory && cartridge_header->cartridge_type == 0x22) mbc7_synchronize();
 	if ((cartridge_gb_memory || cartridge_header->cartridge_type == 0x20) && !current_rom.empty())
 	{
-		macronix_save_flash(current_rom, errors);
-		if (macronix_flash_alias(current_rom)) return;
+		ok = macronix_save_flash(current_rom, errors);
+		if (macronix_flash_alias(current_rom)) return false;
 	}
 	if (!cartridge_gb_memory && cartridge_header->cartridge_type == 0xFC) gb_camera_synchronize();
 
-	if (cartridge_ram_size == 0 ||
-		cartridge_ram_size > cart_sram_capacity() ||
-		current_rom.empty())
-		return;
+	if (cartridge_ram_size == 0) return ok;
+	if (cartridge_ram_size > cart_sram_capacity() || current_rom.empty()) return false;
 
 	const auto sav_path = cart_sidecar_path(current_rom, cart_sidecar::sram);
 	const auto map = cart_sidecar_path(current_rom, cart_sidecar::map);
@@ -245,7 +244,7 @@ void cart_save_sram(std::string* errors)
 	{
 		report_file_error(errors, std::string(cartridge_gb_memory ? "SRAM path points to the ROM or GB Memory map file: " :
 			"SRAM path points to the ROM file: ") + host_path_to_utf8(sav_path));
-		return;
+		return false;
 	}
 	dbgprintf("Saving persistent SRAM: %s.\n", host_path_to_utf8(sav_path).c_str());
 
@@ -254,14 +253,14 @@ void cart_save_sram(std::string* errors)
 	if (!file.is_open())
 	{
 		report_file_error(errors, "Could not open SRAM file for writing: " + host_path_to_utf8(sav_path));
-		return;
+		return false;
 	}
 
 	if (!file.write(reinterpret_cast<const char*>(cart_sram_data()),
 		static_cast<std::streamsize>(cartridge_ram_size)))
 	{
 		report_file_error(errors, "Could not write SRAM file: " + host_path_to_utf8(sav_path));
-		return;
+		return false;
 	}
 
 	file.close();
@@ -269,11 +268,12 @@ void cart_save_sram(std::string* errors)
 	if (!file)
 	{
 		report_file_error(errors, "Could not flush or close SRAM file: " + host_path_to_utf8(sav_path));
-		return;
+		return false;
 	}
 
 	dbgprintf("SRAM bytes saved: %u\n",
 		static_cast<unsigned>(cartridge_ram_size));
+	return ok;
 }
 
 bool cart_copy_camera_sram(std::span<uint8_t> destination)

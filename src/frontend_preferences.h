@@ -8,6 +8,7 @@
 #include "host_motion.h"
 #include "host_pacing.h"
 #include "rewind_history.h"
+#include "host_battery_checkpoint.h"
 #include "host_path.h"
 #include "hardware_model.h"
 #include "state_storage.h"
@@ -339,6 +340,7 @@ namespace frontend_preferences
 		int fast_forward_speed = host_fast_forward_pacer::default_speed;
 		bool fast_forward_toggle = false, fast_forward_rtc = true;
 		int rewind_seconds = rewind_history::default_seconds;
+		int battery_checkpoint_seconds = 0;
 		std::vector<std::string> recent;
 		host_rom_library::preferences library;
 		debug_window_positions debug_positions;
@@ -376,6 +378,8 @@ namespace frontend_preferences
 				else if (key == "fastforwardrtc") result.fast_forward_rtc = integer(value, 0, 1).value_or(1) != 0;
 				else if (key == "rewindseconds") result.rewind_seconds = integer(value, 0,
 					rewind_history::max_seconds).value_or(rewind_history::default_seconds);
+				else if (key == "batterycheckpointseconds") result.battery_checkpoint_seconds = integer(value, 0,
+					host_battery_checkpoint::max_seconds).value_or(0);
 				else if (key == "maxrecoveryoverspeed")
 					result.recovery_overspeed = host_frame_pacer::parse_recovery_overspeed(value).
 						value_or(host_frame_pacer::default_recovery_overspeed);
@@ -658,7 +662,7 @@ namespace frontend_preferences
 		std::optional<bool> rtc_while_paused;
 		std::optional<bool> rtc_state_restore;
 		std::optional<uint64_t> recovery_overspeed;
-		std::optional<int> fast_forward_speed, rewind_seconds;
+		std::optional<int> fast_forward_speed, rewind_seconds, battery_checkpoint_seconds;
 		std::optional<bool> fast_forward_toggle, fast_forward_rtc;
 		std::optional<std::string> recent_rom;
 		bool clear_recent = false;
@@ -846,6 +850,15 @@ namespace frontend_preferences
 				{ error = "Invalid rewind history duration."; return false; }
 				saved.rewind_seconds = seconds;
 				replace(text, "options", {"rewindseconds"}, {"RewindSeconds = " + std::to_string(seconds)});
+			}
+			if (change.battery_checkpoint_seconds.has_value() || status == host_config::load_result::missing)
+			{
+				const int seconds = change.battery_checkpoint_seconds.value_or(saved.battery_checkpoint_seconds);
+				if (seconds < 0 || seconds > host_battery_checkpoint::max_seconds)
+				{ error = "Invalid battery checkpoint interval."; return false; }
+				saved.battery_checkpoint_seconds = seconds;
+				replace(text, "options", {"batterycheckpointseconds"},
+					{"BatteryCheckpointSeconds = " + std::to_string(seconds)});
 			}
 			// Update only windows that this instance has repositioned. Leave
 			// the other positions, including concurrent edits, untouched.

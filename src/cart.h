@@ -58,7 +58,7 @@ uint16_t cart_get_ram_bank_count();
 bool cart_has_rtc();
 
 bool cart_has_battery();
-void cart_save_sram(std::string* errors = nullptr);
+bool cart_save_sram(std::string* errors = nullptr);
 void cart_load_sram(std::string* errors = nullptr);
 void cart_close();
 

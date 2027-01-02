@@ -93,6 +93,7 @@ namespace
 	int fast_forward_speed = host_fast_forward_pacer::default_speed;
 	bool fast_forward_toggle = false, fast_forward_rtc = true;
 	int rewind_seconds = rewind_history::default_seconds;
+	int battery_checkpoint_seconds = 0;
 	using hotkey = host_hotkeys::action;
 	host_hotkeys::settings configured_hotkeys = host_hotkeys::defaults();
 	host_hotkeys::router hotkey_router;
@@ -293,7 +294,8 @@ namespace
 			latest.rewind_requested = false;
 			shown_worker_error.clear();
 			if (!frontend_is_state_action(action) && action != frontend_action::mobile_configure &&
-				!frontend_is_movie_start(action) && action != frontend_action::movie_stop) core_frontend_input_release();
+				!frontend_is_movie_start(action) && action != frontend_action::movie_stop &&
+				action != frontend_action::battery_checkpoint) core_frontend_input_release();
 			return true;
 		}
 		return false;
@@ -866,7 +868,7 @@ namespace
 	std::string apply_settings(const frontend_preferences::window_settings& window,
 		const frontend_preferences::input_settings& input,
 		const frontend_preferences::output_settings& output, bool hide_bars, uint64_t overspeed, bool rtc_pause, bool rtc_restore,
-		int ff_speed, bool ff_toggle, bool ff_rtc, const host_hotkeys::settings& hotkeys, bool toast_notifications, int rewind_duration)
+		int ff_speed, bool ff_toggle, bool ff_rtc, const host_hotkeys::settings& hotkeys, bool toast_notifications, int rewind_duration, int battery_checkpoint_interval)
 	{
 		if (!frontend_preferences::valid_window(window))
 			return "Window width must be 480-8192 and height 360-8192 pixels.";
@@ -911,6 +913,7 @@ namespace
 		if (ff_toggle != fast_forward_toggle) change.fast_forward_toggle = ff_toggle;
 		if (ff_rtc != fast_forward_rtc) change.fast_forward_rtc = ff_rtc;
 		if (rewind_duration != rewind_seconds) change.rewind_seconds = rewind_duration;
+		if (battery_checkpoint_interval != battery_checkpoint_seconds) change.battery_checkpoint_seconds = battery_checkpoint_interval;
 		// Compare with the effective runtime value so an unrelated Save
 		// never writes a one-launch command-line override into the file.
 		if (overspeed != recovery_overspeed) change.recovery_overspeed = overspeed;
@@ -939,6 +942,8 @@ namespace
 		fast_forward_toggle = ff_toggle;
 		fast_forward_rtc = ff_rtc;
 		rewind_seconds = rewind_duration;
+		battery_checkpoint_seconds = battery_checkpoint_interval;
+		session.set_battery_checkpoint_seconds(battery_checkpoint_seconds);
 		session.set_rewind_seconds(rewind_seconds);
 		session.set_rtc_while_paused(rtc_while_paused);
 		if (prepared_input && !active_rom_profile.input) core_apply_input_settings(*prepared_input);
@@ -1031,6 +1036,10 @@ namespace
 			if (ImGui::MenuItem("ROM library...", nullptr, rom_library.visible,
 				!dialog_open && !settings_ui.active() && !about_ui.active()))
 				rom_library.open();
+			if (ImGui::MenuItem("Save battery data now", nullptr, false, free && frontend_can_checkpoint_battery(latest)))
+				send(frontend_action::battery_checkpoint);
+			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !frontend_can_checkpoint_battery(latest))
+				ImGui::SetTooltip("Requires an offline battery-backed ROM at a complete forward frame boundary.");
 			if (ImGui::MenuItem("Battery-save backups...", nullptr, battery_ui.visible, free))
 				battery_ui.open(latest.loaded ? latest.path : recent_roms.empty() ? std::string{} : recent_roms.front());
 			if (ImGui::BeginMenu("Recent ROMs", replace_rom && !recent_roms.empty()))
@@ -1364,7 +1373,7 @@ namespace
 				stop_rewind();
 				capture_global_presentation();
 				settings_ui.open(global_window, global_input, global_output(), auto_hide_bars, recovery_overspeed,
-					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc, configured_hotkeys, toasts.enabled(), rewind_seconds);
+					rtc_while_paused, rtc_state_restore, fast_forward_speed, fast_forward_toggle, fast_forward_rtc, configured_hotkeys, toasts.enabled(), rewind_seconds, battery_checkpoint_seconds);
 				latest.preferences_open = false;
 				session.set_preferences_open(true);
 			}
@@ -1953,6 +1962,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 		fast_forward_toggle = settings.fast_forward_toggle;
 		fast_forward_rtc = settings.fast_forward_rtc;
 		rewind_seconds = settings.rewind_seconds;
+		battery_checkpoint_seconds = settings.battery_checkpoint_seconds;
 		recent_roms = settings.recent;
 		rom_library.set_preferences(settings.library);
 		saved_debug_positions = settings.debug_positions;
@@ -1966,6 +1976,7 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	core_host_set_recovery_overspeed(recovery_overspeed);
 	session.set_rtc_while_paused(rtc_while_paused);
 	session.set_rewind_seconds(rewind_seconds);
+	session.set_battery_checkpoint_seconds(battery_checkpoint_seconds);
 	saved_window = window_settings;
 	saved_output = output_settings;
 	saved_auto_hide_bars = auto_hide_bars;

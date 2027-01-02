@@ -35,6 +35,7 @@ class frontend_settings_ui
 	int draft_fast_forward_speed = host_fast_forward_pacer::default_speed;
 	bool draft_fast_forward_toggle = false, draft_fast_forward_rtc = true;
 	int draft_rewind_seconds = rewind_history::default_seconds;
+	int draft_battery_checkpoint_seconds = 0;
 	// Enough for every uint64_t decimal, including pasted larger values.
 	char draft_recovery_overspeed[64]{};
 
@@ -197,7 +198,7 @@ public:
 	void open(const window_settings& window, const input_settings& input, const output_settings& output, bool auto_hide_bars, uint64_t recovery_overspeed, bool rtc_while_paused, bool rtc_state_restore,
 		int fast_forward_speed = host_fast_forward_pacer::default_speed, bool fast_forward_toggle = false, bool fast_forward_rtc = true,
 		const host_hotkeys::settings& hotkeys = host_hotkeys::defaults(), bool toast_notifications = true,
-		int rewind_seconds = rewind_history::default_seconds)
+		int rewind_seconds = rewind_history::default_seconds, int battery_checkpoint_seconds = 0)
 	{
 		rom_mode = false;
 		draft_window = window;
@@ -212,6 +213,7 @@ public:
 		draft_fast_forward_toggle = fast_forward_toggle;
 		draft_fast_forward_rtc = fast_forward_rtc;
 		draft_rewind_seconds = rewind_seconds;
+		draft_battery_checkpoint_seconds = battery_checkpoint_seconds;
 		set_recovery_draft(recovery_overspeed);
 		capture.reset();
 		error.clear();
@@ -409,6 +411,11 @@ public:
 					ImGui::TextWrapped("0 disables history capture. Hold the Rewind hotkey to go back through recorded frames at the selected speed. "
 						"History is limited to 128 MiB of snapshot buffers and may be shorter on large cartridges. "
 						"Rewind mutes audio and is unavailable while linked.");
+					ImGui::Separator();
+					ImGui::SliderInt("Battery checkpoint interval (seconds)", &draft_battery_checkpoint_seconds,
+						0, host_battery_checkpoint::max_seconds, "%d s", ImGuiSliderFlags_NoInput);
+					ImGui::TextWrapped("0 disables automatic checkpoints. At normal speed with no linked device, "
+						"save battery data periodically without closing the ROM. No checkpoints during movies, pause or rewind.");
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Keyboard"))
@@ -533,7 +540,7 @@ public:
 					error = "Maximum recovery overspeed must be a nonnegative whole number.";
 				else
 					error = apply(draft_window, draft_input, draft_output, draft_auto_hide_bars, *percent, draft_rtc_while_paused, draft_rtc_state_restore,
-						draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys, draft_toast_notifications, draft_rewind_seconds);
+						draft_fast_forward_speed, draft_fast_forward_toggle, draft_fast_forward_rtc, draft_hotkeys, draft_toast_notifications, draft_rewind_seconds, draft_battery_checkpoint_seconds);
 				if (error.empty()) close();
 			}
 		}

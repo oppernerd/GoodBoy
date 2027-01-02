@@ -8,60 +8,39 @@ startup is a permanent project design choice. User-supplied boot ROM
 execution is not a planned or deferred feature for any release; improve
 the shared handoff using documented hardware references instead.
 
-## 1.8.0 — game management, reproducible workflows and hardware fidelity
+## 1.9.0 — safer sessions, development tools and compatibility
 
-**Status:** Feature freeze verified; 1.8.0 release preparation, following the published
-[1.7.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0).
+**Status:** Planning and development, following the published
+[1.8.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.8.0).
 Native Windows verification, the full local audit and all three tagged
-GitHub builds and regression suites passed for 1.7.0. Its accepted
+GitHub builds and regression suites passed for 1.8.0. Its accepted
 hardware behavior, workflows and reference matrices form the baseline
-for 1.8.0. Source version and release documentation now target 1.8.0;
-versioned Windows verification, tagging and package publication remain pending.
-The local ROM library and battery-save backup and restore have passed
-native Windows verification and the full local audit. Input movie inspection
-has also passed native Windows verification and all 45 existing movie audit
-modes. Debugger memory snapshots and comparison have also passed native
-Windows verification and the full local audit. SGB1/SGB2 transfer and
-command fidelity improvements have also passed native Windows verification
-and all 17 existing SGB audit modes. A retail cartridge exposed a regression
-in the transfer capture latency: Momotarou Collection 2 displayed a black
-screen on both SGB models. The capture boundary has been corrected and
-the collection verified on Windows on both SGB1 and SGB2. The existing
-SGB audit now covers consecutive transfers with changing source data;
-the full local regression suite passed. The MBC7 EEPROM, Game Boy Camera
-sensor, TAMA5 MCU/RTC and HuC3 timing refinements have also passed native
-Windows verification and the full local audit. The targeted peripheral
-review is complete. All 7 existing HuC3 audit modes and 45 existing movie
-audit modes passed. All 10,608 pinned fixture results and 120 quiet-path
-comparisons remain identical to the accepted baseline. The performance
-investigation is complete; further optimizations are deferred because
-the aggregate gains were modest and individual gameplay results varied.
-No experimental performance changes were adopted. The additional Mobile
-Adapter pre-attachment feature has passed native Windows verification
-and the full local audit, including compatibility checks across all 13
-hardware models. All 19 Mobile Adapter and 10 EEPROM audit runs passed;
-the pinned fixture and quiet-path results remain unchanged. All planned
-features are accepted or explicitly deferred. Feature-freeze verification
-is complete; confirm the versioned Windows build, then tag the accepted
-source and run the release workflow.
+for 1.9.0. Stable packages and the source version remain at 1.8.0 until
+the next release preparation.
+
+Keep the development cycle focused on useful desktop and testing
+workflows that build on existing mechanisms. Hardware corrections require
+a reproducible issue or concrete reference evidence; further performance
+experiments remain deferred unless supported by representative gameplay
+measurements demonstrating a meaningful improvement.
 
 ### Features, in order
 
 | Priority | Feature | Scope and acceptance criteria |
 | --- | --- | --- |
-| 1 — complete | Local ROM library | Recursive indexing of user-selected ROM folders, title/filename search, hardware filters, identity-based last-played history and normal-loader launch. Read-only background scanning retains independent save paths for duplicates, handles moved files and skips invalid headers. Folder and history settings use the existing configuration. Verified on Windows with the full local audit; pinned fixture results and quiet-path comparisons unchanged. |
-| 2 — complete | Battery-save backup and restore | Provide a window for explicit backups of a game's battery-backed SRAM/EEPROM, shared RTC records and applicable writable-flash sidecars. Preserve genuine GB Memory maps as read-only identity information; never overwrite a ROM or map. Keep backups separate from live data and save-state slots. Validate identity, mapper and required file set before restoration; restore only with the affected cartridge unloaded, reject aliases of active sidecars and retain a backup of the replaced files. Use existing cartridge persistence and RTC loaders rather than introducing a new runtime storage or clock path. Verified round trips, missing/corrupt files, failed restores and RTC catch-up across clocked mappers on Windows and in the full local audit. |
-| 3 — complete | Input movie inspection | Inspect existing GBMOVIE v1–v3 files without starting playback: ROM/model identity, duration in guest frames, input changes, controller masks, MBC7 samples, embedded static Camera source and verification availability. Distinguish structural validation from final-state verification, which requires actual playback. The existing deterministic recording/playback path, battery isolation and supported formats remain unchanged. Verified on Windows; all 45 existing movie audit modes passed, with pinned fixture results and quiet-path comparisons unchanged. |
-| 4 — complete | Debugger memory snapshots and comparison | Capture two immutable host-side snapshots of mapped memory ranges or physical backing banks through the existing passive debugger interface. Compare values, availability and effective banks, inspect either capture independently and export to text. No guest bus reads, new watchpoint or scheduling path. Verified on Windows with the full local audit; the existing debugger core and worker checks cover bank boundaries, unavailable data, mapper mirrors and side-effect-free inspection. Pinned fixture results and quiet-path comparisons unchanged. |
-| 5 — complete | Super Game Boy transfer and command fidelity | Correct JOYP packet reception and multiplayer counter independence, capture the next complete LCD raster after the command-frame boundary, load border palettes 4–6 and distinguish freeze from display-only masks. Transfers use the existing LCD frame hook and shade raster, not individual SNES-side DMA timing. The five-frame software hold interval must not be used as capture latency; correcting that regression restored Momotarou Collection 2 on both SGB models. Verified on Windows with the full local audit; all 17 SGB modes passed, including maximum-length packets, consecutive transfers with changing LCD data, pending-transfer state/rewind and scalar replay. Startup timing, pinned fixture results and quiet-path comparisons unchanged. |
-| 6 — complete | Targeted peripheral fidelity | MBC7 serial EEPROM command, write-cycle and persistence refinements; Game Boy Camera sensor processing and capture checks; TAMA5 atomic minute/hour read latches, invalidated by shared RTC carries; and HuC3 crystal-aligned MCU command deadlines, speaker duration and pitch corrected for SGB1's faster console clock. Preserve compatible save states, the shared RTC, scheduler and alarm dispatch. All four refinements verified on Windows with the full local audit. All 7 HuC3 audit modes passed, including simultaneous alarms, previous active-tone state restoration and crystal-edge boundaries; pinned fixture results and quiet-path comparisons unchanged. Exact MCU firmware service timing, extended alarm repetition encoding, alarm priority and firmware tone tempo remain unverified and are deferred pending hardware evidence. |
-| 7 — investigated; deferred | Evidence-driven performance refinements | Benchmarked 8,300 frames of recorded gameplay across eight monochrome and CGB workloads, including native CGB double speed, against the accepted HuC3 snapshot. Removing redundant certificate checks and combining aligned clock advancement produced modest overall gains (2.21% elapsed-time throughput; 3.15% process-CPU-time throughput on confirmation), with inconsistent individual results despite matching gameplay state hashes. The experimental changes were not adopted. Further performance work is deferred; the shared scheduler, existing quiet intervals and reference matrices remain unchanged. |
-| 8 — complete | Mobile Adapter pre-attachment | Allow the adapter to be attached before loading a ROM. A native CGB cartridge sees the adapter from startup using the existing serial initialization path. Automatically detach before entering incompatible hardware or compatibility modes, retain attachment on failed ROM loads, preserve the existing disconnect-on-close and compatible reset behavior, and safely detach and flush EEPROM on exit without a loaded cartridge. Existing link exclusions, shared scheduler, RTC and save-state formats remain unchanged. Verified on Windows with the full local audit, including all 13 models and saved per-ROM hardware overrides. |
+| 1 — complete | Battery-save checkpoints | Explicit save-battery command and opt-in periodic checkpoints (1–600 seconds, disabled by default) reuse the ordinary cartridge persistence writers at complete offline frame boundaries. Preserve shared RTC pause policy, SRAM/EEPROM, writable flash, save-state archives and rewind; exclude linked devices, movies, fast-forward and transient rewind states. Suspend automatic attempts on write failure. Verified on Windows; the existing debugger/workflow audit, 15 mapper fixtures and 45 movie modes passed, with all 10,608 pinned fixture observations and 120 quiet-path comparisons unchanged. |
+| 2 — next | Portable individual save states | Import/export an individual validated slot without copying the entire nine-slot archive. Retain the existing guest payload, identity, model/compatibility and metadata validation; import to a chosen slot without automatically restoring guest state. Require explicit replacement of occupied slots, preserve other slots and reject corrupt/incompatible files. Obtain previews through existing read-only framebuffer extraction. |
+| 3 — planned | In-memory ROM patch loading | Allow an explicitly selected user-provided IPS or BPS patch to be applied to a staged ROM before normal loading. Bound and validate patch operations, reject malformed or mismatched input (including BPS CRCs), and keep original ROMs and patches read-only. Derive cartridge identity, mapper selection and per-ROM preferences from the effective image; isolate saves/RTC/state/cheat sidecars from the unpatched game and other variants. Never silently infer or download patches; retain the normal loader, boot handoff and persistence paths. |
+| 4 — planned | Debugger navigation and run control | Add passive disassembly navigation by physical ROM bank and run-to-address/cursor using temporary execution breakpoints at the existing pre-dispatch boundary. Investigate step-over for well-defined CALL/RST cases, including conditional calls, interrupts and bank changes. Temporary controls must not overwrite persistent breakpoints or ignore existing watchpoints; cancel on reset/close and reject online or otherwise incompatible operations. No alternate CPU dispatch, guest bus reads or fabricated instructions. |
+| 5 — planned | Scriptable input movie verification | Provide a command-line launch/verification mode for existing offline GBMOVIE v1–v3 files, using the normal movie reader, worker and playback path. Report ROM/model mismatch, structural errors, final-state digest agreement and deterministic completion through a machine-readable result and exit code. Keep the existing initial-state restore, input boundary, live RTC and battery isolation; do not introduce a second emulation loop, test classifier or new movie format. |
+| 6 — planned | Read-only link session diagnostics | Expose useful attachment, negotiation, connection/reconnect status and last disconnect/error reason for BGB, infrared, Printer and Mobile Adapter through their existing host/session status. Where available, show bounded guest-coordinate event counters without tracing every bit or adding scheduler work. Keep passwords, phone/profile details and email payloads out of diagnostics. Check peer pause, reset/close, attachment exclusions, DNS and direct Mobile P2P against existing behavior. |
+| 7 — investigation | Targeted compatibility review | Reproduce reported failures in actual gameplay and link sessions, including SGB transfers and Japanese Mobile Adapter titles, using user-provided ROMs and the existing diagnostics. Investigate only concrete model/peripheral differences that can be isolated against the 1.8.0 baseline. Add focused checks to the existing audit, protect both correct positives and correct negatives, and defer undocumented details rather than inventing timing or changing expectations. |
 
-The order is provisional; individual hardware corrections will be scoped
-according to evidence before implementation. New features are initially
-unverified, and must meet the acceptance criteria and pass the existing
-regression workflow before being marked complete.
+The order is provisional; individual features can be narrowed, reordered
+or deferred based on technical evidence and practical value. New work is
+unverified until it passes the existing regression workflow and native
+Windows checks. Real-time translation and its external OCR/translation
+dependencies remain deferred.
 
 ### Non-regression requirements
 
@@ -96,12 +75,12 @@ For every feature:
 
 ### Release gate
 
-- [x] Planned features are individually accepted or explicitly deferred.
-- [x] Feature-freeze native Windows verification and full local regression
+- [ ] Planned features are individually accepted or explicitly deferred.
+- [ ] Feature-freeze native Windows verification and full local regression
       suite passed against the established reference matrix.
-- [x] Pinned feature-freeze fixtures and relevant RTC, quiet interval,
+- [ ] Pinned feature-freeze fixtures and relevant RTC, quiet interval,
       state/rewind and link comparisons passed with no unintended changes.
-- [x] Source version and release documentation prepared.
+- [ ] Source version and release documentation prepared.
 - [ ] Confirm the versioned Windows build and tag the accepted source.
 - [ ] Tagged Windows x86, Windows x64 and Linux amd64 builds, regressions,
       package integrity and manual release review complete.
@@ -116,6 +95,29 @@ For every feature:
   architecture merely to accommodate a feature.
 
 ## Published releases
+
+### 1.8.0 — game management, reproducible workflows and hardware fidelity
+
+**Status:** Published after Windows version verification, the full local
+regression suite and all three tagged GitHub builds and regression suites
+passed. The release includes the local ROM library, battery-save backup
+and restore, input movie inspection, debugger memory snapshots and
+comparison, SGB transfer and command refinements (including the Momotarou
+Collection 2 capture correction), MBC7 EEPROM and Game Boy Camera sensor
+improvements, TAMA5 read latches, HuC3 crystal-aligned command/tone timing
+and Mobile Adapter pre-attachment for compatible native CGB cartridges.
+
+All 10,608 pinned fixture observations and 120 paired quiet-path
+comparisons remained unchanged at feature freeze; all 45 movie, 17 SGB,
+19 Mobile Adapter, 10 EEPROM and seven HuC3 audit modes passed in the
+accepted feature checks. The established 58,522-case local reference
+matrix remains the baseline, including correct negatives. Experimental
+performance changes were not adopted. Exact MCU firmware service timing
+and analog sensor calibration remain limited by available evidence.
+
+See the [1.8.0 release notes](https://github.com/oppernerd/GoodBoy/releases/tag/1.8.0)
+and [tagged roadmap](https://github.com/oppernerd/GoodBoy/blob/1.8.0/ROADMAP.md)
+for full scope and limitations.
 
 ### 1.7.0 — desktop workflows and targeted hardware refinement
 

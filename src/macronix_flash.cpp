@@ -344,22 +344,22 @@ void macronix_load_flash(const std::filesystem::path& rom, std::string* errors)
 		" flash file (will not overwrite): " + host_path_to_utf8(path));
 }
 
-void macronix_save_flash(const std::filesystem::path& rom, std::string* errors)
+bool macronix_save_flash(const std::filesystem::path& rom, std::string* errors)
 {
 	macronix_synchronize();
 	const auto path = flash_path(rom);
-	if (persistence_blocked) return;
+	if (persistence_blocked) return false;
 	if (macronix_flash_alias(rom))
 	{
 		report_file_error(errors, "Flash path aliases the ROM or another save file: " + host_path_to_utf8(path));
-		return;
+		return false;
 	}
 	auto temporary = path; temporary += ".tmp";
 	std::error_code ec;
 	if (!std::filesystem::create_directory(temporary, ec))
 	{
 		report_file_error(errors, "Cannot start cartridge flash save: " + host_path_to_utf8(temporary));
-		return;
+		return false;
 	}
 	const auto file = temporary / "flash";
 	{
@@ -375,6 +375,7 @@ void macronix_save_flash(const std::filesystem::path& rom, std::string* errors)
 	std::error_code cleanup;
 	std::filesystem::remove(file, cleanup);
 	std::filesystem::remove(temporary, cleanup);
+	return !ec;
 }
 
 void macronix_protection_state(state_archive& ar) { ar(state.protected_zero); }

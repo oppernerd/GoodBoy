@@ -79,5 +79,9 @@ input_movie::status core_movie_status();
 bool core_movie_start(const std::filesystem::path& path, bool playback, std::string& error);
 bool core_movie_stop(std::string& error);
 void core_handle_event(const SDL_Event& event);
+// Worker-only battery persistence, using the same writers as shutdown.
+// Availability includes frame-boundary and forward-after-rewind checks.
+bool core_battery_checkpoint_ready();
+bool core_checkpoint_battery(std::string& error);
 void core_shutdown(std::string* errors = nullptr);
 void core_on_frame();

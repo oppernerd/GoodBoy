@@ -73,6 +73,8 @@
 # FastForwardRTC = 1
 # Rewind history in seconds (0 = disabled; max 30, capped at 128 MiB).
 # RewindSeconds = 0
+# Automatic battery checkpoints during offline forward gameplay (0 = off; max 600 seconds).
+# BatteryCheckpointSeconds = 0
 # Keep the battery RTC synchronized through idle pauses (0 = freeze).
 # RTCWhilePaused = 0
 # Rewind the battery calendar and RTC divider on state load or rewind (default: keep live RTC).
