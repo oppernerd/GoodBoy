@@ -25,6 +25,18 @@ namespace state_storage
 		uint64_t hash;
 	};
 
+	// Exact directory entry observed by the UI. An empty key represents
+	// an empty slot; a damaged record retains its directory key. Compare
+	// under the normal archive write lock before replacing a target.
+	struct slot_key
+	{
+		uint32_t schema_version = 0;
+		uint8_t model = 0, compatibility = 0;
+		uint32_t length = 0;
+		uint64_t checksum = 0;
+		bool operator==(const slot_key&) const = default;
+	};
+
 	struct slot_record
 	{
 		uint32_t schema_version = 0;
@@ -46,6 +58,7 @@ namespace state_storage
 		int64_t saved_at = 0; // UTC Unix seconds; zero means unavailable
 		std::vector<uint8_t> preview_rgb;
 		bool preview_monochrome = false; // neutral DMG shades; host presentation only
+		slot_key key; // host-only; no changes to the archive layout
 	};
 	struct slot_catalog
 	{
@@ -70,8 +83,18 @@ namespace state_storage
 	slot_catalog inspect(const std::filesystem::path& rom, rom_identity identity,
 		slot_inspector inspect_payload = nullptr);
 	bool load(const std::filesystem::path& rom, rom_identity identity,
-		unsigned slot, slot_record& result, std::string& error);
+		unsigned slot, slot_record& result, std::string& error,
+		int64_t* saved_at = nullptr, const slot_key* expected = nullptr);
 	bool save(const std::filesystem::path& rom, rom_identity identity,
 		unsigned slot, slot_record&& record, std::string& error,
-		int64_t saved_at = 0);
+		int64_t saved_at = 0, const slot_key* expected = nullptr);
+
+	// A portable .gbstate is the ordinary GBSA archive with exactly one
+	// guest entry (export uses slot 1). No guest payload or thumbnail format.
+	// Use the same directory/record/metadata codec; caller validates the
+	// guest payload for the current model before export or insertion.
+	bool read_portable(const std::filesystem::path& path, rom_identity identity,
+		slot_record& record, int64_t& saved_at, std::string& error);
+	bool write_portable(const std::filesystem::path& path, rom_identity identity,
+		slot_record&& record, int64_t saved_at, std::string& error);
 }

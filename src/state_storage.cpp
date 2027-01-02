@@ -2,6 +2,7 @@
 #include "save_state.h"
 #include <array>
 #include <exception>
+#include <cstdio>
 #include <fstream>
 #include <utility>
 
@@ -28,13 +29,7 @@ namespace
 	using timestamps = std::array<int64_t, slot_count>;
 	bool valid_timestamp(int64_t value) { return value >= 0 && value <= 253402300799LL; }
 
-	struct entry
-	{
-		uint32_t schema_version = 0;
-		uint8_t model = 0, compatibility = 0;
-		uint32_t length = 0;
-		uint64_t checksum = 0;
-	};
+	using entry = slot_key;
 	struct directory
 	{
 		uint32_t version = archive_version;
@@ -70,7 +65,8 @@ namespace
 		if (entries.version == archive_version) entry_fields(ar, entries.metadata);
 	}
 
-	bool read_directory(std::ifstream& in, rom_identity expected, directory& entries, std::string& error)
+	bool read_directory(std::ifstream& in, rom_identity expected, directory& entries, std::string& error,
+		bool strict_metadata = false)
 	{
 		const auto size = in.tellg();
 		if (!in || size < std::streamoff(legacy_header_size))
@@ -149,7 +145,17 @@ namespace
 			(m.schema_version != metadata_version || m.model || m.compatibility ||
 			 m.length != metadata_size ||
 			 total + m.length != uint64_t(size)))
+		{
+			// Local archive recovery remains unchanged. A portable import
+			// is an untrusted, self-contained file: reject damaged metadata
+			// or trailing bytes rather than silently accepting a bad record.
+			if (strict_metadata && (m != entry{} || total != uint64_t(size)))
+			{
+				error = "Invalid portable save state metadata directory or length.";
+				return false;
+			}
 			entries.metadata = {};
+		}
 		return true;
 	}
 
@@ -235,9 +241,9 @@ namespace
 		}
 	};
 
-	bool write_archive(const std::filesystem::path& path, const std::filesystem::path& temporary,
-		rom_identity identity, const records& slots, const timestamps& dates,
-		unsigned index, int64_t saved_at, std::string& error)
+	bool encode_archive(rom_identity identity, const records& slots, const timestamps& dates,
+		unsigned index, int64_t saved_at, std::vector<uint8_t>& header,
+		std::vector<uint8_t>& metadata_bytes, std::string& error, bool strict_metadata = false)
 	{
 		directory entries{};
 		for (unsigned i = 0; i < slot_count; ++i)
@@ -245,14 +251,17 @@ namespace
 
 		// Encode optional host metadata before committing the one archive.
 		// If it cannot be encoded, keep the guest save with an empty entry.
-		std::vector<uint8_t> metadata_bytes;
 		try { metadata_bytes = encode_metadata(entries, dates, index, saved_at); }
-		catch (const std::exception&) {}
+		catch (const std::exception&) { if (strict_metadata) throw; }
+		if (strict_metadata && saved_at && metadata_bytes.empty())
+		{
+			error = "Could not encode portable save state timestamp.";
+			return false;
+		}
 		if (!metadata_bytes.empty())
 			entries.metadata = {metadata_version, 0, 0, uint32_t(metadata_bytes.size()),
 				hash(metadata_bytes.data(), metadata_bytes.size())};
 
-		std::vector<uint8_t> header;
 		uint32_t magic = archive_magic;
 		state_archive writer(state_archive::mode::write, header);
 		directory_fields(writer, magic, identity, entries);
@@ -264,6 +273,15 @@ namespace
 			return false;
 		}
 
+		return true;
+	}
+
+	bool write_archive(const std::filesystem::path& path, const std::filesystem::path& temporary,
+		rom_identity identity, const records& slots, const timestamps& dates,
+		unsigned index, int64_t saved_at, std::string& error)
+	{
+		std::vector<uint8_t> header, metadata_bytes;
+		if (!encode_archive(identity, slots, dates, index, saved_at, header, metadata_bytes, error)) return false;
 		const auto file = temporary / "state";
 		{
 			std::ofstream out(file, std::ios::binary | std::ios::trunc);
@@ -319,6 +337,7 @@ slot_catalog inspect(const std::filesystem::path& rom, rom_identity identity, sl
 			const auto& e = entries.slots[i];
 			if (!e.length) continue;
 			auto& slot = result.slots[i];
+			slot.key = e;
 			slot.schema_version = e.schema_version;
 			slot.model = e.model;
 			slot.compatibility = e.compatibility;
@@ -338,7 +357,7 @@ slot_catalog inspect(const std::filesystem::path& rom, rom_identity identity, sl
 }
 
 bool load(const std::filesystem::path& rom, rom_identity identity,
-	unsigned slot, slot_record& result, std::string& error)
+	unsigned slot, slot_record& result, std::string& error, int64_t* saved_at, const slot_key* expected)
 {
 	error.clear();
 	if (rom.empty() || !slot || slot > slot_count)
@@ -353,11 +372,26 @@ bool load(const std::filesystem::path& rom, rom_identity identity,
 		return false;
 	}
 	directory entries{};
-	return read_directory(in, identity, entries, error) && read_record(in, entries, slot - 1, result, error);
+	if (!read_directory(in, identity, entries, error)) return false;
+	if (expected && entries.slots[slot - 1] != *expected)
+	{
+		error = "Selected save state slot changed. Refresh the slot manager and try again.";
+		return false;
+	}
+	if (!read_record(in, entries, slot - 1, result, error)) return false;
+	if (saved_at)
+	{
+		timestamps dates{};
+		// Legacy and recoverable local metadata use the existing policy.
+		try { read_metadata(in, entries, dates); }
+		catch (const std::exception&) {}
+		*saved_at = dates[slot - 1];
+	}
+	return true;
 }
 
 bool save(const std::filesystem::path& rom, rom_identity identity,
-	unsigned slot, slot_record&& record, std::string& error, int64_t saved_at)
+	unsigned slot, slot_record&& record, std::string& error, int64_t saved_at, const slot_key* expected)
 {
 	error.clear();
 	if (rom.empty() || !slot || slot > slot_count || !record.schema_version ||
@@ -387,6 +421,11 @@ bool save(const std::filesystem::path& rom, rom_identity identity,
 		{
 			directory entries{};
 			if (!read_directory(in, identity, entries, error)) return false;
+			if (expected && entries.slots[slot - 1] != *expected)
+			{
+				error = "Destination save state slot changed. Refresh and confirm again.";
+				return false;
+			}
 			try { read_metadata(in, entries, previous); }
 			catch (const std::exception&) {}
 			in.clear(); // a failed metadata read cannot affect guest records
@@ -409,9 +448,85 @@ bool save(const std::filesystem::path& rom, rom_identity identity,
 				error = "Cannot read existing save state archive; it was not overwritten.";
 				return false;
 			}
+			if (expected && *expected != slot_key{})
+			{
+				error = "Destination save state archive disappeared. Refresh and confirm again.";
+				return false;
+			}
 		}
 	}
 	slots[slot - 1] = std::move(record);
 	return write_archive(path, cleanup.path, identity, slots, previous, slot - 1, saved_at, error);
+}
+
+bool read_portable(const std::filesystem::path& path, rom_identity identity,
+	slot_record& record, int64_t& saved_at, std::string& error)
+{
+	error.clear();
+	std::error_code ec;
+	if (!std::filesystem::is_regular_file(path, ec))
+	{
+		error = "Portable save state is missing or not a regular file.";
+		return false;
+	}
+	std::ifstream in(path, std::ios::binary | std::ios::ate);
+	if (!in || in.tellg() > std::streamoff(header_size + max_payload_size + metadata_size))
+	{
+		error = "Portable save state is unreadable or exceeds the single-slot size limit.";
+		return false;
+	}
+	directory entries{};
+	if (!read_directory(in, identity, entries, error, true)) return false;
+	unsigned index = slot_count;
+	for (unsigned i = 0; i < slot_count; ++i)
+		if (entries.slots[i].length)
+		{
+			if (index != slot_count) { error = "Portable save state must contain exactly one guest slot."; return false; }
+			index = i;
+		}
+	if (index == slot_count) { error = "Portable save state has no guest slot."; return false; }
+	timestamps dates{};
+	if (entries.metadata.length && !read_metadata(in, entries, dates))
+	{
+		error = "Portable save state timestamp metadata is damaged.";
+		return false;
+	}
+	for (unsigned i = 0; i < slot_count; ++i)
+		if (i != index && dates[i]) { error = "Portable save state has metadata for an empty slot."; return false; }
+	if (!read_record(in, entries, index, record, error)) return false;
+	saved_at = dates[index];
+	return true;
+}
+
+bool write_portable(const std::filesystem::path& path, rom_identity identity,
+	slot_record&& record, int64_t saved_at, std::string& error)
+{
+	error.clear();
+	if (path.empty() || !record.schema_version || record.payload.empty() ||
+		record.payload.size() > max_payload_size || !valid_timestamp(saved_at))
+	{
+		error = "Invalid portable save state record.";
+		return false;
+	}
+	records slots{};
+	slots[0] = std::move(record);
+	std::vector<uint8_t> header, metadata;
+	if (!encode_archive(identity, slots, {}, 0, saved_at, header, metadata, error, true)) return false;
+	// Same exclusive creation policy as input movies. Never truncate an
+	// existing ROM, state, battery file or filesystem alias. An incomplete
+	// export after an I/O failure is retained, and cannot pass import checks.
+#ifdef _WIN32
+	auto* file = _wfopen(path.c_str(), L"wbx");
+#else
+	auto* file = std::fopen(path.c_str(), "wbx");
+#endif
+	if (!file) { error = "Export needs a new, unused output filename."; return false; }
+	const auto write = [&](const std::vector<uint8_t>& bytes) {
+		return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+	};
+	const bool written = write(header) && write(slots[0].payload) && write(metadata);
+	const bool closed = std::fclose(file) == 0;
+	if (!written || !closed) { error = "Could not write complete portable save state (incomplete file retained)."; return false; }
+	return true;
 }
 }

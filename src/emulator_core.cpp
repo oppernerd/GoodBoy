@@ -2414,6 +2414,60 @@ state_storage::slot_catalog core_inspect_state_slots()
 		});
 }
 
+bool core_transfer_state(unsigned slot, bool importing, const std::filesystem::path& path,
+	const state_storage::slot_key& expected, bool replace_confirmed, std::string& error)
+{
+	error.clear();
+	if (!cartridge_loaded || core_quitting() || core_frame_stepping || core_rewinding ||
+		core_movie_active() || core_fast_forward_speed != 1 || !core_rewind_offline() || serial_host_device_attached())
+	{
+		error = "Portable save states require a loaded offline ROM at normal speed, with no active movie or rewind.";
+		return false;
+	}
+	if (slot < 1 || slot > state_storage::slot_count || (importing && expected.length && !replace_confirmed))
+	{
+		error = "Invalid slot or replacement not confirmed.";
+		return false;
+	}
+	try
+	{
+		if (path.empty()) { error = "Choose a portable save state file."; return false; }
+		auto active_archive = cart_rom_path(); active_archive += ".state";
+		if (host_paths_alias(path, active_archive) || host_paths_alias(path, cart_rom_path()))
+		{
+			error = "Choose a separate portable save state file, not the ROM or active state archive.";
+			return false;
+		}
+		// Export is always a new named portable file. Import recognizes
+		// the bytes (not only the filename) and rejects multi-slot files.
+		if (!importing && path.extension() != ".gbstate")
+		{
+			error = "Choose a new filename ending in .gbstate.";
+			return false;
+		}
+		const auto identity = core_state_rom_identity();
+		state_storage::slot_record record;
+		int64_t saved_at = 0;
+		if (importing ? !state_storage::read_portable(path, identity, record, saved_at, error) :
+			!state_storage::load(cart_rom_path(), identity, slot, record, error, &saved_at, &expected)) return false;
+		if (record.schema_version != state_version)
+		{ error = "Unsupported save state payload version."; return false; }
+		if (record.model != uint8_t(current_hardware_model) ||
+			record.compatibility != uint8_t(current_compatibility_request))
+		{ error = "Save state belongs to a different hardware configuration."; return false; }
+		// Reuse the ordinary guest validation traversal (as in preview and
+		// restore), never read mode. No live RTC catch-up, clock dispatch,
+		// guest writes, rewind clear or host pacer reset.
+		state_archive validate(state_archive::mode::validate, record.payload);
+		core_state_fields(validate, false);
+		if (!validate.complete()) { error = "Invalid save state payload."; return false; }
+		if (importing)
+			return state_storage::save(cart_rom_path(), identity, slot, std::move(record), error, saved_at, &expected);
+		return state_storage::write_portable(path, identity, std::move(record), saved_at, error);
+	}
+	catch (const std::exception& e) { error = std::string("Portable save state: ") + e.what(); return false; }
+}
+
 static int64_t core_save_slot_timestamp()
 {
 	// Host wall time labels the slot only, never the RTC or scheduler.

@@ -293,6 +293,16 @@ States must match the ROM, physical model and compatibility mode. They
 include cartridge RAM; restoring a state can affect subsequent battery
 saves. **Emulation → Save states → Manage slots...** shows occupancy,
 timestamps and read-only framebuffer previews extracted from the states.
+**Export slot...** writes a compatible saved slot to a new `.gbstate` file
+with its original timestamp when available. **Import into slot...** validates
+that file against the loaded ROM and hardware configuration and inserts it
+into the selected slot without loading it. Occupied slots need explicit
+confirmation; a changed destination is rejected. Other slots, live RTC,
+battery files and rewind history are not changed by the transfer. Portable
+files use the same GBSA format with one populated guest slot and no extra
+thumbnail data; original local archives remain compatible. Use a new export
+filename rather than overwriting an existing file.
+
 The GBSA v2 archive retains nine guest slots plus a reserved metadata
 entry; older v1 archives remain readable and upgrade on save. Previous
 versions that support only v1 cannot read v2. The guest-state schema

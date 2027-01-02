@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <ctime>
 #include <string>
+#include <optional>
 
 // Host UI only, usable by both ImGui renderers. Only the worker inspects
 // the archive; Save and Load go through the ordinary selected-slot command.
@@ -16,23 +17,26 @@ public:
 	void toggle()
 	{
 		visible_ = !visible_;
+		confirming_.reset();
 		if (visible_) refresh_requested_ = true;
 	}
 
-	template<class Select, class Request>
+	template<class Select, class Request, class Transfer>
 	void draw(frontend_status& status, bool controls, const unsigned& selected,
-		frontend_session& session, host_display::palette_id palette, Select select, Request request)
+		frontend_session& session, host_display::palette_id palette, Select select, Request request, Transfer transfer)
 	{
 		if (!visible_) return;
 		if (generation_ != status.generation)
 		{
 			generation_ = status.generation;
+			confirming_.reset();
 			refresh_requested_ = true;
 		}
-		if (had_catalog_ && !status.state_slots) refresh_requested_ = true;
+		if (had_catalog_ && !status.state_slots) { refresh_requested_ = true; confirming_.reset(); }
+		if (confirming_ && confirming_->slot != selected) confirming_.reset();
 		had_catalog_ = bool(status.state_slots);
 
-		ImGui::SetNextWindowSize(ImVec2(480, 515), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSize(ImVec2(540, 585), ImGuiCond_FirstUseEver);
 		if (ImGui::Begin("Save-state slots", &visible_, ImGuiWindowFlags_NoSavedSettings))
 		{
 			const bool ready = controls && !status.busy && frontend_can_read_state_slots(status);
@@ -40,7 +44,7 @@ public:
 			else if (!frontend_can_read_state_slots(status))
 				ImGui::TextWrapped("Return to normal speed, stop input movies and disconnect link devices to manage save states.");
 			ImGui::BeginDisabled(!ready);
-			if (ImGui::Button("Refresh")) refresh_requested_ = true;
+			if (ImGui::Button("Refresh")) { refresh_requested_ = true; confirming_.reset(); }
 			ImGui::EndDisabled();
 			if (refresh_requested_ && ready && session.submit({frontend_action::state_slots_snapshot}))
 			{
@@ -72,7 +76,7 @@ public:
 						label += date.empty() ? "   Date unavailable" : "   " + date;
 					}
 					label += "##state-slot-" + std::to_string(i + 1);
-					if (ImGui::Selectable(label.c_str(), selected == i + 1)) select(i + 1);
+					if (ImGui::Selectable(label.c_str(), selected == i + 1)) { confirming_.reset(); select(i + 1); }
 				}
 				ImGui::EndDisabled();
 				ImGui::Separator();
@@ -101,15 +105,44 @@ public:
 					ImGui::BeginDisabled(!can_operate || status.busy || !slot.compatible);
 					if (ImGui::Button("Load selected slot")) request(true);
 					ImGui::EndDisabled();
+					ImGui::Separator();
+					const frontend_state_transfer choice{status.generation, selected, slot.key, false};
+					ImGui::BeginDisabled(!can_operate || status.busy || !slot.compatible || slot.health != state_storage::slot_health::present);
+					if (ImGui::Button("Export slot...")) { confirming_.reset(); transfer(false, choice); }
+					ImGui::EndDisabled();
+					ImGui::SameLine();
+					ImGui::BeginDisabled(!can_operate || status.busy);
+					if (ImGui::Button("Import into slot..."))
+					{
+						if (occupied) confirming_ = choice;
+						else { confirming_.reset(); transfer(true, choice); }
+					}
+					if (confirming_ && confirming_->slot == selected && confirming_->expected == slot.key)
+					{
+						ImGui::TextWrapped("Replace the existing state in slot %u? Import only writes the slot; it does not load it.", selected);
+						if (ImGui::Button("Choose file and replace"))
+						{
+							auto request = *confirming_;
+							request.replace_confirmed = true;
+							confirming_.reset();
+							transfer(true, request);
+						}
+						ImGui::SameLine();
+						if (ImGui::Button("Cancel import")) confirming_.reset();
+					}
+					else confirming_.reset();
+					ImGui::EndDisabled();
 				}
 			}
 		}
 		ImGui::End();
+		if (!visible_) confirming_.reset();
 	}
 
 private:
 	bool visible_ = false, refresh_requested_ = true, had_catalog_ = false;
 	uint64_t generation_ = UINT64_MAX;
+	std::optional<frontend_state_transfer> confirming_;
 
 	static std::string timestamp(int64_t seconds)
 	{

@@ -118,10 +118,11 @@ bool frontend_session::submit(frontend_command command)
 	if (frontend_is_movie_start(command.action) &&
 		(!frontend_can_start_movie(snapshot_) || preferences_requested_ || rtc_pause_requested_ ||
 		 fast_forward_requested_ > 1 || rewind_requested_)) return false;
-	if (command.action == frontend_action::state_slots_snapshot)
+	if (command.action == frontend_action::state_slots_snapshot || frontend_is_state_transfer(command.action))
 	{
 		if (!frontend_can_read_state_slots(snapshot_) || preferences_requested_ ||
-			fast_forward_requested_ > 1 || rewind_requested_) return false;
+			fast_forward_requested_ > 1 || rewind_requested_ ||
+			(frontend_is_state_transfer(command.action) && !frontend_valid_state_transfer(snapshot_, command))) return false;
 		pending_ = std::move(command);
 		snapshot_.busy = true;
 		changed_.notify_one();
@@ -471,11 +472,12 @@ void frontend_session::service_pause_at_edge()
 			if (guest_.paused && pending_ &&
 				(pending_->action == frontend_action::load || pending_->action == frontend_action::reset ||
 					pending_->action == frontend_action::frame_advance || frontend_is_state_action(pending_->action) ||
-					pending_->action == frontend_action::state_slots_snapshot ||
+					pending_->action == frontend_action::state_slots_snapshot || frontend_is_state_transfer(pending_->action) ||
 					frontend_is_cpu_debug_action(pending_->action) || frontend_is_memory_debug_action(pending_->action)))
 			{
 				const bool step = pending_->action == frontend_action::frame_advance;
-				const bool state = frontend_is_state_action(pending_->action) || pending_->action == frontend_action::state_slots_snapshot;
+				const bool state = frontend_is_state_action(pending_->action) || pending_->action == frontend_action::state_slots_snapshot ||
+					frontend_is_state_transfer(pending_->action);
 				const bool debug = frontend_is_cpu_debug_action(pending_->action);
 				const bool memory_edit = frontend_is_memory_debug_action(pending_->action);
 				pending_.reset();
@@ -895,6 +897,38 @@ void frontend_session::execute(frontend_command command)
 		return;
 	}
 
+	if (frontend_is_state_transfer(command.action))
+	{
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		guest_.error.clear();
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (!frontend_can_read_state_slots(guest_) || preferences_requested_ ||
+				rewind_requested_ || fast_forward_requested_ > 1 || !frontend_valid_state_transfer(guest_, command))
+			{
+				guest_.error = "Portable save state request is no longer valid. Refresh the slot manager.";
+				return;
+			}
+		}
+		try
+		{
+			const auto& transfer = *command.state_transfer;
+			const bool importing = command.action == frontend_action::state_slot_import;
+			const bool ok = core_transfer_state(transfer.slot, importing, host_path_from_utf8(command.value),
+				transfer.expected, transfer.replace_confirmed, guest_.error);
+			if (importing || !ok) guest_.state_slots.reset(); // re-read disk; never restore guest
+			if (ok)
+			{
+				guest_.notice = std::string(importing ? "Imported state " : "Exported state ") + std::to_string(transfer.slot);
+				++guest_.notice_serial;
+			}
+		}
+		catch (const std::exception& e) { guest_.error = std::string("Portable save state: ") + e.what(); }
+		return;
+	}
+
 	if (command.action == frontend_action::state_slots_snapshot)
 	{
 		guest_.link = link_bgb_get_info();
@@ -957,6 +991,8 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::camera_album_snapshot:
 	case frontend_action::battery_backup:
 	case frontend_action::battery_checkpoint:
+	case frontend_action::state_slot_export:
+	case frontend_action::state_slot_import:
 		break; // handled above without changing guest notices or input
 	case frontend_action::load:
 	case frontend_action::reset:

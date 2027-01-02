@@ -26,7 +26,14 @@ namespace host_config { class document; }
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
 	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot, debug_symbols_set, debug_trace_start, debug_trace_stop, memory_watch_remove, memory_watch_goto, movie_record, movie_play, movie_stop, state_slots_snapshot, named_watch_set, named_watch_remove, named_watch_goto,
-	memory_search_start, memory_search_refine, memory_search_clear, battery_backup, memory_capture, battery_checkpoint };
+	memory_search_start, memory_search_refine, memory_search_clear, battery_backup, memory_capture, battery_checkpoint, state_slot_export, state_slot_import };
+struct frontend_state_transfer
+{
+	uint64_t generation = 0;
+	unsigned slot = 0;
+	state_storage::slot_key expected;
+	bool replace_confirmed = false;
+};
 struct frontend_command
 {
 	frontend_action action;
@@ -51,6 +58,7 @@ struct frontend_command
 	std::optional<battery_backup::request> battery_request;
 	std::optional<debugger_memory_request> capture_request;
 	uint8_t capture_slot = 0;
+	std::optional<frontend_state_transfer> state_transfer;
 };
 struct frontend_status
 {
@@ -267,6 +275,22 @@ inline bool frontend_can_read_state_slots(const frontend_status& status)
 {
 	return frontend_can_save_state(status) && status.fast_forward_speed == 1 &&
 		!status.fast_forward_requested && !status.rewinding && !status.rewind_requested;
+}
+
+inline bool frontend_is_state_transfer(frontend_action action)
+{
+	return action == frontend_action::state_slot_import || action == frontend_action::state_slot_export;
+}
+
+inline bool frontend_valid_state_transfer(const frontend_status& status, const frontend_command& command)
+{
+	if (!command.state_transfer || command.value.empty() || !status.state_slots || !status.state_slots->error.empty()) return false;
+	const auto& transfer = *command.state_transfer;
+	if (transfer.generation != status.generation || transfer.slot < 1 || transfer.slot > state_storage::slot_count) return false;
+	const auto& slot = status.state_slots->slots[transfer.slot - 1];
+	if (slot.key != transfer.expected) return false;
+	return command.action == frontend_action::state_slot_import ?
+		!slot.key.length || transfer.replace_confirmed : slot.health == state_storage::slot_health::present && slot.compatible;
 }
 
 class frontend_session

@@ -146,6 +146,8 @@ namespace
 	selection dialog_result = selection::pending;
 	bool dialog_open = false, camera_dialog = false, camera_save_dialog = false, library_folder_dialog = false;
 	std::optional<frontend_action> movie_dialog;
+	std::optional<frontend_command> state_transfer_dialog;
+	constexpr SDL_DialogFileFilter state_transfer_filters[] = {{"GoodBoy portable save states", "gbstate"}};
 	bool movie_inspect_dialog = false;
 	frontend_battery_backup::choice battery_dialog = frontend_battery_backup::choice::none;
 	constexpr SDL_DialogFileFilter battery_filters[] = {{"GoodBoy battery backups", "gbbackup"}, {"All files", "*"}};
@@ -340,6 +342,22 @@ namespace
 		send(load ? frontend_action::load_state : frontend_action::save_state, std::to_string(state_slot));
 	}
 
+	void request_state_transfer(bool importing, frontend_state_transfer transfer)
+	{
+		if (dialog_open || latest.busy || settings_ui.active() || about_ui.active() ||
+			!frontend_can_read_state_slots(latest)) return;
+		frontend_command command{importing ? frontend_action::state_slot_import : frontend_action::state_slot_export};
+		command.state_transfer = transfer;
+		state_transfer_dialog = std::move(command);
+		note_cursor_activity();
+		dialog_open = true;
+		core_frontend_input_release(); // ordinary native dialog input policy
+		if (importing)
+			SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window, state_transfer_filters, 1, nullptr, false);
+		else
+			SDL_ShowSaveFileDialog(rom_selected, nullptr, gfx_render_ctx->window, state_transfer_filters, 1, nullptr);
+	}
+
 	bool show_sgb_border = true;
 
 	// Use one fit calculation for the rendered LCD and screenshot
@@ -459,6 +477,29 @@ namespace
 			dialog_result = selection::pending;
 		}
 		dialog_open = false;
+		if (state_transfer_dialog)
+		{
+			auto command = std::move(*state_transfer_dialog);
+			state_transfer_dialog.reset();
+			if (result == selection::selected)
+			{
+				try
+				{
+					if (command.action == frontend_action::state_slot_export)
+					{
+						auto output = host_path_from_utf8(path);
+						if (output.extension().empty()) output += ".gbstate";
+						path = host_path_to_utf8(output);
+					}
+					command.value = std::move(path);
+					if (session.submit(std::move(command))) { latest.busy = true; shown_worker_error.clear(); }
+					else ui_error = "Portable save state request is no longer valid. Refresh the slot manager.";
+				}
+				catch (const std::exception& e) { ui_error = e.what(); }
+			}
+			else if (result == selection::failed) ui_error = "Portable save state selection failed: " + error;
+			return;
+		}
 		if (battery_dialog != frontend_battery_backup::choice::none)
 		{
 			const auto choice = battery_dialog;
@@ -2113,7 +2154,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	draw_toasts();
 	dialogs();
 	const bool controls = debug_controls_allowed();
-	state_slot_manager.draw(latest, controls, state_slot, session, output_settings.palette, select_state_slot, request_state);
+	state_slot_manager.draw(latest, controls, state_slot, session, output_settings.palette, select_state_slot, request_state, request_state_transfer);
 	const bool library_editable = !dialog_open && !settings_ui.active() && !about_ui.active() &&
 		!request_endpoint && ui_error.empty() && ui_file_errors.empty();
 	const auto library_action = rom_library.draw(library_editable, library_editable && can_replace_rom());
