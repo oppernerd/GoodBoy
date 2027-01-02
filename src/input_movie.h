@@ -47,6 +47,19 @@ namespace input_movie
 		std::vector<uint8_t> initial;
 		std::vector<frame> frames;
 	};
+	// Read-only view of the existing archive. Successful inspection checks
+	// the same structure/checksum as load(), NOT the guest payload schema,
+	// ROM compatibility or the final guest hash (only playback can do so).
+	struct inspection
+	{
+		recording movie;
+		unsigned version = 0;
+		size_t digital_transitions = 0, motion_samples = 0;
+		std::vector<size_t> input_frames; // zero-based frames carrying digital/SGB records
+		std::optional<uint64_t> camera_hash;
+	};
+	bool inspect(const std::filesystem::path& path, inspection& report, std::string& error);
+
 	bool save(const std::filesystem::path& path, const recording& movie, std::string& error);
 	bool load(const std::filesystem::path& path, recording& movie, std::string& error);
 }

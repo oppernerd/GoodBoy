@@ -180,4 +180,32 @@ namespace input_movie
 		}
 		catch (const std::exception& e) { error = e.what(); return false; }
 	}
+	bool inspect(const std::filesystem::path& path, inspection& report, std::string& error)
+	{
+		try
+		{
+			inspection next;
+			if (!load(path, next.movie, error)) return false;
+			const auto& movie = next.movie;
+			next.version = movie.has_camera() ? camera_version :
+				movie.has_motion() ? motion_version : digital_version;
+			for (size_t i = 0; i < movie.frames.size(); ++i)
+			{
+				const auto& f = movie.frames[i];
+				if (!f.changes.empty())
+				{
+					next.input_frames.push_back(i);
+					if (!movie.sgb) next.digital_transitions += f.changes.size();
+				}
+				if (f.motion) ++next.motion_samples;
+			}
+			if (movie.camera_image)
+				next.camera_hash = state_storage::hash(movie.camera_image->data(), movie.camera_image->size());
+			report = std::move(next);
+			error.clear();
+			return true;
+		}
+		catch (const std::exception& e) { error = e.what(); return false; }
+	}
+
 }

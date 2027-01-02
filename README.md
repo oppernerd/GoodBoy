@@ -310,6 +310,13 @@ readable; static Camera movies use v3.
 **Stop playback / return** restores the original pre-playback guest state
 and live RTC. Playback does not commit its SRAM or clock to the battery files.
 
+**Emulation → Input movie → Inspect movie...** opens an existing movie
+without loading a ROM or starting playback. Review the ROM and hardware
+identity, guest-frame duration, ordered input transitions or SGB masks,
+raw MBC7 samples and the embedded static Camera image. The inspector
+checks the file structure and checksum; verification of the final guest
+state still requires playback with a matching ROM and configuration.
+
 Disconnect links and disable cheats, armed debug tracing and RTC while paused
 before recording. State operations, reset, rewind, fast-forward and
 external input are restricted during a movie. Live webcam sources and

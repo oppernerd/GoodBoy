@@ -37,6 +37,7 @@
 #include "frontend_cheats_ui.h"
 #include "frontend_rom_library.h"
 #include "frontend_battery_backup.h"
+#include "frontend_movie_inspector.h"
 #ifdef GOODBOY_LINUX_APP_ID
 #include "goodboy_version.h"
 #endif
@@ -116,6 +117,7 @@ namespace
 	std::vector<std::string> recent_roms;
 	frontend_rom_library rom_library;
 	frontend_battery_backup battery_ui;
+	frontend_movie_inspector movie_inspector;
 	std::string config_path;
 	debug_window_positions saved_debug_positions;
 	bool settings_ready = false;
@@ -143,6 +145,7 @@ namespace
 	selection dialog_result = selection::pending;
 	bool dialog_open = false, camera_dialog = false, camera_save_dialog = false, library_folder_dialog = false;
 	std::optional<frontend_action> movie_dialog;
+	bool movie_inspect_dialog = false;
 	frontend_battery_backup::choice battery_dialog = frontend_battery_backup::choice::none;
 	constexpr SDL_DialogFileFilter battery_filters[] = {{"GoodBoy battery backups", "gbbackup"}, {"All files", "*"}};
 	constexpr SDL_DialogFileFilter movie_filters[] = {{"GoodBoy input movies", "gbmovie"}};
@@ -480,6 +483,14 @@ namespace
 				catch (const std::exception& e) { ui_error = e.what(); }
 			}
 			else if (result == selection::failed) ui_error = "ROM library folder selection failed: " + error;
+			return;
+		}
+		if (movie_inspect_dialog)
+		{
+			movie_inspect_dialog = false;
+			if (result == selection::selected && movie_inspector.visible)
+				movie_inspector.select(std::move(path));
+			else if (result == selection::failed) ui_error = "Input movie selection failed: " + error;
 			return;
 		}
 		if (movie_dialog)
@@ -1085,10 +1096,13 @@ namespace
 				if (ImGui::MenuItem("Previous slot", hotkey_hint(hotkey::previous_slot).c_str())) dispatch_hotkey(hotkey::previous_slot, true);
 				ImGui::EndMenu();
 			}
-			if (ImGui::BeginMenu("Input movie", free && latest.loaded))
+			if (ImGui::BeginMenu("Input movie", free))
 			{
 				const bool live_camera = latest.camera && gb_camera_source_is_live();
-				const bool ready = frontend_can_start_movie(latest) && !rtc_while_paused && !live_camera;
+				const bool ready = latest.loaded && frontend_can_start_movie(latest) && !rtc_while_paused && !live_camera;
+				if (ImGui::MenuItem("Inspect movie...", nullptr, movie_inspector.visible))
+					movie_inspector.visible = true;
+				ImGui::Separator();
 				if (ImGui::MenuItem("Start recording...", nullptr, false, ready))
 				{
 					movie_dialog = frontend_action::movie_record;
@@ -2067,6 +2081,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	}
 	check_dialog();
 	rom_library.tick();
+	movie_inspector.tick();
 	const auto file_errors = session.take_file_errors();
 	if (!file_errors.empty()) append_file_error(ui_file_errors, file_errors);
 	read_window_size();
@@ -2129,6 +2144,14 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window, rom ? filters : battery_filters,
 			rom ? int(sizeof(filters)/sizeof(filters[0])) : int(sizeof(battery_filters)/sizeof(battery_filters[0])),
 			nullptr, false);
+	}
+
+	const bool movie_recording = latest.movie.state == input_movie::mode::recording;
+	if (movie_inspector.draw(battery_controls, movie_recording) && battery_controls && !dialog_open && !movie_recording)
+	{
+		note_cursor_activity();
+		movie_inspect_dialog = dialog_open = true;
+		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window, movie_filters, 1, nullptr, false);
 	}
 
 	bool choose_camera_file = false;
@@ -2461,6 +2484,7 @@ void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 	rom_library.close();
 	session.stop();
 	rom_library.shutdown();
+	movie_inspector.tick(true);
 	finish_screenshot(true); // complete a pending host write before exit
 	finish_print_export(true);
 	if (const auto error = camera_album_ui.finish_export(true); !error.empty()) append_file_error(ui_file_errors, error);
