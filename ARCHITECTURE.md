@@ -1904,14 +1904,20 @@ MLT_REQ and JOYP; DMG/CGB callbacks ignore the extra actions. The
 existing save-state payload and timing paths are unchanged.
 
 The SGB display receives the completed, unmasked DMG shade raster.
-For a transfer command it skips the partial frame and reconstructs
-4 KiB from the next full image in 2bpp tile order. This approximates the
-real SNES firmware's multi-frame transfer, without reading VRAM behind
-the PPU, observing every dot or invalidating quiet spans. Active
-palettes, 20 × 18 attributes, downloaded palette/attribute memory, 4bpp
-border tiles, map and RGB555 colors are separate SGB hardware state.
-The retained LCD codes remain available when the LCD is disabled or
-the guest requests a frozen screen.
+A transfer skips the command frame and commits the 4 KiB raster at the
+documented five-frame completion boundary, in 2bpp tile order. LCD-off
+presentation does not advance pending transfers. This is a stable-source
+approximation to the SNES firmware's multi-frame copy, not a model of its
+individual DMA apertures. It neither reads VRAM behind the PPU nor
+invalidates quiet spans. Active palettes, 20 × 18 attributes, downloaded
+palette/attribute memory, 4bpp border tiles, map and RGB555 colors are
+separate SGB hardware state; PCT_TRN loads only border palettes 4–6.
+Freeze and LCD-off retain the LCD codes, whereas black and color-zero
+masks suppress display without stopping reception. JOYP reads do not
+clock or reset the packet receiver; ICON_EN disables commands separately
+from the P15 controller counter. The existing serialized countdown byte
+accepts the longer transfer interval; older pending values 0/1 still
+load with their original remaining wait.
 
 The worker composes a 256 × 224 RGB555 raster into the presentation
 mailbox, with the LCD at (48,40), and border nonzero pixels overlaying

@@ -3640,7 +3640,7 @@ void render_frame()
 	}
 	if (hardware_is_sgb())
 	{
-		sgb::frame(frame.pixels.data(), frame.blank);
+		sgb::frame(frame.pixels.data(), frame.blank, LCDC_ENABLE_LCD && ppu_first_frame_after_lcd_enable);
 		sgb::compose(frame.sgb_colors);
 	}
 	else frame.sgb_colors.clear();

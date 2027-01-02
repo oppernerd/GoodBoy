@@ -5,8 +5,8 @@
 
 class state_archive;
 
-// SGB2's host-side command receiver/display. All mutable state belongs to
-// the emulation thread. The GB's CPU, PPU and APU still run at DMG speed.
+// SGB1/SGB2 command receiver and display. All mutable state belongs to
+// the emulation thread; the GB hardware keeps its model-specific cadence.
 namespace sgb
 {
 	inline constexpr unsigned width = 256, height = 224;
@@ -16,7 +16,8 @@ namespace sgb
 	uint8_t read_joyp(uint8_t value);
 	unsigned player();
 	// The incoming image is the unmasked, final DMG shade stream, not VRAM.
-	void frame(const uint8_t* shades, bool blank);
+	// startup_frame identifies the real LCD-on blank frame, not host refresh.
+	void frame(const uint8_t* shades, bool blank, bool startup_frame = false);
 	void compose(std::vector<uint16_t>& output);
 	void state(state_archive& ar, std::vector<uint16_t>* preview = nullptr);
 }

@@ -9,6 +9,10 @@ namespace
 {
 	constexpr unsigned columns = 20, rows = 18, lcd_width = 160, lcd_height = 144;
 	constexpr unsigned packet_bytes = 16, transfer_bytes = 4096;
+	// Pan Docs: after the command frame, keep the transfer source stable
+	// through five LCD frames. This HLE commits one complete raster then,
+	// rather than guessing the SNES firmware's individual copy apertures.
+	constexpr uint8_t transfer_frames = 5;
 	enum class receiver : uint8_t { idle, start, bit, release };
 	enum class transfer : uint8_t { none, palettes, attributes, characters, picture };
 
@@ -30,8 +34,8 @@ namespace
 		uint8_t mask = 0;
 		transfer pending = transfer::none;
 		uint8_t transfer_bank = 0, transfer_wait = 0;
-		// ICD display memory is hardware state: MASK_EN and LCD-off
-		// retain this image even while the GB produces transfer data.
+		// ICD display memory is hardware state: freeze and LCD-off
+		// retain this image; the other masks only blank the output.
 		std::array<uint8_t, lcd_width * lcd_height> screen{};
 	};
 	device d;
@@ -57,10 +61,10 @@ namespace
 	{
 		d.pending = type;
 		d.transfer_bank = bank;
-		// Ignore the partially rendered frame containing the packet.
-		// Capture the following complete LCD image (rather than model
-		// the SNES firmware's multi-frame chunk-copy routine).
-		d.transfer_wait = 1;
+		// Discard the frame containing the packet, then wait until the
+		// documented completion boundary. Values 0/1 retain their old
+		// meaning for pending transfers restored from earlier states.
+		d.transfer_wait = transfer_frames;
 	}
 
 	void execute()
@@ -234,7 +238,10 @@ namespace
 			break;
 		case transfer::picture:
 			std::copy_n(data.begin(), d.tilemap.size(), d.tilemap.begin());
-			for (unsigned i = 0; i < d.border_palettes.size(); ++i)
+			// PCT_TRN supplies only border palettes 4–6. Palette 7
+			// belongs to SNES menus; the remaining transfer bytes are
+			// padding, not a fourth palette. Retain the old state layout.
+			for (unsigned i = 0; i < 3 * 16; ++i)
 				d.border_palettes[i] = color(data.data() + 0x800 + i * 2);
 			d.border = true;
 			break;
@@ -255,16 +262,19 @@ void reset(bool commands_enabled)
 void write_joyp(uint8_t select)
 {
 	select &= 0x30;
-	if (select == d.select && select != 0) return;
+	// Rewriting the same P14/P15 levels cannot clock the ICD, even
+	// during a start pulse. Only an actual line transition is visible.
+	if (select == d.select) return;
 	const auto previous = d.select;
 	d.select = select;
-	if (!d.enabled)
-		return;
 	// P15's rising edge clocks the controller counter independently
 	// of the packet receiver, including reset/release and data pulses.
 	// The old MLT_REQ mask governs edges until the command is decoded.
 	if (!(previous & 0x20) && (select & 0x20))
 		d.active_player = (d.active_player + 1) & (d.players - 1);
+	// ICON_EN suppresses command reception, not controller selection.
+	if (!d.enabled)
+		return;
 	if (select == 0)
 	{
 		// Start pulses delimit packets, but a reset inside a packet
@@ -300,9 +310,8 @@ void write_joyp(uint8_t select)
 
 uint8_t read_joyp(uint8_t value)
 {
-	// Reading input during an incomplete transmission is ordinary joypad
-	// polling, not a command. Do not retain ambiguous partial packets.
-	if (d.rx != receiver::idle || d.packet_count) reject();
+	// The ICD monitors the P14/P15 output lines, not CPU read strobes.
+	// Reading JOYP must not reset an in-progress or multi-packet command.
 	if ((value & 0x30) == 0x30)
 		return uint8_t((value & 0xf0) | (15 - d.active_player));
 	return value;
@@ -310,15 +319,25 @@ uint8_t read_joyp(uint8_t value)
 
 unsigned player() { return d.active_player; }
 
-void frame(const uint8_t* shades, bool blank)
+void frame(const uint8_t* shades, bool blank, bool startup_frame)
 {
-	if (blank) return; // physical ICD retains the previous LCD image
+	if (blank)
+	{
+		// The first LCD-on frame can delimit the command frame even
+		// when the PPU does not publish its pixels. Synthetic LCD-off
+		// presentation calls never advance a pending transfer.
+		if (startup_frame && d.pending != transfer::none && d.transfer_wait == transfer_frames)
+			--d.transfer_wait;
+		return;
+	}
 	if (d.pending != transfer::none)
 	{
 		if (d.transfer_wait) --d.transfer_wait;
 		else receive_image(shades);
 	}
-	if (d.mask == 0)
+	// Only freeze stops the retained picture. Black/color-zero masks
+	// blank the output, not the incoming LCD image.
+	if (d.mask != 1)
 		std::copy_n(shades, d.screen.size(), d.screen.begin());
 }
 
@@ -378,7 +397,7 @@ static void device_fields(state_archive& ar, device& d)
 	ar.bounded(d.mask, uint8_t(3));
 	ar.bounded(d.pending, transfer::picture);
 	ar.bounded(d.transfer_bank, uint8_t(1));
-	ar.bounded(d.transfer_wait, uint8_t(1));
+	ar.bounded(d.transfer_wait, transfer_frames);
 	ar.ram(d.screen.data(), d.screen.size());
 	if (ar.loading()) d.active_player &= d.players - 1;
 }
