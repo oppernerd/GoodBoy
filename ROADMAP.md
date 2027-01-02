@@ -10,7 +10,8 @@ the shared handoff using documented hardware references instead.
 
 ## 1.8.0 — game management, reproducible workflows and hardware fidelity
 
-**Status:** Development in progress, following the published
+**Status:** Feature development complete; feature-freeze verification
+pending, following the published
 [1.7.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0).
 Native Windows verification, the full local audit and all three tagged
 GitHub builds and regression suites passed for 1.7.0. Its accepted
@@ -28,8 +29,12 @@ sensor, TAMA5 MCU/RTC and HuC3 timing refinements have also passed native
 Windows verification and the full local audit. The targeted peripheral
 review is complete. All 7 existing HuC3 audit modes and 45 existing movie
 audit modes passed. All 10,608 pinned fixture results and 120 quiet-path
-comparisons remain identical to the accepted baseline. Evidence-driven
-performance refinements are the remaining planned feature for 1.8.0.
+comparisons remain identical to the accepted baseline. The performance
+investigation is complete; further optimizations are deferred because
+the aggregate gains were modest and individual gameplay results varied.
+The accepted HuC3 snapshot is retained unchanged. All planned features
+are accepted or explicitly deferred; feature-freeze verification and
+release preparation remain.
 
 ### Features, in order
 
@@ -41,7 +46,7 @@ performance refinements are the remaining planned feature for 1.8.0.
 | 4 — complete | Debugger memory snapshots and comparison | Capture two immutable host-side snapshots of mapped memory ranges or physical backing banks through the existing passive debugger interface. Compare values, availability and effective banks, inspect either capture independently and export to text. No guest bus reads, new watchpoint or scheduling path. Verified on Windows with the full local audit; the existing debugger core and worker checks cover bank boundaries, unavailable data, mapper mirrors and side-effect-free inspection. Pinned fixture results and quiet-path comparisons unchanged. |
 | 5 — complete | Super Game Boy transfer and command fidelity | Correct JOYP packet reception and multiplayer counter independence, use the documented five-frame transfer completion interval, load border palettes 4–6 and distinguish freeze from display-only masks. Transfers use the existing LCD frame hook and stable shade raster, not individual SNES-side DMA timing. Verified on Windows with the full local audit; all 17 SGB modes passed, including maximum-length packets, LCD data, pending-transfer state/rewind and scalar replay. Startup timing, pinned fixture results and quiet-path comparisons unchanged. |
 | 6 — complete | Targeted peripheral fidelity | MBC7 serial EEPROM command, write-cycle and persistence refinements; Game Boy Camera sensor processing and capture checks; TAMA5 atomic minute/hour read latches, invalidated by shared RTC carries; and HuC3 crystal-aligned MCU command deadlines, speaker duration and pitch corrected for SGB1's faster console clock. Preserve compatible save states, the shared RTC, scheduler and alarm dispatch. All four refinements verified on Windows with the full local audit. All 7 HuC3 audit modes passed, including simultaneous alarms, previous active-tone state restoration and crystal-edge boundaries; pinned fixture results and quiet-path comparisons unchanged. Exact MCU firmware service timing, extended alarm repetition encoding, alarm priority and firmware tone tempo remain unverified and are deferred pending hardware evidence. |
-| 7 — planned | Evidence-driven performance refinements | Profile representative monochrome and CGB workloads at normal and double speed, including idle and active peripherals. Investigate further certified quiet intervals and redundant control work only where measurements demonstrate a useful improvement. Require identical guest state and event delivery against scalar execution at boundaries, including after state restore/rewind and when links are attached. Retain the single shared scheduler. |
+| 7 — investigated; deferred | Evidence-driven performance refinements | Benchmarked 8,300 frames of recorded gameplay across eight monochrome and CGB workloads, including native CGB double speed, against the accepted HuC3 snapshot. Removing redundant certificate checks and combining aligned clock advancement produced modest overall gains (2.21% elapsed-time throughput; 3.15% process-CPU-time throughput on confirmation), with inconsistent individual results despite matching gameplay state hashes. The experimental changes were not adopted. Further performance work is deferred; the shared scheduler, existing quiet intervals and reference matrices remain unchanged. |
 
 The order is provisional; individual hardware corrections will be scoped
 according to evidence before implementation. New features are initially
@@ -81,7 +86,7 @@ For every feature:
 
 ### Release gate
 
-- [ ] Planned features are individually accepted or explicitly deferred.
+- [x] Planned features are individually accepted or explicitly deferred.
 - [ ] Feature-freeze native Windows verification and full local regression
       suite passed against the established reference matrix.
 - [ ] Pinned feature-freeze fixtures and relevant RTC, quiet interval,
