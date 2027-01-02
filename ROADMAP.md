@@ -32,9 +32,13 @@ audit modes passed. All 10,608 pinned fixture results and 120 quiet-path
 comparisons remain identical to the accepted baseline. The performance
 investigation is complete; further optimizations are deferred because
 the aggregate gains were modest and individual gameplay results varied.
-The accepted HuC3 snapshot is retained unchanged. All planned features
-are accepted or explicitly deferred; feature-freeze verification and
-release preparation remain.
+No experimental performance changes were adopted. The additional Mobile
+Adapter pre-attachment feature has passed native Windows verification
+and the full local audit, including compatibility checks across all 13
+hardware models. All 19 Mobile Adapter and 10 EEPROM audit runs passed;
+the pinned fixture and quiet-path results remain unchanged. All planned
+features are accepted or explicitly deferred; feature-freeze verification
+and release preparation remain.
 
 ### Features, in order
 
@@ -47,6 +51,7 @@ release preparation remain.
 | 5 — complete | Super Game Boy transfer and command fidelity | Correct JOYP packet reception and multiplayer counter independence, use the documented five-frame transfer completion interval, load border palettes 4–6 and distinguish freeze from display-only masks. Transfers use the existing LCD frame hook and stable shade raster, not individual SNES-side DMA timing. Verified on Windows with the full local audit; all 17 SGB modes passed, including maximum-length packets, LCD data, pending-transfer state/rewind and scalar replay. Startup timing, pinned fixture results and quiet-path comparisons unchanged. |
 | 6 — complete | Targeted peripheral fidelity | MBC7 serial EEPROM command, write-cycle and persistence refinements; Game Boy Camera sensor processing and capture checks; TAMA5 atomic minute/hour read latches, invalidated by shared RTC carries; and HuC3 crystal-aligned MCU command deadlines, speaker duration and pitch corrected for SGB1's faster console clock. Preserve compatible save states, the shared RTC, scheduler and alarm dispatch. All four refinements verified on Windows with the full local audit. All 7 HuC3 audit modes passed, including simultaneous alarms, previous active-tone state restoration and crystal-edge boundaries; pinned fixture results and quiet-path comparisons unchanged. Exact MCU firmware service timing, extended alarm repetition encoding, alarm priority and firmware tone tempo remain unverified and are deferred pending hardware evidence. |
 | 7 — investigated; deferred | Evidence-driven performance refinements | Benchmarked 8,300 frames of recorded gameplay across eight monochrome and CGB workloads, including native CGB double speed, against the accepted HuC3 snapshot. Removing redundant certificate checks and combining aligned clock advancement produced modest overall gains (2.21% elapsed-time throughput; 3.15% process-CPU-time throughput on confirmation), with inconsistent individual results despite matching gameplay state hashes. The experimental changes were not adopted. Further performance work is deferred; the shared scheduler, existing quiet intervals and reference matrices remain unchanged. |
+| 8 — complete | Mobile Adapter pre-attachment | Allow the adapter to be attached before loading a ROM. A native CGB cartridge sees the adapter from startup using the existing serial initialization path. Automatically detach before entering incompatible hardware or compatibility modes, retain attachment on failed ROM loads, preserve the existing disconnect-on-close and compatible reset behavior, and safely detach and flush EEPROM on exit without a loaded cartridge. Existing link exclusions, shared scheduler, RTC and save-state formats remain unchanged. Verified on Windows with the full local audit, including all 13 models and saved per-ROM hardware overrides. |
 
 The order is provisional; individual hardware corrections will be scoped
 according to evidence before implementation. New features are initially

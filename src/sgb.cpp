@@ -9,10 +9,13 @@ namespace
 {
 	constexpr unsigned columns = 20, rows = 18, lcd_width = 160, lcd_height = 144;
 	constexpr unsigned packet_bytes = 16, transfer_bytes = 4096;
-	// Pan Docs: after the command frame, keep the transfer source stable
-	// through five LCD frames. This HLE commits one complete raster then,
-	// rather than guessing the SNES firmware's individual copy apertures.
-	constexpr uint8_t transfer_frames = 5;
+	// The software hold interval is not the capture latency. Skip the
+	// command frame, then capture the next complete LCD raster so another
+	// transfer cannot replace a source already presented by the PPU.
+	constexpr uint8_t transfer_frames = 1;
+	// Before the capture correction, pending states could store 0..5.
+	// Keep that wire range and honor their remaining wait on restore.
+	constexpr uint8_t legacy_transfer_wait_max = 5;
 	enum class receiver : uint8_t { idle, start, bit, release };
 	enum class transfer : uint8_t { none, palettes, attributes, characters, picture };
 
@@ -61,9 +64,8 @@ namespace
 	{
 		d.pending = type;
 		d.transfer_bank = bank;
-		// Discard the frame containing the packet, then wait until the
-		// documented completion boundary. Values 0/1 retain their old
-		// meaning for pending transfers restored from earlier states.
+		// Discard the frame containing the packet. Capture the next
+		// complete raster, not a later frame after the source may change.
 		d.transfer_wait = transfer_frames;
 	}
 
@@ -326,7 +328,8 @@ void frame(const uint8_t* shades, bool blank, bool startup_frame)
 		// The first LCD-on frame can delimit the command frame even
 		// when the PPU does not publish its pixels. Synthetic LCD-off
 		// presentation calls never advance a pending transfer.
-		if (startup_frame && d.pending != transfer::none && d.transfer_wait == transfer_frames)
+		if (startup_frame && d.pending != transfer::none &&
+			(d.transfer_wait == transfer_frames || d.transfer_wait == legacy_transfer_wait_max))
 			--d.transfer_wait;
 		return;
 	}
@@ -397,7 +400,7 @@ static void device_fields(state_archive& ar, device& d)
 	ar.bounded(d.mask, uint8_t(3));
 	ar.bounded(d.pending, transfer::picture);
 	ar.bounded(d.transfer_bank, uint8_t(1));
-	ar.bounded(d.transfer_wait, transfer_frames);
+	ar.bounded(d.transfer_wait, legacy_transfer_wait_max);
 	ar.ram(d.screen.data(), d.screen.size());
 	if (ar.loading()) d.active_player &= d.players - 1;
 }

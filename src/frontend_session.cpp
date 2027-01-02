@@ -170,7 +170,7 @@ bool frontend_session::submit(frontend_command command)
 		 snapshot_.fast_forward_speed > 1 || rewind_requested_ || snapshot_.rewinding)) return false;
 	if (command.action == frontend_action::printer_disconnect && !snapshot_.printer_connected) return false;
 	if (command.action == frontend_action::mobile_connect &&
-		(!snapshot_.loaded || !snapshot_.native_cgb || !frontend_link_offline(snapshot_) ||
+		(!frontend_mobile_supported(snapshot_) || !frontend_link_offline(snapshot_) ||
 		 preferences_requested_ || fast_forward_requested_ > 1 || snapshot_.fast_forward_speed > 1 ||
 		 rewind_requested_ || snapshot_.rewinding)) return false;
 	if (command.action == frontend_action::mobile_configure &&
@@ -661,8 +661,10 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 		cartridge.model = hardware.model;
 		cartridge.compatibility = hardware.compatibility;
 	}
-	// A power cycle retains the physical attachment, not its live session.
-	// Capture the endpoint before close() tears down all old transports.
+	// A pre-attached adapter has no guest session. Keep it through the
+	// first compatible boot. A power cycle retains only its endpoint;
+	// close() still tears down live sockets before starting a new ROM.
+	const bool idle_mobile = !guest_.loaded && gb_mobile_attached();
 	const std::string mobile_endpoint = reset ? gb_mobile_endpoint() : std::string{};
 	close();
 	std::string path = host_path_to_utf8(cartridge.path);
@@ -683,8 +685,15 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 		state_storage::hash(cart_rom_data(), cartridge_rom_size), cheat_config, cheat_error))
 		append_file_error(errors, cheat_error);
 	guest_.cheat_config = std::make_shared<const cheats::configuration>(std::move(cheat_config));
-	core_prepare_new_session();
+	core_prepare_new_session(idle_mobile);
 	core_start(startup_link_, sink);
+	// The core has resolved the real boot mode and detached an incompatible
+	// idle adapter before serial initialization. Flush only after detaching.
+	if (idle_mobile && !gb_mobile_attached())
+	{
+		std::string mobile_error;
+		if (!gb_mobile_flush_profile(mobile_error)) append_file_error(errors, mobile_error);
+	}
 	queue_file_errors(errors);
 	command_line_cartridge_ = command_line;
 	// Same cancellation contract as the core's normal quit callback.
@@ -730,6 +739,11 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	// worker can execute the first instruction of the power-cycled ROM.
 	if (!mobile_endpoint.empty() && cgb_clock.native_mode)
 		core_mobile_connect(mobile_endpoint, guest_.error);
+	if ((idle_mobile || !mobile_endpoint.empty()) && !cgb_clock.native_mode)
+	{
+		guest_.notice = "Mobile Adapter disconnected: native CGB mode required";
+		++guest_.notice_serial;
+	}
 	guest_.mobile = gb_mobile_get_info();
 	guest_.model = current_hardware_model;
 	guest_.native_cgb = cgb_clock.native_mode;
@@ -926,8 +940,11 @@ void frontend_session::execute(frontend_command command)
 				guest_.symbols = std::move(saved_symbols);
 				guest_.trace_capture = std::move(saved_trace);
 				guest_.trace_count = guest_.trace_capture ? guest_.trace_capture->rows().size() : 0;
-				guest_.notice = "Reset";
-				++guest_.notice_serial;
+				if (guest_.notice.empty())
+				{
+					guest_.notice = "Reset";
+					++guest_.notice_serial;
+				}
 			}
 		}
 		break;
@@ -1231,10 +1248,10 @@ void frontend_session::execute(frontend_command command)
 		guest_.link = link_bgb_get_info();
 		guest_.ir = link_ir_get_info();
 		guest_.mobile = gb_mobile_get_info();
-		if (cheats::active || !guest_.loaded || !guest_.native_cgb || !frontend_link_offline(guest_) ||
+		if (cheats::active || !frontend_mobile_supported(guest_) || !frontend_link_offline(guest_) ||
 			guest_.fast_forward_speed > 1 || guest_.rewinding || preferences_requested_)
 		{
-			guest_.error = "Disconnect the other link devices and load a native CGB ROM before connecting.";
+			guest_.error = "Disconnect other link devices and use native CGB mode if a ROM is loaded.";
 			break;
 		}
 		// Reject an invalid endpoint before committing any profile edit.
@@ -1501,6 +1518,8 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 	else
 	{
 		link_bgb_close();
+		// An adapter may have been attached without ever loading a ROM.
+		gb_mobile_detach();
 		if (!gb_mobile_flush_profile(profile_error)) queue_file_errors(profile_error);
 	}
 	link_ir_close();

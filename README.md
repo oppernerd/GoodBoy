@@ -431,6 +431,9 @@ or communicate directly with another Mobile Adapter through P2P calls.
 The original commercial mobile infrastructure is not required.
 
 1. Disconnect other devices and choose **Link → Mobile Adapter GB → Connect...**.
+   You can attach it before loading a ROM. A native CGB game sees the
+   adapter from startup; loading a ROM in an incompatible hardware or
+   compatibility mode automatically disconnects it.
 2. Select a connection mode:
 
    | Mode | Setup |

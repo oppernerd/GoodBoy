@@ -50,7 +50,8 @@ void serial_init()
 	// Physical attachment is host state, independent of the guest's
 	// serial registers. Reinitialize its protocol and bind it before
 	// returning; a guest reboot must not fall through to console I/O.
-	// Ordinary cartridge replacement explicitly detaches first.
+	// Ordinary cartridge replacement detaches first; an idle attachment
+	// is retained only for a compatible native CGB boot.
 	if (gb_mobile_attached()) { gb_mobile_reset_guest(); return; }
 	serial_exchange = nullptr;
 	serial_exchange_context = nullptr;

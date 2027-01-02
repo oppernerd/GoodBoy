@@ -1248,10 +1248,12 @@ static bool core_link_wait_events(void*)
 }
 
 // Worker thread: all device initialization, guest clocks and persistence.
-void core_prepare_new_session()
+void core_prepare_new_session(bool retain_idle_mobile)
 {
 	cheats::clear();
-	gb_mobile_detach(); // never carry host sockets across cartridge sessions
+	// Only an attachment from the empty frontend may survive this boundary.
+	// It has no guest protocol session or sockets to carry into the ROM.
+	if (!retain_idle_mobile) gb_mobile_detach();
 	ppu_debug_clear_presentation();
 	apu_debug_clear_presentation();
 	{
@@ -1318,6 +1320,9 @@ void core_start(bool startup_link, std::string* errors)
 	core_cartridge_has_rumble = memory_bus_bind_rumble_clock(frame_clock_counter);
 	memory[ADDR_IO_IF] = 0x01;
 	cgb_clock.reset(hardware_native_cgb(cartridge_header->cgb_flag));
+	// Resolve against the actual boot header and selected operating mode,
+	// before serial_init can bind an adapter to incompatible hardware.
+	if (gb_mobile_attached() && !cgb_clock.native_mode) gb_mobile_detach();
 	joypad_init();
 	serial_init();
 	dma_init();
@@ -2187,10 +2192,10 @@ static bool core_rewind_offline()
 bool core_mobile_connect(const std::string& server, std::string& error)
 {
 	error.clear();
-	if (!cartridge_loaded || !cgb_clock.native_mode || core_quitting() || cheats::active || core_movie_active() ||
+	if ((cartridge_loaded && !cgb_clock.native_mode) || core_quitting() || cheats::active || core_movie_active() ||
 		core_fast_forward_speed != 1 || core_rewinding || !core_rewind_offline())
 	{
-		error = "Mobile Adapter requires a native CGB ROM, disconnected link, normal speed and disabled cheats.";
+		error = "Mobile Adapter requires native CGB mode if a ROM is loaded, disconnected links, normal speed and disabled cheats.";
 		return false;
 	}
 	gb_mobile_server target;

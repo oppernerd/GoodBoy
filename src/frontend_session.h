@@ -111,6 +111,13 @@ inline bool frontend_link_offline(const frontend_status& status)
 		!status.link.reconnecting && !status.link.peer_paused;
 }
 
+// An empty frontend has no operating mode yet. Validate again at startup
+// using the actual ROM and selected hardware, not the last loaded model.
+inline bool frontend_mobile_supported(const frontend_status& status)
+{
+	return !status.loaded || status.native_cgb;
+}
+
 // A live snapshot is an explicit offline operation, never a mapped
 // memory read or a request to stop playback/change RTC policy.
 inline bool frontend_can_read_camera_album(const frontend_status& status)

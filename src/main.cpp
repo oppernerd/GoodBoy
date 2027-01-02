@@ -1221,15 +1221,15 @@ namespace
 			ImGui::Separator();
 			if (ImGui::BeginMenu("Mobile Adapter GB"))
 			{
-				if (!latest.loaded || !latest.native_cgb)
-					ImGui::TextUnformatted("Load a native Game Boy Color ROM.");
+				if (!frontend_mobile_supported(latest))
+					ImGui::TextUnformatted("Mobile Adapter requires native Game Boy Color mode.");
 				if (ImGui::MenuItem("Configure...", nullptr, false, free &&
 					frontend_link_offline(latest) && !fast_forward_engaged() && !rewind_engaged()))
 				{
 					endpoint_action = frontend_action::mobile_configure;
 					request_endpoint = true;
 				}
-				if (ImGui::MenuItem("Connect...", nullptr, false, free && !frontend_cheats_active(latest) && latest.loaded && latest.native_cgb &&
+				if (ImGui::MenuItem("Connect...", nullptr, false, free && !frontend_cheats_active(latest) && frontend_mobile_supported(latest) &&
 					frontend_link_offline(latest) && !fast_forward_engaged() && !rewind_engaged()))
 				{
 					endpoint_action = frontend_action::mobile_connect;
@@ -1241,7 +1241,8 @@ namespace
 				{
 					ImGui::TextUnformatted(latest.mobile.listening ? "Waiting for P2P call" :
 						latest.mobile.peer ? "P2P call active" : latest.mobile.online ? "Virtual ISP online" :
-						latest.mobile.dialed ? "Dialed" : latest.mobile.session ? "Session active" : "Attached");
+						latest.mobile.dialed ? "Dialed" : latest.mobile.session ? "Session active" :
+						latest.loaded ? "Attached" : "Attached; waiting for a native CGB ROM");
 					ImGui::Text("Open sockets: %u", latest.mobile.sockets);
 				}
 				ImGui::EndMenu();
