@@ -117,6 +117,16 @@ bool cpu_data_clock_running()
 {
 	return cpu_halt_count == 0 || cpu_halt_decode_pending.pending();
 }
+// Host-only eligibility: a passive storage byte must correspond to an
+// ordinary upcoming fetch, not a retained opcode or a DMA bus conflict.
+bool cpu_debug_stable_fetch()
+{
+	return !cpu_crashed && !cpu_halt_count && !cpu_halt_bug &&
+		!cpu_halt_decode_pending.pending() && !cpu_dma_prefetch_pending &&
+		!cpu_pending_fetch_clocks.level() && dma_clock_idle() &&
+		!cgb_clock.cpu_held() && !cgb_vram_dma_request &&
+		!cgb_vram_dma_running && !cgb_vram_dma_pending_edge;
+}
 static bool cpu_decode_fetched_opcode(cpu_mcycle_window window);
 
 void cpu_idu_mcycle(const uint16_t addr)

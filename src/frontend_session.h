@@ -26,7 +26,7 @@ namespace host_config { class document; }
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
 	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot, debug_symbols_set, debug_trace_start, debug_trace_stop, memory_watch_remove, memory_watch_goto, movie_record, movie_play, movie_stop, state_slots_snapshot, named_watch_set, named_watch_remove, named_watch_goto,
-	memory_search_start, memory_search_refine, memory_search_clear, battery_backup, memory_capture, battery_checkpoint, state_slot_export, state_slot_import };
+	memory_search_start, memory_search_refine, memory_search_clear, battery_backup, memory_capture, battery_checkpoint, state_slot_export, state_slot_import, debug_run_to, debug_step_over, debug_run_cancel };
 struct frontend_state_transfer
 {
 	uint64_t generation = 0;
@@ -172,7 +172,8 @@ inline bool frontend_is_cpu_debug_action(frontend_action action)
 		action == frontend_action::debug_step || action == frontend_action::breakpoint_add ||
 		action == frontend_action::breakpoint_remove || action == frontend_action::breakpoint_clear ||
 		action == frontend_action::debug_symbols_set || action == frontend_action::debug_trace_start ||
-		action == frontend_action::debug_trace_stop;
+		action == frontend_action::debug_trace_stop || action == frontend_action::debug_run_to ||
+		action == frontend_action::debug_step_over || action == frontend_action::debug_run_cancel;
 }
 
 inline bool frontend_can_cpu_debug(const frontend_status& status)
@@ -185,6 +186,18 @@ inline bool frontend_can_cpu_debug(const frontend_status& status)
 inline bool frontend_can_cpu_step(const frontend_status& status)
 {
 	return frontend_can_cpu_debug(status) && status.paused && status.manual_paused;
+}
+
+inline bool frontend_valid_run_control(const frontend_status& status, const frontend_command& command)
+{
+	if (command.action != frontend_action::debug_run_to && command.action != frontend_action::debug_step_over &&
+		command.action != frontend_action::debug_run_cancel) return true;
+	if (command.debug_generation != status.generation) return false;
+	if (command.action == frontend_action::debug_run_cancel) return true;
+	if (!frontend_can_cpu_step(status) || status.cpu_debug.crashed) return false;
+	if (command.action == frontend_action::debug_step_over) return status.cpu_debug.step_over_target.has_value();
+	return command.debug_bank == memory_debug_mapped_bank ||
+		(command.address < 0x8000 && command.debug_bank < status.cpu_debug.rom_bank_count);
 }
 
 inline bool frontend_is_memory_inspection_action(frontend_action action)
@@ -313,7 +326,8 @@ public:
 	void set_cpu_debugger_visible(bool visible);
 	void set_memory_viewer_visible(bool visible);
 	bool set_memory_viewer_address(uint16_t address, uint16_t bank = memory_debug_mapped_bank);
-	bool set_cpu_disassembly_address(std::optional<uint16_t> address);
+	bool set_cpu_disassembly_address(std::optional<uint16_t> address, uint16_t bank = memory_debug_mapped_bank,
+		std::optional<uint64_t> generation = {});
 	void set_rtc_while_paused(bool enabled);
 	bool set_fast_forward(unsigned speed, bool rtc_follows_speed);
 	void set_rewind_seconds(int seconds);
@@ -355,8 +369,9 @@ private:
 	std::atomic<bool> manual_requested_{false}, preferences_requested_{false};
 	std::atomic<bool> rtc_pause_requested_{false};
 	bool rtc_pause_applied_ = false;
-	bool cpu_debugger_requested_ = false; // mutex protected
+	bool cpu_debugger_requested_ = false, cpu_debugger_reset_requested_ = false; // mutex protected
 	std::optional<uint16_t> cpu_disassembly_requested_; // mutex protected
+	uint16_t cpu_disassembly_bank_requested_ = memory_debug_mapped_bank; // mutex protected
 	bool memory_viewer_requested_ = false; // mutex protected
 	uint16_t memory_page_requested_ = 0, memory_bank_requested_ = memory_debug_mapped_bank; // mutex protected
 	cpu_debug_breakpoints cpu_breakpoints_; // worker only

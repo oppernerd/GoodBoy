@@ -51,6 +51,7 @@ bool core_iterate_debug(cpu_debug_breakpoints& debugger);
 class debugger_trace;
 bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* watches, debugger_trace* trace = nullptr);
 void core_cpu_debug_snapshot(cpu_debug_snapshot& out);
+std::optional<cpu_debug_run_target> core_cpu_debug_step_over_target();
 bool core_cpu_debug_step(bool& retired, debugger_trace* trace = nullptr);
 bool core_memory_debug_snapshot(memory_debug_snapshot& out);
 struct debugger_memory_request;

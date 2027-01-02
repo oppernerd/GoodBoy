@@ -1553,7 +1553,7 @@ static bool core_iterate_impl(cpu_debug_breakpoints* debugger, memory_watchpoint
 			// subsequent idle M-cycles. Never split the physical bus cycle.
 			if (!cpu_crashed && cpu_data_clock_running() &&
 				debugger->stop_before(cpu_registers.pc, debugger->candidate(cpu_registers.pc) ?
-					memory_bus_debug_banks(cpu_registers.pc).mapped : memory_debug_mapped_bank, core_breakpoint_condition))
+					memory_bus_debug_banks(cpu_registers.pc).mapped : memory_debug_mapped_bank, core_breakpoint_condition, cpu_registers.sp))
 			{
 				if (!dispatched) core_frame_completed = was_completed;
 				// Rewind stores only whole frames. Do not retain a partial
@@ -1573,6 +1573,7 @@ static bool core_iterate_impl(cpu_debug_breakpoints* debugger, memory_watchpoint
 			// The first matching sample/issued write survives until here.
 			if (watches->hit)
 			{
+				if constexpr (Debug) debugger->cancel_temporary();
 				if (!core_frame_completed && frame_clock_counter != 0)
 					core_rewind_clear();
 				return !core_quitting();
@@ -1611,9 +1612,13 @@ namespace
 
 bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* watches, debugger_trace* trace)
 {
-	if (debugger) debugger->hit.reset();
+	if (debugger) debugger->begin_slice();
 	if (watches) watches->reset_stop();
-	if (core_movie_active() || !core_rewind_offline() || core_fast_forward_speed != 1) return core_iterate();
+	if (core_movie_active() || !core_rewind_offline() || core_fast_forward_speed != 1)
+	{
+		if (debugger) debugger->cancel_temporary();
+		return core_iterate();
+	}
 	instruction_trace_scope trace_scope(trace);
 	const bool execute = debugger && debugger->armed();
 	const bool memory = watches && watches->armed();
@@ -1635,6 +1640,28 @@ bool core_iterate_debug(cpu_debug_breakpoints& debugger)
 	return core_iterate_debug(&debugger, nullptr);
 }
 
+std::optional<cpu_debug_run_target> core_cpu_debug_step_over_target()
+{
+	if (!cpu_debug_stable_fetch() || cheats::active) return {};
+	const unsigned pc = cpu_registers.pc;
+	// Reject dynamic/device-backed opcodes and crossing storage apertures.
+	const unsigned end = pc < 0x8000 && !core_cartridge_has_flash ? 0x7FFF :
+		pc >= 0xC000 && pc < 0xFE00 ? 0xFDFF :
+		pc >= 0xFF80 && pc < 0xFFFF ? 0xFFFE : 0;
+	if (!end) return {};
+	uint8_t opcode = 0, operand = 0;
+	if (!memory_bus_debug_peek(uint16_t(pc), opcode)) return {};
+	const bool call = opcode == 0xCD || opcode == 0xC4 || opcode == 0xCC || opcode == 0xD4 || opcode == 0xDC;
+	const bool rst = (opcode & 0xC7) == 0xC7;
+	if (!call && !rst) return {};
+	const unsigned next = pc + (call ? 3u : 1u);
+	if (next > end) return {};
+	if (call && (!memory_bus_debug_peek(uint16_t(pc + 1), operand) ||
+		!memory_bus_debug_peek(uint16_t(pc + 2), operand))) return {};
+	const auto address = uint16_t(next);
+	return cpu_debug_run_target{address, memory_bus_debug_banks(address).mapped, cpu_registers.sp};
+}
+
 void core_cpu_debug_snapshot(cpu_debug_snapshot& out)
 {
 	out.pc = cpu_registers.pc;
@@ -1650,12 +1677,28 @@ void core_cpu_debug_snapshot(cpu_debug_snapshot& out)
 	// Read the backing latches, never issue a guest memory bus access.
 	out.interrupt_flags = memory[ADDR_IO_IF] & INTERRUPT_REQUEST_MASK;
 	out.interrupt_enable = memory[ADDR_IO_IE] & INTERRUPT_REQUEST_MASK;
+	out.step_over_target = core_guest_paused ? core_cpu_debug_step_over_target() : std::nullopt;
+	out.rom_bank_count = memory_bus_debug_banks(0x4000).count;
 	uint16_t address = out.disassembly_address.value_or(out.pc);
+	const bool physical = out.disassembly_address && out.disassembly_bank != memory_debug_mapped_bank;
+	const auto span = physical && address < 0x8000 ? memory_bus_debug_bank_span(address, out.disassembly_bank) : std::nullopt;
+	out.disassembly_count = 0;
+	out.disassembly_has_next = !physical || span.has_value();
 	for (unsigned i = 0; i < out.disassembly.size(); ++i)
 	{
 		auto& line = out.disassembly[i];
-		out.disassembly_banks[i] = memory_bus_debug_banks(address).mapped;
-		line = cpu_disassemble(address, memory_bus_debug_peek);
+		if (!out.disassembly_has_next)
+		{
+			line = {};
+			out.disassembly_banks[i] = memory_debug_mapped_bank;
+			continue;
+		}
+		out.disassembly_banks[i] = physical ? out.disassembly_bank : memory_bus_debug_banks(address).mapped;
+		line = physical ? cpu_disassemble(address, [&](uint16_t a, uint8_t& value) {
+			return a >= span->first && a <= span->last && memory_bus_debug_peek_bank(a, out.disassembly_bank, value);
+		}) : cpu_disassemble(address, memory_bus_debug_peek);
+		++out.disassembly_count;
+		if (physical && unsigned(address) + line.length > span->last) out.disassembly_has_next = false;
 		address = uint16_t(address + line.length);
 	}
 	out.disassembly_next = address;

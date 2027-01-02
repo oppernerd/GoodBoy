@@ -398,7 +398,7 @@ Open independent debug windows through **View**:
 
 | Viewer | Functions |
 | --- | --- |
-| CPU debugger | Registers, disassembly, conditional or unconditional address/bank breakpoints, instruction stepping, RGBDS `.sym` labels and instruction trace/export |
+| CPU debugger | Registers, mapped/physical ROM-bank disassembly, conditional or unconditional address/bank breakpoints, run-to-address/cursor, instruction stepping and CALL/RST step-over, RGBDS `.sym` labels and instruction trace/export |
 | Memory viewer | Hex/ASCII, CPU address space, ROM/SRAM/VRAM/WRAM banks, paused backing-RAM edits, read/write watchpoints, named watches, value search/refinement, memory snapshots and comparison |
 | PPU diagnostics | LCD registers, VRAM, tiles, palettes, sprites and FIFO/source visualization |
 | APU diagnostics | Channel/timing information, waveform and per-channel audio monitor mute |
@@ -407,7 +407,16 @@ Open independent debug windows through **View**:
 Breakpoints stop before dispatch; watchpoints stop after the matching
 dispatch. Debugger reads are side-effect-free, RAM edits are not CPU bus
 transactions, and dynamic registers may be shown as unknown. Execution
-debugging is offline-only at normal speed. The trace captures up to
+debugging is offline-only at normal speed. In the CPU debugger, enter a label
+or hexadecimal `BANK:ADDR` and choose **Go (bank)** to disassemble physical ROM
+without changing the mapper; **Go (mapped)** follows the CPU address space.
+While manually paused, **Run to input** or a disassembly row's **Run** button
+resumes through the ordinary scheduler until the selected address/bank.
+**Step over** is available for a stable CALL (including conditional CALL) or
+RST; it stops at the fall-through PC in the original bank with the original
+SP. Persistent breakpoints and memory watchpoints can stop the run earlier.
+Pause or **Cancel run** to abandon a target that is not reached. Other
+opcodes use **Step instruction**. The trace captures up to
 65,536 retired instructions and exports only on request. A partial-frame
 stop clears rewind; complete a frame before saving.
 

@@ -87,6 +87,8 @@ namespace
 
 	bool valid_breakpoint_request(const frontend_status& status, const frontend_command& command)
 	{
+		if (command.action != frontend_action::breakpoint_add && command.action != frontend_action::breakpoint_remove) return true;
+		if (command.debug_generation && command.debug_generation != status.generation) return false;
 		return command.action != frontend_action::breakpoint_add || !command.condition ||
 			(command.debug_generation == status.generation && command.condition->valid());
 	}
@@ -142,6 +144,7 @@ bool frontend_session::submit(frontend_command command)
 		 rewind_requested_ || fast_forward_requested_ > 1 ||
 		 (command.action == frontend_action::debug_step && !frontend_can_cpu_step(snapshot_)) ||
 		 !valid_breakpoint_request(snapshot_, command) ||
+		 !frontend_valid_run_control(snapshot_, command) ||
 		 (command.action == frontend_action::debug_symbols_set && command.debug_generation != snapshot_.generation)))
 		return false;
 	if (frontend_is_memory_debug_action(command.action) &&
@@ -262,19 +265,28 @@ void frontend_session::set_preferences_open(bool open)
 void frontend_session::set_cpu_debugger_visible(bool visible)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	if (cpu_debugger_requested_ != visible) cpu_disassembly_requested_.reset();
+	if (cpu_debugger_requested_ != visible)
+	{
+		cpu_debugger_reset_requested_ = true;
+		cpu_disassembly_requested_.reset();
+		cpu_disassembly_bank_requested_ = memory_debug_mapped_bank;
+	}
 	cpu_debugger_requested_ = visible;
 	changed_.notify_one();
 }
 
-bool frontend_session::set_cpu_disassembly_address(std::optional<uint16_t> address)
+bool frontend_session::set_cpu_disassembly_address(std::optional<uint16_t> address, uint16_t bank,
+	std::optional<uint64_t> generation)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if (!cpu_debugger_requested_ || snapshot_.busy || pending_ ||
 		!frontend_can_cpu_debug(snapshot_) || preferences_requested_ || rewind_requested_ ||
-		fast_forward_requested_ > 1 || core_quitting())
+		fast_forward_requested_ > 1 || core_quitting() ||
+		(generation && *generation != snapshot_.generation) ||
+		(bank != memory_debug_mapped_bank && (!address || *address >= 0x8000 || bank >= snapshot_.cpu_debug.rom_bank_count)))
 		return false;
 	cpu_disassembly_requested_ = address;
+	cpu_disassembly_bank_requested_ = bank;
 	changed_.notify_one();
 	return true;
 }
@@ -455,6 +467,7 @@ void frontend_session::sync_pause()
 	const bool paused = guest_.loaded && (local || link_bgb_peer_paused() || link_ir_get_info().peer_paused);
 	if (paused != guest_.paused)
 	{
+		if (!paused) cpu_breakpoints_.begin_slice(); // clear completed host-only stop; retain persistent resume exemption
 		core_set_paused(paused);
 		guest_.paused = paused;
 	}
@@ -547,13 +560,19 @@ void frontend_session::publish(bool instruction_boundary)
 	guest_.fast_forward_requested = fast_forward_requested_ > 1;
 	guest_.rewind_requested = rewind_requested_;
 	guest_.rewind_available = core_rewind_available();
-	if (guest_.cpu_debug.visible != cpu_debugger_requested_)
+	if (cpu_debugger_reset_requested_)
+	{
 		cpu_breakpoints_.reset_stop();
+		cpu_debugger_reset_requested_ = false;
+	}
 	guest_.cpu_debug.visible = cpu_debugger_requested_;
 	guest_.cpu_debug.available = guest_.loaded && guest_.cpu_debug.visible &&
 		instruction_boundary && frontend_link_offline(guest_);
 	guest_.cpu_debug.disassembly_address = cpu_disassembly_requested_;
+	guest_.cpu_debug.disassembly_bank = cpu_disassembly_bank_requested_;
 	if (guest_.cpu_debug.available) core_cpu_debug_snapshot(guest_.cpu_debug);
+	if (guest_.paused || !frontend_can_cpu_debug(guest_) || preferences_requested_ || guest_.cpu_debug.crashed)
+		cpu_breakpoints_.cancel_temporary();
 	if (trace_capture_ && (trace_capture_->full() || !frontend_can_cpu_debug(guest_) || preferences_requested_))
 		finish_debug_trace();
 	if (trace_capture_) guest_.trace_count = trace_capture_->rows().size();
@@ -633,6 +652,7 @@ void frontend_session::close(bool command_line)
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		cpu_disassembly_requested_.reset();
+		cpu_disassembly_bank_requested_ = memory_debug_mapped_bank;
 		memory_bank_requested_ = memory_debug_mapped_bank;
 	}
 	core_rewind_end();
@@ -1221,6 +1241,9 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::debug_pause:
 	case frontend_action::debug_resume:
 	case frontend_action::debug_step:
+	case frontend_action::debug_run_to:
+	case frontend_action::debug_step_over:
+	case frontend_action::debug_run_cancel:
 	case frontend_action::breakpoint_add:
 	case frontend_action::breakpoint_remove:
 	case frontend_action::breakpoint_clear:
@@ -1235,6 +1258,7 @@ void frontend_session::execute(frontend_command command)
 			if (!cpu_debugger_requested_ || !frontend_can_cpu_debug(guest_) ||
 				preferences_requested_ || rewind_requested_ || fast_forward_requested_ > 1 ||
 				!valid_breakpoint_request(guest_, command) ||
+				!frontend_valid_run_control(guest_, command) ||
 				(command.action == frontend_action::debug_symbols_set && command.debug_generation != guest_.generation))
 			{
 				guest_.error = "CPU debugger controls require a loaded ROM, normal speed and no active link.";
@@ -1243,7 +1267,40 @@ void frontend_session::execute(frontend_command command)
 		}
 		switch (command.action)
 		{
-		case frontend_action::debug_pause: manual_requested_ = true; break;
+		case frontend_action::debug_pause:
+		case frontend_action::debug_run_cancel:
+			cpu_breakpoints_.cancel_temporary();
+			manual_requested_ = true;
+			break;
+		case frontend_action::debug_run_to:
+		case frontend_action::debug_step_over:
+		{
+			if (!manual_requested_) break;
+			std::optional<cpu_debug_run_target> target;
+			if (command.action == frontend_action::debug_step_over)
+			{
+				target = core_cpu_debug_step_over_target();
+				if (!target || target != guest_.cpu_debug.step_over_target)
+				{
+					guest_.error = "Step over requires a stable CALL or RST at the current PC.";
+					break;
+				}
+			}
+			else
+			{
+				target = cpu_debug_run_target{command.address, command.debug_bank, {}};
+				if (target->address == guest_.cpu_debug.pc &&
+					(target->bank == memory_debug_mapped_bank || target->bank == guest_.cpu_debug.pc_bank))
+				{
+					guest_.notice = "Already at run target";
+					++guest_.notice_serial;
+					break;
+				}
+			}
+			cpu_breakpoints_.arm_temporary(*target);
+			manual_requested_ = false;
+			break;
+		}
 		case frontend_action::debug_resume: manual_requested_ = false; break;
 		case frontend_action::debug_step:
 		{
@@ -1270,7 +1327,7 @@ void frontend_session::execute(frontend_command command)
 			if (!cpu_breakpoints_.add(command.address, command.debug_bank, command.condition)) guest_.error = "At most 64 CPU breakpoints are supported.";
 			break;
 		case frontend_action::breakpoint_remove: cpu_breakpoints_.remove(command.address, command.debug_bank); break;
-		case frontend_action::breakpoint_clear: cpu_breakpoints_.clear(); break;
+		case frontend_action::breakpoint_clear: cpu_breakpoints_.clear_persistent(); break;
 		case frontend_action::debug_symbols_set:
 			guest_.symbols = std::move(command.symbols);
 			break;
@@ -1505,8 +1562,9 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 				auto wake = [&]{ return pending_.has_value() || pause_changed() || rewind_changed() ||
 					battery_checkpoint_seconds_.load(std::memory_order_relaxed) != battery_checkpoint_.seconds() ||
 					core_quitting() || ppu_debug_request_pending() || apu_debug_request_pending() ||
-					guest_.cpu_debug.visible != cpu_debugger_requested_ ||
+					cpu_debugger_reset_requested_ || guest_.cpu_debug.visible != cpu_debugger_requested_ ||
 					guest_.cpu_debug.disassembly_address != cpu_disassembly_requested_ ||
+					guest_.cpu_debug.disassembly_bank != cpu_disassembly_bank_requested_ ||
 					guest_.memory_debug.visible != memory_viewer_requested_ ||
 					guest_.memory_debug.base != memory_page_requested_ ||
 					guest_.memory_debug.bank != memory_bank_requested_; };
@@ -1594,8 +1652,10 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 				if (cpu_debugger_requested_)
 				{
 					manual_requested_ = true;
-					char message[32];
-					std::snprintf(message, sizeof(message), "Breakpoint at $%04X", unsigned(*cpu_breakpoints_.hit));
+					char message[64];
+					const char* reason = !cpu_breakpoints_.temporary_hit ? "Breakpoint" :
+						cpu_breakpoints_.temporary_hit->stack_pointer ? "Step over completed" : "Run target reached";
+					std::snprintf(message, sizeof(message), "%s at $%04X", reason, unsigned(*cpu_breakpoints_.hit));
 					guest_.notice = message;
 					++guest_.notice_serial;
 				}

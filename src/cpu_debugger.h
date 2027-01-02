@@ -36,6 +36,14 @@ struct breakpoint_condition
 	bool operator==(const breakpoint_condition&) const = default;
 };
 
+// A temporary execution stop is independent of the persistent table.
+struct cpu_debug_run_target
+{
+	uint16_t address = 0, bank = memory_debug_mapped_bank;
+	std::optional<uint16_t> stack_pointer; // original caller SP for CALL/RST step-over
+	bool operator==(const cpu_debug_run_target&) const = default;
+};
+
 // Entirely host-owned. Neither the breakpoint table nor the register
 // snapshot belongs to the serialized guest hardware state.
 struct cpu_debug_snapshot
@@ -53,7 +61,10 @@ struct cpu_debug_snapshot
 	std::optional<uint16_t> disassembly_address;
 	std::array<cpu_disassembly_line, cpu_disassembly_lines> disassembly{};
 	std::array<uint16_t, cpu_disassembly_lines> disassembly_banks{};
-	uint16_t disassembly_next = 0;
+	uint16_t disassembly_next = 0, disassembly_bank = memory_debug_mapped_bank, rom_bank_count = 0;
+	unsigned disassembly_count = cpu_disassembly_lines;
+	bool disassembly_has_next = true;
+	std::optional<cpu_debug_run_target> temporary, temporary_hit, step_over_target;
 	bool operator==(const cpu_debug_snapshot&) const = default;
 };
 
@@ -97,19 +108,28 @@ public:
 		addresses_.set(address, remains);
 		if (hit == address) reset_stop();
 	}
-	void clear()
+	void clear_persistent()
 	{
 		addresses_.reset();
 		count_ = 0;
-		reset_stop();
+		skip_.reset();
+		begin_slice();
 	}
-	void reset_stop() { skip_.reset(); hit.reset(); hit_bank = memory_debug_mapped_bank; }
-	bool armed() const { return count_ != 0; }
-	bool candidate(uint16_t address) const { return addresses_.test(address); }
+	void clear()
+	{
+		clear_persistent();
+		cancel_temporary();
+	}
+	void begin_slice() { hit.reset(); temporary_hit.reset(); hit_bank = memory_debug_mapped_bank; }
+	void arm_temporary(cpu_debug_run_target target) { temporary_ = target; begin_slice(); }
+	void cancel_temporary() { temporary_.reset(); }
+	void reset_stop() { skip_.reset(); begin_slice(); cancel_temporary(); }
+	bool armed() const { return count_ != 0 || temporary_.has_value(); }
+	bool candidate(uint16_t address) const { return addresses_.test(address) || (temporary_ && temporary_->address == address); }
 	// Resume dispatches exactly one scheduler slice past the stopped
 	// boundary. A loop back to the same address can immediately break.
 	bool stop_before(uint16_t pc, uint16_t mapped = memory_debug_mapped_bank,
-		bool (*evaluate)(const breakpoint_condition&) = nullptr)
+		bool (*evaluate)(const breakpoint_condition&) = nullptr, uint16_t sp = 0)
 	{
 		const auto pos = std::pair{pc, mapped};
 		if (skip_)
@@ -128,8 +148,19 @@ public:
 				hit = pc;
 				hit_bank = mapped;
 				skip_ = pos;
+				cancel_temporary();
 				return true;
 			}
+		}
+		if (temporary_ && temporary_->address == pc &&
+			(temporary_->bank == memory_debug_mapped_bank || temporary_->bank == mapped) &&
+			(!temporary_->stack_pointer || *temporary_->stack_pointer == sp))
+		{
+			hit = pc;
+			hit_bank = mapped;
+			temporary_hit = temporary_;
+			cancel_temporary();
+			return true;
 		}
 		return false;
 	}
@@ -150,10 +181,14 @@ public:
 		out.count = count_;
 		out.hit = hit;
 		out.hit_bank = hit_bank;
+		out.temporary = temporary_;
+		out.temporary_hit = temporary_hit;
 	}
 	std::optional<uint16_t> hit;
 	uint16_t hit_bank = memory_debug_mapped_bank;
+	std::optional<cpu_debug_run_target> temporary_hit;
 private:
+	std::optional<cpu_debug_run_target> temporary_;
 	std::bitset<65536> addresses_;
 	std::array<std::pair<uint16_t, uint16_t>, 64> list_{};
 	std::array<std::optional<breakpoint_condition>, 64> conditions_{};

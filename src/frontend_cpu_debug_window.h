@@ -142,6 +142,20 @@ public:
 			else if (scroll < 0 && page_ + 1 < pages(view.debug.count)) { ++page_; dirty_ = true; }
 			return;
 		}
+		if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_RIGHT)
+		{
+			float x, y;
+			if (view.step && !navigation_pending_ && last_view_.generation == view.generation &&
+				gfx_viewer_coordinates(context_, event.button.x, event.button.y, &x, &y))
+				for (unsigned i = 0; i < last_view_.debug.disassembly_count; ++i)
+					if (inside(disassembly_row(i), x, y))
+					{
+						const auto pc = last_view_.debug.disassembly[i].address;
+						submit(session, status, frontend_action::debug_run_to, pc, run_bank(last_view_.debug, i));
+						break;
+					}
+			return;
+		}
 		if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT)
 		{
 			float x, y;
@@ -161,7 +175,7 @@ public:
 			if (inside(prev_button, x, y) && page_) { --page_; dirty_ = true; return; }
 			if (inside(next_button, x, y) && page_ + 1 < pages(view.debug.count)) { ++page_; dirty_ = true; return; }
 			if (!view.ready) return;
-			uint16_t address = 0;
+			const auto pos = coordinate(address_, status);
 			const bool room = view.debug.count < view.debug.breakpoints.size();
 			if (x >= disassembly_x)
 			{
@@ -171,9 +185,9 @@ public:
 						navigate(session, std::nullopt))
 						disassembly_history_.clear();
 				}
-				else if (inside(goto_button, x, y) && navigation_ready(view) && parse_address(address_, address))
+				else if (inside(goto_button, x, y) && navigation_ready(view) && pos && valid_run_coordinate(view.debug, *pos))
 				{
-					if (navigate(session, address))
+					if (navigate(session, pos->address, pos->bank))
 						disassembly_history_.clear();
 				}
 				else if (inside(disassembly_prev_button, x, y)) disassembly_previous(view, session);
@@ -184,13 +198,13 @@ public:
 					// Hit-test the rows that were actually painted, not the
 					// latest worker PC. Running code may cross a frame between
 					// painting and receipt of this queued mouse event.
-					for (unsigned i = 0; i < cpu_disassembly_lines; ++i)
+					for (unsigned i = 0; i < last_view_.debug.disassembly_count; ++i)
 						if (inside(disassembly_row(i), x, y))
 						{
 							const auto pc = last_view_.debug.disassembly[i].address;
 							const auto bp = breakpoint_at(last_view_.debug, pc, last_view_.debug.disassembly_banks[i]);
 							if (bp || room)
-								submit(session, status, bp ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, pc, bp.value_or(memory_debug_mapped_bank));
+								submit(session, status, bp ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, pc, bp.value_or(last_view_.debug.disassembly_bank));
 							break;
 						}
 				}
@@ -198,7 +212,10 @@ public:
 			}
 			if (inside(pause_button, x, y)) submit(session, status, view.manual_paused ? frontend_action::debug_resume : frontend_action::debug_pause);
 			else if (inside(step_button, x, y) && view.step) submit(session, status, frontend_action::debug_step);
-			else if (inside(add_button, x, y) && room && parse_address(address_, address)) submit(session, status, frontend_action::breakpoint_add, address);
+			else if (inside(step_over_button, x, y) && view.step && view.debug.step_over_target)
+				submit(session, status, frontend_action::debug_step_over);
+			else if (inside(add_button, x, y) && room && pos && valid_run_coordinate(view.debug, *pos))
+				submit(session, status, frontend_action::breakpoint_add, pos->address, pos->bank);
 			else if (inside(pc_button, x, y) && room) submit(session, status, frontend_action::breakpoint_add, view.debug.pc);
 			else if (inside(clear_button, x, y) && view.debug.count) submit(session, status, frontend_action::breakpoint_clear);
 			else
@@ -257,10 +274,10 @@ public:
 		case SDL_SCANCODE_RETURN:
 		case SDL_SCANCODE_KP_ENTER:
 		{
-			uint16_t address;
-			if (!event.key.repeat && view.debug.count < view.debug.breakpoints.size() && parse_address(address_, address))
+			const auto pos = coordinate(address_, status);
+			if (!event.key.repeat && view.debug.count < view.debug.breakpoints.size() && pos && valid_run_coordinate(view.debug, *pos))
 			{
-				submit(session, status, frontend_action::breakpoint_add, address);
+				submit(session, status, frontend_action::breakpoint_add, pos->address, pos->bank);
 				stop_editing();
 			}
 			break;
@@ -315,11 +332,14 @@ private:
 	void insert(std::string_view text)
 	{
 		// Reject overlong clipboard/text input before allocating it.
-		if (text.size() > 6) return;
+		if (text.size() > 9) return;
 		auto next = select_all_ ? std::string{} : address_;
 		const size_t pos = select_all_ ? 0 : caret_;
 		next.insert(pos, text);
-		if (!valid_prefix(next)) return;
+		const auto colon = next.find(':');
+		if (colon == std::string::npos ? !valid_prefix(next) :
+			(next.size() > 9 || !valid_prefix(std::string_view(next).substr(0, colon)) ||
+			 !valid_prefix(std::string_view(next).substr(colon + 1)))) return;
 		address_ = std::move(next);
 		caret_ = pos + text.size();
 		select_all_ = false;
@@ -366,7 +386,8 @@ private:
 			disassembly_history_.clear();
 			dirty_ = true;
 		}
-		if (navigation_pending_ && status.cpu_debug.disassembly_address == navigation_target_)
+		if (navigation_pending_ && status.cpu_debug.disassembly_address == navigation_target_ &&
+			status.cpu_debug.disassembly_bank == navigation_bank_)
 		{
 			navigation_pending_ = false;
 			dirty_ = true;
@@ -379,28 +400,30 @@ private:
 			last_view_.generation == view.generation;
 	}
 
-	bool navigate(frontend_session& session, std::optional<uint16_t> address)
+	bool navigate(frontend_session& session, std::optional<uint16_t> address, uint16_t bank = memory_debug_mapped_bank)
 	{
-		if (!session.set_cpu_disassembly_address(address)) return false;
+		if (!session.set_cpu_disassembly_address(address, bank, navigation_generation_)) return false;
 		navigation_target_ = address;
-		navigation_pending_ = address != last_view_.debug.disassembly_address;
+		navigation_bank_ = bank;
+		navigation_pending_ = address != last_view_.debug.disassembly_address || bank != last_view_.debug.disassembly_bank;
 		dirty_ = true;
 		return true;
 	}
 
 	void disassembly_next(const view_state& view, frontend_session& session)
 	{
-		if (!navigation_ready(view) || !navigate(session, last_view_.debug.disassembly_next)) return;
+		if (!navigation_ready(view) || !last_view_.debug.disassembly_has_next ||
+			!navigate(session, last_view_.debug.disassembly_next, last_view_.debug.disassembly_bank)) return;
 		// SM83 instructions vary in length; reverse disassembly has no
 		// unique alignment. Remember exact page starts instead of guessing.
 		if (disassembly_history_.size() == 64) disassembly_history_.erase(disassembly_history_.begin());
-		disassembly_history_.push_back(last_view_.debug.disassembly.front().address);
+		disassembly_history_.push_back({last_view_.debug.disassembly.front().address, last_view_.debug.disassembly_bank});
 	}
 
 	void disassembly_previous(const view_state& view, frontend_session& session)
 	{
 		if (!navigation_ready(view) || disassembly_history_.empty()) return;
-		if (navigate(session, disassembly_history_.back())) disassembly_history_.pop_back();
+		if (navigate(session, disassembly_history_.back().address, disassembly_history_.back().bank)) disassembly_history_.pop_back();
 	}
 
 	static std::optional<uint16_t> breakpoint_at(const cpu_debug_snapshot& debug, uint16_t pc, uint16_t mapped = memory_debug_mapped_bank)
@@ -410,7 +433,15 @@ private:
 				return debug.breakpoint_banks[i];
 		return {};
 	}
-	static std::optional<debugger_coordinate> coordinate(std::string_view input, const frontend_status& status)
+	static bool valid_run_coordinate(const cpu_debug_snapshot& debug, debugger_coordinate pos)
+	{
+		return pos.bank == memory_debug_mapped_bank || (pos.address < 0x8000 && pos.bank < debug.rom_bank_count);
+	}
+	static uint16_t run_bank(const cpu_debug_snapshot& debug, unsigned row)
+	{
+		return debug.disassembly[row].address < 0x8000 ? debug.disassembly_banks[row] : memory_debug_mapped_bank;
+	}
+	static std::optional<debugger_coordinate> coordinate(std::string_view input, const frontend_status& status = {})
 	{
 		debugger_coordinate pos;
 		const auto colon = input.find(':');
@@ -470,7 +501,7 @@ private:
 		if (status.symbols) ImGui::Text("%zu symbols", status.symbols->size());
 		else ImGui::TextDisabled("No symbols (optional)");
 		ImGui::BeginDisabled(!enabled || status.busy);
-		ImGui::SetNextItemWidth(320);
+		ImGui::SetNextItemWidth(245);
 		ImGui::InputText("##symbol-query", symbol_query_, sizeof(symbol_query_));
 		ImGui::EndDisabled();
 		ImGui::SameLine();
@@ -480,7 +511,14 @@ private:
 		ImGui::SameLine();
 		if (debug_imgui::button("Go (mapped)", enabled && !status.busy && navigation_ready(view) && pos.has_value()) && navigate(session, pos->address))
 			disassembly_history_.clear();
-		ImGui::SameLine(); ImGui::TextDisabled("Label or BANK:ADDR (hex)");
+		ImGui::SameLine();
+		const bool physical = pos && pos->bank != memory_debug_mapped_bank && valid_run_coordinate(view.debug, *pos);
+		if (debug_imgui::button("Go (bank)", enabled && !status.busy && navigation_ready(view) && physical) &&
+			navigate(session, pos->address, pos->bank)) disassembly_history_.clear();
+		ImGui::SameLine();
+		if (debug_imgui::button("Run to input", view.step && !status.busy && pos && valid_run_coordinate(view.debug, *pos) && !view.debug.crashed))
+			submit(session, status, frontend_action::debug_run_to, pos->address, pos->bank);
+		ImGui::SameLine(); ImGui::TextDisabled("Label or BANK:ADDR");
 		if (debug_imgui::button("Start new trace", enabled && !status.busy && !status.trace_active))
 			submit(session, status, frontend_action::debug_trace_start);
 		ImGui::SameLine();
@@ -513,7 +551,7 @@ private:
 	static constexpr SDL_FRect follow_button{356, 28, 88, 22}, goto_button{452, 28, 96, 22},
 		disassembly_prev_button{556, 28, 60, 22}, disassembly_next_button{624, 28, 60, 22};
 	static constexpr SDL_FRect disassembly_row(unsigned row) { return {356, 68.f + row * 15, 328, 14}; }
-	static constexpr SDL_FRect pause_button{12, 114, 116, 22}, step_button{136, 114, 196, 22};
+	static constexpr SDL_FRect pause_button{12, 114, 76, 22}, step_button{96, 114, 144, 22}, step_over_button{248, 114, 84, 22};
 	static constexpr SDL_FRect address_box{12, 160, 92, 22}, add_button{112, 160, 48, 22},
 		pc_button{168, 160, 72, 22}, clear_button{248, 160, 84, 22};
 	static constexpr SDL_FRect prev_button{12, 312, 64, 22}, next_button{268, 312, 64, 22};
@@ -547,7 +585,9 @@ private:
 		if (navigation_pending_) debug_imgui::text(muted_, "Updating...");
 		else if (debug.available)
 		{
-			if (debug.disassembly_address) debug_imgui::text(muted_, "From $%04X", unsigned(*debug.disassembly_address));
+			if (debug.disassembly_address && debug.disassembly_bank != memory_debug_mapped_bank)
+				debug_imgui::text(cyan_, "Physical ROM %03X:%04X", unsigned(debug.disassembly_bank), unsigned(*debug.disassembly_address));
+			else if (debug.disassembly_address) debug_imgui::text(muted_, "From $%04X", unsigned(*debug.disassembly_address));
 			else debug_imgui::text(green_, "Following PC");
 		}
 		const bool nav = navigation_ready(view) && !status.busy;
@@ -560,21 +600,23 @@ private:
 		ImGui::SameLine();
 		if (debug_imgui::button("Prev", nav && !navigation_pending_ && !disassembly_history_.empty())) disassembly_previous(view, session);
 		ImGui::SameLine();
-		if (debug_imgui::button("Next", nav && !navigation_pending_)) disassembly_next(view, session);
+		if (debug_imgui::button("Next", nav && !navigation_pending_ && debug.disassembly_has_next)) disassembly_next(view, session);
 		const auto table_start = ImGui::GetCursorScreenPos();
 		const float table_width = ImGui::GetContentRegionAvail().x;
-		if (ImGui::BeginTable("instructions", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+		if (ImGui::BeginTable("instructions", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
 		{
 			ImGui::TableSetupColumn("BP", ImGuiTableColumnFlags_WidthFixed, 24);
 			ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 88);
 			ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 68);
 			ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableSetupColumn("Run to", ImGuiTableColumnFlags_WidthFixed, 52);
 			ImGui::TableHeadersRow();
 			if (debug.available)
-				for (const auto& line : debug.disassembly)
+				for (unsigned i = 0; i < debug.disassembly_count; ++i)
 				{
-					const bool pc = line.address == debug.pc;
-					const auto bank = debug.disassembly_banks[&line - debug.disassembly.data()];
+					const auto& line = debug.disassembly[i];
+					const auto bank = debug.disassembly_banks[i];
+					const bool pc = line.address == debug.pc && bank == debug.pc_bank;
 					const auto bp = breakpoint_at(debug, line.address, bank);
 					const bool marked = bp.has_value();
 					ImGui::PushID(int(line.address));
@@ -586,8 +628,8 @@ private:
 					// change between press and release; never toggle a different instruction.
 					if (debug_imgui::selectable(marked ? "B###bp" : pc ? ">###bp" : ".###bp",
 						marked ? breakpoint_color_ : pc ? green_ : muted_, pc || marked,
-						view.ready && !status.busy && !navigation_pending_ && (room || marked), ImGuiSelectableFlags_SpanAllColumns))
-						submit(session, status, marked ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, line.address, bp.value_or(memory_debug_mapped_bank));
+						view.ready && !status.busy && !navigation_pending_ && (room || marked)))
+						submit(session, status, marked ? frontend_action::breakpoint_remove : frontend_action::breakpoint_add, line.address, bp.value_or(debug.disassembly_bank));
 					ImGui::TableSetColumnIndex(1);
 					if (bank == memory_debug_mapped_bank) debug_imgui::text(pc ? green_ : white_, "----:%04X", unsigned(line.address));
 					else debug_imgui::text(pc ? green_ : white_, "%03X:%04X", unsigned(bank), unsigned(line.address));
@@ -603,6 +645,9 @@ private:
 						const auto label = status.symbols->label(line.address, bank);
 						if (!label.empty()) { ImGui::SameLine(); debug_imgui::text(cyan_, "%.*s", int(label.size()), label.data()); }
 					}
+					ImGui::TableSetColumnIndex(4);
+					if (debug_imgui::button("Run", view.step && !status.busy && !navigation_pending_ && !debug.crashed))
+						submit(session, status, frontend_action::debug_run_to, line.address, run_bank(debug, i));
 					ImGui::PopID(); ImGui::PopID();
 				}
 			ImGui::EndTable();
@@ -613,8 +658,8 @@ private:
 			if (scroll > 0) disassembly_previous(view, session);
 			else if (scroll < 0) disassembly_next(view, session);
 		}
-		ImGui::TextDisabled("%u instructions per page; use Prev/Next or the mouse wheel.", cpu_disassembly_lines);
-		ImGui::TextUnformatted("Click an instruction to toggle its breakpoint.");
+		if (debug.available && !debug.disassembly_has_next) ImGui::TextDisabled("End of physical bank window.");
+		ImGui::TextUnformatted("BP toggles a breakpoint; Run stops at the selected row.");
 	}
 
 	void draw_imgui(const view_state& view, frontend_status& status, frontend_session& session)
@@ -660,12 +705,25 @@ private:
 				}
 				ImGui::Text("Z:%u  N:%u  H:%u  C:%u     IME:%u", unsigned((debug.af >> 7) & 1),
 					unsigned((debug.af >> 6) & 1), unsigned((debug.af >> 5) & 1), unsigned((debug.af >> 4) & 1), unsigned(debug.ime));
-				if (debug.hit) debug_imgui::text(amber_, "Breakpoint at $%04X", unsigned(*debug.hit));
+				if (debug.hit) debug_imgui::text(amber_, "%s at $%04X", debug.temporary_hit ?
+					(debug.temporary_hit->stack_pointer ? "Step over completed" : "Run target reached") : "Breakpoint", unsigned(*debug.hit));
 			}
 			if (debug_imgui::button(view.manual_paused ? "Resume" : "Pause", view.ready && !status.busy))
 				submit(session, status, view.manual_paused ? frontend_action::debug_resume : frontend_action::debug_pause);
 			ImGui::SameLine();
 			if (debug_imgui::button("Step instruction", view.step && !status.busy)) submit(session, status, frontend_action::debug_step);
+			ImGui::SameLine();
+			if (debug_imgui::button("Step over", view.step && !status.busy && debug.step_over_target.has_value()))
+				submit(session, status, frontend_action::debug_step_over);
+			if (debug.temporary)
+			{
+				const auto& t = *debug.temporary;
+				const char* label = t.stack_pointer ? "Step over" : "Run to";
+				if (t.bank == memory_debug_mapped_bank) ImGui::Text("%s $%04X (mapped)", label, unsigned(t.address));
+				else ImGui::Text("%s %03X:%04X", label, unsigned(t.bank), unsigned(t.address));
+				ImGui::SameLine();
+				if (debug_imgui::button("Cancel run", view.ready && !status.busy)) submit(session, status, frontend_action::debug_run_cancel);
+			}
 			ImGui::Separator();
 			ImGui::Text("Address breakpoints (%u/%zu, %u/page)", debug.count, debug.breakpoints.size(), page_size);
 			static const char* operands[] = {"AF", "BC", "DE", "HL", "SP", "A", "B", "C", "D", "E", "H", "L", "F", "Memory byte"};
@@ -773,23 +831,25 @@ private:
 		if (view.navigation_pending) text(476, 10, muted_, "Updating...");
 		else if (debug.available)
 		{
-			if (debug.disassembly_address) text(476, 10, muted_, "From $%04X", unsigned(*debug.disassembly_address));
+			if (debug.disassembly_address && debug.disassembly_bank != memory_debug_mapped_bank)
+				text(476, 10, cyan_, "ROM %03X:%04X", unsigned(debug.disassembly_bank), unsigned(*debug.disassembly_address));
+			else if (debug.disassembly_address) text(476, 10, muted_, "From $%04X", unsigned(*debug.disassembly_address));
 			else text(476, 10, green_, "Following PC");
 		}
-		uint16_t address = 0;
+		const auto pos = coordinate(address_);
 		const bool nav = view.ready && !view.navigation_pending;
 		button(follow_button, "Follow PC", nav && debug.disassembly_address.has_value());
-		button(goto_button, "Go to input", nav && parse_address(address_, address));
+		button(goto_button, "Go to input", nav && pos && valid_run_coordinate(debug, *pos));
 		button(disassembly_prev_button, "Prev", nav && !disassembly_history_.empty());
-		button(disassembly_next_button, "Next", nav);
+		button(disassembly_next_button, "Next", nav && debug.disassembly_has_next);
 		text(356, 56, muted_, "BP ADDR    BYTES     INSTRUCTION");
 		if (debug.available)
 		{
-			for (unsigned i = 0; i < cpu_disassembly_lines; ++i)
+			for (unsigned i = 0; i < debug.disassembly_count; ++i)
 			{
 				const auto& line = debug.disassembly[i];
 				const auto rect = disassembly_row(i);
-				const bool pc = line.address == debug.pc;
+				const bool pc = line.address == debug.pc && debug.disassembly_banks[i] == debug.pc_bank;
 				const bool marked = breakpoint_at(debug, line.address, debug.disassembly_banks[i]).has_value();
 				if (pc) fill(rect, {34, 69, 96, 255});
 				else if (marked) fill(rect, {70, 40, 40, 255});
@@ -805,8 +865,8 @@ private:
 			}
 		}
 		else text(356, 76, muted_, "Waiting for CPU snapshot");
-		text(356, 342, muted_, "%u/page. Click to toggle breakpoint.", cpu_disassembly_lines);
-		text(356, 354, muted_, "Go to uses the address field at left.");
+		text(356, 342, muted_, "Left: breakpoint. Right: run to row.");
+		text(356, 354, muted_, "Go to: ADDR or BANK:ADDR at left.");
 	}
 
 	void draw(const view_state& view)
@@ -834,21 +894,28 @@ private:
 				unsigned((debug.af >> 5) & 1), unsigned((debug.af >> 4) & 1), unsigned(debug.ime));
 			text(12, 84, white_, "IF $%02X", unsigned(debug.interrupt_flags));
 			text(180, 84, white_, "IE $%02X", unsigned(debug.interrupt_enable));
-			if (debug.hit) text(12, 98, amber_, "Breakpoint at $%04X", unsigned(*debug.hit));
+			if (debug.temporary)
+			{
+				const auto& t = *debug.temporary;
+				if (t.bank == memory_debug_mapped_bank) text(12, 98, amber_, "Running to $%04X", unsigned(t.address));
+				else text(12, 98, amber_, "Running to %03X:%04X", unsigned(t.bank), unsigned(t.address));
+			}
+			else if (debug.hit) text(12, 98, amber_, "%s $%04X", debug.temporary_hit ? "Run target" : "Breakpoint", unsigned(*debug.hit));
 		}
 		button(pause_button, view.manual_paused ? "Resume" : "Pause", view.ready);
 		button(step_button, "Step instruction", view.step);
+		button(step_over_button, "Step over", view.step && debug.step_over_target.has_value());
 		text(12, 146, white_, "Breakpoints (hex, %u/page)", page_size);
 		text(284, 146, muted_, "%u/64", debug.count);
 		const bool room = debug.count < debug.breakpoints.size();
-		uint16_t address;
+		const auto pos = coordinate(address_);
 		fill(address_box, editing_ ? SDL_Color{44, 80, 120, 255} : SDL_Color{44, 44, 48, 255});
 		if (select_all_ && editing_ && !address_.empty())
 			fill({address_box.x + 6, address_box.y + 4, 8.f * address_.size(), 14}, {70, 120, 180, 255});
 		text(address_box.x + 6, address_box.y + 7, view.ready ? white_ : muted_, address_.empty() && !editing_ ? "$0000" : address_.c_str());
 		if (editing_ && !select_all_)
 			fill({address_box.x + 6 + 8.f * caret_, address_box.y + 5, 1, 12}, white_);
-		button(add_button, "Add", view.ready && room && parse_address(address_, address));
+		button(add_button, "Add", view.ready && room && pos && valid_run_coordinate(debug, *pos));
 		button(pc_button, "Add PC", view.ready && room);
 		button(clear_button, "Clear all", view.ready && debug.count);
 		for (unsigned i = 0; i < page_size && page_ * page_size + i < debug.count; ++i)
@@ -886,7 +953,8 @@ private:
 	uint64_t navigation_generation_ = UINT64_MAX;
 	bool navigation_pending_ = false;
 	std::optional<uint16_t> navigation_target_;
-	std::vector<uint16_t> disassembly_history_;
+	uint16_t navigation_bank_ = memory_debug_mapped_bank;
+	std::vector<debugger_coordinate> disassembly_history_;
 	view_state last_view_{};
 	static constexpr SDL_Color white_{230, 230, 230, 255}, muted_{152, 152, 160, 255},
 		cyan_{115, 210, 230, 255}, amber_{255, 195, 106, 255}, green_{140, 230, 160, 255}, breakpoint_color_{255, 112, 112, 255};
