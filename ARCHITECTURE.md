@@ -78,6 +78,9 @@ once, even when several devices observe the same edge.
 | Save-state schema, archive and rewind | [`save_state.h`](src/save_state.h), [`state_storage.cpp`](src/state_storage.cpp), [`rewind_history.h`](src/rewind_history.h), subsystem state functions, [`emulator_core.cpp`](src/emulator_core.cpp) |
 | Offline cheat rules and profile | [cheats.cpp](src/cheats.cpp), [cheats.h](src/cheats.h), [frontend_cheats_ui.h](src/frontend_cheats_ui.h) |
 | CPU/memory breakpoints and inspection | [`cpu_debugger.h`](src/cpu_debugger.h), [`cpu_disassembly.h`](src/cpu_disassembly.h), [`memory_debugger.h`](src/memory_debugger.h), [`frontend_session.cpp`](src/frontend_session.cpp) |
+| Host ROM library and identity | [host_rom_library.h](src/host_rom_library.h), [frontend_rom_library.h](src/frontend_rom_library.h), [host_rom_identity.h](src/host_rom_identity.h) |
+| Battery backup and restore | [battery_backup.cpp](src/battery_backup.cpp), [frontend_battery_backup.h](src/frontend_battery_backup.h), [cart_persistence.h](src/cart_persistence.h) |
+| Input movies and inspection | [input_movie.cpp](src/input_movie.cpp), [frontend_movie_inspector.h](src/frontend_movie_inspector.h) |
 | Host configuration, input, window positions and shortcuts | [`frontend_preferences.h`](src/frontend_preferences.h), [`frontend_settings_ui.h`](src/frontend_settings_ui.h), [`host_config.h`](src/host_config.h), [`host_debug_positions.h`](src/host_debug_positions.h), [`host_hotkeys.h`](src/host_hotkeys.h) |
 | Host display, GPU/compatibility presentation and screenshots | [`host_display.h`](src/host_display.h), [`frontend_chrome.h`](src/frontend_chrome.h), [`frontend_sdl_gpu.h`](src/frontend_sdl_gpu.h), [`gfx.cpp`](src/gfx.cpp), [`gfx_gpu_viewers.h`](src/gfx_gpu_viewers.h), [`host_screenshot.cpp`](src/host_screenshot.cpp) |
 | Host timing and audio delivery | [host_pacing.h](src/host_pacing.h), [host_audio_pacing.h](src/host_audio_pacing.h), [host_audio_stretch.h](src/host_audio_stretch.h) |
@@ -127,9 +130,23 @@ bank/enable latches and backing RAM before loading existing battery data.
 The LCD mailbox publishes a new blank frame rather than displaying a
 frame from the previous cartridge. Reset is the same power-cycle path;
 model/compatibility choices apply at load/reset rather than changing
-hardware domains in flight. A link established with no cartridge loaded
-is retained on the first load, including when configured on the command
-line. Replacing an already-loaded cartridge ends its old session.
+hardware domains in flight. Compatible link attachments established with
+no cartridge loaded can survive the first load, including a pre-attached
+Mobile Adapter. The resolved model and compatibility mode determine whether
+the device can remain attached; incompatible devices detach before guest
+serial initialization. A failed ROM preparation leaves the previous session
+intact. Replacing an already-loaded cartridge ends its old session.
+
+The ROM library scans selected host directories with cancellable background
+work, obtains cartridge identity through passive preparation and retains
+individual paths even when identities match. Launches follow the ordinary
+worker load path. Library history and preferences are host-only. Battery
+backups operate on existing persistent sidecars with the cartridge closed
+and links disconnected. A checksummed archive identifies the ROM and mapper
+layout, includes explicit absence of applicable files, and preserves RTC
+timestamps. Restore validates identity, paths and payloads, writes a safety
+backup and stages replacements with rollback; it neither restores a guest
+state nor advances the RTC.
 
 The effective pause is the union of manual pause, the Preferences dialog
 and the peer's pause state. Only locally originated reasons are advertised
@@ -1682,6 +1699,13 @@ not by the host sampling rate; it provides digital light input
 and timestamped LED output. It does not imply a physical/network
 IR transport.
 
+MBC7 serial EEPROM retains a completed non-streaming command until chip
+select falls; further clock/data bits cannot reinterpret it as a new
+command. READ remains a streaming operation. Chip-select deassertion
+initiates an accepted self-timed write/erase; nominal busy deadlines settle
+through the existing guest-clock path. EEPROM contents and serial phases
+remain in their existing persistence/state machinery.
+
 ### MMM01 multicarts
 
 [`mmm01.h`](src/mmm01.h) models the four write-only register latches, the
@@ -1870,10 +1894,17 @@ calendar, in 24-hour mode. Calendar writes preserve clock phase except
 for the documented start/reset-seconds operation. Large offline gaps
 are advanced by bounded calendar arithmetic. No new scheduler hook,
 per-dot polling, link timing or quiet-interval restriction is introduced.
+The MCU minute/hour read commands (46h/47h) settle the shared clock, then
+return atomic cached register pairs. Corresponding RTC carries invalidate
+them; the minute/hour pair-write commands (44h/45h) populate their
+respective latches. A TAMA5-only optional two-byte state tail stores
+nonempty latches; older payloads load with empty latches, and restoration
+that retains the live RTC invalidates rather than restores historical
+latches. The battery RTC format is unchanged.
 
 The command decoder follows the [TAMA5 hardware investigation](https://gbdev.gg8.se/forums/viewtopic.php?id=469)
 and the TC8521 register layout. Command readiness/completion timing,
-possible MCU-side cached readings, invalid calendar digit behavior and
+invalid calendar digit behavior and
 undocumented commands are not fully characterized; the buzzer/alarm
 output itself is not emulated. Register storage does not imply full
 alarm output emulation. Native cartridge validation remains necessary.
@@ -1966,7 +1997,11 @@ Register/RAM accesses, frame boundaries, state capture and SRAM
 persistence settle elapsed work. The nominal duration follows the
 [Pan Docs camera timing](https://eldred.fr/pandocs/Gameboy_Camera.html);
 pixel transfer during readout is modeled progressively, with an
-approximate crop and analog exposure/edge response.
+approximate crop and analog exposure/edge response. After edge/filter
+processing, relative five-bit gain (G=0 reference, G4 adds 6 dB) and signed
+output-level offset are applied in fixed-point before clipping to the
+ADC-like range. This models relative response, not absolute sensor
+voltage or ADC calibration.
 
 [`frontend_camera_ui.h`](src/frontend_camera_ui.h) owns camera
 enumeration, permissions, SDL frame acquisition and image decoding.
@@ -2455,6 +2490,13 @@ The existing state format and battery-backed SRAM save path handle the
 modified bytes without new serialized fields. The viewer performs no
 memory inspection when closed.
 
+Memory comparison uses the same passive backing-bank inspection for two
+immutable host captures. Each records ROM/model identity, PC, requested
+range, availability and effective banks. Comparisons require compatible
+identity and coordinates; unavailable bytes and bank changes are distinct
+from value changes. Captures can be viewed or exported without guest reads,
+clock dispatch or new serialized state.
+
 #### Memory access breakpoints
 
 The worker owns `memory_watchpoints` in
@@ -2706,7 +2748,12 @@ enables tracing or changes quiet-path admission.
 [`gb_mobile.cpp`](src/gb_mobile.cpp) implements a worker-owned external
 serial endpoint for native CGB. SC writes and internal-clock exchange
 callbacks feed a bounded packet parser one bit at a time; the existing
-serial clock, speed selection and IRQ remain authoritative. The parser
+serial clock, speed selection and IRQ remain authoritative. An attachment
+can exist without a cartridge; compatible native CGB startup binds it
+through the same serial initialization, while incompatible startup detaches
+it and flushes persistent EEPROM. Failed ROM preparation leaves it
+attached. Closing a loaded cartridge or exiting (even without a cartridge)
+detaches and flushes; compatible reset ends calls but retains attachment. The parser
 handles sync, command/length fields, checksums, device/acknowledgment
 bytes and reply retransmission. It caches the reply rather than
 re-executing a command on a checksum-error retry. Master wait-byte
@@ -2900,7 +2947,7 @@ particular:
   instrumentation. Debug rendering and tracing can disable some
   optimized paths.
 - Keep hardware-reference accuracy distinct from differential stability.
-  The 1.7.0 feature freeze passed the full Windows regression suite and
+  The 1.8.0 feature freeze passed the full Windows regression suite and
   reproduced all 10,608 pinned fixture observations and 120 paired
   quiet-path comparisons. Preserve the established 58,522-case local
   classification, including correct negatives. See [TESTING.md](TESTING.md#4-full-test-matrix)
@@ -2964,15 +3011,18 @@ Completed SGB1 guest clocks convert to the existing canonical divider
 using integer division and a carried remainder. Wall-clock fast-forward,
 paused/offline catch-up and existing battery format stay canonical.
 HuC3 alarm timestamps are projected back into guest master ticks; its
-existing MCU command deadlines are not changed. The additional
+MCU command service and speaker timing also use canonical crystal
+coordinates projected onto guest ticks. The nominal four-crystal-period
+service interval, tone duration and pitch thus do not accelerate with
+SGB1; exact MCU firmware cadence and tone tempo remain unmeasured. The additional
 sub-canonical remainder is serialized only in SGB1 RTC payloads and
 honors the live/restored RTC policy. Battery saves preserve canonical
 tick accuracy (less than one canonical tick can be lost when closing).
 
 The original cartridge has no external link port: the worker/UI
 prevent BGB or printer attachment, and loading SGB1 closes an existing
-no-ROM listener and disconnects a preselected printer. Mobile Adapter
-and IR compatibility rules are unchanged. Guest serial remains usable
+no-ROM listener and disconnects a preselected printer or Mobile Adapter.
+IR compatibility rules are unchanged. Guest serial remains usable
 for offline diagnostic serial-monitor or headless console output. SGB2 and other models retain
 their existing link epochs and host pacing.
 
@@ -3032,3 +3082,9 @@ Playback snapshots the original guest, including live SRAM and RTC,
 and restores it on Stop or normal shutdown before the ordinary battery
 save. A failed return restore protects battery files. No movie-specific
 timing, RTC persistence, PPU/APU quiet or link transport path exists.
+
+The host movie inspector parses and checksums supported v1–v3 archives
+without starting playback, loads indexed input boundaries and embedded
+Camera data, and computes duration from the recorded model oscillator.
+Structural validation is not final-state verification: the latter still
+requires playback through the worker with matching guest identity.

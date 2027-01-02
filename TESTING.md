@@ -1,7 +1,7 @@
 # Testing GoodBoy
 
-Testing protocol and local reference matrix for GoodBoy 1.7.0.
-Feature-freeze verification was completed on Windows on 1 January 2027.
+Testing protocol and local reference matrix for GoodBoy 1.8.0.
+Feature-freeze verification was completed on Windows on 2 January 2027.
 The detailed full-model reference numbers originate from the corrected
 1.6.0 full audit (31 December 2026) and remain the regression baseline.
 
@@ -187,14 +187,14 @@ feature probes use the existing switches in the portable audit.
 | Shared scheduler | CPU bus phases, PPU/STAT/DMA, APU envelope/PCM and divider events; quiet and active paths at identical guest-clock boundaries, including scalar-equivalent interior VBlank scanlines and register/DMA/restore boundaries |
 | Shared RTC | MBC3/MBC30, HuC3, TAMA5, TPP1 advancement, latch, clock wrap, battery persistence, offline catch-up, pause/fast-forward/state policies, alarm dispatch and linked/offline equivalence |
 | Save states and rewind | State round trips, partial/complete frame boundaries, pending guest transactions, invalid-state rejection, deterministic replay, RTC retention/restoration, v1/v2 archive compatibility, optional timestamp corruption and read-only framebuffer extraction; slot checks in `--debugger-workflow` |
-| Desktop presentation and settings | Per-ROM and global preference inheritance, model/compatibility reset behavior, Game Boy Light palette and monochrome slot/screenshot output; `--debugger-workflow` and native smoke tests |
-| Cartridge controllers | Banking, persistent flash, mapper reset, EEPROM, motion and rumble; `--mmm01 --mbc6 --tpp1` and pinned cartridge fixtures |
-| MGB / SGB | Boot identity, frame cadence, link constraints, multiplayer, commands, border, palette, masks and state; `--mgb --sgb1 --sgb --sgb-extended` |
-| Printer and Camera | Printer packets, guest-dot timeout/recovery, busy/INIT/BREAK, print/feed and PNG export; Camera capture timing and album validation; `--printer --camera --camera-album` |
-| Mobile Adapter | EEPROM, ACK/footer and checksum retries, DNS/redirect/direct connection, fragmented transfers, socket ID on TCP DATA_END, trace privacy, MAGB-TestSuite HTTP/raw TCP and direct P2P calls with and without ISP; `--mobile --mobile-profile --mobile-packet --mobile-mail-trace --mobile-interop` |
+| Desktop presentation and settings | Per-ROM and global preference inheritance, model/compatibility reset behavior, Game Boy Light palette and monochrome slot/screenshot output; ROM library scanning, cancellation, ROM identity and battery backup/restore; `--debugger-workflow` and native smoke tests |
+| Cartridge controllers | Banking, persistent flash, mapper reset, EEPROM completed-command latches, write cycles, motion and rumble; TAMA5 minute/hour latches and shared-RTC invalidation; `--mmm01 --mbc6 --tpp1` and pinned cartridge fixtures |
+| MGB / SGB | Boot identity, frame cadence, link constraints, multiplayer, commands, border, palette, masks, transfer capture/hold timing, consecutive transfers and state; `--mgb --sgb1 --sgb --sgb-extended` |
+| Printer and Camera | Printer packets, guest-dot timeout/recovery, busy/INIT/BREAK, print/feed and PNG export; Camera capture timing, relative gain, signed offset and album validation; `--printer --camera --camera-album` |
+| Mobile Adapter | EEPROM, ACK/footer and checksum retries, DNS/redirect/direct connection, fragmented transfers, socket ID on TCP DATA_END, trace privacy, MAGB-TestSuite HTTP/raw TCP and direct P2P calls with and without ISP, idle attachment and compatible/incompatible ROM loads across all models; `--mobile --mobile-profile --mobile-packet --mobile-mail-trace --mobile-interop` |
 | BGB and infrared | Guest-timed serial and optical transfers, peer pause, reconnect/reset, name resolution and IPv6, short pulse detection; `--infrared --mobile-interop` |
-| Cheats, debugger and input movies | ROM/RAM behavior, watchpoints, named watches, mapped-byte value search, breakpoint predicates, symbol/trace handling, digital/MBC7/static Camera input replay, final digest, live RTC and battery isolation; `--cheats --debugger-workflow --input-movie` |
-| HuC3 tone and alarm interactions | Bounded programmable tones, accepted/rejected MCU calendar writes, shifted alarm times, repeating-day and rollover behavior, coincident command/alarm deadlines, state/rewind and offline catch-up; `--huc3-tone` |
+| Cheats, debugger and input movies | ROM/RAM behavior, watchpoints, named watches, mapped-byte value search, breakpoint predicates, symbol/trace handling, passive memory captures/comparison, movie file inspection, digital/MBC7/static Camera input replay, final digest, live RTC and battery isolation; `--cheats --debugger-workflow --input-movie` |
+| HuC3 tone and alarm interactions | Bounded programmable tones, accepted/rejected MCU calendar writes, shifted alarm times, repeating-day and rollover behavior, coincident command/alarm deadlines, SGB1 crystal-to-guest timing and tone restoration, state/rewind and offline catch-up; `--huc3-tone` |
 | Serial monitor | Bounded host log, routing, binary formatting, capture while hidden, clear, reset and save-state isolation; included in `--debugger-workflow` |
 
 RTC checks use the same advancement/persistence and alarm path for every
@@ -286,8 +286,8 @@ full audit for 1.6.0. Only the known Blargg standalone and non-executable
 Gambatte configurations are excluded. The CGB-D Acid Hell result is a
 correct negative (see section 5). No emulator source changes were needed
 to obtain those final classifications. The full Windows regression
-suite passed on the 1.7.0 feature-freeze snapshot. The established reference
-figures remain unchanged; they are not a separately measured 1.7.0 Linux
+suite passed on the 1.8.0 feature-freeze snapshot. The established reference
+figures remain unchanged; they are not a separately measured 1.8.0 Linux
 full-corpus run or a new numerical Windows report.
 
 | Measure | Result |
@@ -408,7 +408,7 @@ raw pass.
 
 ### Release regression (separate gate)
 
-The final 1.7.0 feature snapshot reproduced **10,608/10,608 pinned
+The final 1.8.0 feature snapshot reproduced **10,608/10,608 pinned
 reference observations** (816 ROMs across all 13 models), including
 guest clock counts and WRAM results, with no hard reference differences.
 All 120 paired quiet-path comparisons were unchanged, including guest
@@ -420,11 +420,14 @@ a completed three-platform tagged package run.
 
 | Focused verification | Result |
 | --- | --- |
-| Game Boy Light presentation | 19 model/mode cases passed |
+| Desktop workflows | ROM library, backup/restore, movie inspection and passive debugger memory comparison passed the existing local audit and native Windows verification. |
+| SGB1/SGB2 | 17 audit modes passed, including consecutive transfers and legacy countdown state; Momotarou Collection 2 works on both models on Windows. |
+| MBC7 EEPROM | Ten audit runs passed, including completed-command latches, busy timing, persistence and state. |
+| TAMA5 | Atomic minute/hour latches and shared RTC carry invalidation passed the existing local audit. |
 | Input movies | 45 cases passed, including 15 MBC7 and 17 Camera cases |
-| Camera capture timing | Four existing tests passed |
-| Mobile Adapter | 19 processes passed, including two MAGB-TestSuite P2P instances and exact offline/ISP/P2P RTC hardware-state comparisons |
-| HuC3 tone/alarm | Seven clock/model modes passed; the new calendar-adjustment check fails on the unpatched baseline |
+| Camera | Capture timing, gain/offset processing and album checks passed the existing local audit. |
+| Mobile Adapter | 19 processes passed, including two MAGB-TestSuite P2P instances and exact offline/ISP/P2P RTC hardware-state comparisons; pre-attachment compatibility checked on all 13 models |
+| HuC3 tone/alarm | Seven clock/model modes passed; calendar adjustment, crystal-aligned service deadlines, alarm interaction and tone-state restoration |
 
 These focused counts are not additional curated ROM/model matrix cases.
 The complete native Windows regression suite passed before the version bump;
@@ -455,6 +458,11 @@ part of the release gate.
 - **SGB boot identification:** SGB1 and SGB2 have different guest clock
   rates and startup signatures. WHICHBOOT can report a fuzzy common timing
   match while exactly identifying the register signature.
+- **SGB transfer capture:** the transfer hold is not the raster capture
+  delay. Capturing at hold completion produced a black screen in Momotarou
+  Collection 2. Capture now uses the next complete raster; consecutive
+  transfers and compatible legacy countdown states are tested in the existing
+  SGB audit. The commercial ROM is not a bundled fixture.
 - **REON / Mobile Trainer:** a missing standalone Date: mail header can
   hang guest email checking despite successful POP3 retrieval. Fix the
   server's missing header, not the emulator's protocol or RTC.
@@ -467,7 +475,8 @@ part of the release gate.
   entries, unterminated tables and dates that would change the alarm format
   are left unchanged. Precise firmware service times and collision priorities
   remain unmeasured; the command/alarm checks exercise the existing nominal
-  deadline behavior without inventing a second clock.
+  deadline behavior without inventing a second clock. HuC3 service and tone
+  durations use canonical crystal timing projected onto the SGB1 guest clock.
 - **Printer timing:** packet recovery and idle reset use guest-dot deadlines.
   Motor and paper-feed durations are estimates, not a physical motor model.
 - **Mobile Adapter diagnostics:** the supplied MAGB-TestSuite passes buffer

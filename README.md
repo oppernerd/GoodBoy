@@ -1,6 +1,6 @@
 # GoodBoy
 
-> **Development documentation:** You are reading the documentation for the `master` branch, targeting GoodBoy 1.8.0. For released versions, see the corresponding README: [1.7.0](https://github.com/oppernerd/GoodBoy/blob/1.7.0/README.md) · [1.6.0](https://github.com/oppernerd/GoodBoy/blob/1.6.0/README.md) · [1.5.0](https://github.com/oppernerd/GoodBoy/blob/1.5.0/README.md) · [1.4.0](https://github.com/oppernerd/GoodBoy/blob/1.4.0/README.md) · [1.3.0](https://github.com/oppernerd/GoodBoy/blob/1.3.0/README.md) · [1.2.0](https://github.com/oppernerd/GoodBoy/blob/1.2.0/README.md) · [1.1.0](https://github.com/oppernerd/GoodBoy/blob/1.1.0/README.md) · [1.0.0](https://github.com/oppernerd/GoodBoy/blob/1.0.0/README.md).
+> **Release documentation — GoodBoy 1.8.0.** See the [release notes and packages](https://github.com/oppernerd/GoodBoy/releases/tag/1.8.0) for this version. For earlier releases, use their tagged documentation.
 
 GoodBoy is a Game Boy and Game Boy Color emulator with Super Game Boy
 enhancement support and an SDL3 and Dear
@@ -27,13 +27,13 @@ just match another emulator.
 
 
 Download a stable build from [GitHub Releases](https://github.com/oppernerd/GoodBoy/releases).
-The latest published release is [GoodBoy 1.7.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0); the feature descriptions below follow the development branch targeting 1.8.0.
+This document describes [GoodBoy 1.8.0](https://github.com/oppernerd/GoodBoy/releases/tag/1.8.0).
 
 | Platform | Package |
 | --- | --- |
-| Windows 64-bit | GoodBoy-1.7.0-windows-x64.zip |
-| Windows 32-bit | GoodBoy-1.7.0-windows-x86.zip |
-| Ubuntu 24.04 / compatible amd64 Linux | goodboy_1.7.0_amd64.deb |
+| Windows 64-bit | GoodBoy-1.8.0-windows-x64.zip |
+| Windows 32-bit | GoodBoy-1.8.0-windows-x86.zip |
+| Ubuntu 24.04 / compatible amd64 Linux | goodboy_1.8.0_amd64.deb |
 | Other platforms and development builds | [Build from source](#building-from-source) |
 
 On Windows, extract the complete ZIP and run GoodBoy.exe, keeping the
@@ -41,7 +41,7 @@ included SDL3 DLL and licenses beside it. On Linux, install the downloaded
 package:
 
 ~~~sh
-sudo apt install ./goodboy_1.7.0_amd64.deb
+sudo apt install ./goodboy_1.8.0_amd64.deb
 GoodBoy
 ~~~
 
@@ -266,8 +266,11 @@ Save-state archives are not included. Use separate ROM directories for
 simultaneous instances with independent saves. HuC3 preserves the remaining delay of
 supported alarms in a terminated list when the guest sets its calendar;
 unknown extended formats and unrepresentable dates are left unchanged.
-HuC3 MCU service time and tone waveform/tempo, TAMA5 MCU delay, MBC7 sensing
-and some flash timings are approximated. G-MMC1 does not emulate a mapped
+MBC7 EEPROM retains completed non-streaming commands until chip-select falls.
+TAMA5 minute/hour reads use atomic latches invalidated by shared RTC carries.
+HuC3 command deadlines and tone duration/pitch account for SGB1's faster
+guest clock. Exact MCU service delays and tone tempo, MBC7 sensing and some
+flash timings remain approximations. G-MMC1 does not emulate a mapped
 game's separate cartridge RTC or special hardware.
 
 ### Save states, rewind, fast-forward and RTC
@@ -280,7 +283,10 @@ timestamps and read-only framebuffer previews extracted from the states.
 The GBSA v2 archive retains nine guest slots plus a reserved metadata
 entry; older v1 archives remain readable and upgrade on save. Previous
 versions that support only v1 cannot read v2. The guest-state schema
-is unchanged; cross-release state compatibility is not guaranteed.
+version is unchanged. TAMA5 can append optional
+read-latch data; this version reads older states without it. Older builds
+may reject states containing the new data. Cross-release state compatibility
+is not guaranteed.
 
 Frame advance is offline. Fast-forward runs at 2×–16× (muted), with a hold
 or toggle shortcut. Enable rewind history in Preferences for up to 30
@@ -316,6 +322,8 @@ identity, guest-frame duration, ordered input transitions or SGB masks,
 raw MBC7 samples and the embedded static Camera image. The inspector
 checks the file structure and checksum; verification of the final guest
 state still requires playback with a matching ROM and configuration.
+Structural compatibility does not guarantee matching final hashes across
+emulator versions.
 
 Disconnect links and disable cheats, armed debug tracing and RTC while paused
 before recording. State operations, reset, rewind, fast-forward and
@@ -384,6 +392,9 @@ guest palettes, screen attributes, downloaded 256 × 224 borders, screen
 masks and up to four local controllers. State and rewind include SGB
 command, border and palette data. SGB1 uses the original NTSC 4,295,454 Hz
 guest cadence and SGB2 uses 4,194,304 Hz; RTC rate is independent.
+Transfer commands capture the next complete raster, independently of the
+subsequent transfer hold. This also fixes the black screen in Momotarou
+Collection 2 on both SGB models.
 
 For games supporting extended SNES buttons, enable **Extended SGB
 controller** and bind X/Y/L/R. A real second gamepad takes priority.
@@ -433,7 +444,8 @@ The original commercial mobile infrastructure is not required.
 1. Disconnect other devices and choose **Link → Mobile Adapter GB → Connect...**.
    You can attach it before loading a ROM. A native CGB game sees the
    adapter from startup; loading a ROM in an incompatible hardware or
-   compatibility mode automatically disconnects it.
+   compatibility mode automatically disconnects it. A failed ROM load retains
+   the attachment; closing a loaded ROM disconnects the adapter.
 2. Select a connection mode:
 
    | Mode | Setup |
@@ -517,7 +529,9 @@ Select the test card or import an image before starting a deterministic
 input movie; the movie embeds the normalized image, not its filename,
 and preserves any capture already in progress. Digital banking, exposure/
 capture timing, threshold matrix and 2bpp output are emulated; sensor and
-edge response are approximations.
+edge response are approximations. Sensor processing applies relative
+five-bit gain and signed output-level offset after edge/filter processing
+and before clipping; it is not an absolute analog calibration.
 
 Use **View → Game Boy Camera album** offline at normal speed to view
 photos in current SRAM, or open a standalone raw 128 KiB Camera save.
@@ -627,7 +641,7 @@ existing console. In PowerShell, if needed:
 
 The full local reference matrix covers **58,522 ROM/model cases**, with
 **51,986 positive results, 6,536 correct negatives, and no unexpected
-passes or failures** (100% reference agreement). The 1.7.0 feature freeze
+passes or failures** (100% reference agreement). The 1.8.0 feature freeze
 and full Windows regression suite passed against this established matrix.
 The detailed counts are retained from the corrected 1.6.0 audit; see
 [TESTING.md](TESTING.md) for result provenance. The matrix includes post-rescore
@@ -688,7 +702,7 @@ release CI fixture count.
 | **Total** | **5,150 / 0** | **5,150 / 0** | **5,150 / 0** | **5,150 / 0** | **5,150 / 0** | **5,150 / 0** |
 
 All 60,230 retained endpoint comparisons and 39,360 rescore comparisons
-in the reference report match. The final 1.7.0 feature snapshot also
+in the reference report match. The final 1.8.0 feature snapshot also
 reproduced all 10,608 pinned release fixtures and 120 quiet-path
 comparisons; focused state, RTC, debugger, peripheral and movie checks
 are separate from the table. This is a regression and model-expectation metric,

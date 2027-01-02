@@ -10,14 +10,13 @@ the shared handoff using documented hardware references instead.
 
 ## 1.8.0 — game management, reproducible workflows and hardware fidelity
 
-**Status:** Feature development complete; feature-freeze verification
-pending, following the published
+**Status:** Feature freeze verified; 1.8.0 release preparation, following the published
 [1.7.0 release](https://github.com/oppernerd/GoodBoy/releases/tag/1.7.0).
 Native Windows verification, the full local audit and all three tagged
 GitHub builds and regression suites passed for 1.7.0. Its accepted
 hardware behavior, workflows and reference matrices form the baseline
-for 1.8.0. The stable download packages and source version remain at
-1.7.0 until the next release preparation.
+for 1.8.0. Source version and release documentation now target 1.8.0;
+versioned Windows verification, tagging and package publication remain pending.
 The local ROM library and battery-save backup and restore have passed
 native Windows verification and the full local audit. Input movie inspection
 has also passed native Windows verification and all 45 existing movie audit
@@ -42,8 +41,9 @@ Adapter pre-attachment feature has passed native Windows verification
 and the full local audit, including compatibility checks across all 13
 hardware models. All 19 Mobile Adapter and 10 EEPROM audit runs passed;
 the pinned fixture and quiet-path results remain unchanged. All planned
-features are accepted or explicitly deferred; feature-freeze verification
-and release preparation remain.
+features are accepted or explicitly deferred. Feature-freeze verification
+is complete; confirm the versioned Windows build, then tag the accepted
+source and run the release workflow.
 
 ### Features, in order
 
@@ -97,11 +97,11 @@ For every feature:
 ### Release gate
 
 - [x] Planned features are individually accepted or explicitly deferred.
-- [ ] Feature-freeze native Windows verification and full local regression
+- [x] Feature-freeze native Windows verification and full local regression
       suite passed against the established reference matrix.
-- [ ] Pinned feature-freeze fixtures and relevant RTC, quiet interval,
+- [x] Pinned feature-freeze fixtures and relevant RTC, quiet interval,
       state/rewind and link comparisons passed with no unintended changes.
-- [ ] Source version and release documentation prepared.
+- [x] Source version and release documentation prepared.
 - [ ] Confirm the versioned Windows build and tag the accepted source.
 - [ ] Tagged Windows x86, Windows x64 and Linux amd64 builds, regressions,
       package integrity and manual release review complete.
