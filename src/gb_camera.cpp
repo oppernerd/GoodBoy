@@ -72,6 +72,25 @@ namespace
 		const bool extract = (r[4] & 0x80) != 0;
 		constexpr int edge_ratios[] = {2, 3, 4, 5, 8, 12, 16, 20};
 		const int edge = edge_ratios[(r[4] >> 4) & 7];
+		// M64282FP (May 1998), sections 11.6.7 and 11.6.9. The 5-bit
+		// G field selects a voltage gain in dB; G4 adds 6 dB. Host
+		// luminance is already normalized, so retain the existing
+		// response at 14 dB (G=0) and apply only the relative gain.
+		// Q12 = round(4096 * 10^((gain_dB - 14) / 20)). Fixed-point
+		// constants avoid host-dependent floating-point rounding in movies.
+		constexpr int gain_q12[] = {
+			4096, 4868, 5786, 6876, 8173, 9713, 11544, 13720,
+			16306, 23034, 32536, 45958, 64917, 91698, 153943, 307157,
+			8173, 9713, 11544, 13720, 16306, 19380, 23034, 27375,
+			32536, 45958, 64917, 91698, 129527, 182962, 307157, 612858
+		};
+		const int gain = gain_q12[r[1] & 31];
+		// O is sign/magnitude (O5=1 positive), at nominal 32 mV per
+		// step. Map that relative level shift to the documented nominal
+		// 2 V peak-to-peak sensor range. Absolute Vref and zero-point
+		// calibration (Z) are still not modeled; this is not calibrated ADC data.
+		const int magnitude = (r[5] & 31) * 32 * 255 / 2000;
+		const int offset = (r[5] & 32) ? magnitude : -magnitude;
 		std::array<int, pixels> sensor{};
 		for (unsigned i = 0; i < pixels; ++i)
 		{
@@ -103,7 +122,10 @@ namespace
 					if (filter == 0) v = -v;
 					else if (filter >= 2) v -= enhanced(int(x), int(y) + 1);
 				}
-				v = std::clamp(v + 128, 0, 255);
+				// The sensor orders edge/filter, gain, then output level.
+				// Do not clip the amplified value before the level shift;
+				// the offset may bring it back into the ADC's range.
+				v = std::clamp(v * gain / 4096 + 128 + offset, 0, 255);
 				const unsigned threshold = 6 + 3 * ((y & 3) * 4 + (x & 3));
 				const unsigned shade = v < r[threshold] ? 3 : v < r[threshold + 1] ? 2 :
 					v < r[threshold + 2] ? 1 : 0;
