@@ -85,39 +85,74 @@ uint32_t cart_get_rom_bank_count()
 	return cartridge_loaded ? cartridge_rom_bank_count : 0;
 }
 
-uint16_t cart_get_ram_bank_count()
+// The same mapper/size rules are used at load and during passive inspection.
+static uint16_t ram_banks_for(uint8_t type, uint8_t ram_code, bool gb_memory, bool tpp1, uint8_t tpp1_ram)
 {
-	if (cartridge_loaded && cartridge_gb_memory) return 16;
-	if (cartridge_loaded && cartridge_tpp1) return tpp1_ram_banks(tpp1_rom[0x152]);
-	if (!cartridge_loaded || cartridge_header->cartridge_type == 0x22 || cartridge_header->cartridge_type == 0xFD)
-		return 0; // MBC7 EEPROM and TAMA5 mailbox RAM are not banked SRAM.
-
-	if (cartridge_header->cartridge_type == 0xFC) return 16;
-	if (cartridge_header->cartridge_type == 0x20) return 4; // 32 KiB, decoded as eight 4 KiB banks
-	if (cartridge_header->cartridge_type == 0x0B) return 0;
-
-	switch (cartridge_header->ram_size)
+	if (gb_memory) return 16;
+	if (tpp1) return tpp1_ram_banks(tpp1_ram);
+	if (type == 0x22 || type == 0xFD) return 0;
+	if (type == 0xFC) return 16;
+	if (type == 0x20) return 4;
+	if (type == 0x0B) return 0;
+	switch (ram_code)
 	{
-	case 0x01: return 1;  // Legacy 2 KiB
-	case 0x02: return 1;  // 8 KiB
-	case 0x03: return 4;  // 32 KiB
-	case 0x04: return 16; // 128 KiB
-	case 0x05: return 8;  // 64 KiB
-	default:   return 0;
+	case 0x01: return 1;
+	case 0x02: return 1;
+	case 0x03: return 4;
+	case 0x04: return 16;
+	case 0x05: return 8;
+	default: return 0;
 	}
 }
 
-// Battery-backed cartridge types (MBC1/2/3/5)
-bool cart_has_battery()
+uint16_t cart_get_ram_bank_count()
 {
-	if (!cartridge_loaded) return false;
-	if (cartridge_gb_memory) return true;
-	if (cartridge_tpp1) return (tpp1_features() & 8) != 0;
-	uint8_t t = cartridge_header->cartridge_type;
+	if (!cartridge_loaded) return 0;
+	return ram_banks_for(cartridge_header->cartridge_type, cartridge_header->ram_size,
+		cartridge_gb_memory, cartridge_tpp1, cartridge_tpp1 ? tpp1_rom[0x152] : 0);
+}
+
+static size_t ram_size_for(uint8_t type, uint8_t ram_code, bool gb_memory, bool tpp1, uint16_t banks)
+{
+	if (gb_memory) return gb_memory_sram_size;
+	if (tpp1) return size_t(banks) * 0x2000;
+	switch (cart_type_data[type].type)
+	{
+	case CART_TYPE::MBC2: return mbc2_ram_size;
+	case CART_TYPE::MBC6: return mbc6_sram_size;
+	case CART_TYPE::BANDAI_TAMA5: return tama5_ram_size;
+	case CART_TYPE::MBC7: return mbc7_eeprom_size;
+	case CART_TYPE::POCKET_CAMERA: return 16 * 0x2000u;
+	default: break;
+	}
+	if (type == 0x0B) return 0;
+	if (ram_code == 0x01) return 0x0800;
+	return size_t(banks) * 0x2000u;
+}
+
+static bool battery_for(uint8_t t, bool gb_memory, bool tpp1, uint8_t features)
+{
+	if (gb_memory) return true;
+	if (tpp1) return (features & 8) != 0;
 	return t == 0x03 || t == 0x06 || t == 0x09 || t == 0x0D ||
 		t == 0x0F || t == 0x10 || t == 0x13 || t == 0x1B ||
 		t == 0x1E || t == 0x1C || t == 0x1D || t == 0x22 || t == 0x20 ||
 		t == 0xFC || t == 0xFD || t == 0xFE || t == 0xFF;
+}
+
+static rtc_record_kind rtc_for(uint8_t type, bool gb_memory, bool tpp1, uint8_t features)
+{
+	if (gb_memory) return rtc_record_kind::none;
+	if (tpp1) return (features & 4) ? rtc_record_kind::tpp1 : rtc_record_kind::none;
+	if (type == 0xFD) return rtc_record_kind::tama5;
+	if (type == 0xFE) return rtc_record_kind::huc3;
+	return type == 0x0F || type == 0x10 ? rtc_record_kind::mbc3 : rtc_record_kind::none;
+}
+
+bool cart_has_battery()
+{
+	return cartridge_loaded && battery_for(cartridge_header->cartridge_type,
+		cartridge_gb_memory, cartridge_tpp1, tpp1_features());
 }
 
 void cart_load_sram(std::string* errors)
@@ -135,9 +170,8 @@ void cart_load_sram(std::string* errors)
 		return;
 	}
 
-	auto sav_path = current_rom;
-	sav_path.replace_extension(".sav");
-	auto map = current_rom; map.replace_extension(".map");
+	const auto sav_path = cart_sidecar_path(current_rom, cart_sidecar::sram);
+	const auto map = cart_sidecar_path(current_rom, cart_sidecar::map);
 	if (host_paths_alias(current_rom, sav_path) || (cartridge_gb_memory && host_paths_alias(map, sav_path)))
 	{
 		report_file_error(errors, std::string(cartridge_gb_memory ? "SRAM path points to the ROM or GB Memory map file: " :
@@ -205,9 +239,8 @@ void cart_save_sram(std::string* errors)
 		current_rom.empty())
 		return;
 
-	auto sav_path = current_rom;
-	sav_path.replace_extension(".sav");
-	auto map = current_rom; map.replace_extension(".map");
+	const auto sav_path = cart_sidecar_path(current_rom, cart_sidecar::sram);
+	const auto map = cart_sidecar_path(current_rom, cart_sidecar::map);
 	if (host_paths_alias(current_rom, sav_path) || (cartridge_gb_memory && host_paths_alias(map, sav_path)))
 	{
 		report_file_error(errors, std::string(cartridge_gb_memory ? "SRAM path points to the ROM or GB Memory map file: " :
@@ -254,13 +287,8 @@ bool cart_copy_camera_sram(std::span<uint8_t> destination)
 
 bool cart_has_rtc()
 {
-	if (!cartridge_loaded || cartridge_gb_memory)
-		return false;
-
-	if (cartridge_tpp1) return (tpp1_features() & 4) != 0;
-	const uint8_t type = cartridge_header->cartridge_type;
-
-	return type == 0x0F || type == 0x10 || type == 0xFD || type == 0xFE;
+	return cartridge_loaded && rtc_for(cartridge_header->cartridge_type,
+		cartridge_gb_memory, cartridge_tpp1, tpp1_features()) != rtc_record_kind::none;
 }
 
 // --------------------------------------------------
@@ -817,6 +845,20 @@ static bool cart_prepare_file(const char* filename, hardware_request request, co
 		metadata.content_hash = streaming ? content_hash : state_storage::hash(next.bytes.data(), next.bytes.size());
 		if (!next.gb_memory_map.empty())
 			metadata.map_hash = state_storage::hash(next.gb_memory_map.data(), next.gb_memory_map.size());
+		const bool gb_memory = !next.gb_memory_map.empty();
+		const uint8_t type = header[0x147], ram_code = header[0x149];
+		const uint8_t features = is_tpp1 ? header[0x153] : 0;
+		metadata.persistence.mapper = type;
+		metadata.persistence.gb_memory = gb_memory;
+		metadata.persistence.rtc = rtc_for(type, gb_memory, is_tpp1, features);
+		if (battery_for(type, gb_memory, is_tpp1, features))
+		{
+			metadata.persistence.sram_size = ram_size_for(type, ram_code, gb_memory, is_tpp1,
+				ram_banks_for(type, ram_code, gb_memory, is_tpp1, is_tpp1 ? header[0x152] : 0));
+			if (gb_memory || type == 0x20)
+				metadata.persistence.flash = next.gb_memory_map_inferred ?
+					cart_flash_kind::inferred : cart_flash_kind::normal;
+		}
 		metadata.cgb_flag = header[0x143];
 		metadata.sgb_enhanced = header[0x146] == 3 && header[0x14B] == 0x33;
 		const size_t length = cartridge_supports_cgb(metadata.cgb_flag) ? 15 : 16;
@@ -989,36 +1031,8 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 	const cart_type_info& cart_info =
 		cart_type_data[cartridge_header->cartridge_type];
 
-	if (is_gb_memory) cartridge_ram_size = gb_memory_sram_size;
-	else if (is_tpp1) cartridge_ram_size = tpp1_sram.size();
-	else if (cart_info.type == CART_TYPE::MBC2)
-	{
-		// 512 individually addressable 4-bit RAM cells.
-		cartridge_ram_size = mbc2_ram_size;
-	}
-	else if (cart_info.type == CART_TYPE::MBC6)
-		cartridge_ram_size = mbc6_sram_size;
-	else if (cart_info.type == CART_TYPE::BANDAI_TAMA5)
-		cartridge_ram_size = tama5_ram_size;
-	else if (cart_info.type == CART_TYPE::MBC7)
-	{
-		// 128 words, independent of the legacy SRAM-size header.
-		cartridge_ram_size = mbc7_eeprom_size;
-	}
-	else if (cart_info.type == CART_TYPE::POCKET_CAMERA)
-		cartridge_ram_size = 16 * 0x2000u;
-	else if (cartridge_header->cartridge_type == 0x0B)
-		cartridge_ram_size = 0;
-	else if (cartridge_header->ram_size == 0x01)
-	{
-		// Legacy 2 KiB SRAM.
-		cartridge_ram_size = 0x0800;
-	}
-	else
-	{
-		cartridge_ram_size =
-			cartridge_ram_bank_count * 0x2000u;
-	}
+	cartridge_ram_size = ram_size_for(cartridge_header->cartridge_type, cartridge_header->ram_size,
+		is_gb_memory, is_tpp1, cartridge_ram_bank_count);
 
 	if (cartridge_ram_size > cart_sram_capacity())
 	{

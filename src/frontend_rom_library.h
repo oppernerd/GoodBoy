@@ -60,7 +60,7 @@ public:
 	struct interaction
 	{
 		bool choose_folder = false;
-		std::optional<std::string> remove_folder, load_path;
+		std::optional<std::string> remove_folder, load_path, backup_path;
 	};
 
 	const host_rom_library::preferences& preferences() const { return prefs_; }
@@ -198,7 +198,7 @@ public:
 				ImGui::TableSetupColumn("Hardware", ImGuiTableColumnFlags_WidthFixed, 108.f);
 				ImGui::TableSetupColumn("Last played (UTC)", ImGuiTableColumnFlags_WidthFixed, 130.f);
 				ImGui::TableSetupColumn("File", ImGuiTableColumnFlags_WidthStretch, 1.6f);
-				ImGui::TableSetupColumn("##open", ImGuiTableColumnFlags_WidthFixed, 48.f);
+				ImGui::TableSetupColumn("##actions", ImGuiTableColumnFlags_WidthFixed, 105.f);
 				ImGui::TableSetupScrollFreeze(0, 1);
 				ImGui::TableHeadersRow();
 				ImGuiListClipper clipper;
@@ -224,6 +224,10 @@ public:
 						ImGui::TableNextColumn();
 						ImGui::BeginDisabled(!can_load);
 						if (ImGui::SmallButton("Open")) action.load_path = item.path;
+						ImGui::EndDisabled();
+						ImGui::SameLine();
+						ImGui::BeginDisabled(!editable);
+						if (ImGui::SmallButton("Backups")) action.backup_path = item.path;
 						ImGui::EndDisabled();
 						ImGui::PopID();
 					}

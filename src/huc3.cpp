@@ -526,7 +526,7 @@ void huc3_read_rtc_registers(uint8_t* data)
 
 bool huc3_write_rtc_registers(const uint8_t* data)
 {
-	if (data[0] & 0xE0) return false;
+	if (!huc3_validate_rtc_registers(data)) return false;
 	state.io[6] = data[0] & 15;
 	state.io[7] = (data[0] >> 4) & 1;
 	put8(0x0E, data[1]);

@@ -251,8 +251,19 @@ Original ROMs and map files are never rewritten.
 | `game.gb.state` | Nine save-state slots and timestamp metadata |
 | `game.gb.cheats` | Per-ROM cheat list |
 
-Back up sidecars and maps. Use separate ROM directories for simultaneous
-instances with independent saves. HuC3 preserves the remaining delay of
+**File → Battery-save backups...** (also available from the ROM library)
+creates timestamped, checksummed `.gbbackup` archives in the selected ROM's
+`.backups` directory. Backups contain existing SRAM/EEPROM, RTC and writable
+flash, including explicit absence of applicable files. Close the ROM and
+disconnect link devices before creating or restoring a backup; also close
+other instances using the same saves. Restore checks ROM identity, mapper
+layout and payloads, creates a safety backup before replacement, and leaves
+ROMs, genuine maps, save states and cheats untouched. An absent file in a
+backup is restored as absent. Original RTC timestamps are retained so the
+normal RTC loader handles offline catch-up. Backups can be copied elsewhere
+and opened for the same ROM identity; keep original ROMs and maps separately.
+Save-state archives are not included. Use separate ROM directories for
+simultaneous instances with independent saves. HuC3 preserves the remaining delay of
 supported alarms in a terminated list when the guest sets its calendar;
 unknown extended formats and unrepresentable dates are left unchanged.
 HuC3 MCU service time and tone waveform/tempo, TAMA5 MCU delay, MBC7 sensing

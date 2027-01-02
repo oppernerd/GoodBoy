@@ -46,6 +46,7 @@ void huc3_write_clock_latch(const rtc_calendar& latch);
 // latched alarm status, not external SRAM or host/MCU execution state.
 constexpr unsigned huc3_rtc_register_bytes = 116;
 void huc3_read_rtc_registers(uint8_t* data);
+inline bool huc3_validate_rtc_registers(const uint8_t* data) { return !(data[0] & 0xE0); }
 bool huc3_write_rtc_registers(const uint8_t* data);
 
 // Independent cartridge speaker mixed only into host output PCM.

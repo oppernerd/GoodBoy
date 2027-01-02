@@ -92,6 +92,15 @@ bool frontend_session::submit(frontend_command command)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if (snapshot_.busy || pending_ || core_quitting() || !frontend_movie_allows(snapshot_, command.action)) return false;
+	if (command.action == frontend_action::battery_backup)
+	{
+		if (!command.battery_request || !frontend_can_manage_battery(snapshot_) || preferences_requested_)
+			return false;
+		pending_ = std::move(command);
+		snapshot_.busy = true;
+		changed_.notify_one();
+		return true;
+	}
 	if (frontend_is_movie_start(command.action) &&
 		(!frontend_can_start_movie(snapshot_) || preferences_requested_ || rtc_pause_requested_ ||
 		 fast_forward_requested_ > 1 || rewind_requested_)) return false;
@@ -750,6 +759,26 @@ void frontend_session::execute(frontend_command command)
 		guest_.error = "Stop the input movie before using this control.";
 		return;
 	}
+	if (command.action == frontend_action::battery_backup)
+	{
+		// A file-only request cannot resolve an active cart or any transport.
+		guest_.link = link_bgb_get_info();
+		guest_.ir = link_ir_get_info();
+		guest_.mobile = gb_mobile_get_info();
+		guest_.error.clear();
+		if (!command.battery_request || !frontend_can_manage_battery(guest_) || preferences_requested_)
+		{
+			guest_.error = "Close the ROM and disconnect all link devices before managing battery backups.";
+			return;
+		}
+		try
+		{
+			guest_.battery_catalog = std::make_shared<const battery_backup::catalog>(
+				battery_backup::execute(*command.battery_request));
+		}
+		catch (const std::exception& e) { guest_.error = std::string("Battery backup: ") + e.what(); }
+		return;
+	}
 	if (frontend_is_movie_start(command.action))
 	{
 		guest_.link = link_bgb_get_info();
@@ -857,6 +886,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::movie_play:
 	case frontend_action::movie_stop:
 	case frontend_action::camera_album_snapshot:
+	case frontend_action::battery_backup:
 		break; // handled above without changing guest notices or input
 	case frontend_action::load:
 	case frontend_action::reset:

@@ -2,6 +2,8 @@
 #include <stdint.h>
 #include <chrono>
 #include <string>
+#include <span>
+#include "cart_persistence.h"
 
 void rtc_init();
 // Completed cartridge-domain clocks at the selected hardware rate,
@@ -25,6 +27,9 @@ void rtc_latch(uint8_t value);
 // Persist next to the ROM as <rom filename>.rtc.
 bool rtc_load(std::string* errors = nullptr);
 bool rtc_save(std::string* errors = nullptr);
+// Parse the exact same GBR payload as rtc_load, without changing registers,
+// dispatching alarms, advancing time or consulting the active cartridge.
+bool rtc_validate_record(std::span<const uint8_t> data, rtc_record_kind kind, std::string& error);
 
 // TAMA6 command interface to the shared TC8521 calendar/register bank.
 uint8_t rtc_tama_read(uint8_t page, uint8_t reg);

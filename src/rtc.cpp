@@ -31,15 +31,15 @@ static constexpr uint16_t tpp1_day_period = 256 * 7;
 static uint16_t rtc_day_period = mbc3_day_period;
 static uint8_t rtc_day_high_mask = 1;
 
-static uint8_t rtc_register_mask(unsigned reg)
+static uint8_t rtc_register_mask(unsigned reg, uint8_t high_mask = rtc_day_high_mask)
 {
-	const uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, uint8_t(0xC0 | rtc_day_high_mask) };
+	const uint8_t masks[] = { 0x3F, 0x3F, 0x1F, 0xFF, uint8_t(0xC0 | high_mask) };
 	return masks[reg];
 }
 
-static uint16_t rtc_days(const uint8_t* registers)
+static uint16_t rtc_days(const uint8_t* registers, uint8_t high_mask = rtc_day_high_mask)
 {
-	return uint16_t(registers[3] | ((registers[4] & rtc_day_high_mask) << 8));
+	return uint16_t(registers[3] | ((registers[4] & high_mask) << 8));
 }
 
 static void rtc_set_days(uint8_t* registers, uint16_t days)
@@ -756,11 +756,20 @@ static bool tama_unpack_page(uint8_t (&out)[13], const uint8_t* in, unsigned pag
 }
 
 
-static unsigned rtc_v3_size()
+static rtc_record_kind active_record_kind()
 {
-	return rtc_v3_base_size + (rtc_is_huc3 ? huc3_rtc_register_bytes :
-		rtc_is_tama5 ? tama_rtc_register_bytes : 0);
+	return rtc_is_huc3 ? rtc_record_kind::huc3 : rtc_is_tama5 ? rtc_record_kind::tama5 :
+		rtc_day_period == tpp1_day_period ? rtc_record_kind::tpp1 : rtc_record_kind::mbc3;
 }
+
+static unsigned rtc_record_size(rtc_record_kind kind, uint8_t version)
+{
+	return version == 1 ? rtc_v1_size : version == 2 ? rtc_v2_size :
+		version == 3 ? rtc_v3_base_size + (kind == rtc_record_kind::huc3 ? huc3_rtc_register_bytes :
+			kind == rtc_record_kind::tama5 ? tama_rtc_register_bytes : 0) : 0;
+}
+
+static unsigned rtc_v3_size() { return rtc_record_size(active_record_kind(), 3); }
 
 static void write_le(uint8_t* out, uint64_t value, unsigned bytes)
 {
@@ -776,11 +785,106 @@ static uint64_t read_le(const uint8_t* in, unsigned bytes)
 	return value;
 }
 
+// Local decoded disk payload only; no live RTC or wall time is touched.
+struct decoded_rtc_record
+{
+	uint8_t restored_live[5]{}, restored_latched[5]{};
+	uint8_t restored_latch = 0xFF;
+	rtc_calendar calendar{};
+	uint8_t seconds = 0;
+	uint32_t phase = 0;
+	rtc_wall_time stamp{};
+	uint8_t restored_tama_pages[4][13]{};
+	uint8_t restored_tama_control = 0;
+	rtc_calendar clock_latch{};
+};
+
+static bool decode_rtc_record(std::span<const uint8_t> bytes, rtc_record_kind kind,
+	decoded_rtc_record& out, std::string& error)
+{
+	const auto reject = [&](const std::string& reason) { error = reason; return false; };
+	if (kind == rtc_record_kind::none) return reject("Cartridge has no RTC");
+	if (bytes.size() < 4) return reject("truncated RTC header");
+	const auto* data = bytes.data();
+	if (std::memcmp(data, "GBR", 3) != 0) return reject("invalid signature (expected GBR)");
+	const uint8_t version = data[3];
+	const auto size = rtc_record_size(kind, version);
+	if (!size || bytes.size() != size) return reject("unexpected RTC record version or size");
+	const bool is_huc3 = kind == rtc_record_kind::huc3, is_tama5 = kind == rtc_record_kind::tama5;
+	const uint16_t day_period = kind == rtc_record_kind::tpp1 ? tpp1_day_period : mbc3_day_period;
+	const uint8_t high_mask = kind == rtc_record_kind::tpp1 ? 7 : 1;
+	if (is_huc3 && version != 3) return reject("GBR version does not contain HuC3 RTC registers");
+	if (is_tama5 && version != 3) return reject("GBR version does not contain TAMA5 RTC registers");
+	// The original GBR offsets and numeric units are unchanged.
+	out.phase = version >= 2 ? uint32_t(read_le(data + 23, 4)) : 0;
+	out.stamp = {read_le(data + 15, 8),
+		version >= 2 ? uint32_t(read_le(data + 27, 4)) : 0};
+	if (out.stamp.nanoseconds >= nanoseconds_per_second)
+		return reject("invalid timestamp nanoseconds: " + std::to_string(out.stamp.nanoseconds));
+
+	if (is_tama5)
+	{
+		if (!tama_unpack_page(out.restored_tama_pages[0], data + 4, 0) ||
+			data[11] > 15 || data[12] || data[13] || data[14])
+			return reject("invalid TAMA5 timer/PAGE register bytes");
+		out.restored_tama_control = data[11];
+		for (unsigned i = 1; i < 4; ++i)
+			if (!tama_unpack_page(out.restored_tama_pages[i],
+				data + rtc_v3_base_size + (i - 1) * tama_page_bytes, i))
+				return reject("invalid TAMA5 RTC register page " + std::to_string(i));
+	}
+	else if (!is_huc3)
+	{
+		for (unsigned i = 0; i < 5; ++i)
+		{
+			const auto mask = rtc_register_mask(i, high_mask);
+			if ((data[4 + i] & ~mask) || (data[9 + i] & ~mask))
+				return reject(std::string(day_period == mbc3_day_period ?
+					"invalid bits in MBC3 RTC register " : "invalid bits in TPP1 RTC register ") + std::to_string(8 + i) +
+					(data[4 + i] & ~mask ? " (live)" : " (latched)"));
+		}
+		// The same live/latched day-count fields and GBR record are used.
+		// MBC3's mask already enforces its period; TPP1's is non-binary.
+		if (rtc_days(data + 4, high_mask) >= day_period || rtc_days(data + 9, high_mask) >= day_period)
+			return reject("RTC day counter exceeds the cartridge's calendar period");
+		memcpy(out.restored_live, data + 4, 5);
+		memcpy(out.restored_latched, data + 9, 5);
+		out.restored_latch = data[14];
+	}
+	else
+	{
+		// Preserve invalid 12-bit guest values, as before, but reject
+		// wider disk values. There is no serialized mapper identifier.
+		out.calendar = {uint16_t(read_le(data + 4, 2)),
+			uint16_t(read_le(data + 6, 2))};
+		out.seconds = data[8];
+		out.clock_latch = {uint16_t(read_le(data + 9, 2)),
+			uint16_t(read_le(data + 11, 2))};
+		if (out.calendar.minutes >= 4096 || out.calendar.days >= 4096)
+			return reject("HuC3 live calendar exceeds its 12-bit register width");
+		if (out.seconds >= 60)
+			return reject("invalid HuC3 seconds: " + std::to_string(out.seconds));
+		if (out.clock_latch.minutes >= 4096 || out.clock_latch.days >= 4096)
+			return reject("HuC3 latched calendar exceeds its 12-bit register width");
+		if (data[13] || data[14] != 0xFF)
+			return reject("invalid HuC3 reserved latch bytes");
+	}
+
+	if (is_huc3 && !huc3_validate_rtc_registers(data + rtc_v3_base_size))
+		return reject("invalid HuC3 RTC alarm registers");
+	return true;
+}
+
+bool rtc_validate_record(std::span<const uint8_t> data, rtc_record_kind kind, std::string& error)
+{
+	decoded_rtc_record decoded;
+	return decode_rtc_record(data, kind, decoded, error);
+}
+
 bool rtc_save(std::string* errors)
 {
 	if (cart_rom_path().empty()) return false;
-	auto rtc_path = cart_rom_path();
-	rtc_path += ".rtc";
+	const auto rtc_path = cart_sidecar_path(cart_rom_path(), cart_sidecar::rtc);
 	if (host_paths_alias(cart_rom_path(), rtc_path))
 	{
 		report_file_error(errors, "RTC path points to the ROM file: " + host_path_to_utf8(rtc_path));
@@ -848,8 +952,7 @@ bool rtc_save(std::string* errors)
 bool rtc_load(std::string* errors)
 {
 	if (cart_rom_path().empty()) return false;
-	auto rtc_path = cart_rom_path();
-	rtc_path += ".rtc";
+	const auto rtc_path = cart_sidecar_path(cart_rom_path(), cart_sidecar::rtc);
 	if (host_paths_alias(cart_rom_path(), rtc_path))
 	{
 		rtc_save_blocked = true;
@@ -901,8 +1004,7 @@ bool rtc_load(std::string* errors)
 	if (std::memcmp(data, "GBR", 3) != 0)
 		return reject("invalid signature (expected GBR)");
 	const uint8_t version = data[3];
-	const unsigned size = version == 1 ? rtc_v1_size :
-		version == 2 ? rtc_v2_size : version == 3 ? rtc_v3_size() : 0;
+	const unsigned size = rtc_record_size(active_record_kind(), version);
 	if (!size)
 		return reject("unsupported GBR version " + std::to_string(version));
 	if (!file.read(reinterpret_cast<char*>(data + 4), size - 4))
@@ -915,72 +1017,10 @@ bool rtc_load(std::string* errors)
 		return reject("I/O error checking end of file");
 	file.close();
 
-	if (rtc_is_huc3 && version != 3) return reject("GBR version does not contain HuC3 RTC registers");
-	if (rtc_is_tama5 && version != 3) return reject("GBR version does not contain TAMA5 RTC registers");
-	uint8_t restored_live[5]{}, restored_latched[5]{};
-	uint8_t restored_latch = 0xFF;
-	rtc_calendar calendar{};
-	uint8_t seconds = 0;
-	uint32_t phase = 0;
-	rtc_wall_time stamp{};
-
-	uint8_t restored_tama_pages[4][13]{};
-	uint8_t restored_tama_control = 0;
-	rtc_calendar clock_latch{};
-	// The original GBR offsets and numeric units are unchanged.
-	phase = version >= 2 ? uint32_t(read_le(data + 23, 4)) : 0;
-	stamp = {read_le(data + 15, 8),
-		version >= 2 ? uint32_t(read_le(data + 27, 4)) : 0};
-	if (stamp.nanoseconds >= nanoseconds_per_second)
-		return reject("invalid timestamp nanoseconds: " + std::to_string(stamp.nanoseconds));
-
-	if (rtc_is_tama5)
-	{
-		if (!tama_unpack_page(restored_tama_pages[0], data + 4, 0) ||
-			data[11] > 15 || data[12] || data[13] || data[14])
-			return reject("invalid TAMA5 timer/PAGE register bytes");
-		restored_tama_control = data[11];
-		for (unsigned i = 1; i < 4; ++i)
-			if (!tama_unpack_page(restored_tama_pages[i],
-				data + rtc_v3_base_size + (i - 1) * tama_page_bytes, i))
-				return reject("invalid TAMA5 RTC register page " + std::to_string(i));
-	}
-	else if (!rtc_is_huc3)
-	{
-		for (unsigned i = 0; i < 5; ++i)
-		{
-			const auto mask = rtc_register_mask(i);
-			if ((data[4 + i] & ~mask) || (data[9 + i] & ~mask))
-				return reject(std::string(rtc_day_period == mbc3_day_period ?
-					"invalid bits in MBC3 RTC register " : "invalid bits in TPP1 RTC register ") + std::to_string(8 + i) +
-					(data[4 + i] & ~mask ? " (live)" : " (latched)"));
-		}
-		// The same live/latched day-count fields and GBR record are used.
-		// MBC3's mask already enforces its period; TPP1's is non-binary.
-		if (rtc_days(data + 4) >= rtc_day_period || rtc_days(data + 9) >= rtc_day_period)
-			return reject("RTC day counter exceeds the cartridge's calendar period");
-		memcpy(restored_live, data + 4, 5);
-		memcpy(restored_latched, data + 9, 5);
-		restored_latch = data[14];
-	}
-	else
-	{
-		// Preserve invalid 12-bit guest values, as before, but reject
-		// wider disk values. There is no serialized mapper identifier.
-		calendar = {uint16_t(read_le(data + 4, 2)),
-			uint16_t(read_le(data + 6, 2))};
-		seconds = data[8];
-		clock_latch = {uint16_t(read_le(data + 9, 2)),
-			uint16_t(read_le(data + 11, 2))};
-		if (calendar.minutes >= 4096 || calendar.days >= 4096)
-			return reject("HuC3 live calendar exceeds its 12-bit register width");
-		if (seconds >= 60)
-			return reject("invalid HuC3 seconds: " + std::to_string(seconds));
-		if (clock_latch.minutes >= 4096 || clock_latch.days >= 4096)
-			return reject("HuC3 latched calendar exceeds its 12-bit register width");
-		if (data[13] || data[14] != 0xFF)
-			return reject("invalid HuC3 reserved latch bytes");
-	}
+	decoded_rtc_record decoded;
+	std::string decode_error;
+	if (!decode_rtc_record(std::span<const uint8_t>(data, size), active_record_kind(), decoded, decode_error))
+		return reject(decode_error);
 
 	// Restore the actual RTC alarm registers before offline advancement.
 	// The setter validates its entire payload before applying it.
@@ -988,16 +1028,16 @@ bool rtc_load(std::string* errors)
 		return reject("invalid HuC3 RTC alarm registers");
 
 	// Commit the validated live and latched calendar data.
-	memcpy(live, restored_live, 5);
-	memcpy(latched, restored_latched, 5);
-	previous_latch = restored_latch;
-	cartridge_calendar = calendar;
-	huc3_seconds = seconds;
-	if (rtc_is_huc3) huc3_write_clock_latch(clock_latch);
+	memcpy(live, decoded.restored_live, 5);
+	memcpy(latched, decoded.restored_latched, 5);
+	previous_latch = decoded.restored_latch;
+	cartridge_calendar = decoded.calendar;
+	huc3_seconds = decoded.seconds;
+	if (rtc_is_huc3) huc3_write_clock_latch(decoded.clock_latch);
 	if (rtc_is_tama5)
 	{
-		std::memcpy(tama_pages, restored_tama_pages, sizeof tama_pages);
-		tama_control = restored_tama_control;
+		std::memcpy(tama_pages, decoded.restored_tama_pages, sizeof tama_pages);
+		tama_control = decoded.restored_tama_control;
 	}
 	fractional_clocks = 0;
 
@@ -1006,7 +1046,7 @@ bool rtc_load(std::string* errors)
 	const auto now = wall_time_now();
 	auto elapsed_now = now;
 	if (version == 1) elapsed_now.nanoseconds = 0; // Legacy whole-second timestamp.
-	fractional_clocks = rtc_apply_offline_elapsed(phase, stamp, elapsed_now);
+	fractional_clocks = rtc_apply_offline_elapsed(decoded.phase, decoded.stamp, elapsed_now);
 	rtc_guest_remainder = 0;
 	last_walltime = now;
 	rtc_stamp_pending = false;

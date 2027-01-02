@@ -2,11 +2,18 @@
 #include <stdint.h>
 #include <filesystem>
 #include <string>
+#include <span>
 
 // One physical flash device per loaded cartridge. MBC6 and G-MMC1
 // share command decoding, oscillator timing, storage and serialization.
 constexpr unsigned macronix_flash_size = 1024 * 1024;
 constexpr unsigned macronix_hidden_size = 256;
+// Main array, hidden array and persistent protection byte.
+constexpr size_t macronix_flash_file_size = macronix_flash_size + macronix_hidden_size + 1;
+inline bool macronix_validate_flash(std::span<const uint8_t> bytes)
+{
+	return bytes.size() == macronix_flash_file_size && bytes.back() <= 1;
+}
 void macronix_reset(uint8_t device_id, const uint8_t* rom = nullptr, const uint8_t* map = nullptr);
 void macronix_detach();
 void macronix_set_inferred_map(bool inferred);

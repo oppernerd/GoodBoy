@@ -36,6 +36,7 @@
 #include "frontend_camera_album_ui.h"
 #include "frontend_cheats_ui.h"
 #include "frontend_rom_library.h"
+#include "frontend_battery_backup.h"
 #ifdef GOODBOY_LINUX_APP_ID
 #include "goodboy_version.h"
 #endif
@@ -114,6 +115,7 @@ namespace
 	std::string camera_rom;
 	std::vector<std::string> recent_roms;
 	frontend_rom_library rom_library;
+	frontend_battery_backup battery_ui;
 	std::string config_path;
 	debug_window_positions saved_debug_positions;
 	bool settings_ready = false;
@@ -141,6 +143,8 @@ namespace
 	selection dialog_result = selection::pending;
 	bool dialog_open = false, camera_dialog = false, camera_save_dialog = false, library_folder_dialog = false;
 	std::optional<frontend_action> movie_dialog;
+	frontend_battery_backup::choice battery_dialog = frontend_battery_backup::choice::none;
+	constexpr SDL_DialogFileFilter battery_filters[] = {{"GoodBoy battery backups", "gbbackup"}, {"All files", "*"}};
 	constexpr SDL_DialogFileFilter movie_filters[] = {{"GoodBoy input movies", "gbmovie"}};
 	std::string dialog_path, dialog_error;
 	constexpr SDL_DialogFileFilter camera_filters[] = {
@@ -450,6 +454,18 @@ namespace
 			dialog_result = selection::pending;
 		}
 		dialog_open = false;
+		if (battery_dialog != frontend_battery_backup::choice::none)
+		{
+			const auto choice = battery_dialog;
+			battery_dialog = frontend_battery_backup::choice::none;
+			if (result == selection::selected && battery_ui.visible)
+			{
+				if (choice == frontend_battery_backup::choice::rom) battery_ui.select_rom(std::move(path));
+				else battery_ui.select_archive(std::move(path));
+			}
+			else if (result == selection::failed) ui_error = "Battery backup selection failed: " + error;
+			return;
+		}
 		if (library_folder_dialog)
 		{
 			library_folder_dialog = false;
@@ -1004,6 +1020,8 @@ namespace
 			if (ImGui::MenuItem("ROM library...", nullptr, rom_library.visible,
 				!dialog_open && !settings_ui.active() && !about_ui.active()))
 				rom_library.open();
+			if (ImGui::MenuItem("Battery-save backups...", nullptr, battery_ui.visible, free))
+				battery_ui.open(latest.loaded ? latest.path : recent_roms.empty() ? std::string{} : recent_roms.front());
 			if (ImGui::BeginMenu("Recent ROMs", replace_rom && !recent_roms.empty()))
 			{
 				for (const auto& path : recent_roms)
@@ -2090,6 +2108,27 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	{
 		if (send(frontend_action::load, *library_action.load_path)) rom_library.close();
 		else ui_error = "ROM loading is not available in the current session.";
+	}
+
+	if (library_action.backup_path && library_editable && !latest.busy)
+	{
+		battery_ui.open(*library_action.backup_path);
+		rom_library.close();
+	}
+	const bool battery_controls = !dialog_open && !settings_ui.active() && !about_ui.active() &&
+		!request_endpoint && ui_error.empty() && ui_file_errors.empty();
+	const auto battery_choice = battery_ui.draw(latest, session, battery_controls, recent_roms);
+	if (battery_choice != frontend_battery_backup::choice::none && battery_controls &&
+		!latest.busy && frontend_can_manage_battery(latest))
+	{
+		note_cursor_activity();
+		battery_dialog = battery_choice;
+		dialog_open = true;
+		core_frontend_input_release();
+		const bool rom = battery_choice == frontend_battery_backup::choice::rom;
+		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window, rom ? filters : battery_filters,
+			rom ? int(sizeof(filters)/sizeof(filters[0])) : int(sizeof(battery_filters)/sizeof(battery_filters[0])),
+			nullptr, false);
 	}
 
 	bool choose_camera_file = false;

@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "hardware_model.h"
+#include "cart_persistence.h"
 #include <stddef.h>
 #include <filesystem>
 #include <vector>
@@ -91,5 +92,6 @@ struct cart_file_info
 	std::optional<uint64_t> map_hash;
 	uint8_t cgb_flag = 0;
 	bool sgb_enhanced = false;
+	cart_persistence_info persistence;
 };
 bool cart_inspect(const char* filename, cart_file_info& info, std::stop_token stop = {});

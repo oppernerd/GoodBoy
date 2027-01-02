@@ -12,6 +12,7 @@
 #include "debugger_tools.h"
 #include "host_serial_monitor.h"
 #include "state_storage.h"
+#include "battery_backup.h"
 #include <condition_variable>
 #include <atomic>
 #include <mutex>
@@ -24,7 +25,7 @@ namespace host_config { class document; }
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
 	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot, debug_symbols_set, debug_trace_start, debug_trace_stop, memory_watch_remove, memory_watch_goto, movie_record, movie_play, movie_stop, state_slots_snapshot, named_watch_set, named_watch_remove, named_watch_goto,
-	memory_search_start, memory_search_refine, memory_search_clear };
+	memory_search_start, memory_search_refine, memory_search_clear, battery_backup };
 struct frontend_command
 {
 	frontend_action action;
@@ -46,6 +47,7 @@ struct frontend_command
 	bool explicit_hardware = false;
 	std::optional<breakpoint_condition> condition;
 	memory_search_mode search_mode = memory_search_mode::exact;
+	std::optional<battery_backup::request> battery_request;
 };
 struct frontend_status
 {
@@ -70,6 +72,7 @@ struct frontend_status
 	std::shared_ptr<const cheats::configuration> cheat_config;
 	std::shared_ptr<const camera_album::snapshot> camera_snapshot;
 	std::shared_ptr<const state_storage::slot_catalog> state_slots;
+	std::shared_ptr<const battery_backup::catalog> battery_catalog;
 	uint8_t printer_status = 0;
 	std::shared_ptr<const gb_printer_paper> printer_paper;
 	cpu_debug_snapshot cpu_debug;
@@ -215,6 +218,15 @@ inline bool frontend_movie_allows(const frontend_status& status, frontend_action
 		action == frontend_action::pause ||
 		(action == frontend_action::resume && (status.movie.state == input_movie::mode::recording ||
 			status.movie.state == input_movie::mode::playing));
+}
+
+// Backup commands are serialized with load/close on the existing worker.
+// All file operations require an unloaded, disconnected local session.
+inline bool frontend_can_manage_battery(const frontend_status& status)
+{
+	return !status.loaded && !status.movie.active() && !status.preferences_open &&
+		status.fast_forward_speed == 1 && !status.fast_forward_requested &&
+		!status.rewinding && !status.rewind_requested && frontend_link_offline(status);
 }
 
 inline bool frontend_is_state_action(frontend_action action)

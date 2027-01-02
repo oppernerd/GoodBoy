@@ -1,4 +1,5 @@
 #include "macronix_flash.h"
+#include "cart_persistence.h"
 #include "cgb_clock.h"
 #include "hardware_model.h"
 #include "save_state.h"
@@ -230,14 +231,9 @@ namespace
 
 	std::filesystem::path flash_path(const std::filesystem::path& rom)
 	{
-		auto path = rom;
-		path += inferred_map ? ".flash.inferred" : ".flash";
-		return path;
+		return cart_sidecar_path(rom, inferred_map ? cart_sidecar::inferred_flash : cart_sidecar::flash);
 	}
 
-	// Flash file is the main array, hidden array and persistent protection
-	// byte, all independent of the original images and SRAM sidecar.
-	constexpr size_t flash_file_size = macronix_flash_size + macronix_hidden_size + 1;
 }
 
 void macronix_reset(uint8_t id, const uint8_t* rom, const uint8_t* map)
@@ -330,21 +326,17 @@ void macronix_load_flash(const std::filesystem::path& rom, std::string* errors)
 		if (status.type() == std::filesystem::file_type::not_found &&
 			(!ec || ec == std::errc::no_such_file_or_directory)) return;
 	}
-	else if (in.tellg() == std::streamoff(flash_file_size))
+	else if (in.tellg() == std::streamoff(macronix_flash_file_size))
 	{
-		in.seekg(std::streamoff(flash_file_size - 1));
-		char protect = 0;
-		if (in.get(protect) && (protect == 0 || protect == 1))
+		in.seekg(0);
+		std::vector<uint8_t> bytes(macronix_flash_file_size);
+		if (in.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size())) &&
+			macronix_validate_flash(bytes))
 		{
-			in.seekg(0);
-			std::vector<uint8_t> bytes(flash.size() + hidden.size());
-			if (in.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size())))
-			{
-				std::copy_n(bytes.data(), flash.size(), flash.begin());
-				std::copy_n(bytes.data() + flash.size(), hidden.size(), hidden.begin());
-				state.protected_zero = protect == 1;
-				return;
-			}
+			std::copy_n(bytes.data(), flash.size(), flash.begin());
+			std::copy_n(bytes.data() + flash.size(), hidden.size(), hidden.begin());
+			state.protected_zero = bytes.back() == 1;
+			return;
 		}
 	}
 	persistence_blocked = true;
