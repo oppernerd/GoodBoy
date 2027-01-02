@@ -1,9 +1,12 @@
 #pragma once
 #include <cstdio>
 
+// Set before the worker starts; keep command-line JSON stdout separate
+// from ordinary Debug diagnostics.
+inline bool debug_log_stderr = false;
 // Routine diagnostics; release builds do not even evaluate arguments.
 #ifdef DEBUG
-#define dbgprintf(...) (std::printf(__VA_ARGS__))
+#define dbgprintf(...) (std::fprintf(debug_log_stderr ? stderr : stdout, __VA_ARGS__))
 #define dbgfprintf(...) (std::fprintf(__VA_ARGS__))
 #else
 #define dbgprintf(...) ((void)0)

@@ -99,7 +99,7 @@ struct audio_register_set {
 struct cpu_bus_write_plan;
 bool apu_plan_cpu_write(uint16_t addr, uint8_t value, cpu_bus_write_plan& plan);
 
-void apu_init();
+void apu_init(bool host_output = true);
 void apu_reset();
 void apu_tick();
 void apu_shutdown();

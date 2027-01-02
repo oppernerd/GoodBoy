@@ -32,7 +32,8 @@ void core_request_quit();
 bool core_quitting();
 // Worker thread: hardware lifetime and execution.
 void core_prepare_new_session(bool retain_idle_mobile = false);
-void core_start(bool startup_link = true, std::string* errors = nullptr);
+// Verification is a one-shot, read-only host session, not a hardware mode.
+void core_start(bool startup_link = true, std::string* errors = nullptr, bool verification = false);
 void core_set_paused(bool paused);
 // Worker only: empty session or native CGB, mutually exclusive with serial/IR endpoints.
 bool core_mobile_connect(const std::string& server, std::string& error);
@@ -81,6 +82,9 @@ bool core_transfer_state(unsigned slot, bool importing, const std::filesystem::p
 // Host input movies reuse the ordinary guest state and input boundary.
 input_movie::status core_movie_status();
 bool core_movie_start(const std::filesystem::path& path, bool playback, std::string& error);
+// Same playback admission and restoration, with an archive already read
+// for command-line hardware selection. No second read or playback path.
+bool core_movie_start(input_movie::recording&& movie, std::string& error, input_movie::verification_code& failure);
 bool core_movie_stop(std::string& error);
 void core_handle_event(const SDL_Event& event);
 // Worker-only battery persistence, using the same writers as shutdown.

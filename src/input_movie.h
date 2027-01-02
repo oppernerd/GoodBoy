@@ -18,6 +18,7 @@ namespace input_movie
 		size_t frames = 0, total = 0;
 		bool playback = false;
 		std::string error;
+		std::optional<uint64_t> expected_hash, actual_hash; // host-only playback result
 		bool active() const { return state != mode::idle; }
 	};
 	struct frame
@@ -47,6 +48,30 @@ namespace input_movie
 		std::vector<uint8_t> initial;
 		std::vector<frame> frames;
 	};
+	// One-shot command-line result, never serialized into a movie.
+	enum class verification_code {
+		verified, invalid_arguments, invalid_movie, rom_error, rom_mismatch, model_mismatch,
+		incompatible_movie, invalid_initial_state, start_failed, playback_failed,
+		digest_mismatch, interrupted, host_error
+	};
+	struct verification_result
+	{
+		verification_code code = verification_code::host_error;
+		std::string error;
+		std::optional<uint8_t> model, compatibility;
+		size_t frames = 0, total = 0;
+		std::optional<uint64_t> expected_hash, actual_hash;
+		bool success() const { return code == verification_code::verified; }
+	};
+	inline verification_result describe_verification(const recording& movie)
+	{
+		verification_result result;
+		result.model = movie.model;
+		result.compatibility = movie.compatibility;
+		result.total = movie.frames.size();
+		result.expected_hash = movie.final_hash;
+		return result;
+	}
 	// Read-only view of the existing archive. Successful inspection checks
 	// the same structure/checksum as load(), NOT the guest payload schema,
 	// ROM compatibility or the final guest hash (only playback can do so).

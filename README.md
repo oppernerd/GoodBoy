@@ -367,6 +367,18 @@ state still requires playback with a matching ROM and configuration.
 Structural compatibility does not guarantee matching final hashes across
 emulator versions.
 
+For automated verification, run `GoodBoy --verify-movie "recording.gbmovie" "game.gb"`.
+GoodBoy selects the movie's recorded hardware and compatibility mode, uses
+the normal playback worker without real-time host pacing, and exits without
+opening the GUI, audio or links. The ROM must match the recorded effective
+ROM bytes. No battery saves, RTC files, state slots or preferences are
+loaded or written by verification. Output is one JSON line with the status,
+completed and total frame counts, expected and actual 64-bit state digests
+(or null if unavailable), and an error on failure. Exit code 0 means the
+entire movie completed and the final digest matched; 1 means verification
+did not succeed. Optional `--model` and `--compat` assert the recorded
+configuration rather than override it (`--model auto` uses the recorded model).
+
 Disconnect links and disable cheats, armed debug tracing and RTC while paused
 before recording. State operations, reset, rewind, fast-forward and
 external input are restricted during a movie. Live webcam sources and
@@ -679,6 +691,7 @@ GoodBoy -rom "game.gb" -model sgb1
 GoodBoy -bgb-listen 127.0.0.1:8765
 GoodBoy -bgb-connect localhost:8765
 GoodBoy --sdl-renderer
+GoodBoy --verify-movie "recording.gbmovie" "game.gb"
 GoodBoy -help
 ```
 
@@ -688,6 +701,15 @@ selection. Other options include `-compat auto|force|dmg`,
 ROMs. Run `GoodBoy -help` for all options; Windows Release builds reuse an
 existing console. In PowerShell, if needed:
 `Start-Process .\GoodBoy.exe -ArgumentList "-help" -NoNewWindow -Wait`.
+
+For movie verification on Windows, wait for the GUI-subsystem executable
+and redirect its output:
+
+```powershell
+$p = Start-Process .\GoodBoy.exe -ArgumentList '--verify-movie "recording.gbmovie" "game.gb"' -Wait -PassThru -RedirectStandardOutput result.json
+Get-Content result.json | ConvertFrom-Json
+$p.ExitCode
+```
 
 ## Accuracy and testing
 

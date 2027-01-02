@@ -451,7 +451,7 @@ static analog_run_coefficients analog_runs[max_analog_run + 1];
 float lpf_calculate_alpha(float cutoff_freq, float sample_rate);
 float lpf_process_sample(float input, float alpha, float prev_output);
 
-void apu_init()
+void apu_init(bool host_output)
 {
 	lpf_alpha = lpf_calculate_alpha(20000.f, (float)APU_SAMPLE_RATE);
 	// DMG charge factor over one four-clock internal sample.
@@ -472,6 +472,8 @@ void apu_init()
 	spec.freq = int(hardware_audio_rate(current_hardware_model, APU_SAMPLE_RATE));
 	apu_reset_queue_control();
 	audio_frame_stepping = audio_fast_forward = audio_discard_step_partial = false;
+	// Verification still initializes and clocks the native APU and filters.
+	if (!host_output) return;
 	apu_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, apu_playback_callback, NULL);
 	if (!apu_stream)
 	{

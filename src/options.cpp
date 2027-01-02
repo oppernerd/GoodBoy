@@ -23,6 +23,7 @@ namespace
 	};
 	constexpr definition definitions[] = {
 		{"rom", "PATH", kind::text, 0, 0, "Open a ROM directly (alternatively supply a positional ROM path)."},
+		{"verify-movie", "PATH", kind::text, 0, 0, "Verify an offline input movie against the supplied ROM; JSON result and exit status."},
 		{"allow-invalid-header", nullptr, kind::flag, 0, 0, "Allow diagnostic ROMs with invalid headers; save files are still rejected."},
 		{"model", "auto|dmg|dmg-0|dmg-a|dmg-b|dmg-c|cgb|cgb-0|cgb-a|cgb-b|cgb-c|cgb-d|cgb-e|sgb1|sgb2|mgb", kind::model, 0, 0, "Select physical revision (auto from ROM header; dmg = DMG-B; cgb = CGB-C; sgb = sgb2; sgb1 = original NTSC Super Game Boy; mgb = Game Boy Pocket)."},
 		{"compat", "auto|force|dmg", kind::compatibility, 0, 0, "CGB compatibility override: force retains CGB boot A; dmg sets A=01 (default auto)."},
@@ -173,6 +174,14 @@ bool parse(int argc, const char* const* argv, std::string& error)
 		}
 		next.emplace(name, std::move(value));
 	}
+	if (next.count("verify-movie"))
+	{
+		if (!next.count("rom")) { error = "--verify-movie requires a ROM path."; return false; }
+		for (const auto& entry : next)
+			if (entry.first != "verify-movie" && entry.first != "rom" && entry.first != "model" &&
+				entry.first != "compat" && entry.first != "allow-invalid-header")
+			{ error = "Option --" + entry.first + " cannot be used with --verify-movie."; return false; }
+	}
 	if (next.count("bgb-listen") && next.count("bgb-connect"))
 	{
 		error = "Specify only one of -bgb-listen and -bgb-connect";
@@ -195,6 +204,17 @@ const char* get(const char* name)
 {
 	const auto it = values.find(name);
 	return it == values.end() ? nullptr : it->second.c_str();
+}
+
+bool movie_verification_requested(int argc, const char* const* argv)
+{
+	for (int i = 1; i < argc; ++i)
+	{
+		const std::string_view arg = argv[i];
+		if (arg == "--") break;
+		if (arg == "--verify-movie" || arg == "-verify-movie") return true;
+	}
+	return false;
 }
 
 bool help_requested() { return get("help") != nullptr; }

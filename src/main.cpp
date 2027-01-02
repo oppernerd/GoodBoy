@@ -23,6 +23,7 @@
 #include "emulator_core.h"
 #include "timing_debug.h"
 #include "frontend_session.h"
+#include "movie_verification.h"
 #include "frontend_chrome.h"
 #include "frontend_settings_ui.h"
 #include "frontend_sdl_gpu.h"
@@ -1969,6 +1970,8 @@ namespace
 	}
 }
 
+static bool verification_launch = false;
+
 SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 {
 #ifdef GOODBOY_LINUX_APP_ID
@@ -1977,6 +1980,21 @@ SDL_AppResult SDLCALL SDL_AppInit(void**, int argc, char** argv)
 	SDL_SetAppMetadata("GoodBoy", GOODBOY_VERSION_STRING, GOODBOY_LINUX_APP_ID);
 #endif
 	host_console::initialize();
+	verification_launch = options::movie_verification_requested(argc, argv);
+	if (verification_launch)
+	{
+		debug_log_stderr = true;
+		if (!host_console::stdout_available()) return SDL_APP_FAILURE;
+		if (!SDL_Init(0))
+		{
+			input_movie::verification_result result;
+			result.error = SDL_GetError();
+			movie_verification::write_result(stdout, result);
+			return SDL_APP_FAILURE;
+		}
+		const auto result = movie_verification::from_arguments(argc, argv);
+		return movie_verification::write_result(stdout, result) == 0 ? SDL_APP_SUCCESS : SDL_APP_FAILURE;
+	}
 	std::string error;
 	if (!options::parse(argc, argv, error))
 	{
@@ -2315,6 +2333,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 		core_request_quit();
 		return SDL_APP_CONTINUE;
 	}
+	if (verification_launch) return SDL_APP_CONTINUE;
 	if (!SDL_IsMainThread()
 		|| viewport_update || gfx_compat_viewer_busy()
 	)
@@ -2547,6 +2566,7 @@ SDL_AppResult SDLCALL SDL_AppEvent(void*, SDL_Event* event)
 
 void SDLCALL SDL_AppQuit(void*, SDL_AppResult result)
 {
+	if (verification_launch) { SDL_Quit(); return; }
 	gpu_shutdown_started = true;
 	set_cursor_hidden(false);
 	{

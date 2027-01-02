@@ -314,6 +314,8 @@ public:
 	~frontend_session();
 	bool start(std::optional<prepared_cartridge> initial = {}, std::filesystem::path mobile_profile_file = {},
 		std::shared_ptr<const host_config::document> rom_configuration = {});
+	// Uses the same worker and movie playback as the desktop. Joins at completion.
+	static input_movie::verification_result verify_movie(prepared_cartridge cartridge, input_movie::recording movie);
 	bool submit(frontend_command command);
 	frontend_status status();
 	// Host log access needs neither a guest command nor the session mutex.
@@ -335,8 +337,10 @@ public:
 	bool set_rewind(bool held, bool restore_rtc, unsigned speed);
 	void stop();
 private:
+	bool start_worker(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file,
+		std::shared_ptr<const host_config::document> rom_configuration, std::optional<input_movie::recording> verification);
 	void run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file,
-		std::shared_ptr<const host_config::document> rom_configuration);
+		std::shared_ptr<const host_config::document> rom_configuration, std::optional<input_movie::recording> verification);
 	void publish(bool instruction_boundary = true);
 	void execute(frontend_command command);
 	void launch(prepared_cartridge&& cartridge, bool command_line = false, bool reset = false,
@@ -365,6 +369,8 @@ private:
 	std::string file_errors_;
 	bool command_line_cartridge_ = false;
 	bool startup_link_ = true;
+	bool verification_only_ = false; // worker-owned
+	input_movie::verification_result verification_result_; // read by caller only after join
 	std::atomic<bool> cancel_link_wait_{false};
 	std::atomic<bool> manual_requested_{false}, preferences_requested_{false};
 	std::atomic<bool> rtc_pause_requested_{false};

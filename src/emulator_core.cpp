@@ -701,6 +701,7 @@ static bool core_frame_completed = false;
 static bool core_state_input_resync = false;
 static bool core_frame_stepping = false;
 static bool core_guest_paused = false;
+static bool core_verification_session = false; // worker-owned host lifetime, never serialized
 static rewind_history core_rewind;
 static bool core_rewinding = false, core_rewind_restore_rtc = false;
 // Host-only guard; a restored rewind sample is not a checkpoint until a
@@ -736,6 +737,7 @@ static std::filesystem::path core_movie_path;
 static std::vector<uint8_t> core_movie_return_state;
 static size_t core_movie_cursor = 0, core_movie_bytes = 0;
 static std::string core_movie_error;
+static std::optional<uint64_t> core_movie_actual_hash;
 static bool core_movie_active() { return core_movie_mode != input_movie::mode::idle; }
 static bool core_movie_terminal()
 {
@@ -749,7 +751,9 @@ static void core_movie_fail(const char* error)
 }
 input_movie::status core_movie_status()
 {
-	return {core_movie_mode, core_movie_cursor, core_movie.frames.size(), !core_movie_return_state.empty(), core_movie_error};
+	const bool playback = !core_movie_return_state.empty();
+	return {core_movie_mode, core_movie_cursor, core_movie.frames.size(), playback, core_movie_error,
+		playback ? std::optional<uint64_t>(core_movie.final_hash) : std::nullopt, core_movie_actual_hash};
 }
 
 // Persistence only: wall-time coordinate of the last guest frame boundary.
@@ -1293,8 +1297,10 @@ public:
 	void restore() { if (original) { cartridge_header = original; original = nullptr; } }
 };
 
-void core_start(bool startup_link, std::string* errors)
+void core_start(bool startup_link, std::string* errors, bool verification)
 {
+	core_verification_session = verification;
+	if (verification) startup_link = false;
 	frame_clock_counter = 0;
 	core_rewind.clear();
 	core_rewinding = false;
@@ -1314,7 +1320,9 @@ void core_start(bool startup_link, std::string* errors)
 	else
 		dbgfprintf(stderr, "[Host pacing] max recovery overspeed +%llu%%\n",
 			static_cast<unsigned long long>(core_frame_pacer.recovery_overspeed()));
-	if (cart_has_battery()) cart_load_sram(errors);
+	// The movie contains the entire initial guest state. Verification must
+	// neither read nor write unrelated battery sidecars.
+	if (!core_verification_session && cart_has_battery()) cart_load_sram(errors);
 	cart_print_info();
 	core_gb_memory_boot_scope boot;
 	memset(memory, 0, MEMORY_SIZE);
@@ -1332,7 +1340,7 @@ void core_start(bool startup_link, std::string* errors)
 	dma_init();
 	ppu_init();
 	timer_init();
-	apu_init();
+	apu_init(!core_verification_session);
 
 	cpu_reset();
 	ppu_reset();
@@ -1368,7 +1376,7 @@ void core_start(bool startup_link, std::string* errors)
 	if (core_cartridge_has_rtc)
 	{
 		rtc_init();
-		rtc_load(errors);
+		if (!core_verification_session) rtc_load(errors);
 	}
 	const auto now = host_frame_pacer::clock::now();
 	core_frame_pacer.reset(now);
@@ -1900,7 +1908,7 @@ static bool core_persist_battery(host_frame_pacer::time_point rtc_deadline, std:
 
 bool core_battery_checkpoint_ready()
 {
-	return cartridge_loaded && (cart_has_battery() || core_cartridge_has_rtc) && !core_quitting() &&
+	return !core_verification_session && cartridge_loaded && (cart_has_battery() || core_cartridge_has_rtc) && !core_quitting() &&
 		!core_movie_active() && !core_rewinding && !core_checkpoint_needs_forward &&
 		!core_frame_stepping && core_fast_forward_speed == 1 &&
 		(core_frame_completed || frame_clock_counter == 0);
@@ -1929,13 +1937,13 @@ void core_shutdown(std::string* errors)
 {
 	// Recording finalizes on shutdown. Playback is a temporary view;
 	// return to the original session before the ordinary battery save.
-	bool persist = true;
+	bool persist = !core_verification_session;
 	if (core_movie_active())
 	{
 		std::string movie_error;
 		if (!core_movie_stop(movie_error))
 		{
-			persist = core_movie_return_state.empty();
+			persist = persist && core_movie_return_state.empty();
 			report_file_error(errors, "Input movie: " + movie_error);
 		}
 	}
@@ -1964,6 +1972,8 @@ void core_shutdown(std::string* errors)
 	core_movie_path.clear();
 	core_movie_cursor = core_movie_bytes = 0;
 	core_movie_error.clear();
+	core_movie_actual_hash.reset();
+	core_verification_session = false;
 	core_cartridge_has_rtc = false;
 	core_cartridge_has_mbc7 = false;
 	core_cartridge_has_mbc6 = core_cartridge_has_flash = false;
@@ -1998,6 +2008,10 @@ void core_on_frame()
 	// does not enter the real-time/audio recovery or BGB delivery gates.
 	if (core_frame_stepping) return;
 	link_ir_frame();
+	// Every guest event, RTC checkpoint and input boundary above is
+	// unchanged. A one-shot offline verification has no host delivery
+	// deadline; only omit sleeping/host audio and transport pacing.
+	if (core_verification_session) return;
 	if (core_fast_forward_speed > 1)
 	{
 		// No listener, reconnect, handshake or peer can coexist with
@@ -2596,16 +2610,29 @@ static void core_movie_finish_boundary()
 	try
 	{
 		std::vector<uint8_t> final_state;
-		if (!core_movie_capture(final_state) ||
-			state_storage::hash(final_state.data(), final_state.size()) != core_movie.final_hash)
-			core_movie_fail("Input movie final guest state differs from recording.");
-		else core_movie_mode = input_movie::mode::finished;
+		if (!core_movie_capture(final_state))
+			core_movie_fail("Could not capture final input movie state.");
+		else
+		{
+			core_movie_actual_hash = state_storage::hash(final_state.data(), final_state.size());
+			if (*core_movie_actual_hash != core_movie.final_hash)
+				core_movie_fail("Input movie final guest state differs from recording.");
+			else core_movie_mode = input_movie::mode::finished;
+		}
 	}
 	catch (const std::exception&) { core_movie_fail("Could not verify final input movie state."); }
 }
 
-bool core_movie_start(const std::filesystem::path& path, bool playback, std::string& error)
+static bool core_movie_start_impl(const std::filesystem::path& path, bool playback, std::string& error,
+	input_movie::recording* preloaded, input_movie::verification_code* failure)
 {
+	using input_movie::verification_code;
+	const auto reject = [&](verification_code code, const char* message) {
+		if (failure) *failure = code;
+		error = message;
+		return false;
+	};
+	if (failure) *failure = verification_code::start_failed;
 	error.clear();
 	if (core_movie_active() || !cartridge_loaded || core_quitting() || core_frame_stepping ||
 		core_rewinding || core_fast_forward_speed != 1 || core_rtc_while_paused || cheats::active ||
@@ -2633,14 +2660,18 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 		std::vector<uint8_t> prior;
 		if (playback)
 		{
-			if (!input_movie::load(path, next, error)) return false;
-			if (next.rom.size != identity.size || next.rom.hash != identity.hash ||
-				next.schema != state_version || next.model != uint8_t(current_hardware_model) ||
-				next.compatibility != uint8_t(current_compatibility_request) ||
-				next.mapper != cartridge_header->cartridge_type || next.sgb != hardware_is_sgb())
+			if (preloaded) next = std::move(*preloaded);
+			else if (!input_movie::load(path, next, error)) return false;
+			const bool wrong_rom = next.rom.size != identity.size || next.rom.hash != identity.hash;
+			const bool wrong_model = next.model != uint8_t(current_hardware_model) ||
+				next.compatibility != uint8_t(current_compatibility_request) || next.sgb != hardware_is_sgb();
+			if (wrong_rom || wrong_model || next.schema != state_version || next.mapper != cartridge_header->cartridge_type)
 			{
-				error = "Input movie belongs to a different ROM, hardware configuration or state version.";
-				return false;
+				// Keep the existing desktop error; provide precise status for scripts.
+				if (failure && wrong_rom) return reject(verification_code::rom_mismatch, "ROM identity differs from the recording.");
+				if (failure && wrong_model) return reject(verification_code::model_mismatch, "Hardware configuration differs from the recording.");
+				return reject(verification_code::incompatible_movie,
+					"Input movie belongs to a different ROM, hardware configuration or state version.");
 			}
 			// The phase is duplicated only to validate input timestamps.
 			// Reject disagreement with the actual serialized frame phase.
@@ -2648,14 +2679,13 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 				(uint32_t(next.initial[0]) | uint32_t(next.initial[1]) << 8 |
 				 uint32_t(next.initial[2]) << 16 | uint32_t(next.initial[3]) << 24) != next.phase)
 			{
-				error = "Invalid input movie initial clock phase.";
-				return false;
+				return reject(verification_code::invalid_initial_state, "Invalid input movie initial clock phase.");
 			}
 			if (!core_movie_capture(prior)) { error = "Could not capture current session."; return false; }
 			// Preflight allocations and validation before changing the guest.
 			state_archive validate(state_archive::mode::validate, next.initial);
 			core_state_fields(validate, true);
-			if (!validate.complete()) { error = "Invalid input movie guest state."; return false; }
+			if (!validate.complete()) return reject(verification_code::invalid_initial_state, "Invalid input movie guest state.");
 		}
 		else
 		{
@@ -2691,6 +2721,7 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 		core_movie_cursor = 0;
 		core_movie_bytes = core_movie.initial.size() + (core_movie.camera_image ? input_movie::camera_size : 0);
 		core_movie_error.clear();
+		core_movie_actual_hash.reset();
 		// Start both modes from precisely the same restored boundary.
 		// The ordinary state restore clears host PCM integration and
 		// invalidates quiet certificates. If recording instead retained
@@ -2702,6 +2733,7 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 		if (!core_restore_payload(core_movie.initial, true))
 		{
 			core_movie_fail("Could not restore initial input movie state.");
+			if (failure) *failure = verification_code::invalid_initial_state;
 			error = core_movie_error;
 			return false;
 		}
@@ -2718,6 +2750,16 @@ bool core_movie_start(const std::filesystem::path& path, bool playback, std::str
 		error = e.what();
 		return false;
 	}
+}
+
+bool core_movie_start(const std::filesystem::path& path, bool playback, std::string& error)
+{
+	return core_movie_start_impl(path, playback, error, nullptr, nullptr);
+}
+
+bool core_movie_start(input_movie::recording&& movie, std::string& error, input_movie::verification_code& failure)
+{
+	return core_movie_start_impl({}, true, error, &movie, &failure);
 }
 
 bool core_movie_stop(std::string& error)
@@ -2766,6 +2808,7 @@ bool core_movie_stop(std::string& error)
 	core_movie_return_state = {};
 	core_movie_path.clear();
 	core_movie_error.clear();
+	core_movie_actual_hash.reset();
 	core_movie_cursor = core_movie_bytes = 0;
 	core_movie_mode = input_movie::mode::idle;
 	core_rewind_clear();

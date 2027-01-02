@@ -25,18 +25,58 @@ frontend_session::~frontend_session() { stop(); }
 bool frontend_session::start(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file,
 	std::shared_ptr<const host_config::document> rom_configuration)
 {
+	return start_worker(std::move(initial), std::move(mobile_profile_file), std::move(rom_configuration), {});
+}
+
+bool frontend_session::start_worker(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file,
+	std::shared_ptr<const host_config::document> rom_configuration, std::optional<input_movie::recording> verification)
+{
 	try
 	{
 		serial_monitor_.clear();
 		snapshot_.busy = initial.has_value();
-		worker_ = std::thread(&frontend_session::run, this, std::move(initial), std::move(mobile_profile_file), std::move(rom_configuration));
+		if (verification)
+		{
+			worker_ = std::thread([this, initial = std::move(initial), verification = std::move(verification)]() mutable {
+				try { run(std::move(initial), {}, {}, std::move(verification)); }
+				catch (const std::exception& error)
+				{
+					verification_result_.code = input_movie::verification_code::host_error;
+					verification_result_.error = error.what();
+					// Even cleanup after an unexpected host failure must
+					// use the existing read-only shutdown path.
+					try { if (guest_.loaded) close(true); }
+					catch (const std::exception&) {}
+					serial_set_output_callback(nullptr);
+				}
+			});
+		}
+		else
+			worker_ = std::thread(&frontend_session::run, this, std::move(initial), std::move(mobile_profile_file), std::move(rom_configuration), std::nullopt);
 		return true;
 	}
 	catch (const std::system_error& error)
 	{
-		errorprintf("Could not start emulation worker: %s\n", error.what());
+		if (verification_result_.model) verification_result_.error = error.what();
+		else errorprintf("Could not start emulation worker: %s\n", error.what());
 		return false;
 	}
+}
+
+input_movie::verification_result frontend_session::verify_movie(prepared_cartridge cartridge, input_movie::recording movie)
+{
+	frontend_session session;
+	session.verification_result_ = input_movie::describe_verification(movie);
+	if (session.start_worker(std::move(cartridge), {}, {}, std::move(movie)))
+		session.worker_.join(); // no quit request: let ordinary playback finish
+	else if (session.verification_result_.error.empty())
+		session.verification_result_.error = "Could not start emulation worker.";
+	if (auto errors = session.take_file_errors(); !errors.empty())
+	{
+		if (session.verification_result_.success()) session.verification_result_.code = input_movie::verification_code::host_error;
+		append_file_error(session.verification_result_.error, errors);
+	}
+	return std::move(session.verification_result_);
 }
 
 namespace
@@ -665,7 +705,7 @@ void frontend_session::close(bool command_line)
 	std::string errors;
 	link_ir_close();
 	if (guest_.printer_connected) detach_printer();
-	core_shutdown(command_line ? nullptr : &errors);
+	core_shutdown(command_line && !verification_only_ ? nullptr : &errors);
 	cheat_storage_.close();
 	guest_.cheat_config.reset();
 	guest_.camera_snapshot.reset();
@@ -673,7 +713,7 @@ void frontend_session::close(bool command_line)
 	// EEPROM is physical adapter data, not cartridge state. Flush only
 	// after the core's existing RTC/shutdown checkpoint has completed.
 	std::string mobile_error;
-	if (!gb_mobile_flush_profile(mobile_error)) append_file_error(errors, mobile_error);
+	if (!verification_only_ && !gb_mobile_flush_profile(mobile_error)) append_file_error(errors, mobile_error);
 	guest_.mobile = gb_mobile_get_info();
 	queue_file_errors(errors);
 	command_line_cartridge_ = false;
@@ -716,7 +756,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	const auto requested_model = cartridge.model;
 	const auto requested_compat = cartridge.compatibility;
 	std::string errors;
-	auto* sink = command_line ? nullptr : &errors;
+	auto* sink = command_line && !verification_only_ ? nullptr : &errors;
 	if (!cart_commit(std::move(cartridge), sink))
 	{
 		queue_file_errors(errors);
@@ -726,12 +766,12 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	// remain disabled, including when a command-line link is requested.
 	cheats::configuration cheat_config;
 	std::string cheat_error;
-	if (!cheat_storage_.open(cart_rom_path(), uint32_t(cartridge_rom_size),
+	if (!verification_only_ && !cheat_storage_.open(cart_rom_path(), uint32_t(cartridge_rom_size),
 		state_storage::hash(cart_rom_data(), cartridge_rom_size), cheat_config, cheat_error))
 		append_file_error(errors, cheat_error);
 	guest_.cheat_config = std::make_shared<const cheats::configuration>(std::move(cheat_config));
 	core_prepare_new_session(idle_mobile);
-	core_start(startup_link_, sink);
+	core_start(startup_link_, sink, verification_only_);
 	// The core has resolved the real boot mode and detached an incompatible
 	// idle adapter before serial initialization. Flush only after detaching.
 	if (idle_mobile && !gb_mobile_attached())
@@ -1519,24 +1559,41 @@ void frontend_session::service_battery_checkpoint()
 }
 
 void frontend_session::run(std::optional<prepared_cartridge> initial, std::filesystem::path mobile_profile_file,
-	std::shared_ptr<const host_config::document> rom_configuration)
+	std::shared_ptr<const host_config::document> rom_configuration, std::optional<input_movie::recording> verification)
 {
+	verification_only_ = verification.has_value();
+	if (verification_only_) startup_link_ = false;
 	// The desktop redirects standalone bytes even without an OS console.
 	// Own the callback for this worker's complete lifetime, across ROM resets.
 	serial_set_output_callback([](uint8_t byte, void* context) {
 		static_cast<host_serial_monitor*>(context)->append(byte);
 	}, &serial_monitor_);
 	std::string profile_error;
-	if (!gb_mobile_open_profile(mobile_profile_file, profile_error)) queue_file_errors(profile_error);
+	if (!verification_only_ && !gb_mobile_open_profile(mobile_profile_file, profile_error)) queue_file_errors(profile_error);
 	// Opt-in temporary diagnostics. Open a new file before guest startup;
 	// write the buffered metadata only after the final core shutdown.
-	if (const char* path = SDL_getenv("GOODBOY_MOBILE_TRACE"); path && *path)
+	if (const char* path = SDL_getenv("GOODBOY_MOBILE_TRACE"); !verification_only_ && path && *path)
 	{
 		if (!gb_mobile_open_trace(host_path_from_utf8(path), profile_error)) queue_file_errors(profile_error);
 	}
 	link_bgb_set_local_running(false);
 	if (initial && !core_quitting()) launch(std::move(*initial), true, false, std::move(rom_configuration),
-		options::get("model") || options::get("compat"));
+		verification_only_ || options::get("model") || options::get("compat"));
+	bool verification_started = false;
+	if (verification_only_)
+	{
+		using input_movie::verification_code;
+		if (guest_.loaded)
+		{
+			verification_started = core_movie_start(std::move(*verification), guest_.error, verification_result_.code);
+			if (!verification_started) verification_result_.error = guest_.error;
+		}
+		else
+		{
+			verification_result_.code = core_quitting() ? verification_code::interrupted : verification_code::rom_error;
+			verification_result_.error = "Could not start recorded cartridge.";
+		}
+	}
 	// Startup options also apply to an empty frontend. Do not reopen
 	// that link when the first cartridge is subsequently loaded.
 	if (startup_link_ && !core_quitting())
@@ -1552,7 +1609,8 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 	sync_rewind();
 	publish();
 	auto rewind_deadline = host_frame_pacer::clock::now();
-	while (!core_quitting())
+	while (!core_quitting() && (!verification_only_ ||
+		(verification_started && guest_.movie.state == input_movie::mode::playing)))
 	{
 		std::optional<frontend_command> command;
 		{
@@ -1705,19 +1763,39 @@ void frontend_session::run(std::optional<prepared_cartridge> initial, std::files
 			publish();
 		}
 	}
+	if (verification_started)
+	{
+		using input_movie::verification_code;
+		const auto final = core_movie_status();
+		verification_result_.frames = final.frames;
+		verification_result_.actual_hash = final.actual_hash;
+		verification_result_.error = final.error;
+		if (final.state == input_movie::mode::finished && final.frames == verification_result_.total &&
+			final.actual_hash && final.actual_hash == verification_result_.expected_hash)
+			verification_result_.code = verification_code::verified;
+		else if (final.actual_hash && final.actual_hash != verification_result_.expected_hash)
+			verification_result_.code = verification_code::digest_mismatch;
+		else if (final.state == input_movie::mode::failed)
+			verification_result_.code = verification_code::playback_failed;
+		else
+		{
+			verification_result_.code = verification_code::interrupted;
+			verification_result_.error = "Playback did not reach its final frame.";
+		}
+	}
 	if (guest_.loaded) close(command_line_cartridge_);
 	else
 	{
 		link_bgb_close();
 		// An adapter may have been attached without ever loading a ROM.
 		gb_mobile_detach();
-		if (!gb_mobile_flush_profile(profile_error)) queue_file_errors(profile_error);
+		if (!verification_only_ && !gb_mobile_flush_profile(profile_error)) queue_file_errors(profile_error);
 	}
 	link_ir_close();
 	link_ir_set_callbacks(nullptr, nullptr, nullptr, nullptr);
 	link_bgb_set_wait_callback(nullptr);
 	link_bgb_set_pause_callbacks(nullptr, nullptr);
-	if (!gb_mobile_finish_trace(profile_error)) queue_file_errors(profile_error);
+	if (!verification_only_ && !gb_mobile_finish_trace(profile_error)) queue_file_errors(profile_error);
 	serial_set_output_callback(nullptr);
 	publish();
 }
