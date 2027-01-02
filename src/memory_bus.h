@@ -64,6 +64,7 @@ void memory_bus_refresh_cartridge_mapping();
 bool memory_bus_debug_peek(uint16_t addr, uint8_t& value);
 // Worker-only direct RAM edits, never a clocked bus write.
 memory_debug_banks memory_bus_debug_banks(uint16_t addr);
+std::optional<memory_debug_span> memory_bus_debug_bank_span(uint16_t addr, uint16_t bank);
 bool memory_bus_debug_peek_bank(uint16_t addr, uint16_t bank, uint8_t& value);
 bool memory_bus_debug_writable(uint16_t addr, uint16_t bank = memory_debug_mapped_bank);
 memory_debug_write_result memory_bus_debug_write(uint16_t addr, uint8_t value, uint16_t bank = memory_debug_mapped_bank);

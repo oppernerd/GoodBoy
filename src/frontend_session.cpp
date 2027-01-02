@@ -73,6 +73,11 @@ namespace
 				return view.search && command.search_mode != memory_search_mode::unknown &&
 					command.search_mode <= memory_search_mode::decreased;
 			case frontend_action::memory_search_clear: return true;
+			case frontend_action::memory_capture:
+				return command.capture_slot < status.memory_captures.size() && command.capture_request &&
+					command.capture_request->valid() && command.capture_request->bank == view.bank &&
+					(view.bank == memory_debug_mapped_bank ||
+					 memory_debug_region_at(command.capture_request->first) == memory_debug_region_at(view.base));
 			default: return false;
 			}
 		}
@@ -1019,6 +1024,7 @@ void frontend_session::execute(frontend_command command)
 	case frontend_action::memory_search_start:
 	case frontend_action::memory_search_refine:
 	case frontend_action::memory_search_clear:
+	case frontend_action::memory_capture:
 	{
 		guest_.link = link_bgb_get_info();
 		guest_.ir = link_ir_get_info();
@@ -1059,6 +1065,19 @@ void frontend_session::execute(frontend_command command)
 					guest_.error = "Start a value search before refining it.";
 				break;
 			case frontend_action::memory_search_clear: memory_search_.clear(); break;
+			case frontend_action::memory_capture:
+			{
+				std::string error;
+				auto capture = core_memory_debug_capture(*command.capture_request, guest_.rom_key, guest_.path, error);
+				if (!capture) guest_.error = std::move(error);
+				else
+				{
+					guest_.memory_captures[command.capture_slot] = std::move(capture);
+					guest_.notice = command.capture_slot == 0 ? "Captured memory A" : "Captured memory B";
+					++guest_.notice_serial;
+				}
+				break;
+			}
 			default: break;
 			}
 		}

@@ -29,6 +29,14 @@ struct memory_debug_banks
 	bool operator==(const memory_debug_banks&) const = default;
 };
 
+// Physical-bank window coordinates for the passive debugger only. The
+// window is one unique backing-bank aperture, including mapper-specific
+// smaller/mirrored windows, not the current CPU bank selection.
+struct memory_debug_span
+{
+	uint16_t first = 0, last = 0;
+};
+
 enum memory_watch_access : uint8_t { memory_watch_read = 1, memory_watch_write = 2 };
 
 struct memory_watchpoint

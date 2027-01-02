@@ -6,6 +6,8 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <future>
+#include <chrono>
 
 // Independent native SDL window. Only copied pages are used for rendering
 // and hit testing; even byte edits are requests to the emulator worker.
@@ -618,6 +620,172 @@ private:
 		}
 	}
 
+	static std::string capture_hex(uint16_t value)
+	{
+		char hex[5]; std::snprintf(hex, sizeof(hex), "%04X", unsigned(value)); return hex;
+	}
+	static std::string capture_bank(uint16_t bank)
+	{
+		return bank == memory_debug_mapped_bank ? "----" : capture_hex(bank);
+	}
+	static std::string capture_value(const debugger_memory_cell& cell)
+	{
+		if (!cell.value) return "??";
+		char hex[3]; std::snprintf(hex, sizeof(hex), "%02X", unsigned(*cell.value)); return hex;
+	}
+
+	void draw_snapshot_tools(const view_state& view, frontend_status& status, frontend_session& session)
+	{
+		const auto& debug = view.debug;
+		const bool enabled = ready(view) && !status.busy && !navigation_pending_;
+		if (memory_export_.valid() && memory_export_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+		{
+			try
+			{
+				const auto result = memory_export_.get();
+				memory_export_message_ = result.error.empty() ? "Saved: " + result.path : result.error;
+			}
+			catch (const std::exception& e) { memory_export_message_ = e.what(); }
+		}
+
+		ImGui::TextUnformatted("Capture memory at the current paused instruction boundary");
+		if (debug.bank == memory_debug_mapped_bank) ImGui::TextUnformatted("Mapped CPU address space");
+		else ImGui::Text("Physical bank $%04X (selected in hex viewer)", unsigned(debug.bank));
+		if (debug_imgui::button("Current page", enabled))
+		{
+			capture_first_ = capture_hex(debug.base);
+			capture_last_ = capture_hex(uint16_t(debug.base + 0xFF));
+			capture_whole_ = false;
+		}
+		ImGui::SameLine();
+		if (debug_imgui::button("Entire address space", enabled && debug.bank == memory_debug_mapped_bank))
+		{
+			capture_first_ = "0000"; capture_last_ = "FFFF"; capture_whole_ = false;
+		}
+		if (debug.bank == memory_debug_mapped_bank) capture_whole_ = false;
+		ImGui::BeginDisabled(!enabled || debug.bank == memory_debug_mapped_bank);
+		ImGui::Checkbox("Whole physical bank", &capture_whole_);
+		ImGui::EndDisabled();
+		ImGui::TextUnformatted(capture_whole_ ? "Bank window address" : "First address"); ImGui::SameLine();
+		debug_imgui::hex_input("##capture-first", capture_first_, 110, enabled);
+		if (!capture_whole_)
+		{
+			ImGui::SameLine(); ImGui::TextUnformatted("Last address"); ImGui::SameLine();
+			debug_imgui::hex_input("##capture-last", capture_last_, 110, enabled);
+		}
+		debugger_memory_request request;
+		request.bank = debug.bank;
+		request.whole_bank = capture_whole_;
+		const bool valid = parse(capture_first_, 4, request.first) &&
+			(capture_whole_ || parse(capture_last_, 4, request.last)) && request.valid() &&
+			(debug.bank == memory_debug_mapped_bank || memory_debug_region_at(request.first) == memory_debug_region_at(debug.base));
+		const auto take = [&](unsigned slot) {
+			frontend_command command{frontend_action::memory_capture};
+			command.capture_slot = uint8_t(slot);
+			command.capture_request = request;
+			command.memory_revision = debug.revision;
+			command.debug_generation = view.generation;
+			if (session.submit(std::move(command))) status.busy = true;
+		};
+		if (debug_imgui::button("Capture A", enabled && valid)) take(0);
+		ImGui::SameLine();
+		if (debug_imgui::button("Capture B", enabled && valid && !status.busy)) take(1);
+		ImGui::SameLine();
+		ImGui::TextUnformatted("?? = unavailable, ---- = unknown/unbanked");
+
+		const auto& captures = status.memory_captures;
+		if (compared_ != captures)
+		{
+			compared_ = captures;
+			comparison_ = {};
+			if (captures[0] && captures[1])
+			{
+				try { comparison_ = debugger_compare_memory(*captures[0], *captures[1]); }
+				catch (const std::exception& e) { comparison_.error = e.what(); }
+			}
+			report_page_ = captures[0] && captures[1] && comparison_.error.empty() ? 0 : captures[0] ? 1 : 2;
+		}
+		for (unsigned i = 0; i < captures.size(); ++i)
+		{
+			ImGui::PushID(int(i));
+			const auto& capture = captures[i];
+			if (!capture) ImGui::Text("Snapshot %c: empty", char('A' + i));
+			else
+			{
+				const auto bank = capture->bank == memory_debug_mapped_bank ? "mapped" : capture_bank(capture->bank);
+				ImGui::Text("%c: %04X-%04X | %s | %s | PC %04X", char('A' + i),
+					unsigned(capture->first), unsigned(capture->last), bank.c_str(),
+					hardware_model_name(capture->model), unsigned(capture->pc));
+				ImGui::TextWrapped("%s", capture->rom.c_str());
+				if (debug_imgui::button("Export text", !memory_export_.valid()))
+				{
+					try
+					{
+						memory_export_ = std::async(std::launch::async, [capture] { return debugger_save_memory(*capture); });
+						memory_export_message_ = "Exporting memory snapshot...";
+					}
+					catch (const std::exception& e) { memory_export_message_ = e.what(); }
+				}
+			}
+			ImGui::PopID();
+		}
+		if (!memory_export_message_.empty()) ImGui::TextWrapped("%s", memory_export_message_.c_str());
+		ImGui::Separator();
+		if (captures[0] && captures[1] && !comparison_.error.empty())
+			ImGui::TextWrapped("%s", comparison_.error.c_str());
+		const bool comparable = captures[0] && captures[1] && comparison_.error.empty();
+		if (debug_imgui::button("Differences", comparable)) report_page_ = 0;
+		ImGui::SameLine();
+		if (debug_imgui::button("A bytes", bool(captures[0]))) report_page_ = 1;
+		ImGui::SameLine();
+		if (debug_imgui::button("B bytes", bool(captures[1]))) report_page_ = 2;
+		if (report_page_ == 0 && comparable)
+		{
+			ImGui::Text("%u changed coordinates | values %u | availability %u | banks %u",
+				unsigned(comparison_.changes.size()), unsigned(comparison_.values), unsigned(comparison_.availability),
+				unsigned(comparison_.mappings));
+			ImGui::Text("Unchanged %u | unavailable in both (same bank) %u", unsigned(comparison_.unchanged), unsigned(comparison_.unknown));
+			ImGui::TextUnformatted("Address   A bank A byte   B bank B byte   Changes");
+			if (ImGui::BeginChild("##capture-deltas", ImVec2(0, 0), ImGuiChildFlags_Borders))
+			{
+				ImGuiListClipper clipper;
+				clipper.Begin(int(comparison_.changes.size()));
+				while (clipper.Step())
+					for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+					{
+						const auto& delta = comparison_.changes[size_t(i)];
+						const size_t offset = delta.address - captures[0]->first;
+						const auto& a = captures[0]->cells[offset];
+						const auto& b = captures[1]->cells[offset];
+						ImGui::Text("%04X      %s   %s       %s   %s       %s%s%s", unsigned(delta.address),
+							capture_bank(a.bank).c_str(), capture_value(a).c_str(), capture_bank(b.bank).c_str(),
+							capture_value(b).c_str(), delta.value ? "Value " : "", delta.availability ? "Availability " : "",
+							delta.mapping ? "Bank" : "");
+					}
+			}
+			ImGui::EndChild();
+		}
+		else if (report_page_ > 0 && captures[report_page_ - 1])
+		{
+			const auto& capture = *captures[report_page_ - 1];
+			ImGui::Text("Snapshot %c | %u address coordinates", char('A' + report_page_ - 1), unsigned(capture.cells.size()));
+			ImGui::TextUnformatted("Address   Bank    Byte");
+			if (ImGui::BeginChild("##capture-bytes", ImVec2(0, 0), ImGuiChildFlags_Borders))
+			{
+				ImGuiListClipper clipper;
+				clipper.Begin(int(capture.cells.size()));
+				while (clipper.Step())
+					for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+					{
+						const auto& cell = capture.cells[size_t(i)];
+						ImGui::Text("%04X      %s    %s", unsigned(capture.first) + unsigned(i),
+							capture_bank(cell.bank).c_str(), capture_value(cell).c_str());
+					}
+			}
+			ImGui::EndChild();
+		}
+	}
+
 	void draw_imgui(const view_state& view, frontend_status& status, frontend_session& session)
 	{
 		const debug_imgui::compact_layout compact;
@@ -630,8 +798,26 @@ private:
 		if (view.reason) ImGui::TextWrapped("%s", view.reason);
 		else debug_imgui::text(green_, navigation_pending_ ? "Updating page..." :
 			debug.bank == memory_debug_mapped_bank ? "Paused | currently mapped CPU memory" : "Paused | physical bank memory");
-		if (debug_imgui::button(value_tools_ ? "Back to hex viewer" : "Named watches / value search", true))
-			value_tools_ = !value_tools_;
+		if (debug_imgui::button(value_tools_ || snapshot_tools_ ? "Back to hex viewer" : "Named watches / value search", true))
+		{
+			value_tools_ = !value_tools_ && !snapshot_tools_;
+			snapshot_tools_ = false;
+		}
+		ImGui::SameLine();
+		if (debug_imgui::button("Memory snapshots", !snapshot_tools_))
+		{
+			snapshot_tools_ = true;
+			value_tools_ = false;
+			capture_first_ = capture_hex(debug.base);
+			capture_last_ = capture_hex(uint16_t(debug.base + 0xFF));
+			capture_whole_ = false;
+		}
+		if (snapshot_tools_)
+		{
+			draw_snapshot_tools(view, status, session);
+			ImGui::PopID(); ImGui::PopID(); ImGui::PopID(); ImGui::PopID();
+			return;
+		}
 		if (value_tools_)
 		{
 			draw_value_tools(view, status, session);
@@ -941,7 +1127,12 @@ private:
 	bool select_all_ = false;
 	size_t caret_ = 0;
 	unsigned watch_page_ = 0, named_page_ = 0, search_page_ = 0;
-	bool value_tools_ = false;
+	bool value_tools_ = false, snapshot_tools_ = false, capture_whole_ = false;
+	std::string capture_first_ = "0000", capture_last_ = "00FF", memory_export_message_;
+	std::array<std::shared_ptr<const debugger_memory_capture>, 2> compared_;
+	debugger_memory_comparison comparison_;
+	unsigned report_page_ = 0;
+	std::future<debugger_memory_export> memory_export_;
 	char watch_name_[49]{};
 	std::string search_value_ = "00", search_jump_ = "C000";
 	uint16_t selected_ = 0, pending_bank_ = memory_debug_mapped_bank;

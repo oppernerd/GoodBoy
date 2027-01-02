@@ -53,6 +53,10 @@ bool core_iterate_debug(cpu_debug_breakpoints* debugger, memory_watchpoints* wat
 void core_cpu_debug_snapshot(cpu_debug_snapshot& out);
 bool core_cpu_debug_step(bool& retired, debugger_trace* trace = nullptr);
 bool core_memory_debug_snapshot(memory_debug_snapshot& out);
+struct debugger_memory_request;
+struct debugger_memory_capture;
+std::shared_ptr<const debugger_memory_capture> core_memory_debug_capture(const debugger_memory_request& request,
+	const std::string& rom_key, const std::string& rom, std::string& error);
 memory_debug_write_result core_memory_debug_write(uint16_t addr, uint8_t value, uint16_t bank = memory_debug_mapped_bank);
 // A single normal host-frame boundary while manually paused/offline.
 bool core_advance_frame();

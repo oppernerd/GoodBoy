@@ -152,3 +152,77 @@ debugger_trace_export debugger_save_trace(const debugger_trace& trace)
 	}
 	catch (const std::exception& e) { return {{}, std::string("Trace export failed: ") + e.what()}; }
 }
+
+debugger_memory_comparison debugger_compare_memory(const debugger_memory_capture& a, const debugger_memory_capture& b)
+{
+	debugger_memory_comparison out;
+	if (!a.valid() || !b.valid() || a.rom_key != b.rom_key || a.model != b.model ||
+		a.compatibility != b.compatibility || a.native_cgb != b.native_cgb ||
+		a.first != b.first || a.last != b.last || a.bank != b.bank)
+	{
+		out.error = "Compare snapshots with the same ROM, hardware, address range and bank selection.";
+		return out;
+	}
+	for (size_t i = 0; i < a.cells.size(); ++i)
+	{
+		const auto& x = a.cells[i];
+		const auto& y = b.cells[i];
+		const bool value = x.value && y.value && x.value != y.value;
+		const bool availability = x.value.has_value() != y.value.has_value();
+		const bool mapping = x.bank != y.bank;
+		out.values += value;
+		out.availability += availability;
+		out.mappings += mapping;
+		if (value || availability || mapping)
+			out.changes.push_back({uint16_t(unsigned(a.first) + i), value, availability, mapping});
+		else if (x.value && y.value) ++out.unchanged;
+		else ++out.unknown;
+	}
+	return out;
+}
+
+debugger_memory_export debugger_save_memory(const debugger_memory_capture& capture)
+{
+	if (!capture.valid()) return {{}, "No valid memory snapshot to export."};
+	try
+	{
+		const auto rom = host_path_from_utf8(capture.rom);
+		for (unsigned index = 1; index <= 99999; ++index)
+		{
+			char suffix[48];
+			std::snprintf(suffix, sizeof(suffix), ".memory-snapshot-%04u.txt", index);
+			auto path = rom; path += suffix;
+			const auto name = host_path_to_utf8(path);
+			errno = 0;
+			auto* file = open_new(path);
+			if (!file)
+			{
+				if (errno == EEXIST) continue;
+				return {{}, "Could not create memory snapshot file."};
+			}
+			bool ok = std::fprintf(file, "# GoodBoy memory snapshot v1\n# ROM identity: %s\n# Model: %s; compatibility: %u; native CGB: %u\n# Range: %04X-%04X; PC: %04X\n",
+				capture.rom_key.c_str(), hardware_model_name(capture.model), unsigned(capture.compatibility),
+				unsigned(capture.native_cgb), unsigned(capture.first), unsigned(capture.last), unsigned(capture.pc)) >= 0;
+			if (ok)
+				ok = (capture.bank == memory_debug_mapped_bank ?
+					std::fprintf(file, "# View: mapped CPU addresses\n") :
+					std::fprintf(file, "# View: physical bank %04X\n", unsigned(capture.bank))) >= 0;
+			if (ok) ok = std::fprintf(file, "# ---- bank = unknown or unbanked; ?? = unavailable byte\nAddress Bank Value\n") >= 0;
+			for (size_t i = 0; ok && i < capture.cells.size(); ++i)
+			{
+				const auto& cell = capture.cells[i];
+				char bank[5] = "----", value[3] = "??";
+				if (cell.bank != memory_debug_mapped_bank) std::snprintf(bank, sizeof(bank), "%04X", unsigned(cell.bank));
+				if (cell.value) std::snprintf(value, sizeof(value), "%02X", unsigned(*cell.value));
+				ok = std::fprintf(file, "%04X %s %s\n", unsigned(capture.first) + unsigned(i), bank, value) >= 0;
+			}
+			if (std::fclose(file) != 0) ok = false;
+			if (ok) return {name, {}};
+			std::error_code ec;
+			std::filesystem::remove(path, ec);
+			return {{}, "Could not finish memory snapshot export."};
+		}
+		return {{}, "No available numbered memory snapshot filename."};
+	}
+	catch (const std::exception& e) { return {{}, std::string("Memory snapshot export failed: ") + e.what()}; }
+}

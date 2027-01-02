@@ -8,6 +8,7 @@
 #include <fstream>
 #include "timing_debug.h"
 #include "emulator_core.h"
+#include "debugger_tools.h"
 #include "peripheral_clock.h"
 #include "cgb_peripheral_clock.h"
 #include "host_pacing.h"
@@ -1669,6 +1670,61 @@ bool core_memory_debug_snapshot(memory_debug_snapshot& out)
 			memory_bus_debug_writable(addr, out.bank) ? memory_debug_snapshot::writable : memory_debug_snapshot::read_only;
 	}
 	return true;
+}
+
+std::shared_ptr<const debugger_memory_capture> core_memory_debug_capture(const debugger_memory_request& request,
+	const std::string& rom_key, const std::string& rom, std::string& error)
+{
+	error.clear();
+	if (!core_can_debug_memory() || core_movie_active())
+	{
+		error = "Pause emulation and disconnect links before capturing memory.";
+		return {};
+	}
+	if (!request.valid() || rom_key.empty() || rom.empty())
+	{
+		error = "Invalid memory snapshot range or ROM identity.";
+		return {};
+	}
+	uint16_t first = request.first, last = request.last;
+	if (request.bank != memory_debug_mapped_bank)
+	{
+		// Full captures of WRAM echoes use the canonical complete
+		// bank, rather than truncating at the end of the echo aperture.
+		const auto anchor = request.whole_bank && first >= 0xE000 && first < 0xFE00 ? uint16_t(first - 0x2000) : first;
+		const auto span = memory_bus_debug_bank_span(anchor, request.bank);
+		if (!span || (!request.whole_bank && last > span->last))
+		{
+			error = "Physical range must stay within one available backing-bank window.";
+			return {};
+		}
+		if (request.whole_bank) { first = span->first; last = span->last; }
+	}
+	try
+	{
+		auto capture = std::make_shared<debugger_memory_capture>();
+		capture->rom = rom;
+		capture->rom_key = rom_key;
+		capture->model = current_hardware_model;
+		capture->compatibility = current_compatibility_request;
+		capture->native_cgb = cgb_clock.native_mode;
+		capture->first = first;
+		capture->last = last;
+		capture->bank = request.bank;
+		capture->pc = cpu_registers.pc;
+		capture->cells.reserve(unsigned(last) - first + 1);
+		for (unsigned address = first; address <= last; ++address)
+		{
+			const auto addr = uint16_t(address);
+			debugger_memory_cell cell;
+			cell.bank = request.bank == memory_debug_mapped_bank ? memory_bus_debug_banks(addr).mapped : request.bank;
+			uint8_t value = 0;
+			if (memory_bus_debug_peek_bank(addr, request.bank, value)) cell.value = value;
+			capture->cells.push_back(cell);
+		}
+		return capture;
+	}
+	catch (const std::exception& e) { error = e.what(); return {}; }
 }
 
 memory_debug_write_result core_memory_debug_write(uint16_t addr, uint8_t value, uint16_t bank)

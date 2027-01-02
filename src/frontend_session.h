@@ -25,7 +25,7 @@ namespace host_config { class document; }
 // Host-only messages. No SDL/UI thread reads mutable guest or socket state.
 enum class frontend_action { load, close, reset, pause, resume, frame_advance, save_state, load_state, listen, connect, disconnect, cancel_listen,
 	debug_pause, debug_resume, debug_step, breakpoint_add, breakpoint_remove, breakpoint_clear, memory_write, memory_watch_toggle, memory_watch_clear, printer_connect, printer_disconnect, printer_clear, ir_listen, ir_connect, ir_disconnect, mobile_connect, mobile_disconnect, mobile_configure, cheat_update, camera_album_snapshot, debug_symbols_set, debug_trace_start, debug_trace_stop, memory_watch_remove, memory_watch_goto, movie_record, movie_play, movie_stop, state_slots_snapshot, named_watch_set, named_watch_remove, named_watch_goto,
-	memory_search_start, memory_search_refine, memory_search_clear, battery_backup };
+	memory_search_start, memory_search_refine, memory_search_clear, battery_backup, memory_capture };
 struct frontend_command
 {
 	frontend_action action;
@@ -48,6 +48,8 @@ struct frontend_command
 	std::optional<breakpoint_condition> condition;
 	memory_search_mode search_mode = memory_search_mode::exact;
 	std::optional<battery_backup::request> battery_request;
+	std::optional<debugger_memory_request> capture_request;
+	uint8_t capture_slot = 0;
 };
 struct frontend_status
 {
@@ -77,6 +79,7 @@ struct frontend_status
 	std::shared_ptr<const gb_printer_paper> printer_paper;
 	cpu_debug_snapshot cpu_debug;
 	memory_debug_snapshot memory_debug;
+	std::array<std::shared_ptr<const debugger_memory_capture>, 2> memory_captures; // immutable host copies
 	std::shared_ptr<const debugger_symbols> symbols;
 	std::shared_ptr<const debugger_trace> trace_capture; // stopped, immutable
 	bool trace_active = false;
@@ -162,7 +165,8 @@ inline bool frontend_is_memory_inspection_action(frontend_action action)
 {
 	return action == frontend_action::named_watch_set || action == frontend_action::named_watch_remove ||
 		action == frontend_action::named_watch_goto || action == frontend_action::memory_search_start ||
-		action == frontend_action::memory_search_refine || action == frontend_action::memory_search_clear;
+		action == frontend_action::memory_search_refine || action == frontend_action::memory_search_clear ||
+		action == frontend_action::memory_capture;
 }
 
 inline bool frontend_is_memory_debug_action(frontend_action action)

@@ -349,7 +349,7 @@ Open independent debug windows through **View**:
 | Viewer | Functions |
 | --- | --- |
 | CPU debugger | Registers, disassembly, conditional or unconditional address/bank breakpoints, instruction stepping, RGBDS `.sym` labels and instruction trace/export |
-| Memory viewer | Hex/ASCII, CPU address space, ROM/SRAM/VRAM/WRAM banks, paused backing-RAM edits, read/write watchpoints, named watches and value search/refinement |
+| Memory viewer | Hex/ASCII, CPU address space, ROM/SRAM/VRAM/WRAM banks, paused backing-RAM edits, read/write watchpoints, named watches, value search/refinement, memory snapshots and comparison |
 | PPU diagnostics | LCD registers, VRAM, tiles, palettes, sprites and FIFO/source visualization |
 | APU diagnostics | Channel/timing information, waveform and per-channel audio monitor mute |
 | Serial monitor | Standalone serial output, auto-scroll, copy and clear |
@@ -360,6 +360,15 @@ transactions, and dynamic registers may be shown as unknown. Execution
 debugging is offline-only at normal speed. The trace captures up to
 65,536 retired instructions and exports only on request. A partial-frame
 stop clears rewind; complete a frame before saving.
+
+In **View → Memory viewer → Memory snapshots**, pause offline, select
+mapped memory or a physical bank in the hex viewer, and capture an
+inclusive address range or the whole selected physical bank into A or B.
+Compare identical ROM/hardware/range/bank selections, including mapped
+bank changes and availability changes; `??` is never treated as zero.
+Export either copy as a numbered text file beside the originating ROM.
+The captures remain host-only, including across reset or ROM close, and
+are not part of save states or rewind.
 
 The **View → Serial monitor** window retains the latest 64 KiB of
 standalone serial output, including while the window is closed. Binary

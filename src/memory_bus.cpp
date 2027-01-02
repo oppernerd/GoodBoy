@@ -714,6 +714,40 @@ memory_debug_banks memory_bus_debug_banks(uint16_t addr)
 	}
 }
 
+std::optional<memory_debug_span> memory_bus_debug_bank_span(uint16_t addr, uint16_t bank)
+{
+	// Geometry only. The existing passive physical peek remains the
+	// sole byte decoder; this prevents a requested bank dump from
+	// silently wrapping an address into another region or mirror.
+	if (!cartridge_loaded || bank == memory_debug_mapped_bank || !memory_bus_debug_banks(addr).contains(bank))
+		return {};
+	const auto type = cart_type_data[cartridge_header->cartridge_type].type;
+	unsigned size = 0;
+	switch (memory_debug_region_at(addr))
+	{
+	case memory_debug_region::rom_lower:
+	case memory_debug_region::rom_upper:
+		size = !cartridge_gb_memory && type == CART_TYPE::MBC6 ? 0x2000 : 0x4000;
+		break;
+	case memory_debug_region::vram: size = 0x2000; break;
+	case memory_debug_region::sram:
+		if (cartridge_gb_memory || cartridge_tpp1) size = 0x2000;
+		else if (type == CART_TYPE::MBC6) size = 0x1000;
+		else if (type == CART_TYPE::MBC2) size = mbc2_ram_mask + 1;
+		else if (cartridge_header->ram_size == 0x01 && cartridge_header->cartridge_type != 0xFC) size = 0x0800;
+		else size = 0x2000;
+		break;
+	case memory_debug_region::wram_fixed:
+	case memory_debug_region::wram_banked: size = 0x1000; break;
+	default: return {};
+	}
+	const unsigned first = unsigned(addr) & ~(size - 1);
+	// The banked WRAM echo ends at FDFF, before the OAM aperture.
+	const unsigned last = (std::min)(first + size - 1, memory_debug_region_at(addr) == memory_debug_region::wram_banked &&
+		first >= 0xF000 ? 0xFDFFu : 0xFFFFu);
+	return memory_debug_span{uint16_t(first), uint16_t(last)};
+}
+
 static uint8_t* memory_bus_debug_physical_ram(uint16_t addr, uint16_t bank)
 {
 	if (!memory_bus_debug_banks(addr).contains(bank)) return nullptr;

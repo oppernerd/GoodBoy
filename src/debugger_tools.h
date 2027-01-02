@@ -2,6 +2,7 @@
 
 #include "cpu.h"
 #include "memory_debugger.h"
+#include "hardware_model.h"
 #include <array>
 #include <optional>
 #include <utility>
@@ -95,3 +96,54 @@ struct debugger_trace_export
 // Export from an immutable, stopped capture. Exclusive creation beside
 // the originating ROM; never overwrite a ROM, save or earlier export.
 debugger_trace_export debugger_save_trace(const debugger_trace& trace);
+
+// Host-owned snapshots. Mapped coordinates may change their effective
+// bank independently of the byte value; an absent value is never zero.
+struct debugger_memory_request
+{
+	uint16_t first = 0, last = 0xFF, bank = memory_debug_mapped_bank;
+	bool whole_bank = false;
+	bool valid() const { return whole_bank ? bank != memory_debug_mapped_bank : first <= last; }
+};
+
+struct debugger_memory_cell
+{
+	std::optional<uint8_t> value;
+	uint16_t bank = memory_debug_mapped_bank; // actual/selected bank; FFFF = unknown or unbanked
+	bool operator==(const debugger_memory_cell&) const = default;
+};
+
+struct debugger_memory_capture
+{
+	std::string rom, rom_key;
+	hardware_model model = default_dmg_model;
+	compatibility_request compatibility = compatibility_request::automatic;
+	bool native_cgb = false;
+	uint16_t first = 0, last = 0, bank = memory_debug_mapped_bank, pc = 0;
+	std::vector<debugger_memory_cell> cells;
+	bool valid() const
+	{
+		return !rom.empty() && !rom_key.empty() && first <= last && cells.size() == size_t(last) - first + 1;
+	}
+};
+
+struct debugger_memory_delta
+{
+	uint16_t address = 0;
+	bool value = false, availability = false, mapping = false;
+};
+
+struct debugger_memory_comparison
+{
+	std::string error;
+	// Counts can overlap (e.g. a bank switch also changes the byte).
+	size_t values = 0, availability = 0, mappings = 0, unchanged = 0, unknown = 0;
+	std::vector<debugger_memory_delta> changes;
+};
+
+// Compare only identical ranges, requested bank, ROM identity and
+// hardware configuration. A mapped view can report bank changes.
+debugger_memory_comparison debugger_compare_memory(const debugger_memory_capture& a, const debugger_memory_capture& b);
+struct debugger_memory_export { std::string path, error; };
+// Exclusive numbered text export, including unknowns and per-byte bank.
+debugger_memory_export debugger_save_memory(const debugger_memory_capture& capture);
