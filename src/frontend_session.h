@@ -59,6 +59,7 @@ struct frontend_command
 	std::optional<debugger_memory_request> capture_request;
 	uint8_t capture_slot = 0;
 	std::optional<frontend_state_transfer> state_transfer;
+	std::string patch_path; // explicitly selected with a load command
 };
 struct frontend_status
 {
@@ -75,6 +76,7 @@ struct frontend_status
 	hardware_model model = default_dmg_model;
 	std::string path, error, notice;
 	std::string rom_key; // immutable prepared ROM identity, not live flash contents
+	std::string patch_path, persistence_path;
 	link_bgb_info link;
 	link_ir_info ir;
 	bool ir_supported = false;

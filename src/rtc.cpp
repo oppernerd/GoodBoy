@@ -886,7 +886,7 @@ bool rtc_save(std::string* errors)
 {
 	if (cart_rom_path().empty()) return false;
 	const auto rtc_path = cart_sidecar_path(cart_rom_path(), cart_sidecar::rtc);
-	if (host_paths_alias(cart_rom_path(), rtc_path))
+	if (!cart_persistence_safe() || cart_protected_input(rtc_path))
 	{
 		report_file_error(errors, "RTC path points to the ROM file: " + host_path_to_utf8(rtc_path));
 		return false;
@@ -954,7 +954,7 @@ bool rtc_load(std::string* errors)
 {
 	if (cart_rom_path().empty()) return false;
 	const auto rtc_path = cart_sidecar_path(cart_rom_path(), cart_sidecar::rtc);
-	if (host_paths_alias(cart_rom_path(), rtc_path))
+	if (!cart_persistence_safe() || cart_protected_input(rtc_path))
 	{
 		rtc_save_blocked = true;
 		report_file_error(errors, "RTC path points to the ROM file: " + host_path_to_utf8(rtc_path));

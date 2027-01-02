@@ -174,6 +174,23 @@ same clock and persistence infrastructure. See [ARCHITECTURE.md](ARCHITECTURE.md
 
 The SDL3 desktop offers native ROM selection, drag-and-drop, recent ROMs,
 fullscreen, 2×–6× window presets and custom sizing.
+**File → Open ROM with patch...** selects a ROM followed by an IPS or BPS
+patch. The patch is applied in memory before cartridge detection and boot;
+neither input file is modified. BPS verifies the source, target and patch
+CRCs. IPS has no source checksum, so select the correct ROM revision.
+Source ROMs, patch files and expanded images are limited to 64 MiB.
+Malformed patches and invalid resulting ROMs are rejected before replacing
+the running game.
+The ordinary mapper-specific ROM size limits still apply.
+Reset reapplies the selected patch. To reopen a variant, explicitly select
+its ROM and patch again; the ordinary recent-ROM and library entries open
+unpatched ROMs. The window title identifies the selected patch.
+Per-ROM preferences and portable state/movie compatibility use the
+effective image identity. Patched sidecars live under
+`game.gb.patches/<identity>/` beside the base ROM, with the usual filenames
+(`game.sav`, `game.gb.rtc`, `game.gb.state`, etc.). No patched ROM file is
+created. Identical effective images from the same base path intentionally
+share a variant directory; unpatched data remains separate.
 **File → ROM library...** indexes user-selected folders recursively for
 `.gb` and `.gbc` files, with title and filename search, hardware filters,
 and last-played sorting. Add or remove folders and refresh the index without
@@ -262,6 +279,8 @@ ROMs, genuine maps, save states and cheats untouched. An absent file in a
 backup is restored as absent. Original RTC timestamps are retained so the
 normal RTC loader handles offline catch-up. Backups can be copied elsewhere
 and opened for the same ROM identity; keep original ROMs and maps separately.
+In the backup manager, select the base ROM and its IPS/BPS patch to
+manage a patched variant, or clear the patch to manage the original.
 Save-state archives are not included. Use separate ROM directories for
 simultaneous instances with independent saves.
 

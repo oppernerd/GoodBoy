@@ -15,6 +15,7 @@ namespace battery_backup
 		action operation = action::inspect;
 		std::string rom, archive, expected_key;
 		uint64_t expected_archive = 0;
+		std::string patch;
 	};
 	struct file_info
 	{
@@ -36,6 +37,7 @@ namespace battery_backup
 		int64_t saved_at = 0;
 		bool target_valid = false, current_readable = false, current_valid = false;
 		bool archive_valid = false, truncated = false, safety = false;
+		std::string patch;
 	};
 	catalog execute(const request& command);
 

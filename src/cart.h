@@ -47,7 +47,9 @@ extern bool cartridge_tpp1;
 // use larger storage allocated only for the loaded cartridge.
 const uint8_t* cart_rom_data();
 uint8_t* cart_sram_data();
-const std::filesystem::path& cart_rom_path();
+const std::filesystem::path& cart_rom_path(); // existing persistent sidecar base
+bool cart_persistence_safe(); // patched namespace only; ordinary ROM behavior unchanged
+bool cart_protected_input(const std::filesystem::path& path);
 void cart_print_info();
 bool cart_load(const char* filename, hardware_request request = hardware_request::automatic,
 			   compatibility_request compatibility = compatibility_request::automatic);
@@ -76,8 +78,11 @@ struct prepared_cartridge
 	bool gb_memory_map_inferred = false;
 	hardware_request model = hardware_request::automatic;
 	compatibility_request compatibility = compatibility_request::automatic;
+	std::filesystem::path patch_path, persistence_path;
 };
 bool cart_prepare(const char* filename, hardware_request request,
+	compatibility_request compatibility, prepared_cartridge& result, std::string* errors = nullptr);
+bool cart_prepare_patched(const char* filename, const char* patch, hardware_request request,
 	compatibility_request compatibility, prepared_cartridge& result, std::string* errors = nullptr);
 bool cart_commit(prepared_cartridge&& cartridge, std::string* errors = nullptr);
 
@@ -95,3 +100,5 @@ struct cart_file_info
 	cart_persistence_info persistence;
 };
 bool cart_inspect(const char* filename, cart_file_info& info, std::stop_token stop = {});
+bool cart_inspect_patched(const char* filename, const char* patch, cart_file_info& info,
+	std::filesystem::path& persistence_path, std::string& error);

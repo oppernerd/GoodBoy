@@ -28,7 +28,21 @@
 #include <filesystem>
 #include "rtc.h"
 #include "state_storage.h"
-static std::filesystem::path current_rom;
+#include "host_rom_identity.h"
+#include "rom_patch.h"
+#include "rom_patch_storage.h"
+static std::filesystem::path current_rom, current_source, current_patch;
+bool cart_persistence_safe()
+{
+	return current_patch.empty() || rom_patch::storage_safe(current_rom, current_source, current_patch, false);
+}
+bool cart_protected_input(const std::filesystem::path& path)
+{
+	return host_paths_alias(path, current_rom) ||
+		(!current_patch.empty() && (host_paths_alias(path, current_source) ||
+			host_paths_alias(path, current_patch) ||
+			host_paths_alias(path, cart_sidecar_path(current_source, cart_sidecar::map))));
+}
 
 const std::filesystem::path& cart_rom_path() { return current_rom; }
 
@@ -157,6 +171,7 @@ bool cart_has_battery()
 
 void cart_load_sram(std::string* errors)
 {
+	if (!cart_persistence_safe()) { report_file_error(errors, "Unsafe patched-ROM persistence directory."); return; }
 	if ((cartridge_gb_memory || cartridge_header->cartridge_type == 0x20) && !current_rom.empty())
 	{
 		macronix_load_flash(current_rom, errors);
@@ -225,6 +240,7 @@ void cart_load_sram(std::string* errors)
 }
 bool cart_save_sram(std::string* errors)
 {
+	if (!cart_persistence_safe()) { report_file_error(errors, "Unsafe patched-ROM persistence directory."); return false; }
 	bool ok = true;
 	// Settle elapsed cartridge work before saving battery-backed storage.
 	if (!cartridge_gb_memory && cartridge_header->cartridge_type == 0x22) mbc7_synchronize();
@@ -600,7 +616,8 @@ static size_t mmm01_menu_base(const std::vector<uint8_t>& bytes)
 // is consulted by the shared preparation body.
 static bool cart_prepare_file(const char* filename, hardware_request request, compatibility_request compatibility,
 	const std::filesystem::path& active_rom, bool allow_invalid_header, prepared_cartridge* result,
-	cart_file_info* info, std::stop_token stop, std::string* errors)
+	cart_file_info* info, std::stop_token stop, std::string* errors,
+	const char* patch_filename = nullptr, std::filesystem::path* inspected_storage = nullptr)
 {
 	if (!valid_hardware_request(request, compatibility))
 	{
@@ -648,6 +665,30 @@ static bool cart_prepare_file(const char* filename, hardware_request request, co
 		report_file_error(errors, std::string("ROM path aliases a battery save or RTC file: ") + filename);
 		return false;
 	}
+	std::filesystem::path patch_path;
+	if (patch_filename && *patch_filename)
+	{
+		try { patch_path = std::filesystem::absolute(host_path_from_utf8(patch_filename), ec); }
+		catch (const std::filesystem::filesystem_error&) { report_file_error(errors, "Invalid patch path."); return false; }
+		if (ec || host_paths_alias(rom_path, patch_path) ||
+			cartridge_sidecar_alias(patch_path, rom_path) || cartridge_sidecar_alias(patch_path, active_rom) ||
+			host_paths_alias(patch_path, cart_sidecar_path(rom_path, cart_sidecar::state)) ||
+			host_paths_alias(patch_path, cart_sidecar_path(rom_path, cart_sidecar::cheats)) ||
+			(!active_rom.empty() && (host_paths_alias(patch_path, cart_sidecar_path(active_rom, cart_sidecar::state)) ||
+				host_paths_alias(patch_path, cart_sidecar_path(active_rom, cart_sidecar::cheats)))))
+		{
+			report_file_error(errors, "Patch path aliases a ROM or cartridge sidecar.");
+			return false;
+		}
+	}
+	// The reserved virtual ROM must not be opened as an ordinary ROM.
+	const auto parent = rom_path.parent_path();
+	if (rom_path.filename() == "game.gb" && parent.parent_path().extension() == ".patches" &&
+		host_rom_identity::valid_key(host_path_to_utf8(parent.filename())))
+	{
+		report_file_error(errors, "Select the original ROM and its patch, not a reserved variant pathname.");
+		return false;
+	}
 	std::ifstream file(
 		rom_path,
 		std::ios::binary | std::ios::ate);
@@ -671,10 +712,10 @@ static bool cart_prepare_file(const char* filename, hardware_request request, co
 		report_file_error(errors, "ROM exceeds maximum supported size: " + std::string(filename));
 		return false;
 	}
-	const size_t size = static_cast<size_t>(file_size);
+	size_t size = static_cast<size_t>(file_size);
 
 	// Minimum size required to contain the cartridge header.
-	if (size < 0x150)
+	if (size < 0x150 && patch_path.empty())
 	{
 		report_file_error(errors, std::string("Invalid ROM (file is too small): ") + filename);
 		return false;
@@ -691,13 +732,14 @@ static bool cart_prepare_file(const char* filename, hardware_request request, co
 		report_file_error(errors, "Could not read ROM header: " + std::string(filename));
 		return false;
 	}
-	const bool is_tpp1 = tpp1_signature(prefix);
+	bool is_tpp1 = patch_path.empty() && tpp1_signature(prefix);
 	if (is_tpp1 && !tpp1_header_valid(prefix, size))
 	{
 		report_file_error(errors, "Invalid or unsupported TPP1 1.0 header/ROM size: " + std::string(filename));
 		return false;
 	}
-	if (!is_tpp1 && size > MAX_CART_SIZE)
+	if ((patch_path.empty() && !is_tpp1 && size > MAX_CART_SIZE) ||
+		(!patch_path.empty() && size > rom_patch::image_limit))
 	{
 		report_file_error(errors, std::string("ROM exceeds maximum supported size: ") + filename);
 		return false;
@@ -722,6 +764,23 @@ static bool cart_prepare_file(const char* filename, hardware_request request, co
 	{
 		report_file_error(errors, std::string("Could not read complete ROM: ") + filename);
 		return false;
+	}
+	if (!patch_path.empty())
+	{
+		std::string error;
+		if (!rom_patch::load(patch_path, next.bytes, error))
+		{
+			report_file_error(errors, error + " " + host_path_to_utf8(patch_path));
+			return false;
+		}
+		size = next.bytes.size();
+		if (size < 0x150) { report_file_error(errors, "Patched ROM is too small."); return false; }
+		is_tpp1 = tpp1_signature(next.bytes.data());
+		if ((!is_tpp1 && size > MAX_CART_SIZE) || (is_tpp1 && !tpp1_header_valid(next.bytes.data(), size)))
+		{
+			report_file_error(errors, "Invalid patched ROM size or TPP1 header.");
+			return false;
+		}
 	}
 	if (tpp1_signature(next.bytes.data()) != is_tpp1 ||
 		(is_tpp1 && !tpp1_header_valid(next.bytes.data(), size)))
@@ -833,6 +892,19 @@ static bool cart_prepare_file(const char* filename, hardware_request request, co
 		return false;
 	}
 	next.path = std::move(rom_path);
+	next.patch_path = std::move(patch_path);
+	if (!next.patch_path.empty())
+	{
+		next.persistence_path = rom_patch::storage_path(next.path,
+			host_rom_identity::rom_key(next.bytes.data(), next.bytes.size(), next.gb_memory_map));
+		if (!rom_patch::storage_safe(next.persistence_path, next.path, next.patch_path, !info))
+		{
+			report_file_error(errors, "Cannot use isolated patched-ROM persistence directory: " +
+				host_path_to_utf8(next.persistence_path.parent_path()));
+			return false;
+		}
+		if (inspected_storage) *inspected_storage = next.persistence_path;
+	}
 	next.filename = filename;
 	next.model = request;
 	next.compatibility = compatibility;
@@ -881,6 +953,19 @@ bool cart_prepare(const char* filename, hardware_request request, compatibility_
 		options::get("allow-invalid-header") != nullptr, &result, nullptr, {}, errors);
 }
 
+bool cart_prepare_patched(const char* filename, const char* patch, hardware_request request,
+	compatibility_request compatibility, prepared_cartridge& result, std::string* errors)
+{
+	if (!patch || !*patch) { report_file_error(errors, "Select an IPS or BPS patch."); return false; }
+	return cart_prepare_file(filename, request, compatibility, current_rom, false, &result, nullptr, {}, errors, patch);
+}
+bool cart_inspect_patched(const char* filename, const char* patch, cart_file_info& info,
+	std::filesystem::path& persistence_path, std::string& error)
+{
+	if (!patch || !*patch) { error = "Select an IPS or BPS patch."; return false; }
+	return cart_prepare_file(filename, hardware_request::automatic, compatibility_request::automatic,
+		{}, false, nullptr, &info, {}, &error, patch, &persistence_path);
+}
 bool cart_inspect(const char* filename, cart_file_info& info, std::stop_token stop)
 {
 	// Collect errors locally rather than sending them to the emulation error
@@ -1048,7 +1133,9 @@ bool cart_commit(prepared_cartridge&& next, std::string* errors)
 		return false;
 	}
 
-	current_rom = std::move(next.path);
+	current_source = std::move(next.path);
+	current_patch = std::move(next.patch_path);
+	current_rom = current_patch.empty() ? current_source : std::move(next.persistence_path);
 
 	// Resolve only after the ROM has been successfully read and validated.
 	current_hardware_model = resolve_hardware(request, cartridge_header->cgb_flag, compatibility);
@@ -1100,6 +1187,8 @@ void cart_close()
 	huc1_reset();
 	memory_bus_reset_rumble();
 	current_rom.clear();
+	current_source.clear();
+	current_patch.clear();
 	cartridge_loaded = false;
 	cartridge_gb_memory = false;
 	cartridge_tpp1 = false;

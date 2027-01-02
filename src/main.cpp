@@ -147,6 +147,9 @@ namespace
 	bool dialog_open = false, camera_dialog = false, camera_save_dialog = false, library_folder_dialog = false;
 	std::optional<frontend_action> movie_dialog;
 	std::optional<frontend_command> state_transfer_dialog;
+	bool patch_rom_dialog = false;
+	std::string pending_patch_rom;
+	constexpr SDL_DialogFileFilter patch_filters[] = {{"IPS / BPS patches", "ips;bps"}};
 	constexpr SDL_DialogFileFilter state_transfer_filters[] = {{"GoodBoy portable save states", "gbstate"}};
 	bool movie_inspect_dialog = false;
 	frontend_battery_backup::choice battery_dialog = frontend_battery_backup::choice::none;
@@ -266,24 +269,27 @@ namespace
 			(!latest.paused || latest.link.state == link_bgb_state::disconnected);
 	}
 
-	void open_rom()
+	void open_rom(bool with_patch = false)
 	{
 		if (!can_replace_rom()) return;
 		note_cursor_activity();
 		stop_fast_forward();
 		stop_rewind();
 		dialog_open = true;
+		patch_rom_dialog = with_patch;
+		pending_patch_rom.clear();
 		core_frontend_input_release();
 		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window,
 			filters, int(sizeof(filters)/sizeof(filters[0])), nullptr, false);
 	}
 
 	bool send(frontend_action action, std::string value = {},
-		std::optional<gb_mobile_profile> profile = {}, bool restore_defaults = false)
+		std::optional<gb_mobile_profile> profile = {}, bool restore_defaults = false, std::string patch = {})
 	{
 		frontend_command command{action, std::move(value), selected_model, selected_compat, rtc_state_restore};
 		if (action == frontend_action::load || action == frontend_action::reset)
 		{
+			command.patch_path = std::move(patch);
 			command.rom_configuration = rom_configuration;
 			command.explicit_hardware = explicit_launch_hardware;
 		}
@@ -401,7 +407,7 @@ namespace
 			// The separate writer owns the copy and path. Do not send a
 			// guest command, pause, or hold the presentation mutex for I/O.
 			screenshot_write = std::async(std::launch::async,
-				[path = latest.path, rgb = std::move(rgb), size]
+				[path = latest.persistence_path.empty() ? latest.path : latest.persistence_path, rgb = std::move(rgb), size]
 				{ return host_screenshot::save(path, rgb, size.width, size.height); });
 		}
 		catch (const std::exception& error)
@@ -477,6 +483,23 @@ namespace
 			dialog_result = selection::pending;
 		}
 		dialog_open = false;
+		if (patch_rom_dialog)
+		{
+			if (result == selection::selected && pending_patch_rom.empty())
+			{
+				pending_patch_rom = std::move(path);
+				dialog_open = true;
+				SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window, patch_filters, 1, nullptr, false);
+				return;
+			}
+			patch_rom_dialog = false;
+			auto rom = std::move(pending_patch_rom);
+			pending_patch_rom.clear();
+			if (result == selection::selected && !rom.empty())
+				send(frontend_action::load, std::move(rom), {}, false, std::move(path));
+			else if (result == selection::failed) ui_error = "ROM / patch selection failed: " + error;
+			return;
+		}
 		if (state_transfer_dialog)
 		{
 			auto command = std::move(*state_transfer_dialog);
@@ -507,6 +530,7 @@ namespace
 			if (result == selection::selected && battery_ui.visible)
 			{
 				if (choice == frontend_battery_backup::choice::rom) battery_ui.select_rom(std::move(path));
+				else if (choice == frontend_battery_backup::choice::patch) battery_ui.select_patch(std::move(path));
 				else battery_ui.select_archive(std::move(path));
 			}
 			else if (result == selection::failed) ui_error = "Battery backup selection failed: " + error;
@@ -1074,6 +1098,7 @@ namespace
 		if (ImGui::BeginMenu("File"))
 		{
 			if (ImGui::MenuItem("Open ROM...", hotkey_hint(hotkey::open_rom).c_str(), false, replace_rom)) open_rom();
+			if (ImGui::MenuItem("Open ROM with patch...", nullptr, false, replace_rom)) open_rom(true);
 			if (ImGui::MenuItem("ROM library...", nullptr, rom_library.visible,
 				!dialog_open && !settings_ui.active() && !about_ui.active()))
 				rom_library.open();
@@ -1082,7 +1107,7 @@ namespace
 			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !frontend_can_checkpoint_battery(latest))
 				ImGui::SetTooltip("Requires an offline battery-backed ROM at a complete forward frame boundary.");
 			if (ImGui::MenuItem("Battery-save backups...", nullptr, battery_ui.visible, free))
-				battery_ui.open(latest.loaded ? latest.path : recent_roms.empty() ? std::string{} : recent_roms.front());
+				battery_ui.open(latest.loaded ? latest.path : recent_roms.empty() ? std::string{} : recent_roms.front(), latest.patch_path);
 			if (ImGui::BeginMenu("Recent ROMs", replace_rom && !recent_roms.empty()))
 			{
 				for (const auto& path : recent_roms)
@@ -2085,7 +2110,7 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 	}
 	latest = session.status();
 	sync_rom_preferences();
-	const auto desired_camera_rom = latest.loaded && latest.camera ? latest.path : std::string{};
+	const auto desired_camera_rom = latest.loaded && latest.camera ? latest.persistence_path : std::string{};
 	if (camera_rom != desired_camera_rom)
 	{
 		camera_ui.reset();
@@ -2118,8 +2143,10 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		core_prepare_cartridge_input(latest.loaded && latest.mbc7);
 		if (latest.loaded)
 		{
-			remember_rom(latest.path);
-			const std::string title = "GoodBoy - " + host_path_to_utf8(host_path_from_utf8(latest.path).filename());
+			// Do not make a recent-ROM click silently launch the unpatched game.
+			if (latest.patch_path.empty()) remember_rom(latest.path);
+			std::string title = "GoodBoy - " + host_path_to_utf8(host_path_from_utf8(latest.path).filename());
+			if (!latest.patch_path.empty()) title += " [" + host_path_to_utf8(host_path_from_utf8(latest.patch_path).filename()) + "]";
 			SDL_SetWindowTitle(gfx_render_ctx->window, title.c_str());
 		}
 		else SDL_SetWindowTitle(gfx_render_ctx->window, "GoodBoy");
@@ -2194,8 +2221,8 @@ SDL_AppResult SDLCALL SDL_AppIterate(void*)
 		dialog_open = true;
 		core_frontend_input_release();
 		const bool rom = battery_choice == frontend_battery_backup::choice::rom;
-		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window, rom ? filters : battery_filters,
-			rom ? int(sizeof(filters)/sizeof(filters[0])) : int(sizeof(battery_filters)/sizeof(battery_filters[0])),
+		SDL_ShowOpenFileDialog(rom_selected, nullptr, gfx_render_ctx->window, rom ? filters : battery_choice == frontend_battery_backup::choice::patch ? patch_filters : battery_filters,
+			rom ? int(sizeof(filters)/sizeof(filters[0])) : battery_choice == frontend_battery_backup::choice::patch ? 1 : int(sizeof(battery_filters)/sizeof(battery_filters[0])),
 			nullptr, false);
 	}
 

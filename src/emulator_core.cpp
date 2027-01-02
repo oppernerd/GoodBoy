@@ -2393,6 +2393,7 @@ static bool core_read_slot_preview(state_storage::slot_record& record, state_sto
 state_storage::slot_catalog core_inspect_state_slots()
 {
 	if (!cartridge_loaded) return {{}, "No ROM loaded."};
+	if (!cart_persistence_safe()) return {{}, "Unsafe patched-ROM persistence directory."};
 	return state_storage::inspect(cart_rom_path(), core_state_rom_identity(),
 		[](state_storage::slot_record& record, state_storage::slot_info& slot) {
 			// The existing serializer is configured for the current model
@@ -2433,7 +2434,7 @@ bool core_transfer_state(unsigned slot, bool importing, const std::filesystem::p
 	{
 		if (path.empty()) { error = "Choose a portable save state file."; return false; }
 		auto active_archive = cart_rom_path(); active_archive += ".state";
-		if (host_paths_alias(path, active_archive) || host_paths_alias(path, cart_rom_path()))
+		if (!cart_persistence_safe() || host_paths_alias(path, active_archive) || cart_protected_input(path))
 		{
 			error = "Choose a separate portable save state file, not the ROM or active state archive.";
 			return false;
@@ -2489,6 +2490,7 @@ bool core_save_state(unsigned slot, bool load, bool restore_rtc, std::string& er
 		return false;
 	}
 	if (slot < 1 || slot > state_storage::slot_count) { error = "Invalid save state slot."; return false; }
+	if (!cart_persistence_safe()) { error = "Unsafe patched-ROM persistence directory."; return false; }
 	core_set_fast_forward(1, true);
 	// core_iterate returns after a normal host-frame boundary (including
 	// the final instruction's usual overshoot), or early for a link hold.

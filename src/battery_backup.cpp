@@ -2,6 +2,7 @@
 #include "cart.h"
 #include "host_path.h"
 #include "host_rom_identity.h"
+#include "rom_patch_storage.h"
 #include "host_rom_library.h"
 #include "macronix_flash.h"
 #include "rtc.h"
@@ -34,7 +35,7 @@ namespace battery_backup
 		using payloads = std::array<payload, 3>;
 		struct target
 		{
-			fs::path rom, directory;
+			fs::path rom, directory, source, patch;
 			std::string key, title;
 			cart_persistence_info layout;
 			std::array<fs::path, 3> paths;
@@ -123,15 +124,27 @@ namespace battery_backup
 			return valid;
 		}
 
-		bool get_target(const std::string& path, target& out, std::string& error)
+		bool get_target(const std::string& path, const std::string& patch, target& out, std::string& error)
 		{
 			if (path.empty()) return fail(error, "Select a ROM first");
 			std::error_code ec;
-			out.rom = fs::absolute(host_path_from_utf8(path), ec);
+			out.source = fs::absolute(host_path_from_utf8(path), ec);
+			out.rom = out.source;
 			if (ec) return fail(error, "Invalid ROM path");
 			cart_file_info info;
-			if (!cart_inspect(host_path_to_utf8(out.rom).c_str(), info))
-				return fail(error, "Cannot validate the selected ROM or GB Memory map");
+			if (patch.empty())
+			{
+				if (!cart_inspect(host_path_to_utf8(out.source).c_str(), info))
+					return fail(error, "Cannot validate the selected ROM or GB Memory map");
+			}
+			else
+			{
+				out.patch = fs::absolute(host_path_from_utf8(patch), ec);
+				if (ec) return fail(error, "Invalid patch path");
+				if (!cart_inspect_patched(host_path_to_utf8(out.source).c_str(),
+					host_path_to_utf8(out.patch).c_str(), info, out.rom, error))
+					return false;
+			}
 			out.key = host_rom_identity::from_hash(info.size, info.content_hash, info.map_hash);
 			out.title = info.title.empty() ? host_path_to_utf8(out.rom.filename()) : info.title;
 			out.layout = info.persistence;
@@ -147,6 +160,8 @@ namespace battery_backup
 
 		bool read_live(const target& t, payloads& files, std::string& error)
 		{
+			if (!t.patch.empty() && !rom_patch::storage_safe(t.rom, t.source, t.patch, false))
+				return fail(error, "Unsafe patched-ROM persistence directory.");
 			const std::array protected_paths = {t.rom, cart_sidecar_path(t.rom, cart_sidecar::map),
 				cart_sidecar_path(t.rom, cart_sidecar::state), cart_sidecar_path(t.rom, cart_sidecar::cheats),
 				cart_sidecar_path(t.rom, t.layout.flash == cart_flash_kind::inferred ? cart_sidecar::flash : cart_sidecar::inferred_flash)};
@@ -253,7 +268,8 @@ namespace battery_backup
 				cart_sidecar::inferred_flash, cart_sidecar::map, cart_sidecar::state, cart_sidecar::cheats})
 				if (host_paths_alias(path, cart_sidecar_path(t.rom, kind)))
 					return fail(error, "Backup path aliases a cartridge sidecar");
-			if (host_paths_alias(path, t.rom)) return fail(error, "Backup path aliases the ROM");
+			if (host_paths_alias(path, t.rom) || host_paths_alias(path, t.source) ||
+				(!t.patch.empty() && host_paths_alias(path, t.patch))) return fail(error, "Backup path aliases the ROM or patch");
 			payload file;
 			if (!read_file(path, archive_limit, false, file, error)) return false;
 			if (!file.present) return fail(error, "Backup file is missing");
@@ -402,6 +418,8 @@ namespace battery_backup
 			if (!restore && (!result.current_valid || std::none_of(original.begin(), original.end(),
 				[](const payload& f) { return f.present; })))
 				return fail(result.error, "No valid saved battery files to back up");
+			if (!t.patch.empty() && !rom_patch::storage_safe(t.rom, t.source, t.patch, true))
+				return fail(result.error, "Cannot use patched-ROM persistence directory.");
 			// Lock across backup managers for same-stem SRAM paths; normal
 			// emulation never waits for this lock or uses it as a save path.
 			auto lock_path = cart_sidecar_path(t.rom, cart_sidecar::sram);
@@ -459,7 +477,7 @@ namespace battery_backup
 			// first rename. The archive is already safely published.
 			target rechecked;
 			payloads rechecked_files;
-			if (!get_target(host_path_to_utf8(t.rom), rechecked, result.error) || rechecked.key != t.key ||
+			if (!get_target(host_path_to_utf8(t.source), host_path_to_utf8(t.patch), rechecked, result.error) || rechecked.key != t.key ||
 				rechecked.layout != t.layout || !read_live(t, rechecked_files, result.error) || rechecked_files != current)
 				return fail(result.error, "ROM, map or battery files changed; restore not performed. " + result.message);
 			bool rollback_ok = true;
@@ -536,12 +554,14 @@ namespace battery_backup
 	{
 		catalog result;
 		result.rom = command.rom;
+		result.patch = command.patch;
 		result.archive = command.archive;
 		try
 		{
 			target t;
-			if (!get_target(command.rom, t, result.error)) return result;
-			result.rom = host_path_to_utf8(t.rom);
+			if (!get_target(command.rom, command.patch, t, result.error)) return result;
+			result.rom = host_path_to_utf8(t.source);
+			result.patch = host_path_to_utf8(t.patch);
 			result.title = t.title;
 			result.key = t.key;
 			result.directory = host_path_to_utf8(t.directory);

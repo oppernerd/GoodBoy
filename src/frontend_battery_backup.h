@@ -7,7 +7,7 @@
 // serialized with cartridge lifecycle commands on the existing worker.
 class frontend_battery_backup
 {
-	std::string rom_, archive_;
+	std::string rom_, archive_, patch_;
 	std::shared_ptr<const battery_backup::catalog> seen_, catalog_;
 	bool inspect_ = false, confirming_ = false, pending_ = false;
 	uint64_t generation_ = uint64_t(-1);
@@ -17,7 +17,7 @@ class frontend_battery_backup
 	{
 		frontend_command cmd{frontend_action::battery_backup};
 		cmd.battery_request = battery_backup::request{op, rom_, archive_,
-			catalog_ ? catalog_->key : std::string{}, catalog_ ? catalog_->archive_hash : 0};
+			catalog_ ? catalog_->key : std::string{}, catalog_ ? catalog_->archive_hash : 0, patch_};
 		if (!session.submit(std::move(cmd))) { error_ = "Battery backup is not available in the current session."; return false; }
 		status.busy = true;
 		pending_ = true;
@@ -42,17 +42,27 @@ class frontend_battery_backup
 
 public:
 	bool visible = false;
-	enum class choice { none, rom, archive };
-	void open(const std::string& path = {})
+	enum class choice { none, rom, archive, patch };
+	void open(const std::string& path = {}, const std::string& patch = {})
 	{
 		visible = true;
-		if (!path.empty()) select_rom(path);
+		if (!path.empty()) { select_rom(path); if (!patch.empty()) select_patch(patch); }
 		else if (!rom_.empty()) inspect_ = true;
 		ImGui::SetWindowFocus("Battery-save backups");
 	}
 	void select_rom(std::string path)
 	{
 		rom_ = std::move(path);
+		patch_.clear();
+		archive_.clear();
+		catalog_.reset();
+		inspect_ = true;
+		confirming_ = false;
+		error_.clear();
+	}
+	void select_patch(std::string path)
+	{
+		patch_ = std::move(path);
 		archive_.clear();
 		catalog_.reset();
 		inspect_ = true;
@@ -77,6 +87,7 @@ public:
 			{
 				catalog_ = status.battery_catalog;
 				rom_ = catalog_->rom;
+				patch_ = catalog_->patch;
 				archive_ = catalog_->archive;
 			}
 			else error_ = status.error.empty() ? "Battery backup operation did not complete." : status.error;
@@ -121,10 +132,17 @@ public:
 			ImGui::SameLine();
 			ImGui::BeginDisabled(rom_.empty());
 			if (ImGui::Button("Refresh")) { inspect_ = true; confirming_ = false; }
+			if (ImGui::Button("Select IPS / BPS patch...")) choose = choice::patch;
+			if (!patch_.empty())
+			{
+				ImGui::SameLine();
+				if (ImGui::Button("Clear patch")) select_patch({});
+			}
 			ImGui::EndDisabled();
 			ImGui::EndDisabled();
 
 			if (!rom_.empty()) ImGui::TextWrapped("%s", rom_.c_str());
+			if (!patch_.empty()) ImGui::TextWrapped("Patch: %s", patch_.c_str());
 			if (pending_ || status.busy) ImGui::TextUnformatted("Working...");
 			if (!error_.empty()) ImGui::TextWrapped("%s", error_.c_str());
 			if (catalog_ && catalog_->target_valid && !inspect_)

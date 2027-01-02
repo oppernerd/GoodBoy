@@ -591,7 +591,7 @@ void frontend_session::attach_printer()
 {
 	// The worker owns both endpoints. No BGB callbacks can be active
 	// here, including a listener or a reconnecting transport.
-	printer_.reset_session(guest_.path);
+	printer_.reset_session(guest_.persistence_path.empty() ? guest_.path : guest_.persistence_path);
 	serial_set_console_output(false);
 	serial_set_control_callback([](uint8_t control, uint8_t, void* context) {
 		static_cast<gb_printer*>(context)->control(control, core_printer_clock_position());
@@ -662,6 +662,8 @@ void frontend_session::close(bool command_line)
 	guest_.movie = {};
 	guest_.native_cgb = guest_.double_speed = false;
 	guest_.path.clear();
+	guest_.patch_path.clear();
+	guest_.persistence_path.clear();
 	guest_.rom_key.clear();
 	guest_.notice.clear();
 	++guest_.generation;
@@ -690,6 +692,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	const std::string mobile_endpoint = reset ? gb_mobile_endpoint() : std::string{};
 	close();
 	std::string path = host_path_to_utf8(cartridge.path);
+	const auto patch_path = host_path_to_utf8(cartridge.patch_path);
 	const auto requested_model = cartridge.model;
 	const auto requested_compat = cartridge.compatibility;
 	std::string errors;
@@ -749,6 +752,8 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	}
 	guest_.paused = false;
 	guest_.path = std::move(path);
+	guest_.patch_path = patch_path;
+	guest_.persistence_path = host_path_to_utf8(cart_rom_path());
 	guest_.rom_key = rom_key;
 	if (guest_.printer_connected && !hardware_has_link_port(current_hardware_model))
 	{
@@ -1003,7 +1008,11 @@ void frontend_session::execute(frontend_command command)
 		prepared_cartridge cartridge;
 		// If not valid, leave the current game, RTC, saves and link untouched.
 		std::string errors;
-		if (!cart_prepare(path.c_str(), command.model, command.compatibility, cartridge, &errors))
+		const auto& patch = command.action == frontend_action::reset ? guest_.patch_path : command.patch_path;
+		const bool prepared = patch.empty() ?
+			cart_prepare(path.c_str(), command.model, command.compatibility, cartridge, &errors) :
+			cart_prepare_patched(path.c_str(), patch.c_str(), command.model, command.compatibility, cartridge, &errors);
+		if (!prepared)
 			queue_file_errors(errors);
 		else
 		{
@@ -1104,7 +1113,11 @@ void frontend_session::execute(frontend_command command)
 		// Master enable is deliberately not stored. Persist edits before
 		// publishing or changing the effective rules; never overwrite a
 		// malformed or stale sidecar or partially apply an invalid list.
-		if (next.entries != guest_.cheat_config->entries && !cheat_storage_.save(next, guest_.error)) break;
+		if (next.entries != guest_.cheat_config->entries)
+		{
+			if (!cart_persistence_safe()) { guest_.error = "Unsafe patched-ROM persistence directory."; break; }
+			if (!cheat_storage_.save(next, guest_.error)) break;
+		}
 		if (cheats::install(next))
 		{
 			finish_debug_trace();
