@@ -192,6 +192,7 @@ struct diagnostics
 	int64_t rate_remote = 0;
 	bool rate_valid = false;
 } diag;
+link_bgb_diagnostics observation;
 
 int64_t elapsed_us(clock_type::time_point from, clock_type::time_point to)
 {
@@ -228,6 +229,10 @@ void print_event(const trace_event& e)
 }
 void record_packet(bool outgoing, const packet& p)
 {
+	// Count only complete transport packets, on their existing delivery
+	// paths. Trace history, packet contents and wall-clock sampling stay opt-in.
+	if (outgoing) ++diag.tx;
+	else ++diag.rx;
 	if (!trace_level) return;
 	auto now = clock_type::now();
 	trace_event e{};
@@ -238,12 +243,11 @@ void record_packet(bool outgoing, const packet& p)
 	if (diag.count < diag.history.size()) ++diag.count;
 	if (outgoing)
 	{
-		++diag.tx;
 		if (byte_packet(p)) { diag.last_tx_byte = e; diag.have_tx_byte = true; }
 	}
 	else
 	{
-		++diag.rx; diag.last_rx = now;
+		diag.last_rx = now;
 		if (byte_packet(p)) { diag.last_rx_byte = e; diag.have_rx_byte = true; }
 	}
 	if (trace_level >= 3 || (trace_level >= 2 && !(p[0] == sync3 && p[1] == 0)))
@@ -251,6 +255,7 @@ void record_packet(bool outgoing, const packet& p)
 }
 void begin_diagnostics()
 {
+	observation = {};
 	auto value = read_option("bgb-trace");
 	trace_level = value == "3" ? 3 : value == "2" ? 2 : value == "1" ? 1 : 0;
 	if (trace_level) host_console::request_output(false, true);
@@ -1215,9 +1220,9 @@ void record_reply(bool inactive)
 {
 	diag.reply_last_us = elapsed_us(diag.request_start, clock_type::now());
 	diag.have_reply_latency = true;
-	if (!trace_level) return;
 	if (inactive) ++diag.inactive_replies;
 	else ++diag.active_replies;
+	if (!trace_level) return;
 	diag.reply_total_us += diag.reply_last_us;
 	if (diag.reply_last_us > diag.reply_max_us) diag.reply_max_us = diag.reply_last_us;
 	if (trace_level >= 2)
@@ -1274,6 +1279,14 @@ void detach(const char* reason, bool allow_reconnect = true)
 	// Even a final handshake write can race a peer's STATUS/WANTDISCONNECT.
 	// Use new-session negotiation once seen; do not inherit old capability.
 	const bool session = established || (version_validated && peer_status_seen);
+	// Empty lifecycle closes must not erase the last observed failure.
+	if (established || handshake != handshake_phase::idle || stream.listener != bad_socket ||
+		stream.socket != bad_socket || reconnecting || std::strcmp(reason, "closed") != 0)
+	{
+		observation.dots = clocks;
+		observation.last_reason = peer_wants_disconnect && allow_reconnect ? "Peer requested disconnect" : reason;
+		observation.last_detail = stream.failure.detail ? stream.failure.detail : "";
+	}
 	const bool resume = allow_reconnect && !peer_wants_disconnect &&
 		(session ? peer_supports_reconnect : reconnecting);
 	// A listener can continue accepting during initial handshake failures,
@@ -1428,9 +1441,9 @@ void observe_clock_timestamp(uint32_t value)
 }
 bool decline_passive(const char* reason)
 {
+	++diag.passive_declines;
 	if (trace_level)
 	{
-		++diag.passive_declines;
 		if (trace_level >= 2)
 			std::fprintf(stderr, "[BGB trace] passive declined: %s\n", reason);
 	}
@@ -1549,7 +1562,7 @@ void handle(const packet& p)
 		const int64_t before = remote_elapsed;
 		observe_timestamp(timestamp(p));
 		const bool fresh = have_remote_time && (!had_time || remote_elapsed > before);
-		if (trace_level) ++diag.passive_requests;
+		++diag.passive_requests;
 		if (!local_running)
 		{
 			decline_passive("no local cartridge");
@@ -1686,7 +1699,7 @@ void on_control(uint8_t control, uint8_t outgoing, void*)
 		master_waiting = true;
 		master_deadline_valid = false;
 		diag.request_start = clock_type::now();
-		if (trace_level) ++diag.master_requests;
+		++diag.master_requests;
 		send(make_packet(sync1, outgoing, master_wire_control(control), stamp()));
 	}
 	else if (deferred_passive.pending)
@@ -1813,6 +1826,7 @@ void handshake_failed(const char* reason, bool retry = true)
 		std::fprintf(stderr, "[BGB link] incomplete send: %zu/8 bytes\n", stream.sent);
 	dump_history();
 	detach("handshake failed");
+	observation.last_detail = reason;
 }
 
 // Advance either TCP peer's handshake without blocking the emulation
@@ -1872,6 +1886,7 @@ void poll_handshake()
 bool start_handshake()
 {
 	reset_state();
+	observation.dots = 0;
 	handshake_status = local_status_flags();
 	configure_wire_timestamp_offset();
 	if (trace_level || wire_timestamp_offset)
@@ -1902,6 +1917,7 @@ void connect_failed(const char* reason)
 	print_failure(stream.failure);
 	dump_history();
 	detach("connect failed", reconnecting);
+	observation.last_detail = reason;
 }
 
 // A clean local stop sends exactly one all-zero WANTDISCONNECT payload
@@ -1975,6 +1991,7 @@ bool link_bgb_connect(const char* ip, uint16_t port, unsigned timeout)
 	if (gb_mobile_attached()) return false;
 	link_bgb_close();
 	begin_diagnostics();
+	observation.endpoint.set(ip, port, false);
 	if (!ip || !port || !timeout)
 	{
 		connect_failed("invalid endpoint or timeout");
@@ -1991,6 +2008,7 @@ bool link_bgb_listen(const char* ip, uint16_t port, unsigned timeout)
 	if (gb_mobile_attached()) return false;
 	link_bgb_close();
 	begin_diagnostics();
+	observation.endpoint.set(ip, port, true);
 	if (!ip || !port || !timeout || !stream.start_listener(ip, port))
 	{
 		errorprintf("[BGB link] could not open listener\n");
@@ -2022,13 +2040,41 @@ link_bgb_info link_bgb_get_info()
 		diag.reply_last_us / 1000.0};
 }
 
+link_bgb_diagnostics link_bgb_get_diagnostics()
+{
+	auto result = observation;
+	switch (handshake)
+	{
+	case handshake_phase::connecting: result.phase = stream.lookup.active() ? "Resolving hostname" : "TCP connect"; break;
+	case handshake_phase::send_version: result.phase = "Sending version"; break;
+	case handshake_phase::receive_version: result.phase = "Awaiting version"; break;
+	case handshake_phase::send_status: result.phase = "Sending status"; break;
+	case handshake_phase::send_timestamp: result.phase = "Sending timestamp"; break;
+	case handshake_phase::idle:
+		result.phase = link_bgb_connected ? "Connected" : reconnecting ? "Reconnect scheduled" :
+			stream.listener != bad_socket ? "Listening" : "Offline";
+		break;
+	}
+	result.local_running = local_running;
+	result.local_paused = local_paused;
+	result.peer_status_seen = link_bgb_connected && peer_status_seen;
+	result.peer_running = link_bgb_connected && remote_running;
+	result.peer_reconnect = link_bgb_connected && peer_supports_reconnect;
+	if (link_bgb_connected) result.dots = clocks;
+	result.tx_packets = diag.tx; result.rx_packets = diag.rx;
+	result.master_requests = diag.master_requests; result.active_replies = diag.active_replies;
+	result.inactive_replies = diag.inactive_replies;
+	result.passive_requests = diag.passive_requests; result.passive_declines = diag.passive_declines;
+	return result;
+}
+
 void link_bgb_cancel_listen()
 {
 	if (stream.listener == bad_socket) return;
 	close_socket(stream.listener);
 	stream.listener = bad_socket;
 	// Once accepted, the TCP connection owns a separate socket.
-	if (stream.socket == bad_socket) link_bgb_close();
+	if (stream.socket == bad_socket) { link_bgb_close(); observation.last_reason = "Listener cancelled"; observation.last_detail = ""; }
 }
 
 void link_bgb_set_local_running(bool running)

@@ -1,4 +1,5 @@
 #pragma once
+#include "link_session_diagnostics.h"
 
 #include "gb_mobile_profile.h"
 #include <array>
@@ -30,6 +31,8 @@ struct gb_mobile_info
 };
 
 gb_mobile_info gb_mobile_get_info();
+// Read-only metadata; no transport service or clock observation.
+gb_mobile_diagnostics gb_mobile_get_diagnostics();
 bool gb_mobile_attached();
 // Empty while disconnected; preserves the selected redirect hostname/address and port, or an explicit direct/P2P mode.
 std::string gb_mobile_endpoint();

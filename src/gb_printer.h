@@ -1,5 +1,6 @@
 #pragma once
 
+#include "link_session_diagnostics.h"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -27,6 +28,7 @@ public:
 	void clear_paper();
 	const std::shared_ptr<const gb_printer_paper>& paper() const { return paper_; }
 	uint8_t status() const;
+	gb_printer_diagnostics diagnostics() const;
 	// Called on the existing serial wire, MSB first. A newly connected
 	// device waits for the next fresh internal SC transfer.
 	void control(uint8_t sc, uint32_t dots);
@@ -54,6 +56,7 @@ private:
 	void settle(uint32_t dots);
 	bool busy() const { return print_deadline_ != 0; }
 
+	gb_printer_diagnostics observation_;
 	phase phase_ = phase::magic1;
 	uint8_t command_ = 0, compression_ = 0, reply_status_ = 0, errors_ = 0;
 	uint16_t length_ = 0, checksum_ = 0, supplied_checksum_ = 0;

@@ -47,6 +47,7 @@ void gb_printer::reset_buffer()
 void gb_printer::reset_session(std::string rom_path)
 {
 	rom_path_ = std::move(rom_path);
+	observation_ = {};
 	reset_packet();
 	reset_buffer();
 	wire_started_ = prior_continues_ = false;
@@ -68,6 +69,19 @@ uint8_t gb_printer::status() const
 	return errors_ | (busy() ? uint8_t(image_full | printing) :
 		printed_ ? image_full : uint8_t((image_size_ || ended_ ? unprocessed : 0) |
 		(image_size_ + max_packet > max_image ? image_full : 0)));
+}
+
+gb_printer_diagnostics gb_printer::diagnostics() const
+{
+	auto result = observation_;
+	result.dots = now_;
+	result.buffered_bytes = image_size_;
+	if (recover_at_) result.phase = "Packet recovery";
+	else if (busy()) result.phase = "Printing / feeding";
+	else if (phase_ == phase::alive || phase_ == phase::status) result.phase = "Reply pending";
+	else if (phase_ != phase::magic1) result.phase = "Receiving packet";
+	else if (printed_) result.phase = "Print complete";
+	return result;
 }
 
 void gb_printer::control(uint8_t sc, uint32_t dots)
@@ -266,11 +280,14 @@ bool gb_printer::start_print()
 
 void gb_printer::finish_packet()
 {
+	++observation_.packets;
 	errors_ = 0;
 	reply_status_ = status();
 	if (supplied_checksum_ != checksum_)
 	{
 		errors_ = checksum_error;
+		++observation_.checksum_errors;
+		observation_.last_error = "Packet checksum mismatch";
 		reply_status_ |= errors_;
 		return;
 	}
@@ -314,6 +331,8 @@ void gb_printer::finish_packet()
 	if (!valid)
 	{
 		errors_ = packet_error;
+		++observation_.packet_errors;
+		observation_.last_error = "Invalid packet";
 		reply_status_ |= errors_;
 	}
 }
@@ -352,7 +371,7 @@ void gb_printer::settle(uint32_t dots)
 		// Inactivity while the motor was moving cannot erase the job.
 		idle_since_ = (std::max)(idle_since_, print_deadline_);
 		try { finish_print(); }
-		catch (...) { errors_ = packet_error; prior_continues_ = false; }
+		catch (...) { errors_ = packet_error; prior_continues_ = false; ++observation_.packet_errors; observation_.last_error = "Paper publication failed"; }
 		pending_.reset();
 		copies_ = image_size_ = 0;
 		ended_ = feed_only_ = false;
@@ -378,6 +397,8 @@ void gb_printer::settle(uint32_t dots)
 		wire_bits_ = input_ = output_ = 0;
 		// One further nominal byte-gap of quiet permits resynchronization.
 		// Anchor to the actual edge, independent of when settle is called.
+		++observation_.packet_timeouts;
+		observation_.last_error = "Incomplete packet timed out";
 		recover_at_ = last_edge_ + 2 * packet_timeout;
 	}
 	if (recover_at_ && now_ >= recover_at_) recover_at_ = 0;

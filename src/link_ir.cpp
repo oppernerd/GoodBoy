@@ -59,6 +59,7 @@ namespace
 	unsigned next_candidate = 0;
 	uint16_t destination_port = 0;
 	link_ir_info info;
+	link_ir_diagnostics observation;
 	std::string error;
 	clock_type::time_point deadline;
 	uint64_t origin = 0, sent_progress = 0, peer_progress = 0, peer_edge = 0;
@@ -82,6 +83,7 @@ namespace
 	void fail(const char* message)
 	{
 		link_ir_close();
+		observation.last_reason = message;
 		error = message;
 	}
 
@@ -105,7 +107,7 @@ namespace
 		const bool light = memory_bus_infrared_led() || cartridge_ir_led();
 		if (light == output) return;
 		output = light;
-		queue(edge, light, tick - origin);
+		if (queue(edge, light, tick - origin)) ++observation.sent_edges;
 	}
 
 	void accept_record(const record& r)
@@ -123,7 +125,7 @@ namespace
 			received_hello = true;
 			info.state = link_ir_state::connected;
 			info.peer_paused = (r[1] & 2) != 0;
-			if (r[1] & 1) incoming.push_back({0, true});
+			if (r[1] & 1) { incoming.push_back({0, true}); ++observation.received_edges; }
 			memory_bus_set_infrared_sync_callback(sync_optical);
 			memory_bus_set_infrared_output_callback(output_changed);
 			cartridge_ir_set_sync_callback(sync_optical);
@@ -150,6 +152,7 @@ namespace
 			{
 				peer_edge = tick;
 				incoming.push_back({tick, r[1] != 0});
+				++observation.received_edges;
 			}
 			break;
 		case pause_record:
@@ -180,7 +183,7 @@ namespace
 			}
 			else if (!n)
 			{
-				if (connected()) link_ir_close();
+				if (connected()) { link_ir_close(); observation.last_reason = "Peer closed connection"; }
 				else fail("Infrared peer disconnected during handshake.");
 				return;
 			}
@@ -344,21 +347,39 @@ namespace
 			incoming.pop_front();
 			memory_bus_set_infrared_input_at(origin + e.tick + propagation, e.light);
 			cartridge_ir_set_input(e.light);
+			observation.delivered_rx_light = e.light;
+			++observation.delivered_edges;
 		}
 	}
 }
 
 bool link_ir_supported() { return cgb_clock.native_mode || cartridge_ir_attached(); }
 link_ir_info link_ir_get_info() { return info; }
+link_ir_diagnostics link_ir_get_diagnostics()
+{
+	auto result = observation;
+	result.resolving = lookup.active();
+	result.local_paused = local_paused;
+	result.tx_light = connected() && output;
+	result.delivered_rx_light = connected() && observation.delivered_rx_light;
+	if (info.state != link_ir_state::disconnected)
+	{
+		result.sent_progress = sent_progress;
+		result.peer_progress = peer_progress;
+	}
+	return result;
+}
 
 bool link_ir_open(const char* address, uint16_t port, bool listen)
 {
 	if (gb_mobile_attached()) return false;
 	if (info.state != link_ir_state::disconnected || !link_ir_supported()) return false;
 	error.clear();
+	observation = {};
+	observation.endpoint.set(address, port, listen);
 #ifdef _WIN32
 	WSADATA data;
-	if (WSAStartup(MAKEWORD(2, 2), &data) != 0) { error = "Could not initialize infrared networking."; return false; }
+	if (WSAStartup(MAKEWORD(2, 2), &data) != 0) { error = "Could not initialize infrared networking."; observation.last_reason = "Could not initialize infrared networking."; return false; }
 	winsock = true;
 #endif
 	if (!address || !port) { fail("Invalid infrared endpoint."); return false; }
@@ -406,6 +427,12 @@ bool link_ir_open(const char* address, uint16_t port, bool listen)
 
 void link_ir_close()
 {
+	if (info.state != link_ir_state::disconnected || sock != bad_socket || lookup.active())
+	{
+		observation.last_reason = "Locally closed";
+		observation.sent_progress = sent_progress;
+		observation.peer_progress = peer_progress;
+	}
 	lookup.cancel(); candidates = {}; next_candidate = 0;
 	if (received_hello)
 	{

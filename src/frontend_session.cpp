@@ -587,12 +587,16 @@ void frontend_session::publish(bool instruction_boundary)
 		guest_.native_cgb = cgb_clock.native_mode;
 	}
 	guest_.link = link_bgb_get_info();
+	guest_.link_diagnostics = link_bgb_get_diagnostics();
 	guest_.ir = link_ir_get_info();
+	guest_.ir_diagnostics = link_ir_get_diagnostics();
 	guest_.ir_supported = guest_.loaded && link_ir_supported();
 	if (auto ir_error = link_ir_take_error(); !ir_error.empty()) guest_.error = std::move(ir_error);
 	guest_.mobile = gb_mobile_get_info();
+	guest_.mobile_diagnostics = gb_mobile_get_diagnostics();
 	guest_.mobile_profile = gb_mobile_get_profile();
 	guest_.printer_status = printer_.status();
+	if (guest_.loaded && guest_.printer_connected) guest_.printer_diagnostics = printer_.diagnostics();
 	guest_.printer_paper = printer_.paper();
 	std::lock_guard<std::mutex> lock(mutex_);
 	// A command can arrive while a completed frame is being published.
@@ -651,6 +655,7 @@ void frontend_session::attach_printer()
 	// The worker owns both endpoints. No BGB callbacks can be active
 	// here, including a listener or a reconnecting transport.
 	printer_.reset_session(guest_.persistence_path.empty() ? guest_.path : guest_.persistence_path);
+	guest_.printer_event = "Serial device attached";
 	serial_set_console_output(false);
 	serial_set_control_callback([](uint8_t control, uint8_t, void* context) {
 		static_cast<gb_printer*>(context)->control(control, core_printer_clock_position());
@@ -662,6 +667,8 @@ void frontend_session::attach_printer()
 
 void frontend_session::detach_printer()
 {
+	guest_.printer_diagnostics = printer_.diagnostics();
+	guest_.printer_event = "Serial device detached";
 	serial_set_exchange_callback(nullptr);
 	serial_set_control_callback(nullptr);
 	serial_set_console_output(true);
@@ -819,6 +826,7 @@ void frontend_session::launch(prepared_cartridge&& cartridge, bool command_line,
 	{
 		guest_.printer_connected = false;
 		printer_.reset_session();
+		guest_.printer_event = "Incompatible hardware (no link port)";
 		guest_.notice = "SGB1 has no external link port; printer disconnected";
 		++guest_.notice_serial;
 	}
@@ -1403,6 +1411,8 @@ void frontend_session::execute(frontend_command command)
 		cpu_breakpoints_.reset_stop();
 		memory_watches_.reset_stop();
 		guest_.printer_connected = true;
+		guest_.printer_diagnostics = {};
+		guest_.printer_event = "Waiting for cartridge";
 		if (guest_.loaded) attach_printer();
 		guest_.notice = "Game Boy Printer connected";
 		++guest_.notice_serial;
@@ -1413,6 +1423,7 @@ void frontend_session::execute(frontend_command command)
 		{
 			if (guest_.loaded) detach_printer();
 			else printer_.reset_session();
+			guest_.printer_event = "Disconnected";
 			guest_.printer_connected = false;
 			core_rewind_clear();
 			guest_.notice = "Game Boy Printer disconnected";

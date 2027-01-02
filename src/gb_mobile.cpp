@@ -108,6 +108,29 @@ namespace
 			return {attached_, session_, dialed_, online_, count, phase_ == phase::working && work_ == work::resolving, last_failure_,
 				peer_ != peer_call::none, listener_ != no_socket};
 		}
+		gb_mobile_diagnostics diagnostics() const
+		{
+			auto result = observation_;
+			result.peer_direction = peer_ == peer_call::incoming ? "Incoming" :
+				peer_ == peer_call::outgoing ? "Outgoing" : "";
+			if (!attached_) result.phase = "Offline";
+			else if (phase_ == phase::working)
+			{
+				switch (work_)
+				{
+				case work::command: result.phase = "Command pending"; break;
+				case work::resolving: result.phase = "Resolving hostname"; break;
+				case work::connecting: result.phase = "Connecting socket"; break;
+				case work::transfer: result.phase = "Transferring"; break;
+				case work::listening: result.phase = "Listening for call"; break;
+				}
+			}
+			else if (phase_ == phase::reply || phase_ == phase::reply_confirm)
+				result.phase = "Reply pending";
+			else if (phase_ != phase::magic1) result.phase = "Receiving request";
+			else result.phase = "Waiting for request";
+			return result;
+		}
 		bool attached() const { return attached_; }
 		bool tracing() const { return trace_.enabled(); }
 		void serial_rebind() { trace_.record(trace_kind::serial_rebind); }
@@ -208,9 +231,12 @@ namespace
 		bool attach(const gb_mobile_server& server)
 		{
 			if (attached_) return false;
+			observation_ = {};
+			observation_.mode = server.p2p_only ? "P2P only" : server.direct ? "Direct IPv4" : "Replacement server";
+			observation_.p2p_enabled = server.p2p;
 #ifdef _WIN32
 			WSADATA data{};
-			if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+			if (WSAStartup(MAKEWORD(2, 2), &data) != 0) { observation_.last_error = "Network initialization failed"; return false; }
 #endif
 			server_ = server;
 			watch_detached_console_ = false;
@@ -236,6 +262,7 @@ namespace
 
 		void reset_guest(trace_reason why = trace_reason::guest_reset)
 		{
+			observation_.last_session_event = gb_mobile_trace::reason_name(why);
 			trace_.record(trace_kind::reset, uint32_t(why));
 			if (resolver_.active()) trace_.record(trace_kind::dns_result, 3);
 			resolver_.cancel();
@@ -313,6 +340,7 @@ namespace
 		{
 			if (sockets_[slot].socket != no_socket)
 			{
+				observation_.last_socket_event = gb_mobile_trace::reason_name(why);
 				if (trace_.enabled()) pop3_[slot].close(trace_, slot);
 				trace_.record(trace_kind::socket_close, slot, uint32_t(why));
 			}
@@ -332,6 +360,7 @@ namespace
 		void socket_failure(trace_reason why, int os_error = 0)
 		{
 			last_failure_ = command_ == 0x15 ? gb_mobile_failure::transfer : gb_mobile_failure::connection;
+			observation_.last_socket_event = gb_mobile_trace::reason_name(why);
 			trace_.record(trace_kind::socket_failure, slot_, uint32_t(why), uint32_t(os_error));
 			close_slot(slot_, why);
 		}
@@ -398,6 +427,8 @@ namespace
 					length_ = (unsigned(header_[2]) << 8) | header_[3];
 					if (length_ > max_body)
 					{
+						++observation_.rejected_requests;
+						observation_.last_error = "Invalid request length";
 						if (trace_.enabled()) trace_.record(trace_kind::header_rejected,
 							known_command() ? command_ : 0, length_, unsigned(header_[1] != 0));
 						reset_packet(); break;
@@ -442,6 +473,8 @@ namespace
 				}
 				else
 				{
+					++observation_.rejected_requests;
+					observation_.last_error = supplied_ != checksum_ ? "Request checksum mismatch" : "Request rejected";
 					trace_.record(trace_kind::request_discarded, unsigned(byte == 0));
 					reset_packet();
 				}
@@ -514,6 +547,8 @@ namespace
 		}
 		void fail(uint8_t code)
 		{
+			++observation_.protocol_errors;
+			observation_.last_error = "Protocol error response";
 			trace_.record(trace_kind::protocol_error, command_, code);
 			reply(0x6E, {command_, code});
 		}
@@ -526,6 +561,7 @@ namespace
 			std::copy(server_.address.begin(), server_.address.end(), result.begin() + 4);
 			std::copy(server_.address.begin(), server_.address.end(), result.begin() + 8);
 			online_ = true;
+			observation_.last_session_event = "login";
 			last_failure_ = gb_mobile_failure::none;
 			reply(command_, result.data(), unsigned(result.size()));
 		}
@@ -534,6 +570,7 @@ namespace
 		{
 			resolver_.cancel();
 			last_failure_ = gb_mobile_failure::dns;
+			observation_.last_socket_event = timed_out ? "DNS timeout" : "DNS failure";
 			trace_.record(trace_kind::dns_result, timed_out ? 2 : 1);
 			fail(command_ == 0x21 ? (timed_out ? 2 : 3) : 2);
 		}
@@ -553,6 +590,7 @@ namespace
 			{
 				const auto& addr = answers.values[i];
 				if (!host_lookup::mobile_unicast(addr)) continue;
+				observation_.last_socket_event = "DNS resolved";
 				trace_.record(trace_kind::dns_result, 0);
 				last_failure_ = gb_mobile_failure::none;
 				if (command_ == 0x21)
@@ -578,6 +616,7 @@ namespace
 
 		void execute()
 		{
+			++observation_.commands;
 			trace_.record(trace_kind::execute, command_, length_);
 			if (!session_ && command_ != 0x10) { fail(1); return; }
 			switch (command_)
@@ -589,6 +628,7 @@ namespace
 				// incoming call wait, even if its client did not send END.
 				close_listener();
 				session_ = true;
+				observation_.last_session_event = "handshake";
 				reply(command_, body_.data(), length_);
 				break;
 			case 0x11: case 0x16:
@@ -596,6 +636,7 @@ namespace
 				// A cancelled wait can send END without reading its reply.
 				cancel_end_reply_ = command_ == 0x11 && listener_ != no_socket;
 				close_connections(command_ == 0x16 ? trace_reason::reset : trace_reason::end);
+				observation_.last_session_event = command_ == 0x16 ? "reset" : "end";
 				dialed_ = online_ = false;
 				session_ = command_ == 0x16;
 				reply(command_);
@@ -616,6 +657,7 @@ namespace
 				{
 					if (server_.p2p_only) { fail(3); break; }
 					dialed_ = true;
+					observation_.last_session_event = "dial";
 					reply(command_);
 				}
 				else if (server_.p2p) start_peer_call(number);
@@ -626,6 +668,7 @@ namespace
 				if (length_) { fail(2); break; }
 				if (!dialed_) { fail(1); break; }
 				close_connections(trace_reason::hangup);
+				observation_.last_session_event = "hangup";
 				dialed_ = online_ = false;
 				reply(command_);
 				break;
@@ -681,6 +724,7 @@ namespace
 			case 0x22:
 				if (!online_) { fail(dialed_ ? 0 : 1); break; }
 				close_connections(trace_reason::logout);
+				observation_.last_session_event = "logout";
 				online_ = false;
 				reply(command_);
 				break;
@@ -694,7 +738,7 @@ namespace
 				const std::string_view name(reinterpret_cast<const char*>(body_.data()), size_t(end - body_.begin()));
 				if (!host_lookup::valid_host(name, false)) { dns_failure(); break; }
 				if (server_.direct) start_dns(name);
-				else { last_failure_ = gb_mobile_failure::none; reply(command_, server_.address.data(), 4); }
+				else { observation_.last_socket_event = "DNS redirected"; last_failure_ = gb_mobile_failure::none; reply(command_, server_.address.data(), 4); }
 				break;
 			}
 			case 0x23: case 0x25: start_connect(); break;
@@ -753,7 +797,7 @@ namespace
 			if (listener_ == no_socket)
 			{
 				listener_ = socket(AF_INET, SOCK_STREAM, 0);
-				if (listener_ == no_socket) { fail(0); return; }
+				if (listener_ == no_socket) { observation_.last_socket_event = "Listener open failed"; fail(0); return; }
 				const int enabled = 1;
 #ifdef _WIN32
 				setsockopt(listener_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
@@ -769,11 +813,13 @@ namespace
 					listen(listener_, 1) != 0)
 				{
 					last_failure_ = gb_mobile_failure::connection;
+					observation_.last_socket_event = "Listener bind failed";
 					close_listener();
 					fail(0); return;
 				}
 			}
 			last_failure_ = gb_mobile_failure::none;
+			observation_.last_socket_event = "Listening";
 			job_frames_ = 0;
 			work_ = work::listening;
 			poll_listen();
@@ -788,6 +834,7 @@ namespace
 				{
 					close_socket(accepted);
 					last_failure_ = gb_mobile_failure::connection;
+					observation_.last_socket_event = "Accepted socket setup failed";
 					fail(3); return;
 				}
 #if defined(SO_NOSIGPIPE)
@@ -796,6 +843,8 @@ namespace
 #endif
 				sockets_[0].socket = accepted;
 				peer_ = peer_call::incoming;
+				observation_.last_session_event = "incoming call";
+				observation_.last_socket_event = "connected";
 				dialed_ = true;
 				last_failure_ = gb_mobile_failure::none;
 				trace_.record(trace_kind::socket_open, 0, peer_port, 0);
@@ -805,6 +854,7 @@ namespace
 			else if (!would_wait(socket_error()))
 			{
 				last_failure_ = gb_mobile_failure::connection;
+				observation_.last_socket_event = "Listener accept failed";
 				close_listener();
 				fail(3);
 			}
@@ -820,7 +870,7 @@ namespace
 			const uint16_t port = server_.port ? server_.port : uint16_t(unsigned(body_[4]) << 8 | body_[5]);
 			host_lookup::address target;
 			std::copy_n(server_.direct ? body_.data() : server_.address.data(), 4, target.bytes.begin());
-			if (!port || !host_lookup::mobile_unicast(target)) { last_failure_ = gb_mobile_failure::connection; fail(3); return; }
+			if (!port || !host_lookup::mobile_unicast(target)) { observation_.last_socket_event = "Invalid connection target"; last_failure_ = gb_mobile_failure::connection; fail(3); return; }
 			slot_ = 0;
 			while (slot_ < sockets_.size() && sockets_[slot_].socket != no_socket) ++slot_;
 			if (slot_ == sockets_.size()) { fail(0); return; }
@@ -828,11 +878,13 @@ namespace
 		}
 		void complete_connect()
 		{
+			observation_.last_socket_event = "connected";
 			last_failure_ = gb_mobile_failure::none;
 			trace_.record(trace_kind::socket_connected, slot_);
 			if (command_ == 0x12)
 			{
 				peer_ = peer_call::outgoing;
+				observation_.last_session_event = "outgoing call";
 				dialed_ = true;
 				reply(command_);
 			}
@@ -934,6 +986,7 @@ namespace
 			if (c.udp && n == int(max_body))
 			{
 				last_failure_ = gb_mobile_failure::transfer;
+				observation_.last_socket_event = "oversized_datagram";
 				trace_.record(trace_kind::socket_failure, slot_, uint32_t(trace_reason::oversized_datagram));
 				fail(0);
 			}
@@ -959,6 +1012,7 @@ namespace
 				if (c.udp && e == WSAEMSGSIZE)
 				{
 					last_failure_ = gb_mobile_failure::transfer;
+					observation_.last_socket_event = "oversized_datagram";
 					trace_.record(trace_kind::socket_failure, slot_, uint32_t(trace_reason::oversized_datagram), uint32_t(e));
 					fail(0); return;
 				}
@@ -972,6 +1026,7 @@ namespace
 			}
 		}
 
+		gb_mobile_diagnostics observation_;
 		bool watch_detached_console_ = false;
 		gb_mobile_trace::capture trace_;
 		std::array<gb_mobile_trace::pop3_observer, 2> pop3_{};
@@ -1036,6 +1091,7 @@ bool gb_mobile_parse_server(const std::string& value, gb_mobile_server& server)
 }
 
 gb_mobile_info gb_mobile_get_info() { return mobile.info(); }
+gb_mobile_diagnostics gb_mobile_get_diagnostics() { return mobile.diagnostics(); }
 bool gb_mobile_attached() { return mobile.attached(); }
 std::string gb_mobile_endpoint() { return mobile.endpoint(); }
 namespace

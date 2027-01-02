@@ -448,6 +448,14 @@ the desktop console; an attached BGB, Printer or Mobile Adapter endpoint
 continues to receive its own serial traffic. The log is host-only and is
 not restored by save states or rewind.
 
+**View → Link diagnostics** shows read-only BGB, infrared, Printer and
+Mobile Adapter connection/attachment status, protocol progress, counters
+and the most recent disconnect or error. It uses existing worker snapshots
+and never services the transport or advances guest time. Diagnostics remain
+host-only, including when the window is closed; completed sessions retain
+their last observations until a new session begins. Mobile diagnostics
+exclude credentials, phone numbers, profile data and packet contents.
+
 ### Super Game Boy
 
 Select SGB1 or SGB2 before loading/resetting an enhanced game. Both support

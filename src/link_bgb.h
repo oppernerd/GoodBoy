@@ -1,4 +1,5 @@
 #pragma once
+#include "link_session_diagnostics.h"
 #include <stdint.h>
 #include <chrono>
 
@@ -20,6 +21,8 @@ struct link_bgb_info
 	double reply_latency_ms = 0;
 };
 link_bgb_info link_bgb_get_info();
+// Read-only metadata; no transport service or clock observation.
+link_bgb_diagnostics link_bgb_get_diagnostics();
 // Stop accepting future clients, without closing an accepted connection.
 void link_bgb_cancel_listen();
 

@@ -78,10 +78,15 @@ struct frontend_status
 	std::string rom_key; // immutable prepared ROM identity, not live flash contents
 	std::string patch_path, persistence_path;
 	link_bgb_info link;
+	link_bgb_diagnostics link_diagnostics;
 	link_ir_info ir;
+	link_ir_diagnostics ir_diagnostics;
 	bool ir_supported = false;
 	bool printer_connected = false;
+	gb_printer_diagnostics printer_diagnostics;
+	const char* printer_event = "";
 	gb_mobile_info mobile;
+	gb_mobile_diagnostics mobile_diagnostics;
 	gb_mobile_profile mobile_profile;
 	std::shared_ptr<const cheats::configuration> cheat_config;
 	std::shared_ptr<const camera_album::snapshot> camera_snapshot;

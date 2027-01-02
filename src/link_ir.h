@@ -1,4 +1,5 @@
 #pragma once
+#include "link_session_diagnostics.h"
 #include <stdint.h>
 #include <string>
 
@@ -12,6 +13,8 @@ struct link_ir_info
 
 bool link_ir_supported();
 link_ir_info link_ir_get_info();
+// Read-only metadata; no transport service or clock observation.
+link_ir_diagnostics link_ir_get_diagnostics();
 bool link_ir_open(const char* address, uint16_t port, bool listen);
 void link_ir_close();
 void link_ir_poll();
